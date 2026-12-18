@@ -31,6 +31,10 @@ impl ModuleLoader {
         }
     }
 
+    pub fn next_node_id(&self) -> NodeId {
+        self.next_id
+    }
+
     /// Parse a root source string (with optional base directory for relative imports)
     /// and merge all imported declarations in dependency order.
     pub fn load_source(

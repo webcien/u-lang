@@ -41,7 +41,7 @@
         },
         {
           "name": "keyword.other.u",
-          "match": "\\b(fn|actor|let|var|extern|unsafe|ui|import|struct)\\b"
+          "match": "\\b(fn|actor|let|var|extern|unsafe|ui|import|struct|enum)\\b"
         },
         {
           "name": "keyword.other.modifier.u",
@@ -123,7 +123,7 @@
       "patterns": [
         {
           "name": "keyword.operator.u",
-          "match": "->|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%<>=!&|^~]"
+          "match": "::|->|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%<>=!&|^~]"
         }
       ]
     }

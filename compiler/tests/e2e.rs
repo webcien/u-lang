@@ -466,6 +466,136 @@ fn e2e_rejects_ownership_borrow_and_type_errors() {
         r#"fn main() { let v = vec_new<i32>(); v.push(1); }"#,
         "E0308",
     );
+    // Non-exhaustive match on enum
+    expect_error_code(
+        r#"enum Color { Red, Green, Blue } fn main() { let c = Color::Red; match c { Color::Red => { print(1); } } }"#,
+        "E0320",
+    );
+    // Use of owned enum after consuming match
+    expect_error_code(
+        r#"
+            enum Opt<T> { Some(T), None }
+            fn main() {
+                let o = Opt<String>::Some(string_from("hi"));
+                match o {
+                    Opt::Some(s) => { print(s); }
+                    Opt::None => {}
+                }
+                match o {
+                    Opt::Some(s) => { print(s); }
+                    Opt::None => {}
+                }
+            }
+        "#,
+        "E0401",
+    );
+}
+
+#[test]
+fn e2e_generics_monomorphization_enums_match_and_zero_leaks() {
+    let src = r#"
+        import std.option;
+        import std.result;
+
+        fn identity<T>(x: T) -> T {
+            return x;
+        }
+
+        type Pair<A, B> {
+            first: A,
+            second: B,
+        }
+
+        impl<A, B> Pair<A, B> {
+            fn first_ref(&self) -> &A {
+                return &self.first;
+            }
+        }
+
+        fn swap_pair<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+            return Pair<B, A> {
+                first: p.second.clone(),
+                second: p.first.clone(),
+            };
+        }
+
+        fn safe_div(a: i32, b: i32) -> Result<i32, String> {
+            if b == 0 {
+                return Result<i32, String>::Err(string_from("division by zero"));
+            }
+            return Result<i32, String>::Ok(a / b);
+        }
+
+        fn unwrap_or_default(opt: Option<String>) -> String {
+            match opt {
+                Option::Some(v) => { return v; }
+                Option::None => { return string_from("default"); }
+            }
+        }
+
+        fn main() {
+            // 1. Generic identity<T> on Copy and Move types
+            let n = identity<i32>(42);
+            print(n);
+            let s = identity<String>(string_from("generic-string"));
+            print(s);
+
+            // 2. Generic struct Pair<String, Box<i32>> + generic impl + swap + recursive drop!
+            let p = Pair<String, Box<i32>> {
+                first: string_from("hello"),
+                second: box_new(99),
+            };
+            print(p.first_ref());
+            let swapped = swap_pair<String, Box<i32>>(p);
+            print(*swapped.first);
+            print(swapped.second);
+
+            // 3. Generic Option<String> (borrowed match + consuming match + early return)
+            let some_s = Option<String>::Some(string_from("present"));
+            print(some_s.is_some());
+            print(some_s.is_none());
+            match &some_s {
+                Option::Some(r) => { print(r); }
+                Option::None => { print("none"); }
+            }
+            // Still valid after borrowed match! Now consume it:
+            let extracted = unwrap_or_default(some_s);
+            print(extracted);
+
+            let none_s = Option<String>::None;
+            print(none_s.is_none());
+            let fallback = unwrap_or_default(none_s);
+            print(fallback);
+
+            // 4. Generic Result<i32, String> with owned Err payload + wildcard drop
+            let ok_r = safe_div(100, 4);
+            print(ok_r.is_ok());
+            match ok_r {
+                Result::Ok(v) => { print(v); }
+                Result::Err(msg) => { print(msg); }
+            }
+
+            let err_r = safe_div(10, 0);
+            print(err_r.is_err());
+            match err_r {
+                Result::Ok(v) => { print(v); }
+                Result::Err(msg) => { print(msg); }
+            }
+
+            // 5. Wildcard drop of owned enum payload (must free String without leaking!)
+            let ignored = Option<String>::Some(string_from("dropped-by-wildcard"));
+            match ignored {
+                Option::None => { print("was none"); }
+                _ => { print("wildcard-dropped"); }
+            }
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "42\ngeneric-string\nhello\n99\nhello\ntrue\nfalse\npresent\npresent\ntrue\ndefault\ntrue\n25\ntrue\ndivision by zero\nwildcard-dropped\n"
+    );
 }
 
 #[test]

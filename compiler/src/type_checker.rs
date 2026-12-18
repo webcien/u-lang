@@ -18,6 +18,20 @@ pub struct StructInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnumVariantInfo {
+    pub name: String,
+    pub tag: usize,
+    pub payload: Option<Type>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumInfo {
+    pub name: String,
+    pub variants: Vec<EnumVariantInfo>,
+    pub needs_drop: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct TraitInfo {
     pub name: String,
     pub methods: HashMap<String, TraitMethodSig>,
@@ -103,11 +117,14 @@ pub struct TypeInfo {
     pub expr_types: HashMap<NodeId, Type>,
     pub var_types: HashMap<NodeId, Type>,
     pub structs: HashMap<String, StructInfo>,
+    pub enums: HashMap<String, EnumInfo>,
     pub traits: HashMap<String, TraitInfo>,
     pub methods: HashMap<(String, String), MethodInfo>,
     pub functions: HashMap<String, FunctionSig>,
     pub actors: HashMap<String, ActorInfo>,
     pub method_resolutions: HashMap<NodeId, ResolvedMethod>,
+    /// Match arm `NodeId` -> resolved `(enum_name, variant_tag, binding_type)` (None tag = wildcard).
+    pub match_arm_info: HashMap<NodeId, (String, Option<usize>, Option<Type>)>,
 }
 
 impl TypeInfo {
@@ -119,6 +136,7 @@ impl TypeInfo {
                 .structs
                 .get(name)
                 .map(|s| s.needs_drop)
+                .or_else(|| self.enums.get(name).map(|e| e.needs_drop))
                 .unwrap_or(false),
             _ => false,
         }
@@ -203,6 +221,42 @@ impl TypeChecker {
                         StructInfo {
                             name: s.name.clone(),
                             fields,
+                            needs_drop: false,
+                        },
+                    );
+                }
+                Declaration::Enum(e) => {
+                    if self.info.enums.contains_key(&e.name)
+                        || self.info.structs.contains_key(&e.name)
+                    {
+                        self.error(
+                            "E0201",
+                            format!("duplicate enum/type declaration '{}'", e.name),
+                            e.span,
+                        );
+                        continue;
+                    }
+                    let mut seen = HashSet::new();
+                    let mut variants = Vec::new();
+                    for (tag, v) in e.variants.iter().enumerate() {
+                        if !seen.insert(v.name.clone()) {
+                            self.error(
+                                "E0202",
+                                format!("duplicate variant '{}' in enum '{}'", v.name, e.name),
+                                v.span,
+                            );
+                        }
+                        variants.push(EnumVariantInfo {
+                            name: v.name.clone(),
+                            tag,
+                            payload: v.payload.clone(),
+                        });
+                    }
+                    self.info.enums.insert(
+                        e.name.clone(),
+                        EnumInfo {
+                            name: e.name.clone(),
+                            variants,
                             needs_drop: false,
                         },
                     );
@@ -326,6 +380,13 @@ impl TypeChecker {
                         self.validate_type(&f.ty, f.span);
                     }
                 }
+                Declaration::Enum(e) => {
+                    for v in &e.variants {
+                        if let Some(pty) = &v.payload {
+                            self.validate_type(pty, v.span);
+                        }
+                    }
+                }
                 Declaration::Function(f) => {
                     let mut pnames = HashSet::new();
                     for p in &f.params {
@@ -355,7 +416,9 @@ impl TypeChecker {
         // 1c. Collect and validate impl blocks & trait conformance
         for decl in &program.declarations {
             if let Declaration::Impl(imp) = decl {
-                if !self.info.structs.contains_key(&imp.target_type) {
+                if !self.info.structs.contains_key(&imp.target_type)
+                    && !self.info.enums.contains_key(&imp.target_type)
+                {
                     self.error(
                         "E0209",
                         format!("impl target type '{}' is not defined", imp.target_type),
@@ -463,15 +526,27 @@ impl TypeChecker {
     }
 
     fn compute_struct_drop_flags(&mut self) {
-        // Fixed-point propagation for nested structs containing owned fields
+        // Fixed-point propagation for nested structs and enums containing owned fields/payloads
         let mut changed = true;
         while changed {
             changed = false;
-            let names: Vec<String> = self.info.structs.keys().cloned().collect();
-            for name in names {
+            let s_names: Vec<String> = self.info.structs.keys().cloned().collect();
+            for name in s_names {
                 let fields = self.info.structs[&name].fields.clone();
                 let needs = fields.iter().any(|(_, ty)| self.info.type_needs_drop(ty));
                 let entry = self.info.structs.get_mut(&name).unwrap();
+                if needs && !entry.needs_drop {
+                    entry.needs_drop = true;
+                    changed = true;
+                }
+            }
+            let e_names: Vec<String> = self.info.enums.keys().cloned().collect();
+            for name in e_names {
+                let variants = self.info.enums[&name].variants.clone();
+                let needs = variants
+                    .iter()
+                    .any(|v| v.payload.as_ref().map(|ty| self.info.type_needs_drop(ty)).unwrap_or(false));
+                let entry = self.info.enums.get_mut(&name).unwrap();
                 if needs && !entry.needs_drop {
                     entry.needs_drop = true;
                     changed = true;
@@ -483,7 +558,10 @@ impl TypeChecker {
     fn validate_type(&mut self, ty: &Type, span: Span) {
         match ty {
             Type::Named(name) if name != "Self" => {
-                if !self.info.structs.contains_key(name) && !self.info.actors.contains_key(name) {
+                if !self.info.structs.contains_key(name)
+                    && !self.info.enums.contains_key(name)
+                    && !self.info.actors.contains_key(name)
+                {
                     self.error("E0215", format!("unknown type '{}'", name), span);
                 }
             }
@@ -716,6 +794,153 @@ impl TypeChecker {
                     false
                 };
                 then_ret && else_ret
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let scr_ty = self.check_expr(scrutinee, None, ctx);
+                let (is_ref, ref_mut, enum_name) = match &scr_ty {
+                    Type::Named(n) => (false, false, n.clone()),
+                    Type::Ref { mutable, inner } => match inner.as_ref() {
+                        Type::Named(n) => (true, *mutable, n.clone()),
+                        other => {
+                            self.error(
+                                "E0318",
+                                format!("cannot match on non-enum type '{}'", other),
+                                scrutinee.span,
+                            );
+                            return false;
+                        }
+                    },
+                    other => {
+                        self.error(
+                            "E0318",
+                            format!("cannot match on non-enum type '{}'", other),
+                            scrutinee.span,
+                        );
+                        return false;
+                    }
+                };
+
+                let einfo = match self.info.enums.get(&enum_name).cloned() {
+                    Some(e) => e,
+                    None => {
+                        self.error(
+                            "E0318",
+                            format!("match scrutinee '{}' is not an enum type", enum_name),
+                            scrutinee.span,
+                        );
+                        return false;
+                    }
+                };
+
+                let mut covered = HashSet::new();
+                let mut has_wildcard = false;
+                let mut all_arms_return = !arms.is_empty();
+
+                for arm in arms {
+                    self.enter_scope();
+                    match &arm.pattern {
+                        MatchPattern::Wildcard => {
+                            has_wildcard = true;
+                            self.info
+                                .match_arm_info
+                                .insert(arm.id, (enum_name.clone(), None, None));
+                        }
+                        MatchPattern::Variant {
+                            enum_name: pat_enum,
+                            variant_name,
+                            binding,
+                        } => {
+                            if let Some(pe) = pat_enum {
+                                let matches_base = pe == &enum_name
+                                    || enum_name.starts_with(&format!("{}__", pe));
+                                if !matches_base {
+                                    self.error(
+                                        "E0319",
+                                        format!(
+                                            "match pattern '{}::{}' does not match scrutinee enum '{}'",
+                                            pe, variant_name, enum_name
+                                        ),
+                                        arm.span,
+                                    );
+                                }
+                            }
+                            match einfo.variants.iter().find(|v| &v.name == variant_name) {
+                                None => {
+                                    self.error(
+                                        "E0319",
+                                        format!(
+                                            "enum '{}' has no variant '{}'",
+                                            enum_name, variant_name
+                                        ),
+                                        arm.span,
+                                    );
+                                }
+                                Some(vinfo) => {
+                                    covered.insert(vinfo.tag);
+                                    let bound_ty = match (&vinfo.payload, binding) {
+                                        (Some(pty), Some(bname)) => {
+                                            let actual_bty = if is_ref {
+                                                Type::Ref {
+                                                    mutable: ref_mut,
+                                                    inner: Box::new(pty.clone()),
+                                                }
+                                            } else {
+                                                pty.clone()
+                                            };
+                                            if bname != "_" {
+                                                self.bind_local(
+                                                    bname.clone(),
+                                                    actual_bty.clone(),
+                                                    false,
+                                                );
+                                            }
+                                            Some(actual_bty)
+                                        }
+                                        (None, Some(bname)) => {
+                                            self.error(
+                                                "E0319",
+                                                format!(
+                                                    "variant '{}::{}' has no payload to bind '{}'",
+                                                    enum_name, variant_name, bname
+                                                ),
+                                                arm.span,
+                                            );
+                                            None
+                                        }
+                                        (Some(_), None) => None, // ignoring payload is allowed
+                                        (None, None) => None,
+                                    };
+                                    self.info.match_arm_info.insert(
+                                        arm.id,
+                                        (enum_name.clone(), Some(vinfo.tag), bound_ty),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let arm_ret = self.check_block_statements(&arm.body, ctx);
+                    if !arm_ret {
+                        all_arms_return = false;
+                    }
+                    self.exit_scope();
+                }
+
+                if !has_wildcard {
+                    for v in &einfo.variants {
+                        if !covered.contains(&v.tag) {
+                            self.error(
+                                "E0320",
+                                format!(
+                                    "non-exhaustive match on enum '{}': missing variant '{}'",
+                                    enum_name, v.name
+                                ),
+                                stmt.span,
+                            );
+                        }
+                    }
+                }
+
+                all_arms_return
             }
             StmtKind::While { condition, body } => {
                 let cond_ty = self.check_expr(condition, Some(&Type::Bool), ctx);
@@ -983,7 +1208,7 @@ impl TypeChecker {
                     Type::I32
                 }
             }
-            ExprKind::StructInit { name, fields } => {
+            ExprKind::StructInit { name, fields, .. } => {
                 let sinfo = match self.info.structs.get(name).cloned() {
                     Some(s) => s,
                     None => {
@@ -1034,6 +1259,73 @@ impl TypeChecker {
                     }
                 }
                 Type::Named(name.clone())
+            }
+            ExprKind::EnumInit {
+                enum_name,
+                variant_name,
+                payload,
+                ..
+            } => {
+                let einfo = match self.info.enums.get(enum_name).cloned() {
+                    Some(e) => e,
+                    None => {
+                        self.error("E0215", format!("unknown enum '{}'", enum_name), expr.span);
+                        if let Some(p) = payload {
+                            self.check_expr(p, None, ctx);
+                        }
+                        return Type::Named(enum_name.clone());
+                    }
+                };
+                match einfo.variants.iter().find(|v| &v.name == variant_name) {
+                    None => {
+                        self.error(
+                            "E0319",
+                            format!("enum '{}' has no variant '{}'", enum_name, variant_name),
+                            expr.span,
+                        );
+                        if let Some(p) = payload {
+                            self.check_expr(p, None, ctx);
+                        }
+                    }
+                    Some(vinfo) => match (&vinfo.payload, payload) {
+                        (Some(expected_ty), Some(pexpr)) => {
+                            let actual_ty = self.check_expr(pexpr, Some(expected_ty), ctx);
+                            if !self.types_compatible(expected_ty, &actual_ty) {
+                                self.error(
+                                    "E0301",
+                                    format!(
+                                        "payload for '{}::{}' expects {}, found {}",
+                                        enum_name, variant_name, expected_ty, actual_ty
+                                    ),
+                                    pexpr.span,
+                                );
+                            }
+                        }
+                        (Some(expected_ty), None) => {
+                            self.error(
+                                "E0315",
+                                format!(
+                                    "variant '{}::{}' requires a payload of type '{}'",
+                                    enum_name, variant_name, expected_ty
+                                ),
+                                expr.span,
+                            );
+                        }
+                        (None, Some(pexpr)) => {
+                            self.error(
+                                "E0315",
+                                format!(
+                                    "variant '{}::{}' does not take a payload",
+                                    enum_name, variant_name
+                                ),
+                                pexpr.span,
+                            );
+                            self.check_expr(pexpr, None, ctx);
+                        }
+                        (None, None) => {}
+                    },
+                }
+                Type::Named(enum_name.clone())
             }
             ExprKind::Binary { left, op, right } => {
                 let l_ty = self.check_expr(left, None, ctx);

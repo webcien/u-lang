@@ -22,6 +22,8 @@ pub enum TokenKind {
     Null,
     Type,
     Struct,
+    Enum,
+    Match,
     Trait,
     Impl,
     Actor,
@@ -56,6 +58,8 @@ pub enum TokenKind {
     AmpAmp,     // &&
     PipePipe,   // ||
     Arrow,      // ->
+    FatArrow,   // =>
+    ColonColon, // ::
 
     // Delimiters & punctuation
     LParen,     // (
@@ -218,7 +222,13 @@ impl<'a> Lexer<'a> {
             '[' => TokenKind::LBracket,
             ']' => TokenKind::RBracket,
             ',' => TokenKind::Comma,
-            ':' => TokenKind::Colon,
+            ':' => {
+                if self.match_char(':') {
+                    TokenKind::ColonColon
+                } else {
+                    TokenKind::Colon
+                }
+            }
             ';' => TokenKind::Semicolon,
             '+' => TokenKind::Plus,
             '*' => TokenKind::Star,
@@ -234,6 +244,8 @@ impl<'a> Lexer<'a> {
             '=' => {
                 if self.match_char('=') {
                     TokenKind::EqEq
+                } else if self.match_char('>') {
+                    TokenKind::FatArrow
                 } else {
                     TokenKind::Eq
                 }
@@ -490,6 +502,8 @@ impl<'a> Lexer<'a> {
             "null" | "nil" => TokenKind::Null,
             "type" => TokenKind::Type,
             "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "match" => TokenKind::Match,
             "trait" => TokenKind::Trait,
             "impl" => TokenKind::Impl,
             "actor" => TokenKind::Actor,

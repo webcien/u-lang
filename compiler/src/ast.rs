@@ -30,8 +30,13 @@ pub enum Type {
         mutable: bool,
         inner: Box<Type>,
     },
-    /// User-defined struct/type (`type Foo { ... }`).
+    /// User-defined struct/enum/type (`type Foo { ... }`, `enum Color { ... }`).
     Named(String),
+    /// Generic type application (`Pair<i32, String>`, `Option<String>`).
+    Generic {
+        name: String,
+        args: Vec<Type>,
+    },
     /// Reference to a spawned actor (`spawn Counter`).
     ActorRef(String),
     /// Function pointer type.
@@ -61,7 +66,8 @@ impl Type {
             | Type::Box(_)
             | Type::Vec(_)
             | Type::HashMap(_, _)
-            | Type::Named(_) => false,
+            | Type::Named(_)
+            | Type::Generic { .. } => false,
         }
     }
 
@@ -91,6 +97,10 @@ impl fmt::Display for Type {
             Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
             Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
             Type::Named(name) => write!(f, "{}", name),
+            Type::Generic { name, args } => {
+                let ps: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                write!(f, "{}<{}>", name, ps.join(", "))
+            }
             Type::ActorRef(name) => write!(f, "Actor<{}>", name),
             Type::Function { params, ret } => {
                 let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
@@ -110,6 +120,7 @@ pub enum Declaration {
     Import(ImportDecl),
     Function(FunctionDecl),
     Struct(StructDecl),
+    Enum(EnumDecl),
     Trait(TraitDecl),
     Impl(ImplDecl),
     Actor(ActorDecl),
@@ -137,6 +148,7 @@ pub struct Param {
 pub struct FunctionDecl {
     pub id: NodeId,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub return_type: Type,
     pub body: Vec<Statement>,
@@ -153,7 +165,23 @@ pub struct StructField {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub payload: Option<Type>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<EnumVariant>,
     pub span: Span,
 }
 
@@ -174,9 +202,11 @@ pub struct TraitDecl {
 
 #[derive(Debug, Clone)]
 pub struct ImplDecl {
+    pub type_params: Vec<String>,
     /// `Some(trait_name)` for `impl Trait for Type`, `None` for inherent `impl Type`.
     pub trait_name: Option<String>,
     pub target_type: String,
+    pub target_type_args: Vec<Type>,
     pub methods: Vec<FunctionDecl>,
     pub span: Span,
 }
@@ -265,6 +295,10 @@ pub enum StmtKind {
         then_branch: Vec<Statement>,
         else_branch: Option<Vec<Statement>>,
     },
+    Match {
+        scrutinee: Expression,
+        arms: Vec<MatchArm>,
+    },
     While {
         condition: Expression,
         body: Vec<Statement>,
@@ -282,6 +316,26 @@ pub enum StmtKind {
     Expr(Expression),
 }
 
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub id: NodeId,
+    pub pattern: MatchPattern,
+    pub body: Vec<Statement>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchPattern {
+    /// `EnumName::Variant` or `EnumName::Variant(binding)` (or shorthand `Variant` / `Variant(binding)`)
+    Variant {
+        enum_name: Option<String>,
+        variant_name: String,
+        binding: Option<String>,
+    },
+    /// `_` wildcard arm
+    Wildcard,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expression {
     pub id: NodeId,
@@ -296,7 +350,14 @@ pub enum ExprKind {
     SelfValue,
     StructInit {
         name: String,
+        type_args: Vec<Type>,
         fields: Vec<(String, Expression)>,
+    },
+    EnumInit {
+        enum_name: String,
+        type_args: Vec<Type>,
+        variant_name: String,
+        payload: Option<Box<Expression>>,
     },
     Binary {
         left: Box<Expression>,

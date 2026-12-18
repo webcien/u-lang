@@ -74,6 +74,13 @@ impl<'a> CGenerator<'a> {
                 all_types.push(ty.clone());
             }
         }
+        for e in self.type_info.enums.values() {
+            for v in &e.variants {
+                if let Some(pty) = &v.payload {
+                    all_types.push(pty.clone());
+                }
+            }
+        }
         for f in self.type_info.functions.values() {
             all_types.extend(f.params.iter().cloned());
             all_types.push(f.return_type.clone());
@@ -277,8 +284,14 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
 
     fn emit_struct_forward_decls(&mut self, program: &Program) {
         for decl in &program.declarations {
-            if let Declaration::Struct(s) = decl {
-                self.emit_line(&format!("typedef struct u_type_{0} u_type_{0};", s.name));
+            match decl {
+                Declaration::Struct(s) => {
+                    self.emit_line(&format!("typedef struct u_type_{0} u_type_{0};", s.name));
+                }
+                Declaration::Enum(e) => {
+                    self.emit_line(&format!("typedef struct u_type_{0} u_type_{0};", e.name));
+                }
+                _ => {}
             }
         }
     }
@@ -315,34 +328,73 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
 
     fn emit_struct_bodies(&mut self, program: &Program) {
         for decl in &program.declarations {
-            if let Declaration::Struct(s) = decl {
-                self.emit_line(&format!("struct u_type_{} {{", s.name));
-                self.indent += 1;
-                if s.fields.is_empty() {
-                    self.emit_line("uint8_t _empty;");
-                } else {
-                    for f in &s.fields {
-                        self.emit_line(&format!("{};", self.param_to_c(&f.name, &f.ty)));
+            match decl {
+                Declaration::Struct(s) => {
+                    self.emit_line(&format!("struct u_type_{} {{", s.name));
+                    self.indent += 1;
+                    if s.fields.is_empty() {
+                        self.emit_line("uint8_t _empty;");
+                    } else {
+                        for f in &s.fields {
+                            self.emit_line(&format!("{};", self.param_to_c(&f.name, &f.ty)));
+                        }
                     }
+                    self.indent -= 1;
+                    self.emit_line("};");
+                    self.out.push('\n');
                 }
-                self.indent -= 1;
-                self.emit_line("};");
-                self.out.push('\n');
+                Declaration::Enum(e) => {
+                    self.emit_line(&format!("struct u_type_{} {{", e.name));
+                    self.indent += 1;
+                    self.emit_line("int32_t tag;");
+                    let has_payload = e.variants.iter().any(|v| v.payload.is_some());
+                    if has_payload {
+                        self.emit_line("union {");
+                        self.indent += 1;
+                        for (tag, v) in e.variants.iter().enumerate() {
+                            if let Some(pty) = &v.payload {
+                                self.emit_line(&format!(
+                                    "{};",
+                                    self.param_to_c(&format!("v{}", tag), pty)
+                                ));
+                            }
+                        }
+                        self.indent -= 1;
+                        self.emit_line("} data;");
+                    }
+                    self.indent -= 1;
+                    self.emit_line("};");
+                    self.out.push('\n');
+                }
+                _ => {}
             }
         }
     }
 
     fn emit_struct_helper_protos(&mut self, program: &Program) {
         for decl in &program.declarations {
-            if let Declaration::Struct(s) = decl {
-                self.emit_line(&format!(
-                    "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src);",
-                    s.name
-                ));
-                self.emit_line(&format!(
-                    "static inline void u_drop_{0}(u_type_{0}* s);",
-                    s.name
-                ));
+            match decl {
+                Declaration::Struct(s) => {
+                    self.emit_line(&format!(
+                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src);",
+                        s.name
+                    ));
+                    self.emit_line(&format!(
+                        "static inline void u_drop_{0}(u_type_{0}* s);",
+                        s.name
+                    ));
+                }
+                Declaration::Enum(e) => {
+                    self.emit_line(&format!(
+                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src);",
+                        e.name
+                    ));
+                    self.emit_line(&format!(
+                        "static inline void u_drop_{0}(u_type_{0}* s);",
+                        e.name
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -731,41 +783,124 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
 
     fn emit_struct_helpers(&mut self, program: &Program) {
         for decl in &program.declarations {
-            if let Declaration::Struct(s) = decl {
-                // Clone helper
-                self.emit_line(&format!(
-                    "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src) {{",
-                    s.name
-                ));
-                self.indent += 1;
-                self.emit_line(&format!("u_type_{} dst;", s.name));
-                if s.fields.is_empty() {
-                    self.emit_line("dst._empty = src->_empty;");
-                } else {
-                    for f in &s.fields {
-                        let rhs = self.emit_clone_expr(&format!("(src->{})", f.name), &f.ty);
-                        self.emit_line(&format!("dst.{} = {};", f.name, rhs));
+            match decl {
+                Declaration::Struct(s) => {
+                    // Clone helper
+                    self.emit_line(&format!(
+                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src) {{",
+                        s.name
+                    ));
+                    self.indent += 1;
+                    self.emit_line(&format!("u_type_{} dst;", s.name));
+                    if s.fields.is_empty() {
+                        self.emit_line("dst._empty = src->_empty;");
+                    } else {
+                        for f in &s.fields {
+                            let rhs = self.emit_clone_expr(&format!("(src->{})", f.name), &f.ty);
+                            self.emit_line(&format!("dst.{} = {};", f.name, rhs));
+                        }
                     }
-                }
-                self.emit_line("return dst;");
-                self.indent -= 1;
-                self.emit_line("}");
+                    self.emit_line("return dst;");
+                    self.indent -= 1;
+                    self.emit_line("}");
 
-                // Drop helper
-                self.emit_line(&format!(
-                    "static inline void u_drop_{0}(u_type_{0}* s) {{",
-                    s.name
-                ));
-                self.indent += 1;
-                self.emit_line("(void)s;");
-                for f in s.fields.iter().rev() {
-                    if self.type_info.type_needs_drop(&f.ty) {
-                        let call = self.emit_drop_call(&format!("(&s->{})", f.name), &f.ty);
-                        self.emit_line(&call);
+                    // Drop helper
+                    self.emit_line(&format!(
+                        "static inline void u_drop_{0}(u_type_{0}* s) {{",
+                        s.name
+                    ));
+                    self.indent += 1;
+                    self.emit_line("(void)s;");
+                    for f in s.fields.iter().rev() {
+                        if self.type_info.type_needs_drop(&f.ty) {
+                            let call = self.emit_drop_call(&format!("(&s->{})", f.name), &f.ty);
+                            self.emit_line(&call);
+                        }
                     }
+                    self.indent -= 1;
+                    self.emit_line("}\n");
                 }
-                self.indent -= 1;
-                self.emit_line("}\n");
+                Declaration::Enum(e) => {
+                    // Variant constructors
+                    for (tag, v) in e.variants.iter().enumerate() {
+                        if let Some(pty) = &v.payload {
+                            self.emit_line(&format!(
+                                "static inline u_type_{0} u_make_{0}__{1}({2}) {{",
+                                e.name,
+                                v.name,
+                                self.param_to_c("val", pty)
+                            ));
+                            self.indent += 1;
+                            self.emit_line(&format!("u_type_{} e;", e.name));
+                            self.emit_line(&format!("e.tag = {};", tag));
+                            self.emit_line(&format!("e.data.v{} = val;", tag));
+                            self.emit_line("return e;");
+                            self.indent -= 1;
+                            self.emit_line("}");
+                        } else {
+                            self.emit_line(&format!(
+                                "static inline u_type_{0} u_make_{0}__{1}(void) {{",
+                                e.name, v.name
+                            ));
+                            self.indent += 1;
+                            self.emit_line(&format!("u_type_{} e;", e.name));
+                            self.emit_line("memset(&e, 0, sizeof(e));");
+                            self.emit_line(&format!("e.tag = {};", tag));
+                            self.emit_line("return e;");
+                            self.indent -= 1;
+                            self.emit_line("}");
+                        }
+                    }
+
+                    // Clone helper
+                    self.emit_line(&format!(
+                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src) {{",
+                        e.name
+                    ));
+                    self.indent += 1;
+                    self.emit_line(&format!("u_type_{} dst;", e.name));
+                    self.emit_line("memset(&dst, 0, sizeof(dst));");
+                    self.emit_line("dst.tag = src->tag;");
+                    self.emit_line("switch (src->tag) {");
+                    self.indent += 1;
+                    for (tag, v) in e.variants.iter().enumerate() {
+                        if let Some(pty) = &v.payload {
+                            let cloned = self.emit_clone_expr(&format!("(src->data.v{})", tag), pty);
+                            self.emit_line(&format!("case {}: dst.data.v{} = {}; break;", tag, tag, cloned));
+                        }
+                    }
+                    self.emit_line("default: break;");
+                    self.indent -= 1;
+                    self.emit_line("}");
+                    self.emit_line("return dst;");
+                    self.indent -= 1;
+                    self.emit_line("}");
+
+                    // Drop helper
+                    self.emit_line(&format!(
+                        "static inline void u_drop_{0}(u_type_{0}* s) {{",
+                        e.name
+                    ));
+                    self.indent += 1;
+                    self.emit_line("if (!s) return;");
+                    self.emit_line("switch (s->tag) {");
+                    self.indent += 1;
+                    for (tag, v) in e.variants.iter().enumerate() {
+                        if let Some(pty) = &v.payload {
+                            if self.type_info.type_needs_drop(pty) {
+                                let dcall = self.emit_drop_call(&format!("&s->data.v{}", tag), pty);
+                                self.emit_line(&format!("case {}: {} break;", tag, dcall));
+                            }
+                        }
+                    }
+                    self.emit_line("default: break;");
+                    self.indent -= 1;
+                    self.emit_line("}");
+                    self.emit_line("s->tag = -1;");
+                    self.indent -= 1;
+                    self.emit_line("}\n");
+                }
+                _ => {}
             }
         }
     }
@@ -1062,6 +1197,115 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 }
                 self.emit_line("}");
             }
+            StmtKind::Match { scrutinee, arms } => {
+                let scr_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&scrutinee.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let (is_ref, enum_name) = match &scr_ty {
+                    Type::Ref { inner, .. } => match inner.as_ref() {
+                        Type::Named(n) => (true, n.clone()),
+                        _ => (true, String::new()),
+                    },
+                    Type::Named(n) => (false, n.clone()),
+                    _ => (false, String::new()),
+                };
+                let scr_val = self.emit_expr(scrutinee);
+                let mtmp = self.next_tmp("match");
+                self.emit_line("{");
+                self.indent += 1;
+                self.emit_line(&format!(
+                    "{} = {};",
+                    self.param_to_c(&mtmp, &scr_ty),
+                    scr_val
+                ));
+                let tag_expr = if is_ref {
+                    format!("{}->tag", mtmp)
+                } else {
+                    format!("{}.tag", mtmp)
+                };
+                self.emit_line(&format!("switch ({}) {{", tag_expr));
+                self.indent += 1;
+
+                let enum_needs_drop = self
+                    .type_info
+                    .enums
+                    .get(&enum_name)
+                    .map(|e| e.needs_drop)
+                    .unwrap_or(false);
+
+                let has_wildcard = arms
+                    .iter()
+                    .any(|a| matches!(a.pattern, MatchPattern::Wildcard));
+                for arm in arms {
+                    let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
+                    match &arm.pattern {
+                        MatchPattern::Wildcard => {
+                            self.emit_line("default: {");
+                            self.indent += 1;
+                            if !is_ref && enum_needs_drop {
+                                self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                        }
+                        MatchPattern::Variant { binding, .. } => {
+                            let tag = arm_info.as_ref().and_then(|(_, t, _)| *t).unwrap_or(0);
+                            self.emit_line(&format!("case {}: {{", tag));
+                            self.indent += 1;
+                            if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info) {
+                                if bname != "_" {
+                                    if is_ref {
+                                        self.emit_line(&format!(
+                                            "{} = &({}->data.v{});",
+                                            self.param_to_c(bname, bty),
+                                            mtmp,
+                                            tag
+                                        ));
+                                        self.emit_line(&format!("(void){};", bname));
+                                    } else {
+                                        self.emit_line(&format!(
+                                            "{} = {}.data.v{};",
+                                            self.param_to_c(bname, bty),
+                                            mtmp,
+                                            tag
+                                        ));
+                                        self.emit_line(&format!("(void){};", bname));
+                                        if self.type_info.type_needs_drop(bty) {
+                                            self.emit_line(&format!(
+                                                "bool __drop_{0} = true; (void)__drop_{0};",
+                                                bname
+                                            ));
+                                        }
+                                    }
+                                } else if !is_ref && enum_needs_drop {
+                                    self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
+                                }
+                            } else if !is_ref && enum_needs_drop {
+                                self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                        }
+                    }
+
+                    for s in &arm.body {
+                        self.emit_stmt(s);
+                    }
+                    if let Some(drops) = self.drop_plan.block_exit_drops.get(&(arm.id, 0)).cloned()
+                    {
+                        self.emit_drops(&drops);
+                    }
+                    self.indent -= 1;
+                    self.emit_line("} break;");
+                }
+                if !has_wildcard {
+                    self.emit_line("default: abort();");
+                }
+
+                self.indent -= 1;
+                self.emit_line("}");
+                self.indent -= 1;
+                self.emit_line("}");
+            }
             StmtKind::While { condition, body } => {
                 let cond = self.emit_expr(condition);
                 self.emit_line(&format!("while ({}) {{", cond));
@@ -1345,7 +1589,7 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 }
                 name.clone()
             }
-            ExprKind::StructInit { name, fields } => {
+            ExprKind::StructInit { name, fields, .. } => {
                 if fields.is_empty() {
                     format!("(u_type_{}){{ ._empty = 0 }}", name)
                 } else {
@@ -1356,6 +1600,20 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                     format!("(u_type_{}){{ {} }}", name, parts.join(", "))
                 }
             }
+            ExprKind::EnumInit {
+                enum_name,
+                variant_name,
+                payload,
+                ..
+            } => match payload {
+                Some(p) => format!(
+                    "u_make_{}__{}({})",
+                    enum_name,
+                    variant_name,
+                    self.emit_expr(p)
+                ),
+                None => format!("u_make_{}__{}()", enum_name, variant_name),
+            },
             ExprKind::Binary { left, op, right } => {
                 let l = self.emit_expr(left);
                 let r = self.emit_expr(right);
@@ -1707,12 +1965,13 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
             Type::Ref {
                 mutable: false,
                 inner,
-            } => format!("const {}*", self.type_to_c(inner)),
+            } => format!("{} const*", self.type_to_c(inner)),
             Type::Ref {
                 mutable: true,
                 inner,
             } => format!("{}*", self.type_to_c(inner)),
             Type::Named(name) => format!("u_type_{}", name),
+            Type::Generic { name, .. } => format!("u_type_{}", name),
             Type::ActorRef(name) => format!("u_actor_{}*", name),
             Type::Function { params, ret } => {
                 let ps: Vec<String> = params.iter().map(|p| self.type_to_c(p)).collect();
@@ -1779,6 +2038,7 @@ fn mangle_type(ty: &Type) -> String {
         Type::Ref { mutable: false, inner } => format!("ref_{}", mangle_type(inner)),
         Type::Ref { mutable: true, inner } => format!("mutref_{}", mangle_type(inner)),
         Type::Named(n) => format!("t_{}", n),
+        Type::Generic { name, .. } => format!("t_{}", name),
         Type::ActorRef(n) => format!("a_{}", n),
         Type::Function { .. } => "fn".to_string(),
     }

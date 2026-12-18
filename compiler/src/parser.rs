@@ -4,6 +4,12 @@ use crate::ast::*;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::lexer::{Token, TokenKind};
 
+enum GenericFollow {
+    Call,
+    EnumInit,
+    StructInit,
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     current: usize,
@@ -119,6 +125,7 @@ impl Parser {
             TokenKind::Import => Ok(Declaration::Import(self.parse_import()?)),
             TokenKind::Fn => Ok(Declaration::Function(self.parse_function(None)?)),
             TokenKind::Type | TokenKind::Struct => Ok(Declaration::Struct(self.parse_struct()?)),
+            TokenKind::Enum => Ok(Declaration::Enum(self.parse_enum()?)),
             TokenKind::Trait => Ok(Declaration::Trait(self.parse_trait()?)),
             TokenKind::Impl => Ok(Declaration::Impl(self.parse_impl()?)),
             TokenKind::Actor => Ok(Declaration::Actor(self.parse_actor()?)),
@@ -170,9 +177,26 @@ impl Parser {
         })
     }
 
+    fn parse_type_param_list(&mut self) -> Result<Vec<String>, Diagnostic> {
+        if !self.match_kind(&TokenKind::Lt) {
+            return Ok(Vec::new());
+        }
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::Gt) && !self.is_at_end() {
+            let (tp, _) = self.expect_ident("expected generic type parameter name")?;
+            params.push(tp);
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::Gt, "expected '>' after generic type parameters")?;
+        Ok(params)
+    }
+
     fn parse_struct(&mut self) -> Result<StructDecl, Diagnostic> {
         let start = self.advance().span; // consume `type` or `struct`
         let (name, _) = self.expect_ident("expected struct/type name")?;
+        let type_params = self.parse_type_param_list()?;
         self.expect(&TokenKind::LBrace, "expected '{' to start struct body")?;
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
@@ -194,7 +218,44 @@ impl Parser {
             .span;
         Ok(StructDecl {
             name,
+            type_params,
             fields,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_enum(&mut self) -> Result<EnumDecl, Diagnostic> {
+        let start = self.expect(&TokenKind::Enum, "expected 'enum'")?.span;
+        let (name, _) = self.expect_ident("expected enum name")?;
+        let type_params = self.parse_type_param_list()?;
+        self.expect(&TokenKind::LBrace, "expected '{' to start enum body")?;
+        let mut variants = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            let (v_name, v_start) = self.expect_ident("expected enum variant name")?;
+            let payload = if self.match_kind(&TokenKind::LParen) {
+                let ty = self.parse_type()?;
+                self.expect(&TokenKind::RParen, "expected ')' after variant payload type")?;
+                Some(ty)
+            } else {
+                None
+            };
+            let v_end = self.previous().span;
+            variants.push(EnumVariant {
+                name: v_name,
+                payload,
+                span: v_start.merge(v_end),
+            });
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "expected '}' after enum variants")?
+            .span;
+        Ok(EnumDecl {
+            name,
+            type_params,
+            variants,
             span: start.merge(end),
         })
     }
@@ -237,13 +298,16 @@ impl Parser {
 
     fn parse_impl(&mut self) -> Result<ImplDecl, Diagnostic> {
         let start = self.expect(&TokenKind::Impl, "expected 'impl'")?.span;
+        let type_params = self.parse_type_param_list()?;
         let (first_name, _) = self.expect_ident("expected trait or type name after 'impl'")?;
 
-        let (trait_name, target_type) = if self.match_kind(&TokenKind::For) {
+        let (trait_name, target_type, target_type_args) = if self.match_kind(&TokenKind::For) {
             let (target, _) = self.expect_ident("expected target type name after 'for'")?;
-            (Some(first_name), target)
+            let targs = self.parse_optional_type_args()?;
+            (Some(first_name), target, targs)
         } else {
-            (None, first_name)
+            let targs = self.parse_optional_type_args()?;
+            (None, first_name, targs)
         };
 
         self.expect(&TokenKind::LBrace, "expected '{' to start impl block")?;
@@ -255,11 +319,28 @@ impl Parser {
             .expect(&TokenKind::RBrace, "expected '}' after impl block")?
             .span;
         Ok(ImplDecl {
+            type_params,
             trait_name,
             target_type,
+            target_type_args,
             methods,
             span: start.merge(end),
         })
+    }
+
+    fn parse_optional_type_args(&mut self) -> Result<Vec<Type>, Diagnostic> {
+        if !self.match_kind(&TokenKind::Lt) {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::new();
+        while !self.check(&TokenKind::Gt) && !self.is_at_end() {
+            args.push(self.parse_type()?);
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::Gt, "expected '>' after type arguments")?;
+        Ok(args)
     }
 
     fn parse_actor(&mut self) -> Result<ActorDecl, Diagnostic> {
@@ -391,6 +472,7 @@ impl Parser {
     fn parse_function(&mut self, self_type: Option<&str>) -> Result<FunctionDecl, Diagnostic> {
         let start = self.expect(&TokenKind::Fn, "expected 'fn'")?.span;
         let (name, _) = self.expect_ident("expected function name")?;
+        let type_params = self.parse_type_param_list()?;
         self.expect(&TokenKind::LParen, "expected '(' after function name")?;
         let params = self.parse_param_list(self_type)?;
         self.expect(&TokenKind::RParen, "expected ')' after parameters")?;
@@ -404,6 +486,7 @@ impl Parser {
         Ok(FunctionDecl {
             id,
             name,
+            type_params,
             params,
             return_type,
             body,
@@ -560,7 +643,15 @@ impl Parser {
                 if other.is_empty() {
                     return Err(Diagnostic::error("E0105", "empty type name", Some(span)));
                 }
-                Ok(Type::Named(other.to_string()))
+                if self.check(&TokenKind::Lt) {
+                    let args = self.parse_optional_type_args()?;
+                    Ok(Type::Generic {
+                        name: other.to_string(),
+                        args,
+                    })
+                } else {
+                    Ok(Type::Named(other.to_string()))
+                }
             }
         }
     }
@@ -667,6 +758,7 @@ impl Parser {
         match &self.peek().kind {
             TokenKind::Let | TokenKind::Var => self.parse_let_or_var(),
             TokenKind::If => self.parse_if(),
+            TokenKind::Match => self.parse_match(),
             TokenKind::While => self.parse_while(),
             TokenKind::For => self.parse_for(),
             TokenKind::Return => self.parse_return(),
@@ -764,6 +856,69 @@ impl Parser {
                 else_branch,
             },
             span: start.merge(end),
+        })
+    }
+
+    fn parse_match(&mut self) -> Result<Statement, Diagnostic> {
+        let start = self.expect(&TokenKind::Match, "expected 'match'")?.span;
+        let prev = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let scrutinee = self.parse_expression()?;
+        self.allow_struct_literal = prev;
+
+        self.expect(&TokenKind::LBrace, "expected '{' after match scrutinee")?;
+        let mut arms = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            let arm_start = self.peek().span;
+            let pattern = self.parse_match_pattern()?;
+            self.expect(&TokenKind::FatArrow, "expected '=>' after match pattern")?;
+            let (body, arm_end) = if self.check(&TokenKind::LBrace) {
+                self.parse_block()?
+            } else {
+                let s = self.parse_statement()?;
+                let sp = s.span;
+                (vec![s], sp)
+            };
+            self.match_kind(&TokenKind::Comma);
+            arms.push(MatchArm {
+                id: self.alloc_id(),
+                pattern,
+                body,
+                span: arm_start.merge(arm_end),
+            });
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "expected '}' after match arms")?
+            .span;
+        Ok(Statement {
+            id: self.alloc_id(),
+            kind: StmtKind::Match { scrutinee, arms },
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_match_pattern(&mut self) -> Result<MatchPattern, Diagnostic> {
+        let (first, _) = self.expect_ident("expected match pattern (variant name or '_')")?;
+        if first == "_" {
+            return Ok(MatchPattern::Wildcard);
+        }
+        let (enum_name, variant_name) = if self.match_kind(&TokenKind::ColonColon) {
+            let (v, _) = self.expect_ident("expected variant name after '::'")?;
+            (Some(first), v)
+        } else {
+            (None, first)
+        };
+        let binding = if self.match_kind(&TokenKind::LParen) {
+            let (b, _) = self.expect_ident("expected binding name inside variant pattern")?;
+            self.expect(&TokenKind::RParen, "expected ')' after variant binding")?;
+            Some(b)
+        } else {
+            None
+        };
+        Ok(MatchPattern::Variant {
+            enum_name,
+            variant_name,
+            binding,
         })
     }
 
@@ -1213,21 +1368,37 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.advance();
-                // Generic function/constructor call: `name<T1, T2>(...)`
-                if let Some(type_args) = self.try_parse_generic_call_args() {
-                    let args = self.parse_arg_list()?;
-                    let end = self
-                        .expect(&TokenKind::RParen, "expected ')' after arguments")?
-                        .span;
-                    return Ok(Expression {
-                        id: self.alloc_id(),
-                        kind: ExprKind::Call {
-                            callee: name,
-                            type_args,
-                            args,
-                        },
-                        span: tok.span.merge(end),
-                    });
+
+                // Non-generic enum variant: `Enum::Variant` or `Enum::Variant(payload)`
+                if self.match_kind(&TokenKind::ColonColon) {
+                    return self.parse_enum_init(name, Vec::new(), tok.span);
+                }
+
+                // Speculative generic type args: `Name<T, U>(...)`, `Name<T>::Variant`, or `Name<T> { ... }`
+                if let Some((type_args, follow)) = self.try_parse_generic_suffix() {
+                    match follow {
+                        GenericFollow::Call => {
+                            let args = self.parse_arg_list()?;
+                            let end = self
+                                .expect(&TokenKind::RParen, "expected ')' after arguments")?
+                                .span;
+                            return Ok(Expression {
+                                id: self.alloc_id(),
+                                kind: ExprKind::Call {
+                                    callee: name,
+                                    type_args,
+                                    args,
+                                },
+                                span: tok.span.merge(end),
+                            });
+                        }
+                        GenericFollow::EnumInit => {
+                            return self.parse_enum_init(name, type_args, tok.span);
+                        }
+                        GenericFollow::StructInit => {
+                            return self.parse_struct_init(name, type_args, tok.span);
+                        }
+                    }
                 }
 
                 // Function call: `name(...)`
@@ -1249,25 +1420,7 @@ impl Parser {
 
                 // Struct literal: `TypeName { field: expr, ... }`
                 if self.allow_struct_literal && self.looks_like_struct_init() {
-                    self.expect(&TokenKind::LBrace, "expected '{'")?;
-                    let mut fields = Vec::new();
-                    while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
-                        let (fname, _) = self.expect_ident("expected field name in struct literal")?;
-                        self.expect(&TokenKind::Colon, "expected ':' after field name")?;
-                        let fval = self.parse_expression()?;
-                        fields.push((fname, fval));
-                        if !self.match_kind(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    let end = self
-                        .expect(&TokenKind::RBrace, "expected '}' after struct literal")?
-                        .span;
-                    return Ok(Expression {
-                        id: self.alloc_id(),
-                        kind: ExprKind::StructInit { name, fields },
-                        span: tok.span.merge(end),
-                    });
+                    return self.parse_struct_init(name, Vec::new(), tok.span);
                 }
 
                 Ok(Expression {
@@ -1284,9 +1437,71 @@ impl Parser {
         }
     }
 
-    /// Speculatively parses `<Type, ...>(` for generic calls like `vec_new<i32>()`,
+    fn parse_enum_init(
+        &mut self,
+        enum_name: String,
+        type_args: Vec<Type>,
+        start: Span,
+    ) -> Result<Expression, Diagnostic> {
+        let (variant_name, v_span) = self.expect_ident("expected enum variant name after '::'")?;
+        let (payload, end) = if self.match_kind(&TokenKind::LParen) {
+            let prev = self.allow_struct_literal;
+            self.allow_struct_literal = true;
+            let val = self.parse_expression()?;
+            self.allow_struct_literal = prev;
+            let rp = self
+                .expect(&TokenKind::RParen, "expected ')' after enum payload")?
+                .span;
+            (Some(Box::new(val)), rp)
+        } else {
+            (None, v_span)
+        };
+        Ok(Expression {
+            id: self.alloc_id(),
+            kind: ExprKind::EnumInit {
+                enum_name,
+                type_args,
+                variant_name,
+                payload,
+            },
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_struct_init(
+        &mut self,
+        name: String,
+        type_args: Vec<Type>,
+        start: Span,
+    ) -> Result<Expression, Diagnostic> {
+        self.expect(&TokenKind::LBrace, "expected '{'")?;
+        let mut fields = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            let (fname, _) = self.expect_ident("expected field name in struct literal")?;
+            self.expect(&TokenKind::Colon, "expected ':' after field name")?;
+            let fval = self.parse_expression()?;
+            fields.push((fname, fval));
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "expected '}' after struct literal")?
+            .span;
+        Ok(Expression {
+            id: self.alloc_id(),
+            kind: ExprKind::StructInit {
+                name,
+                type_args,
+                fields,
+            },
+            span: start.merge(end),
+        })
+    }
+
+    /// Speculatively parses `<Type, ...>` followed by `(`, `::`, or `{`,
     /// rolling back completely if it's actually a `<` comparison.
-    fn try_parse_generic_call_args(&mut self) -> Option<Vec<Type>> {
+    fn try_parse_generic_suffix(&mut self) -> Option<(Vec<Type>, GenericFollow)> {
         if !self.check(&TokenKind::Lt) {
             return None;
         }
@@ -1306,11 +1521,20 @@ impl Parser {
             }
             break;
         }
-        if !self.match_kind(&TokenKind::Gt) || !self.match_kind(&TokenKind::LParen) {
+        if !self.match_kind(&TokenKind::Gt) {
             self.current = saved_pos;
             return None;
         }
-        Some(type_args)
+        if self.match_kind(&TokenKind::LParen) {
+            Some((type_args, GenericFollow::Call))
+        } else if self.match_kind(&TokenKind::ColonColon) {
+            Some((type_args, GenericFollow::EnumInit))
+        } else if self.allow_struct_literal && self.looks_like_struct_init() {
+            Some((type_args, GenericFollow::StructInit))
+        } else {
+            self.current = saved_pos;
+            None
+        }
     }
 
     fn looks_like_struct_init(&self) -> bool {

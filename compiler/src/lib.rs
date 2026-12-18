@@ -1,7 +1,8 @@
 //! U-Lang Compiler Library (`u_compiler`).
 //!
-//! Provides the full compilation pipeline (with module/import loading) as a
-//! reusable library for `ul`, `u-lsp`, and integration tests.
+//! Provides the full compilation pipeline (module loading, generic monomorphization,
+//! 2-pass type checking, CFG borrow/ownership checking, concurrency checking,
+//! constant folding, and ISO C99 codegen) as a reusable library.
 
 pub mod ast;
 pub mod codegen;
@@ -11,6 +12,7 @@ pub mod formatter;
 pub mod lexer;
 pub mod linter;
 pub mod module_loader;
+pub mod monomorphize;
 pub mod optimizer;
 pub mod ownership_checker;
 pub mod package_manager;
@@ -29,6 +31,7 @@ pub struct CompileOutput {
 pub fn check_source_with_dir(source: &str, base_dir: Option<&Path>) -> Result<(), Vec<Diagnostic>> {
     let mut loader = module_loader::ModuleLoader::new(Vec::new());
     let program = loader.load_source(source, base_dir)?;
+    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
     let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
     concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
@@ -44,6 +47,7 @@ pub fn check_source(source: &str) -> Result<(), Vec<Diagnostic>> {
 pub fn check_file(path: &Path) -> Result<(), Vec<Diagnostic>> {
     let mut loader = module_loader::ModuleLoader::new(Vec::new());
     let program = loader.load_file(path)?;
+    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
     let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
     concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
@@ -58,6 +62,7 @@ pub fn compile_to_c_with_dir(
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
     let mut loader = module_loader::ModuleLoader::new(Vec::new());
     let program = loader.load_source(source, base_dir)?;
+    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
     let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
     concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;

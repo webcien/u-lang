@@ -128,6 +128,11 @@ impl<'a> ConcurrencyChecker<'a> {
                         self.check_method_stmts(actor_name, state_names, eb);
                     }
                 }
+                StmtKind::Match { arms, .. } => {
+                    for arm in arms {
+                        self.check_method_stmts(actor_name, state_names, &arm.body);
+                    }
+                }
                 StmtKind::While { body, .. }
                 | StmtKind::ForRange { body, .. }
                 | StmtKind::Unsafe(body) => {

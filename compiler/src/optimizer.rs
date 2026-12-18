@@ -95,6 +95,16 @@ impl Optimizer {
                     else_branch: else_b,
                 }
             }
+            StmtKind::Match { scrutinee, arms } => StmtKind::Match {
+                scrutinee: self.optimize_expr(scrutinee),
+                arms: arms
+                    .into_iter()
+                    .map(|mut arm| {
+                        arm.body = self.optimize_stmts(arm.body);
+                        arm
+                    })
+                    .collect(),
+            },
             StmtKind::While { condition, body } => StmtKind::While {
                 condition: self.optimize_expr(condition),
                 body: self.optimize_stmts(body),
@@ -194,12 +204,28 @@ impl Optimizer {
                 target: Box::new(self.optimize_expr(*target)),
                 index: Box::new(self.optimize_expr(*index)),
             },
-            ExprKind::StructInit { name, fields } => ExprKind::StructInit {
+            ExprKind::StructInit {
                 name,
+                type_args,
+                fields,
+            } => ExprKind::StructInit {
+                name,
+                type_args,
                 fields: fields
                     .into_iter()
                     .map(|(k, v)| (k, self.optimize_expr(v)))
                     .collect(),
+            },
+            ExprKind::EnumInit {
+                enum_name,
+                type_args,
+                variant_name,
+                payload,
+            } => ExprKind::EnumInit {
+                enum_name,
+                type_args,
+                variant_name,
+                payload: payload.map(|p| Box::new(self.optimize_expr(*p))),
             },
             other => other,
         };

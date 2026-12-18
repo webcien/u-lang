@@ -197,9 +197,9 @@ impl ULanguageServer {
     fn compute_completions(&self, params: &CompletionParams) -> Vec<CompletionItem> {
         let mut items = Vec::new();
         for kw in [
-            "fn", "let", "var", "mut", "if", "else", "while", "for", "in", "return", "break",
-            "continue", "true", "false", "type", "struct", "trait", "impl", "actor", "spawn",
-            "extern", "unsafe", "import", "self",
+            "fn", "let", "var", "mut", "if", "else", "match", "while", "for", "in", "return",
+            "break", "continue", "true", "false", "type", "struct", "enum", "trait", "impl",
+            "actor", "spawn", "extern", "unsafe", "import", "self",
         ] {
             items.push(CompletionItem {
                 label: kw.to_string(),
@@ -208,7 +208,8 @@ impl ULanguageServer {
             });
         }
         for ty in [
-            "i32", "i64", "f64", "bool", "str", "String", "Box", "Vec", "HashMap", "ptr", "void",
+            "i32", "i64", "f64", "bool", "str", "String", "Box", "Vec", "HashMap", "Option",
+            "Result", "ptr", "void",
         ] {
             items.push(CompletionItem {
                 label: ty.to_string(),
@@ -248,6 +249,11 @@ impl ULanguageServer {
                         Declaration::Struct(s) => items.push(CompletionItem {
                             label: s.name.clone(),
                             kind: Some(CompletionItemKind::STRUCT),
+                            ..Default::default()
+                        }),
+                        Declaration::Enum(e) => items.push(CompletionItem {
+                            label: e.name.clone(),
+                            kind: Some(CompletionItemKind::ENUM),
                             ..Default::default()
                         }),
                         Declaration::Trait(t) => items.push(CompletionItem {
@@ -295,6 +301,7 @@ impl ULanguageServer {
             let matched_span = match decl {
                 Declaration::Function(f) if f.name == word => Some(f.span),
                 Declaration::Struct(s) if s.name == word => Some(s.span),
+                Declaration::Enum(e) if e.name == word => Some(e.span),
                 Declaration::Trait(t) if t.name == word => Some(t.span),
                 Declaration::Actor(a) if a.name == word => Some(a.span),
                 _ => None,
@@ -434,6 +441,21 @@ fn hover_for_word(text: &str, word: &str) -> Option<String> {
                         fields.join("\n")
                     ));
                 }
+                Declaration::Enum(e) if e.name == word => {
+                    let variants: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| match &v.payload {
+                            Some(p) => format!("    {}({}),", v.name, p),
+                            None => format!("    {},", v.name),
+                        })
+                        .collect();
+                    return Some(format!(
+                        "```u\nenum {} {{\n{}\n}}\n```",
+                        e.name,
+                        variants.join("\n")
+                    ));
+                }
                 Declaration::Trait(t) if t.name == word => {
                     return Some(format!("```u\ntrait {}\n```", t.name));
                 }
@@ -486,6 +508,19 @@ fn collect_document_symbols(text: &str, prog: &Program) -> Vec<DocumentSymbol> {
                     name: s.name.clone(),
                     detail: None,
                     kind: SymbolKind::STRUCT,
+                    tags: None,
+                    deprecated: None,
+                    range,
+                    selection_range: range,
+                    children: None,
+                });
+            }
+            Declaration::Enum(e) => {
+                let range = span_to_lsp_range(text, e.span);
+                syms.push(DocumentSymbol {
+                    name: e.name.clone(),
+                    detail: None,
+                    kind: SymbolKind::ENUM,
                     tags: None,
                     deprecated: None,
                     range,
