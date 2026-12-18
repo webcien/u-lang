@@ -1,33 +1,27 @@
 [package]
 name = "u"
-version = "1.6.0"
-edition = "2021"
-authors = ["Webcien <u-lang@webcien.com>"]
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
 description = "U: A modern, safe, and lightweight systems programming language."
 homepage = "https://github.com/webcien/u-lang"
-repository = "https://github.com/webcien/u-lang"
-license = "MIT"
+repository.workspace = true
+license.workspace = true
 readme = "../README.md"
 categories = ["compilers", "development-tools", "programming-language"]
 keywords = ["u", "ul", "safe", "systems", "zig", "multiplatform"]
 
+[lib]
+name = "u_compiler"
+path = "src/lib.rs"
+
 [[bin]]
-name = "ul"  # ← Nombre del comando: `ul build archivo.ul`
+name = "ul"
 path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 toml = "0.8"
 dirs = "5.0"
-
-[profile.release]
-opt-level = 3
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true
-
-[profile.dev]
-opt-level = 1
-debug = true

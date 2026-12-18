@@ -1,8 +1,8 @@
 {
   "name": "u-language",
   "displayName": "U Language",
-  "description": "Language support for U Language",
-  "version": "1.4.0",
+  "description": "Language support for U Language — syntax highlighting, IntelliSense, build and run",
+  "version": "0.2.0",
   "publisher": "webcien",
   "engines": {
     "vscode": "^1.75.0"
@@ -43,6 +43,52 @@
         "path": "./syntaxes/u.tmLanguage.json"
       }
     ],
+    "snippets": [
+      {
+        "language": "u",
+        "path": "./snippets/u.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "u.build",
+        "title": "U: Build",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "u.run",
+        "title": "U: Run",
+        "icon": "$(play)"
+      },
+      {
+        "command": "u.check",
+        "title": "U: Check",
+        "icon": "$(check)"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "u.run",
+          "when": "editorLangId == u",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "u.build",
+          "when": "editorLangId == u"
+        },
+        {
+          "command": "u.run",
+          "when": "editorLangId == u"
+        },
+        {
+          "command": "u.check",
+          "when": "editorLangId == u"
+        }
+      ]
+    },
     "configuration": {
       "type": "object",
       "title": "U Language",
@@ -51,6 +97,11 @@
           "type": "string",
           "default": "u-lsp",
           "description": "Path to the U Language Server executable"
+        },
+        "u.compiler.path": {
+          "type": "string",
+          "default": "ul",
+          "description": "Path to the U Language compiler executable"
         }
       }
     }

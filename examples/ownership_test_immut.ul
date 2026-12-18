@@ -1,0 +1,5 @@
+fn main() {
+    let x = 42;
+    x = 10; // Error: x is immutable
+    print(x);
+}

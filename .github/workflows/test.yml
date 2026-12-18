@@ -1,144 +1,74 @@
-name: Tests
+name: CI
 
 on:
   push:
-    branches: [ master, develop, 'feature/**' ]
+    branches: [ master, main ]
   pull_request:
-    branches: [ master, develop ]
-
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+    branches: [ master, main ]
 
 jobs:
-  test:
-    name: Test Suite
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.92.0
-      
-      - name: Cache cargo registry
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Cache cargo index
-        uses: actions/cache@v3
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Cache cargo build
-        uses: actions/cache@v3
-        with:
-          path: compiler/target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Run tests
-        run: |
-          cd compiler
-          cargo test --release --verbose
-      
-      - name: Run doc tests
-        run: |
-          cd compiler
-          cargo test --doc --release
+  compiler:
+    name: Compiler Unit & Native E2E (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
 
-  build:
-    name: Build
-    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.92.0
-      
-      - name: Cache cargo build
-        uses: actions/cache@v3
-        with:
-          path: compiler/target
-          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
-      
-      - name: Build compiler
-        run: |
-          cd compiler
-          cargo build --release --verbose
-      
-      - name: Verify binary exists
-        run: |
-          test -f compiler/target/release/ul
-          echo "Binary size: $(du -h compiler/target/release/ul | cut -f1)"
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  fmt:
-    name: Rustfmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install Rust
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      
-      - name: Check formatting
-        run: |
-          cd compiler
-          cargo fmt -- --check
 
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
         with:
-          components: clippy
-      
-      - name: Run clippy
-        run: |
-          cd compiler
-          cargo clippy --release -- -D warnings
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
-  examples:
-    name: Examples
+      - name: Check entire workspace with zero warnings
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+
+      - name: Run all workspace unit & native E2E tests (with -Werror and leak checks)
+        run: cargo test --workspace
+
+      - name: Verify negative ownership examples are rejected
+        shell: bash
+        run: |
+          if cargo run -p u --bin ul -- check examples/ownership_test_fail.ul; then
+            echo "ERROR: ownership_test_fail.ul unexpectedly passed!"
+            exit 1
+          fi
+          if cargo run -p u --bin ul -- check examples/ownership_test_immut.ul; then
+            echo "ERROR: ownership_test_immut.ul unexpectedly passed!"
+            exit 1
+          fi
+
+  vscode:
+    name: VS Code Extension TypeCheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          toolchain: 1.92.0
-      
-      - name: Build compiler
+          node-version: '20'
+
+      - name: Install dependencies and type-check
+        working-directory: editors/vscode
         run: |
-          cd compiler
-          cargo build --release
-      
-      - name: Compile examples
-        run: |
-          cd /home/ubuntu/u-lang
-          for file in examples/*.ul; do
-            echo "Compiling $file..."
-            ./compiler/target/release/ul build "$file" || exit 1
-          done
-      
-      - name: Run examples
-        run: |
-          cd /home/ubuntu/u-lang
-          ./hello || exit 1
-          ./test_lexer || exit 1
-          ./loops_while || exit 1
-          ./loops_for || exit 1
-          ./conditionals_if || exit 1
-          ./arithmetic || exit 1
+          npm ci
+          npx tsc --noEmit

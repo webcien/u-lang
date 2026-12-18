@@ -1,0 +1,85 @@
+{
+  "Main Function": {
+    "prefix": "main",
+    "body": [
+      "fn main() {",
+      "\t$0",
+      "\treturn 0;",
+      "}"
+    ],
+    "description": "Entry point function"
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:args}) -> ${3:i32} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function definition"
+  },
+  "Let Binding": {
+    "prefix": "let",
+    "body": ["let ${1:name}: ${2:i32} = ${3:value};"],
+    "description": "Immutable variable binding"
+  },
+  "Var Binding": {
+    "prefix": "var",
+    "body": ["var ${1:name}: ${2:i32} = ${3:value};"],
+    "description": "Mutable variable binding"
+  },
+  "If Else": {
+    "prefix": "if",
+    "body": [
+      "if ${1:condition} {",
+      "\t$2",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "If-else block"
+  },
+  "While Loop": {
+    "prefix": "while",
+    "body": ["while ${1:condition} {", "\t$0", "}"],
+    "description": "While loop"
+  },
+  "For Loop": {
+    "prefix": "for",
+    "body": ["for ${1:item} in ${2:collection} {", "\t$0", "}"],
+    "description": "For-in loop"
+  },
+  "Actor": {
+    "prefix": "actor",
+    "body": [
+      "actor ${1:Name} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Actor definition"
+  },
+  "Extern Block": {
+    "prefix": "extern",
+    "body": [
+      "extern \"C\" {",
+      "\tfn ${1:name}(${2:args});",
+      "}"
+    ],
+    "description": "Extern C function declaration"
+  },
+  "Unsafe Block": {
+    "prefix": "unsafe",
+    "body": ["unsafe {", "\t$0", "}"],
+    "description": "Unsafe block"
+  },
+  "Print Line": {
+    "prefix": "println",
+    "body": ["unsafe {", "\tprintln(${1:\"Hello, U!\"});", "}"],
+    "description": "Print line via unsafe block"
+  },
+  "UI Block": {
+    "prefix": "ui",
+    "body": ["ui {", "\t$0", "}"],
+    "description": "UI block"
+  }
+}

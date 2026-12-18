@@ -1,238 +1,294 @@
-// optimizer.rs — U v1.2 Compiler Optimizations
-// MIT License — Copyright (c) 2025 Webcien and U contributors
-//
-// Optimizations for the U language compiler
+//! Semantics-preserving AST optimizer (checked constant folding & dead-branch simplification).
 
-use crate::parser::{Declaration, Expression, Statement, Literal};
+use crate::ast::*;
 
-pub struct Optimizer {
-    optimizations_applied: usize,
-}
+pub struct Optimizer;
 
 impl Optimizer {
     pub fn new() -> Self {
-        Optimizer {
-            optimizations_applied: 0,
-        }
+        Self
     }
 
-    /// Optimize a program
-    pub fn optimize_program(&mut self, declarations: Vec<Declaration>) -> Vec<Declaration> {
-        declarations.into_iter()
-            .map(|decl| self.optimize_declaration(decl))
-            .collect()
+    pub fn optimize(&mut self, program: Program) -> Program {
+        let declarations = program
+            .declarations
+            .into_iter()
+            .map(|d| self.optimize_decl(d))
+            .collect();
+        Program { declarations }
     }
 
-    fn optimize_declaration(&mut self, decl: Declaration) -> Declaration {
+    fn optimize_decl(&mut self, decl: Declaration) -> Declaration {
         match decl {
-            Declaration::Function(mut func) => {
-                func.body = func.body.into_iter()
-                    .map(|stmt| self.optimize_statement(stmt))
-                    .collect();
-                Declaration::Function(func)
+            Declaration::Function(mut f) => {
+                f.body = self.optimize_stmts(f.body);
+                Declaration::Function(f)
             }
-            _ => decl,
+            Declaration::Impl(mut imp) => {
+                imp.methods = imp
+                    .methods
+                    .into_iter()
+                    .map(|mut m| {
+                        m.body = self.optimize_stmts(m.body);
+                        m
+                    })
+                    .collect();
+                Declaration::Impl(imp)
+            }
+            Declaration::Actor(mut a) => {
+                a.state_vars = a
+                    .state_vars
+                    .into_iter()
+                    .map(|mut sv| {
+                        sv.initializer = self.optimize_expr(sv.initializer);
+                        sv
+                    })
+                    .collect();
+                a.methods = a
+                    .methods
+                    .into_iter()
+                    .map(|mut m| {
+                        m.body = self.optimize_stmts(m.body);
+                        m
+                    })
+                    .collect();
+                Declaration::Actor(a)
+            }
+            other => other,
         }
     }
 
-    fn optimize_statement(&mut self, stmt: Statement) -> Statement {
-        match stmt {
-            Statement::Let { name, mutable, value } => {
-                let optimized_value = self.optimize_expression(value);
-                Statement::Let {
-                    name,
-                    mutable,
-                    value: optimized_value,
+    fn optimize_stmts(&mut self, stmts: Vec<Statement>) -> Vec<Statement> {
+        stmts.into_iter().map(|s| self.optimize_stmt(s)).collect()
+    }
+
+    fn optimize_stmt(&mut self, stmt: Statement) -> Statement {
+        let Statement { id, kind, span } = stmt;
+        let new_kind = match kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } => StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                value: self.optimize_expr(value),
+            },
+            StmtKind::Assign { target, value } => StmtKind::Assign {
+                target: self.optimize_expr(target),
+                value: self.optimize_expr(value),
+            },
+            StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let cond = self.optimize_expr(condition);
+                let then_b = self.optimize_stmts(then_branch);
+                let else_b = else_branch.map(|eb| self.optimize_stmts(eb));
+                // Preserve exact branch semantics (never discard live branches!)
+                StmtKind::If {
+                    condition: cond,
+                    then_branch: then_b,
+                    else_branch: else_b,
                 }
             }
-            Statement::Expr(expr) => {
-                Statement::Expr(self.optimize_expression(expr))
+            StmtKind::While { condition, body } => StmtKind::While {
+                condition: self.optimize_expr(condition),
+                body: self.optimize_stmts(body),
+            },
+            StmtKind::ForRange {
+                variable,
+                start,
+                end,
+                body,
+            } => StmtKind::ForRange {
+                variable,
+                start: self.optimize_expr(start),
+                end: self.optimize_expr(end),
+                body: self.optimize_stmts(body),
+            },
+            StmtKind::Return(opt) => StmtKind::Return(opt.map(|e| self.optimize_expr(e))),
+            StmtKind::Unsafe(body) => StmtKind::Unsafe(self.optimize_stmts(body)),
+            StmtKind::Expr(e) => StmtKind::Expr(self.optimize_expr(e)),
+            StmtKind::Break => StmtKind::Break,
+            StmtKind::Continue => StmtKind::Continue,
+        };
+        Statement {
+            id,
+            kind: new_kind,
+            span,
+        }
+    }
+
+    fn optimize_expr(&mut self, expr: Expression) -> Expression {
+        let Expression { id, kind, span } = expr;
+        let new_kind = match kind {
+            ExprKind::Binary { left, op, right } => {
+                let l = self.optimize_expr(*left);
+                let r = self.optimize_expr(*right);
+                if let Some(folded) = fold_binary(&l.kind, op, &r.kind) {
+                    ExprKind::Literal(folded)
+                } else {
+                    ExprKind::Binary {
+                        left: Box::new(l),
+                        op,
+                        right: Box::new(r),
+                    }
+                }
             }
-            Statement::If { condition, then_branch, else_branch } => {
-                let optimized_condition = self.optimize_expression(condition);
-                
-                // Constant folding for if statements
-                if let Expression::Literal(Literal::Boolean(b)) = optimized_condition {
-                    self.optimizations_applied += 1;
-                    if b {
-                        // If condition is always true, return then branch
-                        return Statement::Expr(Expression::Literal(Literal::Integer(0))); // Placeholder
-                    } else {
-                        // If condition is always false, return else branch or nothing
-                        if let Some(_) = else_branch {
-                            return Statement::Expr(Expression::Literal(Literal::Integer(0))); // Placeholder
+            ExprKind::Unary { op, operand } => {
+                let o = self.optimize_expr(*operand);
+                match (op, &o.kind) {
+                    (UnaryOp::Neg, ExprKind::Literal(Literal::Int(n))) => {
+                        if let Some(neg) = n.checked_neg() {
+                            ExprKind::Literal(Literal::Int(neg))
                         } else {
-                            return Statement::Expr(Expression::Literal(Literal::Integer(0))); // Placeholder
+                            ExprKind::Unary {
+                                op,
+                                operand: Box::new(o),
+                            }
                         }
                     }
-                }
-                
-                let optimized_then = then_branch.into_iter()
-                    .map(|s| self.optimize_statement(s))
-                    .collect();
-                
-                let optimized_else = else_branch.map(|branch| {
-                    branch.into_iter()
-                        .map(|s| self.optimize_statement(s))
-                        .collect()
-                });
-                
-                Statement::If {
-                    condition: optimized_condition,
-                    then_branch: optimized_then,
-                    else_branch: optimized_else,
-                }
-            }
-            Statement::While { condition, body } => {
-                let optimized_condition = self.optimize_expression(condition);
-                let optimized_body = body.into_iter()
-                    .map(|s| self.optimize_statement(s))
-                    .collect();
-                
-                Statement::While {
-                    condition: optimized_condition,
-                    body: optimized_body,
-                }
-            }
-            Statement::Return(expr) => {
-                Statement::Return(self.optimize_expression(expr))
-            }
-            _ => stmt,
-        }
-    }
-
-    fn optimize_expression(&mut self, expr: Expression) -> Expression {
-        match expr {
-            // Constant folding for binary operations
-            Expression::Binary { left, operator, right } => {
-                let optimized_left = self.optimize_expression(*left);
-                let optimized_right = self.optimize_expression(*right);
-                
-                // Try to fold constants
-                if let (Expression::Literal(Literal::Integer(l)), 
-                        Expression::Literal(Literal::Integer(r))) = (&optimized_left, &optimized_right) {
-                    
-                    use crate::parser::BinaryOp;
-                    let result = match operator {
-                        BinaryOp::Add => l + r,
-                        BinaryOp::Subtract => l - r,
-                        BinaryOp::Multiply => l * r,
-                        BinaryOp::Divide => if *r != 0 { l / r } else { return Expression::Binary {
-                            left: Box::new(optimized_left),
-                            operator,
-                            right: Box::new(optimized_right),
-                        }},
-                        _ => return Expression::Binary {
-                            left: Box::new(optimized_left),
-                            operator,
-                            right: Box::new(optimized_right),
-                        },
-                    };
-                    
-                    self.optimizations_applied += 1;
-                    return Expression::Literal(Literal::Integer(result));
-                }
-                
-                Expression::Binary {
-                    left: Box::new(optimized_left),
-                    operator,
-                    right: Box::new(optimized_right),
-                }
-            }
-            
-            // Constant folding for unary operations
-            Expression::Unary { operator, operand } => {
-                let optimized_operand = self.optimize_expression(*operand);
-                
-                if let Expression::Literal(Literal::Integer(n)) = optimized_operand {
-                    use crate::parser::UnaryOp;
-                    match operator {
-                        UnaryOp::Negate => {
-                            self.optimizations_applied += 1;
-                            // Negate by converting to i32 first
-                            let signed = n as i32;
-                            let negated = (-signed) as u32;
-                            return Expression::Literal(Literal::Integer(negated));
-                        }
-                        _ => {}
+                    (UnaryOp::Neg, ExprKind::Literal(Literal::Float(f))) => {
+                        ExprKind::Literal(Literal::Float(-f))
                     }
-                }
-                
-                Expression::Unary {
-                    operator,
-                    operand: Box::new(optimized_operand),
-                }
-            }
-            
-            // Dead code elimination for function calls
-            Expression::FunctionCall { name, arguments } => {
-                let optimized_args = arguments.into_iter()
-                    .map(|arg| self.optimize_expression(arg))
-                    .collect();
-                
-                Expression::FunctionCall {
-                    name,
-                    arguments: optimized_args,
+                    (UnaryOp::Not, ExprKind::Literal(Literal::Bool(b))) => {
+                        ExprKind::Literal(Literal::Bool(!b))
+                    }
+                    _ => ExprKind::Unary {
+                        op,
+                        operand: Box::new(o),
+                    },
                 }
             }
-            
-            _ => expr,
+            ExprKind::Borrow { mutable, operand } => ExprKind::Borrow {
+                mutable,
+                operand: Box::new(self.optimize_expr(*operand)),
+            },
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => ExprKind::Call {
+                callee,
+                type_args,
+                args: args.into_iter().map(|a| self.optimize_expr(a)).collect(),
+            },
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => ExprKind::MethodCall {
+                receiver: Box::new(self.optimize_expr(*receiver)),
+                method,
+                args: args.into_iter().map(|a| self.optimize_expr(a)).collect(),
+            },
+            ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess {
+                receiver: Box::new(self.optimize_expr(*receiver)),
+                field,
+            },
+            ExprKind::Index { target, index } => ExprKind::Index {
+                target: Box::new(self.optimize_expr(*target)),
+                index: Box::new(self.optimize_expr(*index)),
+            },
+            ExprKind::StructInit { name, fields } => ExprKind::StructInit {
+                name,
+                fields: fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.optimize_expr(v)))
+                    .collect(),
+            },
+            other => other,
+        };
+        Expression {
+            id,
+            kind: new_kind,
+            span,
         }
     }
+}
 
-    pub fn get_optimizations_count(&self) -> usize {
-        self.optimizations_applied
+fn fold_binary(left: &ExprKind, op: BinaryOp, right: &ExprKind) -> Option<Literal> {
+    match (left, right) {
+        (ExprKind::Literal(Literal::Int(l)), ExprKind::Literal(Literal::Int(r))) => {
+            let l = *l;
+            let r = *r;
+            match op {
+                BinaryOp::Add => l.checked_add(r).map(Literal::Int),
+                BinaryOp::Sub => l.checked_sub(r).map(Literal::Int),
+                BinaryOp::Mul => l.checked_mul(r).map(Literal::Int),
+                BinaryOp::Div if r != 0 => l.checked_div(r).map(Literal::Int),
+                BinaryOp::Mod if r != 0 => l.checked_rem(r).map(Literal::Int),
+                BinaryOp::Eq => Some(Literal::Bool(l == r)),
+                BinaryOp::Ne => Some(Literal::Bool(l != r)),
+                BinaryOp::Lt => Some(Literal::Bool(l < r)),
+                BinaryOp::Le => Some(Literal::Bool(l <= r)),
+                BinaryOp::Gt => Some(Literal::Bool(l > r)),
+                BinaryOp::Ge => Some(Literal::Bool(l >= r)),
+                _ => None,
+            }
+        }
+        (ExprKind::Literal(Literal::Float(l)), ExprKind::Literal(Literal::Float(r))) => match op {
+            BinaryOp::Add => Some(Literal::Float(l + r)),
+            BinaryOp::Sub => Some(Literal::Float(l - r)),
+            BinaryOp::Mul => Some(Literal::Float(l * r)),
+            BinaryOp::Div if *r != 0.0 => Some(Literal::Float(l / r)),
+            BinaryOp::Eq => Some(Literal::Bool(l == r)),
+            BinaryOp::Ne => Some(Literal::Bool(l != r)),
+            BinaryOp::Lt => Some(Literal::Bool(l < r)),
+            BinaryOp::Le => Some(Literal::Bool(l <= r)),
+            BinaryOp::Gt => Some(Literal::Bool(l > r)),
+            BinaryOp::Ge => Some(Literal::Bool(l >= r)),
+            _ => None,
+        },
+        (ExprKind::Literal(Literal::Bool(l)), ExprKind::Literal(Literal::Bool(r))) => match op {
+            BinaryOp::And => Some(Literal::Bool(*l && *r)),
+            BinaryOp::Or => Some(Literal::Bool(*l || *r)),
+            BinaryOp::Eq => Some(Literal::Bool(l == r)),
+            BinaryOp::Ne => Some(Literal::Bool(l != r)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::{BinaryOp, Literal};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
 
     #[test]
-    fn test_constant_folding() {
-        let mut optimizer = Optimizer::new();
-        
-        // 2 + 3 should fold to 5
-        let expr = Expression::Binary {
-            left: Box::new(Expression::Literal(Literal::Integer(2))),
-            operator: BinaryOp::Add,
-            right: Box::new(Expression::Literal(Literal::Integer(3))),
-        };
-        
-        let optimized = optimizer.optimize_expression(expr);
-        
-        match optimized {
-            Expression::Literal(Literal::Integer(5)) => {},
-            _ => panic!("Expected constant folding to produce 5"),
+    fn test_constant_folding_and_signed_subtraction() {
+        let src = "fn main() { let x = 1 - 5; let y = (2 + 3) * 4; }";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let opt = Optimizer::new().optimize(prog);
+        if let Declaration::Function(f) = &opt.declarations[0] {
+            if let StmtKind::Let { value, .. } = &f.body[0].kind {
+                assert_eq!(value.kind, ExprKind::Literal(Literal::Int(-4)));
+            } else {
+                panic!("expected let");
+            }
+            if let StmtKind::Let { value, .. } = &f.body[1].kind {
+                assert_eq!(value.kind, ExprKind::Literal(Literal::Int(20)));
+            } else {
+                panic!("expected let");
+            }
         }
-        
-        assert_eq!(optimizer.get_optimizations_count(), 1);
     }
 
     #[test]
-    fn test_nested_constant_folding() {
-        let mut optimizer = Optimizer::new();
-        
-        // (2 + 3) * 4 should fold to 5 * 4 = 20
-        let expr = Expression::Binary {
-            left: Box::new(Expression::Binary {
-                left: Box::new(Expression::Literal(Literal::Integer(2))),
-                operator: BinaryOp::Add,
-                right: Box::new(Expression::Literal(Literal::Integer(3))),
-            }),
-            operator: BinaryOp::Multiply,
-            right: Box::new(Expression::Literal(Literal::Integer(4))),
-        };
-        
-        let optimized = optimizer.optimize_expression(expr);
-        
-        match optimized {
-            Expression::Literal(Literal::Integer(20)) => {},
-            _ => panic!("Expected nested constant folding to produce 20"),
+    fn test_if_true_preserves_branch() {
+        let src = "fn main() { if true { print(42); } }";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let opt = Optimizer::new().optimize(prog);
+        if let Declaration::Function(f) = &opt.declarations[0] {
+            assert!(matches!(f.body[0].kind, StmtKind::If { .. }));
         }
-        
-        assert_eq!(optimizer.get_optimizations_count(), 2);
     }
 }

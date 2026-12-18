@@ -2,41 +2,16 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "U",
   "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
     { "include": "#keywords" },
     { "include": "#strings" },
-    { "include": "#comments" },
     { "include": "#numbers" },
     { "include": "#functions" },
-    { "include": "#types" }
+    { "include": "#types" },
+    { "include": "#operators" }
   ],
   "repository": {
-    "keywords": {
-      "patterns": [
-        {
-          "name": "keyword.control.u",
-          "match": "\\b(if|else|while|for|return|break|continue|match|unsafe|spawn|send|await)\\b"
-        },
-        {
-          "name": "keyword.other.u",
-          "match": "\\b(fn|let|mut|const|type|trait|impl|actor|ui|extern)\\b"
-        },
-        {
-          "name": "storage.modifier.u",
-          "match": "\\b(pub|priv)\\b"
-        }
-      ]
-    },
-    "strings": {
-      "name": "string.quoted.double.u",
-      "begin": "\"",
-      "end": "\"",
-      "patterns": [
-        {
-          "name": "constant.character.escape.u",
-          "match": "\\\\."
-        }
-      ]
-    },
     "comments": {
       "patterns": [
         {
@@ -50,19 +25,73 @@
         }
       ]
     },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.u",
+          "match": "#\\[[^\\]]*\\]"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.u",
+          "match": "\\b(if|else|while|for|in|return|break|continue|await)\\b"
+        },
+        {
+          "name": "keyword.other.u",
+          "match": "\\b(fn|actor|let|var|extern|unsafe|ui|import|struct)\\b"
+        },
+        {
+          "name": "keyword.other.modifier.u",
+          "match": "\\b(pub|priv|mut|const|impl|trait|type|match|spawn|send)\\b"
+        },
+        {
+          "name": "constant.language.u",
+          "match": "\\b(true|false|null|nil|self|Self)\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.u",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.u",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.u",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.u",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
     "numbers": {
       "patterns": [
         {
-          "name": "constant.numeric.u",
-          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*)?([eE][+-]?[0-9][0-9_]*)?\\b"
-        },
-        {
           "name": "constant.numeric.hex.u",
-          "match": "\\b0x[0-9a-fA-F][0-9a-fA-F_]*\\b"
+          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\\b"
         },
         {
           "name": "constant.numeric.binary.u",
-          "match": "\\b0b[01][01_]*\\b"
+          "match": "\\b0[bB][01][01_]*\\b"
+        },
+        {
+          "name": "constant.numeric.float.u",
+          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*)?([eE][+-]?[0-9][0-9_]*)?\\b"
         }
       ]
     },
@@ -77,12 +106,24 @@
     "types": {
       "patterns": [
         {
-          "name": "storage.type.u",
-          "match": "\\b(i32|i64|f32|f64|bool|str|ptr|Option|Result|Vec|HashMap)\\b"
+          "name": "storage.type.primitive.u",
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|str|ptr|void|usize|isize)\\b"
+        },
+        {
+          "name": "support.type.u",
+          "match": "\\b(Option|Result|Vec|HashMap|String|Box)\\b"
         },
         {
           "name": "entity.name.type.u",
           "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.u",
+          "match": "->|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%<>=!&|^~]"
         }
       ]
     }

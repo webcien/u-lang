@@ -5,6 +5,28 @@ All notable changes to the U programming language will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-alpha] - 2026-12-18
+
+### Ground-Up Core Compiler, Memory Safety, Tooling & Security Overhaul
+
+Reset workspace versioning to an honest `0.2.0-alpha` across `u` (`u_compiler` + `ul`), `u-lsp`, `u-registry`, and `editors/vscode` after a full quality and security audit.
+
+### Added
+- **Cargo Workspace & Library (`u_compiler`):** Exposed the compiler pipeline as a shared library crate consumed by `ul`, `u-lsp`, `u-registry`, and integration tests.
+- **Module System & Real Standard Library (`stdlib/`):** Implemented `import "path.ul";` and `import std.<mod>;` with cycle detection and deduplication, plus real compiling stdlib modules (`std.math`, `std.str`, `std.collections`, `std.core`).
+- **Rust-Style CFG Ownership, Borrow & Drop Checker:** Enforces `Copy` vs `Move`, `&T`/`&mut T` aliasing-XOR-mutability, call-argument borrow conflicts, dangling-reference prevention, branch-sensitive `if`/`else` joins (`MaybeMoved`), loop fixed-point checking, re-initialization, and LIFO drop elaboration for scope exits, overwrites, and `return`/`break`/`continue`.
+- **Owned Heap Types & Generic Collections:** `String`, `Box<T>`, `Vec<T>`, `HashMap<K, V>`, bounds-checked indexing `v[i]`, deep `.clone()`, and automatic recursive C99 `drop`/`free` emission verified leak-free via `-DU_CHECK_LEAKS`.
+- **Native End-to-End Test Suite (`compiler/tests/e2e.rs`):** Compiles `.ul` programs to ISO C99, builds native executables with `-std=c99 -Wall -Wextra -Werror -DU_CHECK_LEAKS`, runs them, and asserts stdout, exit codes, and zero memory leaks.
+- **CLI `ul run` & `ul.toml` Auto-Discovery:** Added `ul run`, isolated temporary-directory builds, host-native C compiler auto-detection (`UL_CC` / `zig cc` / `gcc` / `clang` / `cc`), and `ul.toml` entry resolution.
+
+### Fixed
+- **Lexer & Parser:** Replaced O(N²) UTF-8 char-vs-byte slicing with an O(N) byte-safe scanner with spans; fixed `trait`, `type`/`struct`, `impl Trait for Type`, booleans (`true`/`false`), `else if`, `self`/`&self`/`&mut self`, typed `let`/`var`, and chained method/field expressions.
+- **Type Checker & Optimizer:** Replaced the hollow type checker with a real 2-pass static type checker; fixed the optimizer bug that deleted `if true`/`if false` branches and replaced unchecked `u32` arithmetic with checked signed folding.
+- **C Codegen & Runtime:** Eliminated hardcoded `int` returns, broken actor method hijacking, and memory corruption; fixed `runtime/actor_runtime.c` scheduler infinite loop and double-pop bug; fixed `ul fmt` so it preserves operators (`->`, `==`, `!=`, `&&`, `||`) and comments.
+- **LSP (`u-lsp`) & VS Code Extension:** Rewrote `u-lsp` on top of `u_compiler` (fixing the fatal double-`initialize()` bug, UTF-8/UTF-16 panics, and destructive line-deleting code action); fixed VS Code `.vscodeignore`, PowerShell quoting, save-before-run, and hex/binary TextMate grammar.
+- **Security (`package_manager.rs`, `u-registry`):** Blocked client/server path traversal, fixed `git clone` option injection (`--`), blocked HTTP CRLF smuggling, added FIPS 180-4 SHA-256 verification, Bearer token auth with constant-time comparison, immutable published versions (`409`), body size caps (`413`), and socket timeouts.
+- **Repository Hygiene & CI:** Removed 526 tracked `lsp/target/` build artifacts, compiled junk binaries, fake `PNG_PLACEHOLDER` files, dead stub modules, and duplicate broken `std/` and `registry-deploy/`; fixed `.github/workflows/test.yml` for Linux + Windows with `RUSTFLAGS="-D warnings"`.
+
 ## [1.0.0] - 2025-12-17
 
 ### 🎉 Initial Release

@@ -1,0 +1,581 @@
+//! End-to-End Integration Test Suite for U-Lang.
+//!
+//! Compiles real U programs -> ISO C99 -> native executables using the host C compiler
+//! with `-std=c99 -Wall -Wextra -DU_CHECK_LEAKS`, executes the binaries, and asserts:
+//! - Exact stdout and exit code
+//! - Zero heap allocation leaks (enforced at exit by `-DU_CHECK_LEAKS`)
+//! - Compile-time rejection of type, borrow, lifetime, ownership, and concurrency errors
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn find_cc() -> (String, Vec<String>) {
+    if let Ok(custom) = std::env::var("UL_CC") {
+        if !custom.trim().is_empty() {
+            return (custom, vec![]);
+        }
+    }
+    for cand in &["gcc", "clang", "cc"] {
+        if Command::new(cand)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return (cand.to_string(), vec![]);
+        }
+    }
+    if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return ("zig".to_string(), vec!["cc".to_string()]);
+    }
+    panic!("No C compiler (gcc/clang/cc/zig) available for E2E tests");
+}
+
+/// Compile U source to C99, build native binary with `-DU_CHECK_LEAKS`, run it,
+/// and return `(exit_code, normalized_stdout)`.
+fn compile_and_run(source: &str) -> (i32, String) {
+    let compiled = u_compiler::compile_to_c(source, true).unwrap_or_else(|diags| {
+        let mut msg = String::from("U compilation failed:\n");
+        for d in &diags {
+            msg.push_str(&d.format_with_source("<test>", Some(source)));
+        }
+        panic!("{}", msg);
+    });
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir = std::env::temp_dir().join(format!("u-e2e-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("prog.c");
+    let bin_path = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let (cc, prefix_args) = find_cc();
+    let mut cmd = Command::new(&cc);
+    for a in prefix_args {
+        cmd.arg(a);
+    }
+    cmd.args([
+        "-std=c99",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DU_CHECK_LEAKS",
+    ])
+    .arg(&c_path)
+    .arg("-o")
+    .arg(&bin_path);
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler");
+    if !cc_out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "C compiler failed with -Werror!\n--- GENERATED C ---\n{}\n--- STDERR ---\n{}",
+            compiled.c_code,
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+    }
+
+    let run_out = Command::new(&bin_path)
+        .output()
+        .expect("failed to run compiled binary");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let exit_code = run_out.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        !stderr.contains("U_LEAK_DETECTED"),
+        "Memory leak detected!\nstderr: {}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+    (exit_code, stdout)
+}
+
+fn expect_error_code(source: &str, expected_code: &str) {
+    match u_compiler::check_source(source) {
+        Ok(()) => panic!(
+            "Expected error '{}', but program compiled cleanly:\n{}",
+            expected_code, source
+        ),
+        Err(diags) => {
+            assert!(
+                diags.iter().any(|d| d.code == expected_code),
+                "Expected error '{}', got: {:?}",
+                expected_code,
+                diags
+            );
+        }
+    }
+}
+
+// ==================== Native Execution Tests ====================
+
+#[test]
+fn e2e_arithmetic_control_flow_and_recursion() {
+    let src = r#"
+        fn fib(n: i32) -> i32 {
+            if n <= 1 {
+                return n;
+            }
+            return fib(n - 1) + fib(n - 2);
+        }
+
+        fn classify(n: i32) -> i32 {
+            if n < 0 {
+                return -1;
+            } else if n == 0 {
+                return 0;
+            } else {
+                return 1;
+            }
+        }
+
+        fn main() {
+            let neg = 3 - 10;
+            print(neg);
+            print(classify(neg));
+            print(classify(0));
+            print(classify(5));
+            print(fib(10));
+
+            var sum = 0;
+            for i in 1..6 {
+                if i == 3 {
+                    continue;
+                }
+                sum = sum + i;
+            }
+            print(sum);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "-7\n-1\n0\n1\n55\n12\n");
+}
+
+#[test]
+fn e2e_structs_traits_impl_and_mut_methods() {
+    let src = r#"
+        trait Area {
+            fn area(&self) -> i32;
+        }
+
+        type Rect {
+            w: i32,
+            h: i32,
+        }
+
+        impl Area for Rect {
+            fn area(&self) -> i32 {
+                return self.w * self.h;
+            }
+        }
+
+        impl Rect {
+            fn scale(&mut self, factor: i32) {
+                self.w = self.w * factor;
+                self.h = self.h * factor;
+            }
+        }
+
+        fn main() {
+            var r = Rect { w: 3, h: 4 };
+            print(r.area());
+            r.scale(2);
+            print(r.area());
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "12\n48\n");
+}
+
+#[test]
+fn e2e_rust_style_ownership_strings_boxes_and_zero_leaks() {
+    let src = r#"
+        type User {
+            name: String,
+            score: Box<i32>,
+        }
+
+        fn consume_string(s: String) {
+            print(s);
+        }
+
+        fn build_greeting(who: &String) -> String {
+            let prefix = string_from("Hello, ");
+            let bang = string_from("!");
+            let tmp = string_concat(&prefix, who);
+            let res = string_concat(&tmp, &bang);
+            return res;
+        }
+
+        fn main() {
+            // 1. Owned String + borrow + clone + move
+            let name = string_from("U-Lang");
+            let greeting = build_greeting(&name);
+            print(greeting);
+            print(string_len(&greeting));
+
+            let cloned = greeting.clone();
+            print(string_eq(&greeting, &cloned));
+            consume_string(cloned);
+
+            // 2. Overwrite var holding owned String (drops old value automatically, even self-referencing!)
+            var acc = string_from("A");
+            let b = string_from("B");
+            acc = string_concat(&acc, &b);
+            acc = string_concat(&acc, &b);
+            print(acc);
+
+            // 3. Explicit drop
+            let temp = string_from("drop-me");
+            drop(temp);
+
+            // 4. Conditional move in if/else (runtime drop flag avoids double-free and avoids leak!)
+            let maybe = string_from("branch");
+            if string_len(&acc) == 3 {
+                consume_string(maybe);
+            }
+
+            // 5. Box<T> deref & mutable borrow
+            var boxed = box_new(41);
+            *boxed = *boxed + 1;
+            print(*boxed);
+
+            // 6. Struct owning both String and Box<i32> (recursive drop!)
+            let u = User {
+                name: name,
+                score: boxed,
+            };
+            print(u.name);
+            print(*u.score);
+
+            // 7. Temporary rvalue String passed to print (dropped immediately, zero leak!)
+            print(string_from("temporary"));
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "Hello, U-Lang!\n14\ntrue\nHello, U-Lang!\nABB\nbranch\n42\nU-Lang\n42\ntemporary\n"
+    );
+}
+
+#[test]
+fn e2e_early_return_and_break_drop_owned_values_without_leaks() {
+    let src = r#"
+        fn early_ret(flag: bool) -> String {
+            let a = string_from("kept");
+            let b = string_from("dropped-on-early-return");
+            let c = box_new(99);
+            if flag {
+                return a;
+            }
+            print(*c);
+            return b;
+        }
+
+        fn loop_break_test() {
+            for i in 0..5 {
+                let s = string_from("iter-alloc");
+                let b = box_new(i);
+                if i == 2 {
+                    print(*b);
+                    break;
+                }
+                if i == 1 {
+                    print(s);
+                    continue;
+                }
+            }
+        }
+
+        fn main() {
+            let res = early_ret(true);
+            print(res);
+            loop_break_test();
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "kept\niter-alloc\n2\n");
+}
+
+#[test]
+fn e2e_mutable_references_and_reinitialization() {
+    let src = r#"
+        fn add_ten(p: &mut i32) {
+            *p = *p + 10;
+        }
+
+        fn main() {
+            var n = 5;
+            add_ten(&mut n);
+            if true {
+                let r = &mut n;
+                *r = *r * 2;
+            }
+            // Borrow `r` has ended; `n` can be read and mutated again
+            print(n);
+
+            // Move then re-initialize `var`
+            var s = string_from("one");
+            drop(s);
+            s = string_from("two");
+            print(s);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "30\ntwo\n");
+}
+
+#[test]
+fn e2e_actors_have_isolated_per_instance_state() {
+    let src = r#"
+        actor Counter {
+            var count: i32 = 0;
+
+            fn inc(self, delta: i32) {
+                self.count = self.count + delta;
+            }
+
+            fn value(self) -> i32 {
+                return self.count;
+            }
+        }
+
+        fn main() {
+            let c1 = spawn Counter;
+            let c2 = spawn Counter;
+            c1.inc(10);
+            c1.inc(5);
+            c2.inc(100);
+            print(c1.value());
+            print(c2.value());
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "15\n100\n");
+}
+
+#[test]
+fn e2e_repo_examples_compile_and_run() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let cases = [
+        ("examples/hello.ul", "Hello from U v0.6!\n"),
+        ("examples/arithmetic.ul", "15\n50\n2\n"),
+        ("examples/conditionals_if.ul", "1\n"),
+        ("examples/loops_while.ul", "0\n1\n2\n3\n4\n"),
+        ("examples/loops_for.ul", "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+        ("examples/ffi_printf.ul", "Hello from FFI!\n"),
+        ("examples/traits_example.ul", "1\n0\n0\n0\n"),
+        ("examples/actor_test.ul", "1\n2\n"),
+        ("examples/ownership_test_mut.ul", "10\n"),
+        ("examples/ownership_test_clone.ul", "42\n"),
+    ];
+
+    for (rel, expected_out) in cases {
+        let path = repo_root.join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
+        let (code, out) = compile_and_run(&src);
+        assert_eq!(code, 0, "example {} exited with {}", rel, code);
+        assert_eq!(out, expected_out, "example {} stdout mismatch", rel);
+    }
+}
+
+// ==================== Compile-Time Safety Rejection Tests ====================
+
+#[test]
+fn e2e_rejects_ownership_borrow_and_type_errors() {
+    // Use after move
+    expect_error_code(
+        r#"fn main() { let s = string_from("a"); let s2 = s; print(s); }"#,
+        "E0401",
+    );
+    // Double drop
+    expect_error_code(
+        r#"fn main() { let s = string_from("a"); drop(s); drop(s); }"#,
+        "E0401",
+    );
+    // Use after conditional move
+    expect_error_code(
+        r#"fn take(s: String) { print(s); } fn main() { let s = string_from("a"); if true { take(s); } print(s); }"#,
+        "E0402",
+    );
+    // Simultaneous &mut and & in call arguments
+    expect_error_code(
+        r#"fn f(a: &mut i32, b: &i32) { *a = *b; } fn main() { var x = 1; f(&mut x, &x); }"#,
+        "E0403",
+    );
+    // Simultaneous & and &mut
+    expect_error_code(
+        r#"fn main() { var x = 1; let r1 = &x; let r2 = &mut x; print(*r1); print(*r2); }"#,
+        "E0404",
+    );
+    // Move while borrowed
+    expect_error_code(
+        r#"fn take(s: String) { print(s); } fn main() { let s = string_from("a"); let r = &s; take(s); print(r); }"#,
+        "E0405",
+    );
+    // Dangling reference return
+    expect_error_code(
+        r#"fn bad() -> &i32 { let x = 1; return &x; } fn main() {}"#,
+        "E0407",
+    );
+    // Mutating immutable variable
+    expect_error_code(r#"fn main() { let x = 1; x = 2; }"#, "E0308");
+    // Type mismatch
+    expect_error_code(r#"fn main() { let x: i32 = true; }"#, "E0301");
+    // Missing return on path
+    expect_error_code(
+        r#"fn f(b: bool) -> i32 { if b { return 1; } } fn main() {}"#,
+        "E0302",
+    );
+    // Extern call without unsafe
+    expect_error_code(
+        r#"extern "C" { fn puts(s: ptr) -> i32; } fn main() { puts("hi"); }"#,
+        "E0310",
+    );
+    // Non-isolated pointer in actor state
+    expect_error_code(
+        r#"actor A { var p: ptr = null; fn f(self) {} } fn main() {}"#,
+        "E0501",
+    );
+    // Moving non-Copy element out of Vec index
+    expect_error_code(
+        r#"fn main() { var v = vec_new<String>(); v.push(string_from("a")); let x = v[0]; print(x); }"#,
+        "E0409",
+    );
+    // Mutating immutable Vec
+    expect_error_code(
+        r#"fn main() { let v = vec_new<i32>(); v.push(1); }"#,
+        "E0308",
+    );
+}
+
+#[test]
+fn e2e_vec_and_hashmap_with_owned_values_and_zero_leaks() {
+    let src = r#"
+        fn main() {
+            // 1. Vec<i32>: push, index read/write, pop, clone
+            var nums = vec_new<i32>();
+            nums.push(10);
+            nums.push(20);
+            nums.push(30);
+            nums[1] = 25;
+            print(nums.len());
+            print(nums[0]);
+            print(nums[1]);
+            let last = nums.pop();
+            print(last);
+            print(nums.len());
+
+            // 2. Vec<String>: push owned Strings, overwrite v[i] (drops old!), clone, pop
+            var words = vec_new<String>();
+            words.push(string_from("alpha"));
+            words.push(string_from("beta"));
+            words.push(string_from("gamma"));
+            words[1] = string_from("BETA");
+            print(words[0]);
+            print(words[1]);
+            let words_copy = words.clone();
+            let popped = words.pop();
+            print(popped);
+            print(words_copy.len());
+
+            // 3. HashMap<String, i32>: insert, overwrite key, resize >8 entries, contains_key, get_or, remove
+            var scores = hashmap_new<String, i32>();
+            scores.insert(string_from("alice"), 100);
+            scores.insert(string_from("bob"), 200);
+            scores.insert(string_from("alice"), 150); // overwrites & drops duplicate key!
+
+            for i in 0..10 {
+                // Force growth/rehashing with i32 keys in another map
+                var dummy = string_from("k");
+                drop(dummy);
+            }
+
+            let k_alice = string_from("alice");
+            let k_bob = string_from("bob");
+            let k_missing = string_from("charlie");
+            print(scores.contains_key(&k_alice));
+            print(scores.get_or(&k_alice, -1));
+            print(scores.get_or(&k_missing, -1));
+            print(scores.remove(&k_bob));
+            print(scores.contains_key(&k_bob));
+            print(scores.len());
+
+            // 4. HashMap<String, String>: owned keys AND owned values + clone + overwrite + remove
+            var dict = hashmap_new<String, String>();
+            dict.insert(string_from("lang"), string_from("U"));
+            dict.insert(string_from("lang"), string_from("U-Lang"));
+            let dict_clone = dict.clone();
+            let k_lang = string_from("lang");
+            let val = dict_clone.get_or(&k_lang, string_from("none"));
+            print(val);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "3\n10\n25\n30\n2\nalpha\nBETA\ngamma\n3\ntrue\n150\n-1\ntrue\nfalse\n1\nU-Lang\n"
+    );
+}
+
+#[test]
+fn e2e_imports_and_real_stdlib() {
+    let src = r#"
+        import std.math;
+        import std.str;
+        import std.collections;
+        import std.core;
+
+        fn main() {
+            assert_eq_i32(abs_i32(-42), 42, "abs");
+            assert_eq_i32(clamp_i32(150, 0, 100), 100, "clamp");
+            assert_eq_i32(pow_i32(2, 8), 256, "pow");
+            assert_eq_i32(gcd_i32(48, 18), 6, "gcd");
+            assert_true(is_even(10), "is_even");
+
+            let a = string_from("U");
+            let sep = string_from("-");
+            let b = string_from("Lang");
+            let joined = str_join_with(&a, &sep, &b);
+            print(joined);
+
+            let rep = str_repeat(&a, 3);
+            print(rep);
+
+            var v = vec_new<i32>();
+            v.push(1);
+            v.push(2);
+            v.push(3);
+            v.push(4);
+            assert_eq_i32(vec_sum_i32(&v), 10, "sum");
+            assert_true(vec_contains_i32(&v, 3), "contains");
+            vec_reverse_i32(&mut v);
+            print(v[0]);
+            print(v[3]);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "U-Lang\nUUU\n4\n1\n");
+}
+

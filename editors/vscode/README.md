@@ -4,11 +4,12 @@ Official Visual Studio Code extension for U Language.
 
 ## Features
 
-- **Syntax Highlighting** - Full syntax highlighting for U Language
-- **Language Server** - IntelliSense, code completion, and diagnostics
-- **Go to Definition** - Navigate to function and type definitions
-- **Hover Information** - View type information on hover
-- **Auto-formatting** - Format code automatically
+- **Syntax Highlighting** — Full syntax highlighting for U Language
+- **Language Server** — IntelliSense, code completion, hover, and real compiler diagnostics
+- **Go to Definition & Document Symbols** — Navigate functions, structs, traits, and actors
+- **Formatting** — Operator- and comment-safe formatting via `u-lsp`
+- **Snippets** — Common constructs (`main`, `fn`, `actor`, `if`, `for`, …)
+- **Build / Run / Check commands** — Compile and run directly from the editor
 
 ## Installation
 
@@ -27,7 +28,7 @@ cd editors/vscode
 npm install
 npm run compile
 npm run package
-code --install-extension u-language-1.4.0.vsix
+code --install-extension u-language-0.2.0.vsix
 ```
 
 ## Requirements
@@ -41,15 +42,24 @@ You can configure the extension in VS Code settings:
 
 ```json
 {
-  "u.lsp.path": "/path/to/u-lsp"
+  "u.lsp.path": "/path/to/u-lsp",
+  "u.compiler.path": "/path/to/ul"
 }
 ```
+
+## Commands
+
+Open the Command Palette (Ctrl+Shift+P) and run:
+
+- **U: Build** — Compile the current file
+- **U: Run** — Compile and run the current file
+- **U: Check** — Type-check without producing output
 
 ## Usage
 
 1. Create a new file with `.ul` extension
 2. Start typing U code
-3. Enjoy syntax highlighting and IntelliSense!
+3. Enjoy syntax highlighting, IntelliSense and snippets
 
 ## Example
 

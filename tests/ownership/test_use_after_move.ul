@@ -1,10 +1,10 @@
-fn consume(x: i32) {
-    return 0;
+fn consume(s: String) {
+    print(s);
 }
 
 fn main() {
-    let x = 42;
+    let x = string_from("owned");
     consume(x);
-    let y = x;
-    return 0;
+    let y = x; // Error E0401: use of moved value 'x'
+    print(y);
 }

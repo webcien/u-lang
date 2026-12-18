@@ -1,417 +1,906 @@
-// ownership_checker.rs — U v1.0 Ownership Checker
-// MIT License — Copyright (c) 2025 Webcien and U contributors
-//
-// This module implements the 7 formal ownership rules from U-lang-mejorado-0.6.md:
-//
-// 1. Each value has exactly one owner
-// 2. The owner can be mutable or immutable, but not both at once
-// 3. Deep copies require explicit `.clone()` call
-// 4. Immutable references are allowed, but only within the lexical scope that creates them
-// 5. No mutable borrowing
-// 6. No explicit lifetimes; compiler infers validity by scope
-// 7. Ownership transfer occurs on assignment or function call
+//! CFG-based Rust-style Ownership, Borrow, Lifetime, and Drop-Elaboration Checker.
+//!
+//! Enforces:
+//! - Copy vs Move semantics using real resolved types from `TypeChecker`
+//! - Aliasing XOR Mutability (`&T` shared borrows vs `&mut T` exclusive borrows)
+//! - Conflict detection across call arguments (e.g. `f(&mut x, &x)`)
+//! - Lexical lifetime / dangling reference prevention (`return &local`)
+//! - Branch-sensitive CFG joins (`if`/`else` -> `MaybeMoved` with runtime drop flags)
+//! - Loop fixed-point checking (catches moving outer variables across iterations)
+//! - Re-initialization of moved `var`s with drop-before-overwrite
+//! - Exact LIFO drop elaboration for normal scope exits and `return`/`break`/`continue`
 
-use crate::parser::{Declaration, Expression, Function, Statement, Type, Literal};
-use std::collections::HashMap;
-use std::fmt;
+use crate::ast::*;
+use crate::diagnostics::{Diagnostic, DiagnosticBag, Span};
+use crate::type_checker::{ResolvedMethod, TypeInfo};
+use std::collections::{HashMap, HashSet};
+
+/// Drop & move metadata emitted for C codegen.
+#[derive(Debug, Default, Clone)]
+pub struct DropPlan {
+    /// Expression NodeIds (`Ident`) that move an owned variable (codegen clears `__drop_<var>`).
+    pub moved_ident_exprs: HashMap<NodeId, String>,
+    /// `StmtKind::Assign` NodeIds that overwrite a droppable local variable (codegen drops old value first).
+    pub overwrite_drops: HashMap<NodeId, (String, Type)>,
+    /// `StmtKind::Return`/`Break`/`Continue` NodeIds -> LIFO list of owned variables to drop before jumping.
+    pub early_exit_drops: HashMap<NodeId, Vec<(String, Type)>>,
+    /// Function/statement block exit drops:
+    /// Key = `(owner_node_id, branch_slot)` where slot 0 = body/then, slot 1 = else.
+    pub block_exit_drops: HashMap<(NodeId, u8), Vec<(String, Type)>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InitState {
+    Owned,
+    Moved { at: Span, reason: String },
+    MaybeMoved { at: Span, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BorrowEntry {
+    borrower: Option<String>, // None = temporary borrow during expression/call
+    mutable: bool,
+    span: Span,
+}
 
 #[derive(Debug, Clone)]
-pub enum OwnershipError {
-    UseAfterMove {
-        variable: String,
-        moved_at: String,
-        used_at: String,
-    },
-    MultipleOwners {
-        variable: String,
-        location: String,
-    },
-    InvalidClone {
-        variable: String,
-        reason: String,
-    },
-    ReferenceOutOfScope {
-        reference: String,
-        scope: String,
-    },
-    MutableBorrow {
-        variable: String,
-        location: String,
-    },
-    MutabilityConflict {
-        variable: String,
-        declared_as: String,
-        used_as: String,
-    },
-}
-
-impl fmt::Display for OwnershipError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            OwnershipError::UseAfterMove { variable, moved_at, used_at } => {
-                write!(
-                    f,
-                    "Use of moved value '{}': moved at {}, used at {}",
-                    variable, moved_at, used_at
-                )
-            }
-            OwnershipError::MultipleOwners { variable, location } => {
-                write!(
-                    f,
-                    "Multiple owners for value '{}' at {}",
-                    variable, location
-                )
-            }
-            OwnershipError::InvalidClone { variable, reason } => {
-                write!(
-                    f,
-                    "Cannot clone '{}': {}",
-                    variable, reason
-                )
-            }
-            OwnershipError::ReferenceOutOfScope { reference, scope } => {
-                write!(
-                    f,
-                    "Reference '{}' used outside its scope {}",
-                    reference, scope
-                )
-            }
-            OwnershipError::MutableBorrow { variable, location } => {
-                write!(
-                    f,
-                    "Mutable borrowing not allowed for '{}' at {}",
-                    variable, location
-                )
-            }
-            OwnershipError::MutabilityConflict { variable, declared_as, used_as } => {
-                write!(
-                    f,
-                    "Mutability conflict for '{}': declared as {}, used as {}",
-                    variable, declared_as, used_as
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for OwnershipError {}
-
-pub type Result<T> = std::result::Result<T, OwnershipError>;
-
-/// Ownership state of a value
-#[derive(Debug, Clone, PartialEq)]
-enum OwnershipState {
-    Owned,           // Value is owned by current scope
-    Moved,           // Value has been moved out
-    Borrowed,        // Value is immutably borrowed
-    Invalid,         // Value is in invalid state
-}
-
-/// Information about a variable's ownership
-#[derive(Debug, Clone)]
-struct OwnershipInfo {
-    name: String,
+struct VarState {
     ty: Type,
     mutable: bool,
-    state: OwnershipState,
-    scope_level: usize,
-    declared_at: String,
-    moved_at: Option<String>,
+    decl_depth: usize,
+    is_param: bool,
+    init: InitState,
+    borrows: Vec<BorrowEntry>,
+    /// If this variable holds a reference, the `(target_var, target_decl_depth)` it borrows from.
+    borrows_from: Option<(String, usize)>,
 }
 
-/// Ownership checker implementing the 7 formal rules
-pub struct OwnershipChecker {
-    scopes: Vec<HashMap<String, OwnershipInfo>>,
-    current_scope: usize,
+#[derive(Debug, Clone)]
+struct FlowState {
+    /// Stack of lexical scopes; each scope maps variable names declared in it to their state,
+    /// plus preserves declaration order for LIFO drop emission.
+    scopes: Vec<ScopeFrame>,
+    /// Loop stack storing the `scope_depth` at the start of each active loop body.
+    loop_depths: Vec<usize>,
 }
 
-impl OwnershipChecker {
-    pub fn new() -> Self {
-        OwnershipChecker {
-            scopes: vec![HashMap::new()],
-            current_scope: 0,
+#[derive(Debug, Clone)]
+struct ScopeFrame {
+    vars: HashMap<String, VarState>,
+    decl_order: Vec<String>,
+}
+
+impl FlowState {
+    fn new() -> Self {
+        Self {
+            scopes: Vec::new(),
+            loop_depths: Vec::new(),
         }
     }
 
-    /// Check ownership rules for a list of declarations
-    pub fn check_program(&mut self, declarations: &[Declaration]) -> Result<()> {
-        for decl in declarations {
-            self.check_declaration(decl)?;
-        }
-        Ok(())
-    }
-
-    fn check_declaration(&mut self, decl: &Declaration) -> Result<()> {
-        match decl {
-            Declaration::Function(func) => self.check_function(func),
-            _ => Ok(()), // Actors, traits, etc. handled separately
-        }
-    }
-
-    fn check_function(&mut self, func: &Function) -> Result<()> {
-        self.enter_scope();
-        
-        // Add parameters to scope
-        for (param_name, param_type) in &func.params {
-            self.declare_variable(
-                param_name.clone(),
-                param_type.clone(),
-                false, // Parameters are immutable by default
-                "function parameter".to_string(),
-            );
-        }
-        
-        // Check function body
-        for stmt in &func.body {
-            self.check_statement(stmt)?;
-        }
-        
-        self.exit_scope();
-        Ok(())
-    }
-
-    fn check_statement(&mut self, stmt: &Statement) -> Result<()> {
-        match stmt {
-            Statement::Let { name, mutable, value } => {
-                self.check_variable_declaration(name, *mutable, value)
-            }
-            Statement::Expr(expr) => {
-                self.check_expression(expr)?;
-                Ok(())
-            }
-            Statement::If { condition, then_branch, else_branch } => {
-                self.check_expression(condition)?;
-                
-                self.enter_scope();
-                for stmt in then_branch {
-                    self.check_statement(stmt)?;
-                }
-                self.exit_scope();
-                
-                if let Some(else_stmts) = else_branch {
-                    self.enter_scope();
-                    for stmt in else_stmts {
-                        self.check_statement(stmt)?;
-                    }
-                    self.exit_scope();
-                }
-                Ok(())
-            }
-            Statement::While { condition, body } => {
-                self.check_expression(condition)?;
-                self.enter_scope();
-                for stmt in body {
-                    self.check_statement(stmt)?;
-                }
-                self.exit_scope();
-                Ok(())
-            }
-            Statement::For { variable, iterable, body } => {
-                self.check_expression(iterable)?;
-                self.enter_scope();
-                // Declare loop variable
-                self.declare_variable(
-                    variable.clone(),
-                    Type::I32, // Simplified
-                    false,
-                    "for loop".to_string(),
-                );
-                for stmt in body {
-                    self.check_statement(stmt)?;
-                }
-                self.exit_scope();
-                Ok(())
-            }
-            Statement::Return(expr) => {
-                self.check_expression(expr)?;
-                Ok(())
-            }
-            Statement::Unsafe { body } => {
-                // Unsafe blocks bypass ownership checks
-                for stmt in body {
-                    self.check_statement(stmt)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn check_variable_declaration(
-        &mut self,
-        name: &str,
-        mutable: bool,
-        value: &Expression,
-    ) -> Result<()> {
-        // Rule 1: Check if value is being moved
-        self.check_expression(value)?;
-        
-        // Declare the new variable
-        let ty = self.infer_type(value);
-        self.declare_variable(
-            name.to_string(),
-            ty,
-            mutable,
-            "variable declaration".to_string(),
-        );
-        
-        Ok(())
-    }
-
-    fn check_expression(&mut self, expr: &Expression) -> Result<()> {
-        match expr {
-            Expression::Identifier(name) => {
-                // Rule 1 & 7: Check if variable has been moved
-                let info = self.get_variable_info(name)?;
-                if info.state == OwnershipState::Moved {
-                    return Err(OwnershipError::UseAfterMove {
-                        variable: name.clone(),
-                        moved_at: info.moved_at.unwrap_or_else(|| "unknown".to_string()),
-                        used_at: "here".to_string(),
-                    });
-                }
-                Ok(())
-            }
-            Expression::FunctionCall { name: _, arguments } => {
-                // Rule 7: Function calls transfer ownership of arguments
-                for arg in arguments {
-                    self.check_expression(arg)?;
-                    
-                    // If argument is a variable, mark it as moved
-                    if let Expression::Identifier(var_name) = arg {
-                        self.mark_as_moved(var_name, "function call")?;
-                    }
-                }
-                Ok(())
-            }
-            Expression::MethodCall { receiver, method, arguments } => {
-                // Rule 3: Check for .clone() calls
-                if method == "clone" {
-                    let info = self.get_variable_info(receiver)?;
-                    if !self.is_cloneable(&info.ty) {
-                        return Err(OwnershipError::InvalidClone {
-                            variable: receiver.clone(),
-                            reason: "type does not implement Clone".to_string(),
-                        });
-                    }
-                }
-                
-                // Check receiver
-                let info = self.get_variable_info(receiver)?;
-                if info.state == OwnershipState::Moved {
-                    return Err(OwnershipError::UseAfterMove {
-                        variable: receiver.clone(),
-                        moved_at: info.moved_at.unwrap_or_else(|| "unknown".to_string()),
-                        used_at: "method call".to_string(),
-                    });
-                }
-                
-                for arg in arguments {
-                    self.check_expression(arg)?;
-                }
-                Ok(())
-            }
-            Expression::Binary { left, right, .. } => {
-                self.check_expression(left)?;
-                self.check_expression(right)?;
-                Ok(())
-            }
-            Expression::Unary { operand, .. } => {
-                self.check_expression(operand)?;
-                Ok(())
-            }
-            Expression::Assignment { target, value } => {
-                // Rule 2: Check mutability
-                let info = self.get_variable_info(target)?;
-                if !info.mutable {
-                    return Err(OwnershipError::MutabilityConflict {
-                        variable: target.to_string(),
-                        declared_as: "immutable".to_string(),
-                        used_as: "mutable (assignment)".to_string(),
-                    });
-                }
-                
-                // Rule 7: Check ownership transfer
-                self.check_expression(value)?;
-                
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    // Helper methods
-
-    fn declare_variable(&mut self, name: String, ty: Type, mutable: bool, location: String) {
-        let info = OwnershipInfo {
-            name: name.clone(),
-            ty,
-            mutable,
-            state: OwnershipState::Owned,
-            scope_level: self.current_scope,
-            declared_at: location,
-            moved_at: None,
-        };
-        
-        self.scopes[self.current_scope].insert(name, info);
-    }
-
-    fn get_variable_info(&self, name: &str) -> Result<OwnershipInfo> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(info) = scope.get(name) {
-                return Ok(info.clone());
-            }
-        }
-        
-        Err(OwnershipError::UseAfterMove {
-            variable: name.to_string(),
-            moved_at: "unknown".to_string(),
-            used_at: "here".to_string(),
-        })
-    }
-
-    fn mark_as_moved(&mut self, name: &str, location: &str) -> Result<()> {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(info) = scope.get_mut(name) {
-                info.state = OwnershipState::Moved;
-                info.moved_at = Some(location.to_string());
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
-
-    fn is_cloneable(&self, ty: &Type) -> bool {
-        // Basic types are cloneable
-        matches!(ty, Type::I32 | Type::Str | Type::Bool)
-    }
-
-    fn infer_type(&self, expr: &Expression) -> Type {
-        match expr {
-            Expression::Literal(lit) => match lit {
-                Literal::Integer(_) => Type::I32,
-                Literal::String(_) => Type::Str,
-                Literal::Boolean(_) => Type::Bool,
-            },
-            Expression::Identifier(name) => {
-                self.get_variable_info(name)
-                    .map(|info| info.ty)
-                    .unwrap_or(Type::I32)
-            }
-            _ => Type::I32, // Default fallback
-        }
+    fn depth(&self) -> usize {
+        self.scopes.len()
     }
 
     fn enter_scope(&mut self) {
-        self.current_scope += 1;
-        self.scopes.push(HashMap::new());
+        self.scopes.push(ScopeFrame {
+            vars: HashMap::new(),
+            decl_order: Vec::new(),
+        });
     }
 
-    fn exit_scope(&mut self) {
-        if self.current_scope > 0 {
-            self.scopes.pop();
-            self.current_scope -= 1;
+    fn exit_scope(&mut self, type_info: &TypeInfo) -> Vec<(String, Type)> {
+        let mut drops = Vec::new();
+        if let Some(frame) = self.scopes.pop() {
+            // Release all borrows owned by variables leaving this scope
+            let dying_names: HashSet<&String> = frame.vars.keys().collect();
+            for outer in &mut self.scopes {
+                for v in outer.vars.values_mut() {
+                    v.borrows.retain(|b| match &b.borrower {
+                        Some(bn) => !dying_names.contains(bn),
+                        None => true,
+                    });
+                }
+            }
+
+            // Collect droppable variables in reverse declaration order (LIFO)
+            for name in frame.decl_order.into_iter().rev() {
+                if let Some(vs) = frame.vars.get(&name) {
+                    if type_info.type_needs_drop(&vs.ty) && !matches!(vs.init, InitState::Moved { .. }) {
+                        drops.push((name, vs.ty.clone()));
+                    }
+                }
+            }
         }
+        drops
+    }
+
+    fn bind(
+        &mut self,
+        name: String,
+        ty: Type,
+        mutable: bool,
+        is_param: bool,
+        borrows_from: Option<(String, usize)>,
+    ) {
+        let depth = self.scopes.len();
+        if let Some(frame) = self.scopes.last_mut() {
+            if !frame.vars.contains_key(&name) {
+                frame.decl_order.push(name.clone());
+            }
+            frame.vars.insert(
+                name,
+                VarState {
+                    ty,
+                    mutable,
+                    decl_depth: depth,
+                    is_param,
+                    init: InitState::Owned,
+                    borrows: Vec::new(),
+                    borrows_from,
+                },
+            );
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&VarState> {
+        for frame in self.scopes.iter().rev() {
+            if let Some(v) = frame.vars.get(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn lookup_mut(&mut self, name: &str) -> Option<&mut VarState> {
+        for frame in self.scopes.iter_mut().rev() {
+            if let Some(v) = frame.vars.get_mut(name) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn release_temp_borrows(&mut self) {
+        for frame in &mut self.scopes {
+            for v in frame.vars.values_mut() {
+                v.borrows.retain(|b| b.borrower.is_some());
+            }
+        }
+    }
+
+    /// Collect all live droppable variables from innermost scope down to `min_scope_idx` (inclusive).
+    fn collect_drops_down_to(
+        &self,
+        min_scope_idx: usize,
+        type_info: &TypeInfo,
+        exclude_var: Option<&str>,
+    ) -> Vec<(String, Type)> {
+        let mut drops = Vec::new();
+        for idx in (min_scope_idx..self.scopes.len()).rev() {
+            let frame = &self.scopes[idx];
+            for name in frame.decl_order.iter().rev() {
+                if exclude_var == Some(name.as_str()) {
+                    continue;
+                }
+                if let Some(vs) = frame.vars.get(name) {
+                    if type_info.type_needs_drop(&vs.ty)
+                        && !matches!(vs.init, InitState::Moved { .. })
+                    {
+                        drops.push((name.clone(), vs.ty.clone()));
+                    }
+                }
+            }
+        }
+        drops
+    }
+
+    /// Join two branch post-states on their shared outer scopes.
+    fn join_from(&mut self, other: &FlowState) {
+        let shared = self.scopes.len().min(other.scopes.len());
+        for i in 0..shared {
+            for (name, self_var) in self.scopes[i].vars.iter_mut() {
+                if let Some(other_var) = other.scopes[i].vars.get(name) {
+                    self_var.init = join_init(&self_var.init, &other_var.init);
+                    // Merge any surviving borrows
+                    for ob in &other_var.borrows {
+                        if !self_var.borrows.contains(ob) {
+                            self_var.borrows.push(ob.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn join_init(a: &InitState, b: &InitState) -> InitState {
+    match (a, b) {
+        (InitState::Owned, InitState::Owned) => InitState::Owned,
+        (InitState::Moved { at, reason }, InitState::Moved { .. }) => InitState::Moved {
+            at: *at,
+            reason: reason.clone(),
+        },
+        (InitState::Owned, InitState::Moved { at, reason })
+        | (InitState::Moved { at, reason }, InitState::Owned)
+        | (InitState::MaybeMoved { at, reason }, _)
+        | (_, InitState::MaybeMoved { at, reason }) => InitState::MaybeMoved {
+            at: *at,
+            reason: reason.clone(),
+        },
+    }
+}
+
+pub struct OwnershipChecker<'a> {
+    type_info: &'a TypeInfo,
+    plan: DropPlan,
+    diagnostics: DiagnosticBag,
+}
+
+impl<'a> OwnershipChecker<'a> {
+    pub fn new(type_info: &'a TypeInfo) -> Self {
+        Self {
+            type_info,
+            plan: DropPlan::default(),
+            diagnostics: DiagnosticBag::new(),
+        }
+    }
+
+    pub fn check(mut self, program: &Program) -> Result<DropPlan, Vec<Diagnostic>> {
+        for decl in &program.declarations {
+            match decl {
+                Declaration::Function(f) => self.check_function(f, None),
+                Declaration::Impl(imp) => {
+                    for m in &imp.methods {
+                        self.check_function(m, None);
+                    }
+                }
+                Declaration::Actor(a) => {
+                    for m in &a.methods {
+                        self.check_function(m, Some(&a.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.diagnostics.has_errors() {
+            Err(self.diagnostics.into_vec())
+        } else {
+            Ok(self.plan)
+        }
+    }
+
+    fn check_function(&mut self, func: &FunctionDecl, actor_name: Option<&str>) {
+        let mut state = FlowState::new();
+        state.enter_scope(); // scope 0: parameters & actor state
+
+        if let Some(aname) = actor_name {
+            if let Some(ai) = self.type_info.actors.get(aname) {
+                for (sname, sty, smutable) in &ai.state_vars {
+                    state.bind(sname.clone(), sty.clone(), *smutable, true, None);
+                }
+            }
+        }
+
+        for p in &func.params {
+            let p_mut = matches!(p.ty, Type::Ref { mutable: true, .. });
+            state.bind(p.name.clone(), p.ty.clone(), p_mut, true, None);
+        }
+
+        // Body scope (scope 1)
+        state.enter_scope();
+        self.check_stmts(&func.body, &mut state, true);
+        let mut exit_drops = state.exit_scope(self.type_info);
+        // Also drop owned value parameters (not actor state vars)
+        if actor_name.is_none() {
+            let param_drops = state.exit_scope(self.type_info);
+            exit_drops.extend(param_drops);
+        } else {
+            state.scopes.pop();
+        }
+        self.plan
+            .block_exit_drops
+            .insert((func.id, 0), exit_drops);
+    }
+
+    /// Returns `true` if control unconditionally diverges (`return` / `break` / `continue`).
+    fn check_stmts(&mut self, stmts: &[Statement], state: &mut FlowState, record_plan: bool) -> bool {
+        let mut diverged = false;
+        for stmt in stmts {
+            if self.check_stmt(stmt, state, record_plan) {
+                diverged = true;
+                break;
+            }
+        }
+        diverged
+    }
+
+    fn check_stmt(&mut self, stmt: &Statement, state: &mut FlowState, record_plan: bool) -> bool {
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let ty = self
+                    .type_info
+                    .var_types
+                    .get(&stmt.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+
+                // Track if initializer creates a named borrow (`let r = &x;` / `let r = &mut x;`)
+                let borrows_from = self.check_expr_for_binding(value, name, state, record_plan);
+                state.release_temp_borrows();
+                state.bind(name.clone(), ty, *mutable, false, borrows_from);
+                false
+            }
+            StmtKind::Assign { target, value } => {
+                // Evaluate RHS first
+                let rhs_borrow = self.extract_borrow_source(value, state);
+                self.check_expr(value, true, state, record_plan);
+                state.release_temp_borrows();
+
+                match &target.kind {
+                    ExprKind::Ident(var_name) => {
+                        if let Some(vs) = state.lookup(var_name).cloned() {
+                            if !vs.mutable {
+                                self.error(
+                                    "E0406",
+                                    format!("cannot assign to immutable variable '{}'", var_name),
+                                    stmt.span,
+                                );
+                            }
+                            if !vs.borrows.is_empty() {
+                                self.error(
+                                    "E0405",
+                                    format!(
+                                        "cannot assign to '{}' because it is currently borrowed",
+                                        var_name
+                                    ),
+                                    stmt.span,
+                                );
+                            }
+                            // Check lifetime if assigning a reference into an outer variable
+                            if let Some((ref src_name, src_depth)) = rhs_borrow {
+                                if src_depth > vs.decl_depth {
+                                    self.error(
+                                        "E0407",
+                                        format!(
+                                            "borrowed value '{}' does not live long enough to be assigned to '{}'",
+                                            src_name, var_name
+                                        ),
+                                        stmt.span,
+                                    );
+                                }
+                            }
+                            // Drop-before-overwrite if variable currently holds an owned droppable value
+                            if record_plan
+                                && self.type_info.type_needs_drop(&vs.ty)
+                                && !matches!(vs.init, InitState::Moved { .. })
+                            {
+                                self.plan
+                                    .overwrite_drops
+                                    .insert(stmt.id, (var_name.clone(), vs.ty.clone()));
+                            }
+                            // Re-initialization restores Owned state!
+                            if let Some(vmut) = state.lookup_mut(var_name) {
+                                vmut.init = InitState::Owned;
+                                vmut.borrows_from = rhs_borrow;
+                            }
+                        }
+                    }
+                    ExprKind::Unary {
+                        op: UnaryOp::Deref,
+                        operand,
+                    } => {
+                        self.check_expr(operand, false, state, record_plan);
+                        state.release_temp_borrows();
+                    }
+                    ExprKind::FieldAccess { receiver, .. } => {
+                        self.check_place_write(receiver, stmt.span, state);
+                    }
+                    ExprKind::Index {
+                        target: vec_expr,
+                        index,
+                    } => {
+                        self.check_place_write(vec_expr, stmt.span, state);
+                        self.check_expr(index, false, state, record_plan);
+                        state.release_temp_borrows();
+                    }
+                    _ => {}
+                }
+                false
+            }
+            StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_expr(condition, false, state, record_plan);
+                state.release_temp_borrows();
+
+                let mut then_state = state.clone();
+                then_state.enter_scope();
+                let then_div = self.check_stmts(then_branch, &mut then_state, record_plan);
+                let then_drops = then_state.exit_scope(self.type_info);
+                if record_plan {
+                    self.plan.block_exit_drops.insert((stmt.id, 0), then_drops);
+                }
+
+                let mut else_state = state.clone();
+                let else_div = if let Some(eb) = else_branch {
+                    else_state.enter_scope();
+                    let d = self.check_stmts(eb, &mut else_state, record_plan);
+                    let else_drops = else_state.exit_scope(self.type_info);
+                    if record_plan {
+                        self.plan.block_exit_drops.insert((stmt.id, 1), else_drops);
+                    }
+                    d
+                } else {
+                    false
+                };
+
+                match (then_div, else_div) {
+                    (true, true) => true,
+                    (true, false) => {
+                        *state = else_state;
+                        false
+                    }
+                    (false, true) => {
+                        *state = then_state;
+                        false
+                    }
+                    (false, false) => {
+                        then_state.join_from(&else_state);
+                        *state = then_state;
+                        false
+                    }
+                }
+            }
+            StmtKind::While { condition, body } => {
+                self.check_expr(condition, false, state, record_plan);
+                state.release_temp_borrows();
+
+                // Pass 1 through loop body
+                let pre_loop = state.clone();
+                let mut iter_state = state.clone();
+                let body_depth = iter_state.depth();
+                iter_state.loop_depths.push(body_depth);
+                iter_state.enter_scope();
+                self.check_stmts(body, &mut iter_state, record_plan);
+                let body_drops = iter_state.exit_scope(self.type_info);
+                iter_state.loop_depths.pop();
+                if record_plan {
+                    self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
+                }
+
+                // Join entry state with post-iteration state and check iteration 2 (fixed-point!)
+                let mut joined = pre_loop.clone();
+                joined.join_from(&iter_state);
+
+                let mut second_pass = joined.clone();
+                self.check_expr(condition, false, &mut second_pass, false);
+                second_pass.release_temp_borrows();
+                second_pass.loop_depths.push(second_pass.depth());
+                second_pass.enter_scope();
+                self.check_stmts(body, &mut second_pass, false);
+                second_pass.exit_scope(self.type_info);
+                second_pass.loop_depths.pop();
+
+                *state = joined;
+                false
+            }
+            StmtKind::ForRange {
+                variable,
+                start,
+                end,
+                body,
+            } => {
+                self.check_expr(start, false, state, record_plan);
+                self.check_expr(end, false, state, record_plan);
+                state.release_temp_borrows();
+
+                let iter_ty = self
+                    .type_info
+                    .var_types
+                    .get(&stmt.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+
+                let pre_loop = state.clone();
+                let mut iter_state = state.clone();
+                let body_depth = iter_state.depth();
+                iter_state.loop_depths.push(body_depth);
+                iter_state.enter_scope();
+                iter_state.bind(variable.clone(), iter_ty.clone(), false, false, None);
+                self.check_stmts(body, &mut iter_state, record_plan);
+                let body_drops = iter_state.exit_scope(self.type_info);
+                iter_state.loop_depths.pop();
+                if record_plan {
+                    self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
+                }
+
+                // Second iteration check for outer variables moved inside loop
+                let mut joined = pre_loop;
+                joined.join_from(&iter_state);
+                let mut second_pass = joined.clone();
+                second_pass.loop_depths.push(second_pass.depth());
+                second_pass.enter_scope();
+                second_pass.bind(variable.clone(), iter_ty, false, false, None);
+                self.check_stmts(body, &mut second_pass, false);
+                second_pass.exit_scope(self.type_info);
+                second_pass.loop_depths.pop();
+
+                *state = joined;
+                false
+            }
+            StmtKind::Return(opt_expr) => {
+                let mut returned_var: Option<String> = None;
+                if let Some(expr) = opt_expr {
+                    // Check for dangling reference return!
+                    if let Some((src_name, src_depth)) = self.extract_borrow_source(expr, state) {
+                        if let Some(vs) = state.lookup(&src_name) {
+                            if !vs.is_param && src_depth > 0 {
+                                self.error(
+                                    "E0407",
+                                    format!(
+                                        "cannot return reference to local variable '{}' (dangling reference)",
+                                        src_name
+                                    ),
+                                    expr.span,
+                                );
+                            }
+                        }
+                    }
+                    if let ExprKind::Ident(n) = &expr.kind {
+                        returned_var = Some(n.clone());
+                    }
+                    self.check_expr(expr, true, state, record_plan);
+                    state.release_temp_borrows();
+                }
+                if record_plan {
+                    let drops =
+                        state.collect_drops_down_to(0, self.type_info, returned_var.as_deref());
+                    self.plan.early_exit_drops.insert(stmt.id, drops);
+                }
+                true
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                if record_plan {
+                    if let Some(&loop_depth) = state.loop_depths.last() {
+                        let drops = state.collect_drops_down_to(loop_depth, self.type_info, None);
+                        self.plan.early_exit_drops.insert(stmt.id, drops);
+                    }
+                }
+                true
+            }
+            StmtKind::Unsafe(body) => {
+                state.enter_scope();
+                let div = self.check_stmts(body, state, record_plan);
+                let drops = state.exit_scope(self.type_info);
+                if record_plan {
+                    self.plan.block_exit_drops.insert((stmt.id, 0), drops);
+                }
+                div
+            }
+            StmtKind::Expr(expr) => {
+                self.check_expr(expr, false, state, record_plan);
+                state.release_temp_borrows();
+                false
+            }
+        }
+    }
+
+    /// Evaluates the RHS of `let/var name = expr;`, attaching any persistent borrow to `name`.
+    fn check_expr_for_binding(
+        &mut self,
+        expr: &Expression,
+        binding_name: &str,
+        state: &mut FlowState,
+        record_plan: bool,
+    ) -> Option<(String, usize)> {
+        if let ExprKind::Borrow { mutable, operand } = &expr.kind {
+            if let Some((target_name, target_depth)) = self.place_root_var(operand, state) {
+                self.register_borrow(
+                    &target_name,
+                    Some(binding_name.to_string()),
+                    *mutable,
+                    expr.span,
+                    state,
+                );
+                return Some((target_name, target_depth));
+            }
+        }
+        let borrowed = self.extract_borrow_source(expr, state);
+        self.check_expr(expr, true, state, record_plan);
+        borrowed
+    }
+
+    fn extract_borrow_source(
+        &self,
+        expr: &Expression,
+        state: &FlowState,
+    ) -> Option<(String, usize)> {
+        match &expr.kind {
+            ExprKind::Borrow { operand, .. } => self.place_root_var(operand, state),
+            ExprKind::Ident(name) => state.lookup(name).and_then(|vs| vs.borrows_from.clone()),
+            _ => None,
+        }
+    }
+
+    fn place_root_var(&self, expr: &Expression, state: &FlowState) -> Option<(String, usize)> {
+        match &expr.kind {
+            ExprKind::Ident(name) => state.lookup(name).map(|v| (name.clone(), v.decl_depth)),
+            ExprKind::FieldAccess { receiver, .. } => self.place_root_var(receiver, state),
+            ExprKind::Index { target, .. } => self.place_root_var(target, state),
+            _ => None,
+        }
+    }
+
+    fn check_place_write(&mut self, expr: &Expression, span: Span, state: &mut FlowState) {
+        if let Some((name, _)) = self.place_root_var(expr, state) {
+            if let Some(vs) = state.lookup(&name).cloned() {
+                self.ensure_owned(&name, &vs, span);
+                if !vs.borrows.is_empty() {
+                    self.error(
+                        "E0405",
+                        format!("cannot mutate '{}' while it is borrowed", name),
+                        span,
+                    );
+                }
+            }
+        }
+    }
+
+    fn register_borrow(
+        &mut self,
+        target_name: &str,
+        borrower: Option<String>,
+        mutable: bool,
+        span: Span,
+        state: &mut FlowState,
+    ) {
+        let vs = match state.lookup(target_name).cloned() {
+            Some(v) => v,
+            None => return,
+        };
+        self.ensure_owned(target_name, &vs, span);
+
+        if mutable {
+            if !vs.mutable {
+                self.error(
+                    "E0406",
+                    format!("cannot borrow immutable variable '{}' as mutable", target_name),
+                    span,
+                );
+            }
+            if !vs.borrows.is_empty() {
+                self.error(
+                    "E0404",
+                    format!(
+                        "cannot borrow '{}' as mutable because it is already borrowed",
+                        target_name
+                    ),
+                    span,
+                );
+                return;
+            }
+        } else if vs.borrows.iter().any(|b| b.mutable) {
+            self.error(
+                "E0403",
+                format!(
+                    "cannot borrow '{}' as immutable because it is already mutably borrowed",
+                    target_name
+                ),
+                span,
+            );
+            return;
+        }
+
+        if let Some(vmut) = state.lookup_mut(target_name) {
+            vmut.borrows.push(BorrowEntry {
+                borrower,
+                mutable,
+                span,
+            });
+        }
+    }
+
+    fn ensure_owned(&mut self, name: &str, vs: &VarState, span: Span) -> bool {
+        match &vs.init {
+            InitState::Owned => true,
+            InitState::Moved { at, reason } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E0401",
+                        format!("use of moved value '{}'", name),
+                        Some(span),
+                    )
+                    .with_hint(format!(
+                        "value was moved at line {} ({}); consider using '.clone()' or borrowing with '&{}'",
+                        at.line, reason, name
+                    )),
+                );
+                false
+            }
+            InitState::MaybeMoved { at, reason } => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E0402",
+                        format!("use of possibly-moved value '{}'", name),
+                        Some(span),
+                    )
+                    .with_hint(format!(
+                        "value may have been moved at line {} ({})",
+                        at.line, reason
+                    )),
+                );
+                false
+            }
+        }
+    }
+
+    /// Checks expression ownership. If `consuming` is true and the expression is a non-Copy `Ident`,
+    /// ownership is transferred (moved).
+    fn check_expr(
+        &mut self,
+        expr: &Expression,
+        consuming: bool,
+        state: &mut FlowState,
+        record_plan: bool,
+    ) {
+        match &expr.kind {
+            ExprKind::Literal(_) | ExprKind::SelfValue | ExprKind::Spawn { .. } => {}
+            ExprKind::Ident(name) => {
+                let vs = match state.lookup(name).cloned() {
+                    Some(v) => v,
+                    None => return,
+                };
+                if !self.ensure_owned(name, &vs, expr.span) {
+                    return;
+                }
+                if consuming && !vs.ty.is_copy() {
+                    if !vs.borrows.is_empty() {
+                        self.error(
+                            "E0405",
+                            format!("cannot move '{}' while it is borrowed", name),
+                            expr.span,
+                        );
+                        return;
+                    }
+                    if let Some(vmut) = state.lookup_mut(name) {
+                        vmut.init = InitState::Moved {
+                            at: expr.span,
+                            reason: format!("moved '{}'", name),
+                        };
+                    }
+                    if record_plan {
+                        self.plan.moved_ident_exprs.insert(expr.id, name.clone());
+                    }
+                } else {
+                    // Reading: forbidden if mutably borrowed
+                    if vs.borrows.iter().any(|b| b.mutable) {
+                        self.error(
+                            "E0403",
+                            format!(
+                                "cannot read '{}' while it is mutably borrowed",
+                                name
+                            ),
+                            expr.span,
+                        );
+                    }
+                }
+            }
+            ExprKind::Borrow { mutable, operand } => {
+                if let Some((target_name, _)) = self.place_root_var(operand, state) {
+                    self.register_borrow(&target_name, None, *mutable, expr.span, state);
+                } else {
+                    self.check_expr(operand, false, state, record_plan);
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.check_expr(left, false, state, record_plan);
+                self.check_expr(right, false, state, record_plan);
+            }
+            ExprKind::Unary { op, operand } => {
+                if *op == UnaryOp::Deref {
+                    // Deref reads the inner value (copy if Copy, cannot move out of `&T`)
+                    if consuming {
+                        if let Some(out_ty) = self.type_info.expr_types.get(&expr.id) {
+                            if !out_ty.is_copy() {
+                                self.error(
+                                    "E0409",
+                                    format!(
+                                        "cannot move out of dereference of type '{}'; use '.clone()'",
+                                        out_ty
+                                    ),
+                                    expr.span,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.check_expr(operand, false, state, record_plan);
+            }
+            ExprKind::StructInit { fields, .. } => {
+                for (_, fexpr) in fields {
+                    self.check_expr(fexpr, true, state, record_plan);
+                }
+            }
+            ExprKind::FieldAccess { receiver, .. } => {
+                if consuming {
+                    if let Some(fty) = self.type_info.expr_types.get(&expr.id) {
+                        if !fty.is_copy() {
+                            self.error(
+                                "E0409",
+                                format!(
+                                    "cannot partially move non-Copy field of type '{}'; use '.clone()' or borrow '&'",
+                                    fty
+                                ),
+                                expr.span,
+                            );
+                        }
+                    }
+                }
+                self.check_expr(receiver, false, state, record_plan);
+            }
+            ExprKind::Index { target, index } => {
+                if consuming {
+                    if let Some(ety) = self.type_info.expr_types.get(&expr.id) {
+                        if !ety.is_copy() {
+                            self.error(
+                                "E0409",
+                                format!(
+                                    "cannot move non-Copy element of type '{}' out of Vec index; use '.clone()', '&v[i]', or '.pop()'",
+                                    ety
+                                ),
+                                expr.span,
+                            );
+                        }
+                    }
+                }
+                self.check_expr(target, false, state, record_plan);
+                self.check_expr(index, false, state, record_plan);
+            }
+            ExprKind::Call { callee, args, .. } => {
+                // `print` / `print_str` / `print_int` borrow their argument (do not consume owned Strings)
+                let consumes_args = !matches!(callee.as_str(), "print" | "print_str" | "print_int");
+                for arg in args {
+                    self.check_expr(arg, consumes_args, state, record_plan);
+                }
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method: _,
+                args,
+            } => {
+                let self_is_mut = matches!(
+                    self.type_info.method_resolutions.get(&expr.id),
+                    Some(
+                        ResolvedMethod::StructMethod {
+                            self_is_mut: true,
+                            ..
+                        } | ResolvedMethod::VecMethod { is_mut: true, .. }
+                            | ResolvedMethod::HashMapMethod { is_mut: true, .. }
+                    )
+                );
+                if let Some((target_name, _)) = self.place_root_var(receiver, state) {
+                    self.register_borrow(&target_name, None, self_is_mut, receiver.span, state);
+                } else {
+                    self.check_expr(receiver, false, state, record_plan);
+                }
+                for arg in args {
+                    self.check_expr(arg, true, state, record_plan);
+                }
+            }
+        }
+    }
+
+    fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
+        self.diagnostics.push(Diagnostic::error(code, msg, Some(span)));
     }
 }
 
@@ -420,43 +909,141 @@ mod tests {
     use super::*;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
+    use crate::type_checker::TypeChecker;
 
-    #[test]
-    fn test_ownership_basic() {
-        let source = r#"
-fn main() {
-    let x = 42;
-    let y = x;
-    return 0;
-}
-"#.to_string();
-        
-        let mut lexer = Lexer::new(source);
-        let tokens = lexer.tokenize();
-        let mut parser = Parser::new(tokens);
-        let decls = parser.parse().unwrap();
-        
-        let mut checker = OwnershipChecker::new();
-        assert!(checker.check_program(&decls).is_ok());
+    fn run_ownership(src: &str) -> Result<DropPlan, Vec<Diagnostic>> {
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).expect("type check failed");
+        OwnershipChecker::new(&tinfo).check(&prog)
     }
 
     #[test]
-    fn test_ownership_mutability() {
-        let source = r#"
-fn main() {
-    let x = 42;
-    x = 10;
-    return 0;
-}
-"#.to_string();
-        
-        let mut lexer = Lexer::new(source);
-        let tokens = lexer.tokenize();
-        let mut parser = Parser::new(tokens);
-        let decls = parser.parse().unwrap();
-        
-        let mut checker = OwnershipChecker::new();
-        let result = checker.check_program(&decls);
-        assert!(result.is_err());
+    fn test_move_and_use_after_move_detected() {
+        let src = r#"
+            fn main() {
+                let s = string_from("hello");
+                let s2 = s;
+                print(s);
+            }
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401"));
+    }
+
+    #[test]
+    fn test_double_drop_detected() {
+        let src = r#"
+            fn main() {
+                let s = string_from("hello");
+                drop(s);
+                drop(s);
+            }
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401"));
+    }
+
+    #[test]
+    fn test_clone_keeps_original_valid() {
+        let src = r#"
+            fn main() {
+                let s = string_from("hello");
+                let s2 = s.clone();
+                print(s);
+                print(s2);
+            }
+        "#;
+        assert!(run_ownership(src).is_ok());
+    }
+
+    #[test]
+    fn test_if_else_independent_branches_and_maybe_moved() {
+        // Moving in BOTH mutually exclusive branches is valid!
+        let ok_src = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                let s = string_from("hi");
+                if true {
+                    consume(s);
+                } else {
+                    consume(s);
+                }
+            }
+        "#;
+        assert!(run_ownership(ok_src).is_ok());
+
+        // Moving in ONE branch then using afterwards is MaybeMoved (E0402)!
+        let bad_src = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                let s = string_from("hi");
+                if true {
+                    consume(s);
+                }
+                print(s);
+            }
+        "#;
+        let err = run_ownership(bad_src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0402"));
+    }
+
+    #[test]
+    fn test_loop_move_outer_var_caught() {
+        let src = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                let s = string_from("loop");
+                var i = 0;
+                while i < 3 {
+                    consume(s);
+                    i = i + 1;
+                }
+            }
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401" || d.code == "E0402"));
+    }
+
+    #[test]
+    fn test_aliasing_xor_mutability() {
+        let src = r#"
+            fn main() {
+                var x = 10;
+                let r1 = &x;
+                let r2 = &mut x;
+                print(*r1);
+                print(*r2);
+            }
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0404"));
+    }
+
+    #[test]
+    fn test_dangling_reference_return_caught() {
+        let src = r#"
+            fn bad() -> &i32 {
+                let x = 42;
+                return &x;
+            }
+            fn main() {}
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0407"));
+    }
+
+    #[test]
+    fn test_reinit_after_move_allowed() {
+        let src = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                var s = string_from("first");
+                consume(s);
+                s = string_from("second");
+                print(s);
+            }
+        "#;
+        assert!(run_ownership(src).is_ok());
     }
 }

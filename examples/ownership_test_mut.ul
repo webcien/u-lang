@@ -1,0 +1,5 @@
+fn main() {
+    var x = 42;
+    x = 10; // OK: x is mutable
+    print(x);
+}

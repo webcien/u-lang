@@ -1,0 +1,15 @@
+actor Counter {
+    var count = 0;
+    
+    fn increment() {
+        count = count + 1;
+        print(count);
+    }
+}
+
+fn main() {
+    let counter = spawn Counter;
+    counter.increment();
+    counter.increment();
+    return 0;
+}

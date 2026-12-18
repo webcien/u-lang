@@ -1,29 +1,15 @@
-// main.rs — U v0.8 CLI
-// MIT License — Copyright (c) 2025 Webcien and U contributors
+//! U-Lang CLI (`ul`) — build, run, check, format, lint, and package management.
 
-use clap::{Parser, Subcommand};
-use std::fs;
-use std::process::Command;
-use std::path::Path;
+use clap::{Parser as ClapParser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use u_compiler::formatter::{Formatter, FormatterConfig};
+use u_compiler::linter::{Linter, LinterConfig};
+use u_compiler::package_manager::PackageManager;
 
-mod lexer;
-mod parser;
-mod type_checker;
-mod ownership_checker;
-mod concurrency_checker;
-mod optimizer;
-mod package_manager;
-mod generics;
-mod macro_expander;
-mod codegen;
-mod actor_runtime;
-mod traits;
-mod diagnostics;
-mod formatter;
-mod linter;
-
-#[derive(Parser)]
-#[command(name = "ul", version = "0.8.0", about = "U compiler and toolchain")]
+#[derive(ClapParser)]
+#[command(name = "ul", version = env!("CARGO_PKG_VERSION"))]
+#[command(about = "U: A safe, lightweight systems programming language")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -31,233 +17,410 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Compiles a .ul file to binary (with Zig) or to C
+    /// Compile a `.ul` file (or project via `ul.toml`) to a native binary
     Build {
-        /// Input file (.ul)
-        input: String,
+        /// Input `.ul` source file (defaults to `ul.toml` binary entry if omitted)
+        file: Option<PathBuf>,
 
-        /// Zig target (e.g: x86_64-linux-musl, wasm32-wasi)
-        #[arg(long, default_value = "x86_64-linux-musl")]
-        target: String,
+        /// Output binary (or C file when --no-link is set)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
 
-        /// Only generate C code (do not compile with Zig)
+        /// Target triple (defaults to host native)
+        #[arg(long)]
+        target: Option<String>,
+
+        /// Emit C code only without invoking the C compiler
         #[arg(long)]
         no_link: bool,
+
+        /// Also save the generated `.c` file next to the output
+        #[arg(long)]
+        emit_c: bool,
+
+        /// Disable AST constant-folding optimizations
+        #[arg(long)]
+        no_opt: bool,
+
+        /// Enable runtime heap-leak assertions (`-DU_CHECK_LEAKS`)
+        #[arg(long)]
+        check_leaks: bool,
     },
-    /// Format .ul files with automatic code formatting
+
+    /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
+    Run {
+        /// Input `.ul` source file (defaults to `ul.toml` binary entry if omitted)
+        file: Option<PathBuf>,
+
+        /// Enable runtime heap-leak assertions (`-DU_CHECK_LEAKS`)
+        #[arg(long)]
+        check_leaks: bool,
+    },
+
+    /// Lex, parse, type-check, ownership-check, and concurrency-check a `.ul` file
+    Check {
+        /// Input `.ul` source file
+        file: PathBuf,
+    },
+
+    /// Format a `.ul` source file
     Fmt {
-        /// Input file (.ul)
-        input: String,
-        
-        /// Write formatted code back to file
+        /// Input `.ul` source file
+        file: PathBuf,
+
+        /// Overwrite the file in place
         #[arg(long)]
         write: bool,
     },
-    /// Lint .ul files for code quality issues
+
+    /// Lint a `.ul` source file for style issues
     Lint {
-        /// Input file (.ul)
-        input: String,
+        /// Input `.ul` source file
+        file: PathBuf,
     },
-    /// Check .ul files for type and ownership errors
-    Check {
-        /// Input file (.ul)
-        input: String,
-    },
-    /// Actor system utilities
-    Actor {
+
+    /// Manage U packages
+    Pkg {
         #[command(subcommand)]
-        subcommand: ActorCommands,
+        subcommand: PkgCommands,
     },
 }
 
 #[derive(Subcommand)]
-enum ActorCommands {
-    /// Spawn a new actor instance
-    Spawn {
-        /// Actor name
-        name: String,
-    },
-    /// Send a message to an actor
-    Send {
-        /// Actor ID
-        actor_id: String,
-        /// Message
-        message: String,
-    },
-    /// List all active actors
-    List,
+enum PkgCommands {
+    Init { name: String },
+    Install { package: String, version: Option<String> },
+    Publish,
+    Update,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-
-    match &cli.command {
+    let result = match cli.command {
         Commands::Build {
-            input,
+            file,
+            output,
             target,
             no_link,
-        } => {
-            build_command(input, target, *no_link)?;
+            emit_c,
+            no_opt,
+            check_leaks,
+        } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
+            cmd_build(
+                &resolved,
+                output.as_deref(),
+                target.as_deref(),
+                no_link,
+                emit_c,
+                !no_opt,
+                check_leaks,
+                false,
+            )
+        }),
+        Commands::Run { file, check_leaks } => {
+            resolve_entry_file(file.as_deref()).and_then(|resolved| cmd_run(&resolved, check_leaks))
         }
-        Commands::Fmt { input, write } => {
-            fmt_command(input, *write)?;
-        }
-        Commands::Lint { input } => {
-            lint_command(input)?;
-        }
-        Commands::Check { input } => {
-            check_command(input)?;
-        }
-        Commands::Actor { subcommand } => {
-            actor_command(subcommand)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn build_command(input: &str, target: &str, no_link: bool) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Read source file
-    let source = fs::read_to_string(input)?;
-    let input_path = Path::new(input);
-    let output_stem = input_path.file_stem().unwrap().to_str().unwrap();
-
-    // 2. Lexing
-    let mut lexer = lexer::Lexer::new(source);
-    let tokens = lexer.tokenize();
-
-    // 3. Parsing
-    let mut parser = parser::Parser::new(tokens);
-    let declarations = parser.parse()?;
-
-    // 4. Type Checking
-    let mut type_checker = type_checker::TypeChecker::new();
-    type_checker.check_program(declarations.clone())?;
-    
-    // 5. Ownership Checking
-    let mut ownership_checker = ownership_checker::OwnershipChecker::new();
-    if let Err(e) = ownership_checker.check_program(&declarations) {
-        eprintln!("❌ Ownership error: {}", e);
-        std::process::exit(1);
-    }
-    
-    // 6. Concurrency Checking (for actors)
-    let mut concurrency_checker = concurrency_checker::ConcurrencyChecker::new();
-    if let Err(e) = concurrency_checker.check_program(&declarations) {
-        eprintln!("❌ Concurrency error: {}", e);
-        std::process::exit(1);
-    }
-    
-    // 7. Optimization
-    let mut optimizer = optimizer::Optimizer::new();
-    let declarations = optimizer.optimize_program(declarations);
-    let opt_count = optimizer.get_optimizations_count();
-    if opt_count > 0 {
-        eprintln!("✓ Applied {} optimizations", opt_count);
-    }
-
-    // 8. C code generation
-    let mut codegen = codegen::c::CGenerator::new();
-    let c_code = codegen.generate_program(declarations);
-
-    let c_output = format!("{}.c", output_stem);
-    fs::write(&c_output, c_code)?;
-    eprintln!("✓ Generated: {}", c_output);
-
-    if no_link {
-        return Ok(());
-    }
-
-    // 6. Compilation with Zig (requires `zig` in PATH)
-    let bin_output = if target.starts_with("wasm32") {
-        format!("{}.wasm", output_stem)
-    } else {
-        output_stem.to_string()
+        Commands::Check { file } => cmd_check(&file),
+        Commands::Fmt { file, write } => cmd_fmt(&file, write),
+        Commands::Lint { file } => cmd_lint(&file),
+        Commands::Pkg { subcommand } => cmd_pkg(subcommand),
     };
 
-    eprintln!("⚙️  Compiling with Zig for target: {}", target);
-    let status = Command::new("zig")
-        .args([
-            "cc",
-            "-target",
-            target,
-            "-O2",
-            "-static",
-            "-fno-sanitize=undefined",
-            &c_output,
-            "-o",
-            &bin_output,
-        ])
-        .status()?;
-
-    if !status.success() {
-        eprintln!("❌ Error compiling with Zig");
-        std::process::exit(1);
+    match result {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::FAILURE
+        }
     }
-
-    eprintln!("✅ Binary generated: {}", bin_output);
-    Ok(())
 }
 
-fn fmt_command(input: &str, write: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let source = fs::read_to_string(input)?;
-    let formatter = formatter::Formatter::default();
-    let formatted = formatter.format(&source);
+fn resolve_entry_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let manifest_path = Path::new("ul.toml");
+    if !manifest_path.is_file() {
+        return Err("no input file specified and no 'ul.toml' found in current directory".to_string());
+    }
+    let pm = PackageManager::new();
+    let pkg = pm.read_manifest(manifest_path)?;
+    if let Some(bin) = pkg.bin.first() {
+        return Ok(PathBuf::from(&bin.path));
+    }
+    let default_main = PathBuf::from("src/main.ul");
+    if default_main.is_file() {
+        return Ok(default_main);
+    }
+    Err("ul.toml has no [[bin]] target and src/main.ul does not exist".to_string())
+}
 
+fn cmd_check(file: &Path) -> Result<ExitCode, String> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+    let display = file.display().to_string();
+    match u_compiler::check_source_with_dir(&source, file.parent()) {
+        Ok(()) => {
+            println!("OK: {} passed all checks", display);
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(diags) => {
+            for d in &diags {
+                eprint!("{}", d.format_with_source(&display, Some(&source)));
+            }
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn cmd_build(
+    file: &Path,
+    output: Option<&Path>,
+    target: Option<&str>,
+    no_link: bool,
+    emit_c: bool,
+    optimize: bool,
+    check_leaks: bool,
+    quiet: bool,
+) -> Result<ExitCode, String> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+    let display = file.display().to_string();
+
+    let compiled = match u_compiler::compile_to_c_with_dir(&source, file.parent(), optimize) {
+        Ok(c) => c,
+        Err(diags) => {
+            for d in &diags {
+                eprint!("{}", d.format_with_source(&display, Some(&source)));
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or_else(|| format!("invalid input file name '{}'", file.display()))?;
+
+    if no_link {
+        let c_out = output
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("{}.c", stem)));
+        std::fs::write(&c_out, &compiled.c_code)
+            .map_err(|e| format!("failed to write '{}': {}", c_out.display(), e))?;
+        println!("Generated C: {}", c_out.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let is_windows_target = target
+        .map(|t| t.contains("windows"))
+        .unwrap_or(cfg!(windows));
+
+    let bin_out = match output {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if is_windows_target {
+                PathBuf::from(format!("{}.exe", stem))
+            } else {
+                PathBuf::from(stem)
+            }
+        }
+    };
+
+    // Always write intermediate C in an isolated temporary directory (never pollute CWD)
+    let tmp_dir = create_temp_build_dir()?;
+    let tmp_c = tmp_dir.join(format!("{}.c", stem));
+    std::fs::write(&tmp_c, &compiled.c_code)
+        .map_err(|e| format!("failed to write temporary C file: {}", e))?;
+
+    if emit_c {
+        let c_copy = bin_out.with_extension("c");
+        let _ = std::fs::write(&c_copy, &compiled.c_code);
+    }
+
+    let compile_res = invoke_c_compiler(&tmp_c, &bin_out, target, check_leaks);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    compile_res?;
+
+    if !quiet {
+        println!("Built: {}", bin_out.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_run(file: &Path, check_leaks: bool) -> Result<ExitCode, String> {
+    let tmp_dir = create_temp_build_dir()?;
+    let bin_name = if cfg!(windows) { "u_run.exe" } else { "u_run" };
+    let bin_path = tmp_dir.join(bin_name);
+
+    let build_code = cmd_build(file, Some(&bin_path), None, false, false, true, check_leaks, true)?;
+    if build_code != ExitCode::SUCCESS {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Ok(build_code);
+    }
+
+    let status = Command::new(&bin_path)
+        .status()
+        .map_err(|e| format!("failed to execute '{}': {}", bin_path.display(), e))?;
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let code = status.code().unwrap_or(1);
+    Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+fn cmd_fmt(file: &Path, write: bool) -> Result<ExitCode, String> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+    let formatted = Formatter::new(FormatterConfig::default()).format(&source);
     if write {
-        fs::write(input, &formatted)?;
-        eprintln!("✅ Formatted: {}", input);
+        std::fs::write(file, formatted)
+            .map_err(|e| format!("failed to write '{}': {}", file.display(), e))?;
+        println!("Formatted: {}", file.display());
     } else {
-        println!("{}", formatted);
+        print!("{}", formatted);
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-fn lint_command(input: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let source = fs::read_to_string(input)?;
-    let mut linter = linter::Linter::default();
-    let diagnostics = linter.lint(&source);
-
-    if diagnostics.is_empty() {
-        eprintln!("✅ No issues found in {}", input);
+fn cmd_lint(file: &Path) -> Result<ExitCode, String> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+    let display = file.display().to_string();
+    let program = u_compiler::lexer::Lexer::new(&source)
+        .tokenize()
+        .ok()
+        .and_then(|t| u_compiler::parser::Parser::new(t).parse().ok());
+    let bag = Linter::new(LinterConfig::default()).lint(&source, program.as_ref());
+    if bag.is_empty() {
+        println!("OK: no lint issues in {}", display);
+        Ok(ExitCode::SUCCESS)
     } else {
-        for diag in diagnostics {
-            eprintln!("{}", diag);
+        eprint!("{}", bag.format_all(&display, Some(&source)));
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+fn cmd_pkg(subcommand: PkgCommands) -> Result<ExitCode, String> {
+    let pm = PackageManager::new();
+    let res = match subcommand {
+        PkgCommands::Init { name } => pm.init(&name, Path::new(".")),
+        PkgCommands::Install { package, version } => pm.install(&package, version.as_deref()),
+        PkgCommands::Publish => pm.publish(Path::new("ul.toml")),
+        PkgCommands::Update => pm.update(Path::new("ul.toml")),
+    };
+    res?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn create_temp_build_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("u-lang-build-{}-{}", pid, nanos));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create temp build directory: {}", e))?;
+    Ok(dir)
+}
+
+enum CToolchain {
+    Zig(PathBuf),
+    NativeCc(PathBuf),
+}
+
+fn find_c_toolchain(cross_target: Option<&str>) -> Result<CToolchain, String> {
+    if let Ok(custom) = std::env::var("UL_CC") {
+        if !custom.trim().is_empty() {
+            return Ok(CToolchain::NativeCc(PathBuf::from(custom)));
         }
     }
-    Ok(())
+
+    // Prefer zig cc when cross-compiling or available
+    if let Some(zig) = find_zig_executable() {
+        return Ok(CToolchain::Zig(zig));
+    }
+
+    if cross_target.is_some() {
+        return Err(
+            "cross-compilation requires 'zig' on PATH (or set UL_CC for a custom cross compiler)"
+                .to_string(),
+        );
+    }
+
+    // Fallback to system C compiler for host-native builds
+    for candidate in &["gcc", "clang", "cc"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return Ok(CToolchain::NativeCc(PathBuf::from(candidate)));
+        }
+    }
+
+    Err("no C compiler found: install 'zig', 'gcc', or 'clang' (or set UL_CC)".to_string())
 }
 
-fn check_command(input: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let source = fs::read_to_string(input)?;
-    
-    // Lexing
-    let mut lexer = lexer::Lexer::new(source);
-    let tokens = lexer.tokenize();
-
-    // Parsing
-    let mut parser = parser::Parser::new(tokens);
-    let declarations = parser.parse()?;
-
-    // Type checking
-    let mut checker = type_checker::TypeChecker::new();
-    checker.check_program(declarations)?;
-
-    eprintln!("✅ Type checking passed: {}", input);
-    Ok(())
+fn find_zig_executable() -> Option<PathBuf> {
+    if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some(PathBuf::from("zig"));
+    }
+    None
 }
 
-fn actor_command(subcommand: &ActorCommands) -> Result<(), Box<dyn std::error::Error>> {
-    match subcommand {
-        ActorCommands::Spawn { name } => {
-            eprintln!("✅ Spawned actor: {}", name);
+fn invoke_c_compiler(
+    c_file: &Path,
+    bin_out: &Path,
+    target: Option<&str>,
+    check_leaks: bool,
+) -> Result<(), String> {
+    let toolchain = find_c_toolchain(target)?;
+    let mut cmd = match &toolchain {
+        CToolchain::Zig(zig) => {
+            let mut c = Command::new(zig);
+            c.arg("cc");
+            if let Some(t) = target {
+                if t.starts_with('-') {
+                    return Err(format!("invalid target triple '{}'", t));
+                }
+                c.arg("-target").arg(t);
+            }
+            c
         }
-        ActorCommands::Send { actor_id, message } => {
-            eprintln!("✅ Sent message to actor {}: {}", actor_id, message);
-        }
-        ActorCommands::List => {
-            eprintln!("✅ Active actors: (none)");
-        }
+        CToolchain::NativeCc(cc) => Command::new(cc),
+    };
+
+    cmd.arg("-std=c99")
+        .arg("-O2")
+        .arg("-Wall")
+        .arg("-Wextra");
+
+    if check_leaks {
+        cmd.arg("-DU_CHECK_LEAKS");
+    }
+
+    cmd.arg(c_file).arg("-o").arg(bin_out);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke C compiler: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "C compiler failed:\n{}{}",
+            stdout, stderr
+        ));
     }
     Ok(())
 }

@@ -1,0 +1,37 @@
+// U-Lang Standard Library: Collection helpers
+
+fn vec_sum_i32(v: &Vec<i32>) -> i32 {
+    var total = 0;
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        total = total + v[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn vec_contains_i32(v: &Vec<i32>, target: i32) -> bool {
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        if v[i] == target {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn vec_reverse_i32(v: &mut Vec<i32>) {
+    let n = v.len();
+    var lo: i64 = 0;
+    var hi: i64 = n - 1;
+    while lo < hi {
+        let tmp = v[lo];
+        v[lo] = v[hi];
+        v[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+}

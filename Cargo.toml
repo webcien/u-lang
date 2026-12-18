@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "compiler",
+    "lsp",
+    "registry",
+]
+
+[workspace.package]
+version = "0.2.0-alpha"
+edition = "2021"
+authors = ["Webcien <u-lang@webcien.com>"]
+license = "MIT"
+repository = "https://github.com/webcien/u-lang"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
+debug = true

@@ -1,0 +1,76 @@
+//! U-Lang Compiler Library (`u_compiler`).
+//!
+//! Provides the full compilation pipeline (with module/import loading) as a
+//! reusable library for `ul`, `u-lsp`, and integration tests.
+
+pub mod ast;
+pub mod codegen;
+pub mod concurrency_checker;
+pub mod diagnostics;
+pub mod formatter;
+pub mod lexer;
+pub mod linter;
+pub mod module_loader;
+pub mod optimizer;
+pub mod ownership_checker;
+pub mod package_manager;
+pub mod parser;
+pub mod type_checker;
+
+use diagnostics::Diagnostic;
+use std::path::Path;
+
+#[derive(Debug)]
+pub struct CompileOutput {
+    pub c_code: String,
+}
+
+/// Check an in-memory U source string (resolving imports relative to `base_dir` if provided).
+pub fn check_source_with_dir(source: &str, base_dir: Option<&Path>) -> Result<(), Vec<Diagnostic>> {
+    let mut loader = module_loader::ModuleLoader::new(Vec::new());
+    let program = loader.load_source(source, base_dir)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    Ok(())
+}
+
+/// Check an in-memory U source string (with `std.*` imports automatically discovered).
+pub fn check_source(source: &str) -> Result<(), Vec<Diagnostic>> {
+    check_source_with_dir(source, None)
+}
+
+/// Check a `.ul` file on disk, resolving relative and `std.*` imports.
+pub fn check_file(path: &Path) -> Result<(), Vec<Diagnostic>> {
+    let mut loader = module_loader::ModuleLoader::new(Vec::new());
+    let program = loader.load_file(path)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    Ok(())
+}
+
+/// Compile an in-memory U source string (with optional `base_dir`) to ISO C99.
+pub fn compile_to_c_with_dir(
+    source: &str,
+    base_dir: Option<&Path>,
+    optimize: bool,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let mut loader = module_loader::ModuleLoader::new(Vec::new());
+    let program = loader.load_source(source, base_dir)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    let program = if optimize {
+        optimizer::Optimizer::new().optimize(program)
+    } else {
+        program
+    };
+    let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
+    Ok(CompileOutput { c_code })
+}
+
+/// Compile an in-memory U source string to ISO C99.
+pub fn compile_to_c(source: &str, optimize: bool) -> Result<CompileOutput, Vec<Diagnostic>> {
+    compile_to_c_with_dir(source, None, optimize)
+}

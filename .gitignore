@@ -1,37 +1,46 @@
 # Rust build artifacts
-/compiler/target/
+**/target/
 Cargo.lock
 
-# IDE
+# Node / VS Code extension artifacts
+node_modules/
+editors/vscode/out/
+*.vsix
+
+# Local toolchains
+/zig/
+/zig.zip
+
+# IDE & OS
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Build outputs
+# Compiled binaries & build outputs
+*.exe
 *.o
+*.obj
 *.a
+*.lib
 *.so
 *.dylib
 *.dll
+*.pdb
+*.wasm
+*.ul.map
 
-# Generated files
-*.c
-hello
-test_lexer
-loops_while
-loops_for
-conditionals_if
-arithmetic
-stdlib_usage
-actor_counter
-traits_example
+# Generated root C files (keep runtime/ and mobile/ C sources)
+/*.c
+/compiler/*.c
+/compiler/stdlib_runtime.h
 
-# Temporary files
+# Scratch / temporary files
 *.tmp
 *.bak
+/test_pkg/
+/test_pkg2_dir/
+/test_registry/

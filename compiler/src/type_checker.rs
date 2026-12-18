@@ -1,62 +1,1934 @@
-// type_checker.rs — U v0.8
-// MIT License — Copyright (c) 2025 Webcien and U contributors
+//! Real 2-pass static Type Checker for U-Lang.
+//!
+//! Pass 1: Collects all structs, traits, impls, functions, externs, and actors,
+//!         and verifies trait conformance.
+//! Pass 2: Type-checks every function, impl method, and actor method with proper
+//!         lexical scoping, producing a `TypeInfo` table used by ownership checking
+//!         and C codegen.
 
-use crate::parser::{Declaration, Expression, Function, Literal, Statement, Type, Actor, Trait, TypeDef, TraitImpl};
-use std::collections::HashMap;
-use std::fmt;
+use crate::ast::*;
+use crate::diagnostics::{Diagnostic, DiagnosticBag, Span};
+use std::collections::{HashMap, HashSet};
 
-#[derive(Debug)]
-pub enum TypeError {
-    Mismatch {
-        expected: String,
-        actual: String,
-        location: String,
-    },
-    UnknownVariable(String, String),
-    InvalidOwnership(String),
-    NullNotAllowed(String),
+#[derive(Debug, Clone)]
+pub struct StructInfo {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+    pub needs_drop: bool,
 }
 
-pub type Result<T> = std::result::Result<T, TypeError>;
+#[derive(Debug, Clone)]
+pub struct TraitInfo {
+    pub name: String,
+    pub methods: HashMap<String, TraitMethodSig>,
+}
 
-impl fmt::Display for TypeError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            TypeError::Mismatch { expected, actual, location } => {
-                write!(f, "Type mismatch at {}: expected {}, got {}", location, expected, actual)
-            }
-            TypeError::UnknownVariable(name, context) => {
-                write!(f, "Unknown variable {} {}", name, context)
-            }
-            TypeError::InvalidOwnership(msg) => write!(f, "Ownership error: {}", msg),
-            TypeError::NullNotAllowed(msg) => write!(f, "Null not allowed: {}", msg),
+#[derive(Debug, Clone)]
+pub struct MethodInfo {
+    pub owner_type: String,
+    pub name: String,
+    /// Full parameter list including optional `self`.
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub is_actor: bool,
+}
+
+impl MethodInfo {
+    pub fn has_self(&self) -> bool {
+        self.params.first().map(|p| p.is_self).unwrap_or(false)
+    }
+
+    pub fn self_is_mut(&self) -> bool {
+        match self.params.first() {
+            Some(p) if p.is_self => matches!(p.ty, Type::Ref { mutable: true, .. }),
+            _ => false,
+        }
+    }
+
+    pub fn non_self_params(&self) -> &[Param] {
+        if self.has_self() {
+            &self.params[1..]
+        } else {
+            &self.params[..]
         }
     }
 }
 
-impl std::error::Error for TypeError {}
+#[derive(Debug, Clone)]
+pub struct FunctionSig {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub return_type: Type,
+    pub is_extern: bool,
+    pub is_variadic: bool,
+}
 
-#[derive(Clone, Debug)]
-pub struct Symbol {
-    pub ty: Type,
-    pub mutable: bool,
-    pub moved: bool,
+#[derive(Debug, Clone)]
+pub struct ActorInfo {
+    pub name: String,
+    pub state_vars: Vec<(String, Type, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedMethod {
+    Clone {
+        inner_type: Type,
+    },
+    VecMethod {
+        elem_type: Type,
+        method_name: String,
+        is_mut: bool,
+    },
+    HashMapMethod {
+        key_type: Type,
+        val_type: Type,
+        method_name: String,
+        is_mut: bool,
+    },
+    StructMethod {
+        type_name: String,
+        method_name: String,
+        has_self: bool,
+        self_is_mut: bool,
+    },
+    ActorMethod {
+        actor_name: String,
+        method_name: String,
+    },
+}
+
+/// Side table produced by `TypeChecker` so downstream passes never guess types.
+#[derive(Debug, Default, Clone)]
+pub struct TypeInfo {
+    pub expr_types: HashMap<NodeId, Type>,
+    pub var_types: HashMap<NodeId, Type>,
+    pub structs: HashMap<String, StructInfo>,
+    pub traits: HashMap<String, TraitInfo>,
+    pub methods: HashMap<(String, String), MethodInfo>,
+    pub functions: HashMap<String, FunctionSig>,
+    pub actors: HashMap<String, ActorInfo>,
+    pub method_resolutions: HashMap<NodeId, ResolvedMethod>,
+}
+
+impl TypeInfo {
+    /// Returns true if a value of type `ty` owns heap resources and must be dropped.
+    pub fn type_needs_drop(&self, ty: &Type) -> bool {
+        match ty {
+            Type::OwnedStr | Type::Box(_) | Type::Vec(_) | Type::HashMap(_, _) => true,
+            Type::Named(name) => self
+                .structs
+                .get(name)
+                .map(|s| s.needs_drop)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LocalBinding {
+    ty: Type,
+    mutable: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FnContext {
+    name: String,
+    return_type: Type,
+    is_main_void: bool,
+    current_self_type: Option<Type>,
+    current_actor: Option<String>,
+    loop_depth: usize,
+    unsafe_depth: usize,
 }
 
 pub struct TypeChecker {
-    scopes: Vec<HashMap<String, Symbol>>,
+    info: TypeInfo,
+    scopes: Vec<HashMap<String, LocalBinding>>,
+    diagnostics: DiagnosticBag,
 }
 
 impl TypeChecker {
     pub fn new() -> Self {
         Self {
-            scopes: vec![HashMap::new()],
+            info: TypeInfo::default(),
+            scopes: Vec::new(),
+            diagnostics: DiagnosticBag::new(),
         }
     }
 
-    fn current_scope(&mut self) -> &mut HashMap<String, Symbol> {
-        self.scopes.last_mut().unwrap()
+    pub fn check(mut self, program: &Program) -> Result<TypeInfo, Vec<Diagnostic>> {
+        self.pass1_collect(program);
+        if self.diagnostics.has_errors() {
+            return Err(self.diagnostics.into_vec());
+        }
+        self.compute_struct_drop_flags();
+        self.pass2_check(program);
+        if self.diagnostics.has_errors() {
+            Err(self.diagnostics.into_vec())
+        } else {
+            Ok(self.info)
+        }
     }
+
+    // ==================== Pass 1: Global Declarations ====================
+
+    fn pass1_collect(&mut self, program: &Program) {
+        // 1a. Collect structs, traits, actors, functions, externs
+        for decl in &program.declarations {
+            match decl {
+                Declaration::Struct(s) => {
+                    if self.info.structs.contains_key(&s.name) {
+                        self.error(
+                            "E0201",
+                            format!("duplicate struct/type declaration '{}'", s.name),
+                            s.span,
+                        );
+                        continue;
+                    }
+                    let mut seen = HashSet::new();
+                    let mut fields = Vec::new();
+                    for f in &s.fields {
+                        if !seen.insert(f.name.clone()) {
+                            self.error(
+                                "E0202",
+                                format!("duplicate field '{}' in type '{}'", f.name, s.name),
+                                f.span,
+                            );
+                        }
+                        fields.push((f.name.clone(), f.ty.clone()));
+                    }
+                    self.info.structs.insert(
+                        s.name.clone(),
+                        StructInfo {
+                            name: s.name.clone(),
+                            fields,
+                            needs_drop: false,
+                        },
+                    );
+                }
+                Declaration::Trait(t) => {
+                    if self.info.traits.contains_key(&t.name) {
+                        self.error(
+                            "E0203",
+                            format!("duplicate trait declaration '{}'", t.name),
+                            t.span,
+                        );
+                        continue;
+                    }
+                    let mut methods = HashMap::new();
+                    for m in &t.methods {
+                        if methods.contains_key(&m.name) {
+                            self.error(
+                                "E0204",
+                                format!("duplicate method '{}' in trait '{}'", m.name, t.name),
+                                m.span,
+                            );
+                        }
+                        methods.insert(m.name.clone(), m.clone());
+                    }
+                    self.info.traits.insert(
+                        t.name.clone(),
+                        TraitInfo {
+                            name: t.name.clone(),
+                            methods,
+                        },
+                    );
+                }
+                Declaration::Actor(a) => {
+                    if self.info.actors.contains_key(&a.name) {
+                        self.error(
+                            "E0205",
+                            format!("duplicate actor declaration '{}'", a.name),
+                            a.span,
+                        );
+                        continue;
+                    }
+                    self.info.actors.insert(
+                        a.name.clone(),
+                        ActorInfo {
+                            name: a.name.clone(),
+                            state_vars: Vec::new(),
+                        },
+                    );
+                    for m in &a.methods {
+                        let key = (a.name.clone(), m.name.clone());
+                        if self.info.methods.contains_key(&key) {
+                            self.error(
+                                "E0206",
+                                format!("duplicate method '{}' in actor '{}'", m.name, a.name),
+                                m.span,
+                            );
+                        }
+                        self.info.methods.insert(
+                            key,
+                            MethodInfo {
+                                owner_type: a.name.clone(),
+                                name: m.name.clone(),
+                                params: m.params.clone(),
+                                return_type: m.return_type.clone(),
+                                is_actor: true,
+                            },
+                        );
+                    }
+                }
+                Declaration::Function(f) => {
+                    if self.info.functions.contains_key(&f.name) {
+                        self.error(
+                            "E0207",
+                            format!("duplicate function declaration '{}'", f.name),
+                            f.span,
+                        );
+                        continue;
+                    }
+                    self.info.functions.insert(
+                        f.name.clone(),
+                        FunctionSig {
+                            name: f.name.clone(),
+                            params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                            return_type: f.return_type.clone(),
+                            is_extern: false,
+                            is_variadic: false,
+                        },
+                    );
+                }
+                Declaration::ExternBlock(eb) => {
+                    for ef in &eb.functions {
+                        if self.info.functions.contains_key(&ef.name) {
+                            self.error(
+                                "E0207",
+                                format!("duplicate extern function '{}'", ef.name),
+                                ef.span,
+                            );
+                            continue;
+                        }
+                        self.info.functions.insert(
+                            ef.name.clone(),
+                            FunctionSig {
+                                name: ef.name.clone(),
+                                params: ef.params.iter().map(|p| p.ty.clone()).collect(),
+                                return_type: ef.return_type.clone(),
+                                is_extern: true,
+                                is_variadic: ef.is_variadic,
+                            },
+                        );
+                    }
+                }
+                Declaration::Import(_) | Declaration::Impl(_) | Declaration::UiBlock(_) => {}
+            }
+        }
+
+        // 1b. Validate types referenced in structs, functions, externs
+        for decl in &program.declarations {
+            match decl {
+                Declaration::Struct(s) => {
+                    for f in &s.fields {
+                        self.validate_type(&f.ty, f.span);
+                    }
+                }
+                Declaration::Function(f) => {
+                    let mut pnames = HashSet::new();
+                    for p in &f.params {
+                        if !pnames.insert(p.name.clone()) {
+                            self.error(
+                                "E0208",
+                                format!("duplicate parameter '{}' in function '{}'", p.name, f.name),
+                                p.span,
+                            );
+                        }
+                        self.validate_type(&p.ty, p.span);
+                    }
+                    self.validate_type(&f.return_type, f.span);
+                }
+                Declaration::ExternBlock(eb) => {
+                    for ef in &eb.functions {
+                        for p in &ef.params {
+                            self.validate_type(&p.ty, p.span);
+                        }
+                        self.validate_type(&ef.return_type, ef.span);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 1c. Collect and validate impl blocks & trait conformance
+        for decl in &program.declarations {
+            if let Declaration::Impl(imp) = decl {
+                if !self.info.structs.contains_key(&imp.target_type) {
+                    self.error(
+                        "E0209",
+                        format!("impl target type '{}' is not defined", imp.target_type),
+                        imp.span,
+                    );
+                    continue;
+                }
+
+                let mut impl_methods = HashMap::new();
+                for m in &imp.methods {
+                    for p in &m.params {
+                        self.validate_type(&p.ty, p.span);
+                    }
+                    self.validate_type(&m.return_type, m.span);
+
+                    let key = (imp.target_type.clone(), m.name.clone());
+                    if self.info.methods.contains_key(&key) {
+                        self.error(
+                            "E0210",
+                            format!(
+                                "duplicate method '{}' for type '{}'",
+                                m.name, imp.target_type
+                            ),
+                            m.span,
+                        );
+                    }
+                    let minfo = MethodInfo {
+                        owner_type: imp.target_type.clone(),
+                        name: m.name.clone(),
+                        params: m.params.clone(),
+                        return_type: m.return_type.clone(),
+                        is_actor: false,
+                    };
+                    self.info.methods.insert(key, minfo);
+                    impl_methods.insert(m.name.clone(), m);
+                }
+
+                if let Some(trait_name) = &imp.trait_name {
+                    let trait_info = match self.info.traits.get(trait_name).cloned() {
+                        Some(ti) => ti,
+                        None => {
+                            self.error(
+                                "E0211",
+                                format!("trait '{}' is not defined", trait_name),
+                                imp.span,
+                            );
+                            continue;
+                        }
+                    };
+                    for (req_name, req_sig) in &trait_info.methods {
+                        match impl_methods.get(req_name) {
+                            None => {
+                                self.error(
+                                    "E0212",
+                                    format!(
+                                        "impl of trait '{}' for '{}' is missing required method '{}'",
+                                        trait_name, imp.target_type, req_name
+                                    ),
+                                    imp.span,
+                                );
+                            }
+                            Some(actual) => {
+                                let req_non_self: Vec<&Type> = req_sig
+                                    .params
+                                    .iter()
+                                    .filter(|p| !p.is_self)
+                                    .map(|p| &p.ty)
+                                    .collect();
+                                let act_non_self: Vec<&Type> = actual
+                                    .params
+                                    .iter()
+                                    .filter(|p| !p.is_self)
+                                    .map(|p| &p.ty)
+                                    .collect();
+                                if req_non_self != act_non_self {
+                                    self.error(
+                                        "E0213",
+                                        format!(
+                                            "method '{}' in impl '{}' for '{}' has mismatched parameter types",
+                                            req_name, trait_name, imp.target_type
+                                        ),
+                                        actual.span,
+                                    );
+                                }
+                                if req_sig.return_type != actual.return_type {
+                                    self.error(
+                                        "E0214",
+                                        format!(
+                                            "method '{}' in impl '{}' for '{}' returns '{}', expected '{}'",
+                                            req_name,
+                                            trait_name,
+                                            imp.target_type,
+                                            actual.return_type,
+                                            req_sig.return_type
+                                        ),
+                                        actual.span,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn compute_struct_drop_flags(&mut self) {
+        // Fixed-point propagation for nested structs containing owned fields
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let names: Vec<String> = self.info.structs.keys().cloned().collect();
+            for name in names {
+                let fields = self.info.structs[&name].fields.clone();
+                let needs = fields.iter().any(|(_, ty)| self.info.type_needs_drop(ty));
+                let entry = self.info.structs.get_mut(&name).unwrap();
+                if needs && !entry.needs_drop {
+                    entry.needs_drop = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn validate_type(&mut self, ty: &Type, span: Span) {
+        match ty {
+            Type::Named(name) if name != "Self" => {
+                if !self.info.structs.contains_key(name) && !self.info.actors.contains_key(name) {
+                    self.error("E0215", format!("unknown type '{}'", name), span);
+                }
+            }
+            Type::Box(inner) | Type::Vec(inner) => self.validate_type(inner, span),
+            Type::HashMap(k, v) => {
+                self.validate_type(k, span);
+                self.validate_type(v, span);
+            }
+            Type::Ref { inner, .. } => self.validate_type(inner, span),
+            Type::Function { params, ret } => {
+                for p in params {
+                    self.validate_type(p, span);
+                }
+                self.validate_type(ret, span);
+            }
+            _ => {}
+        }
+    }
+
+    // ==================== Pass 2: Body Checking ====================
+
+    fn pass2_check(&mut self, program: &Program) {
+        // First infer/check all actor state variable initializers so methods know their types
+        for decl in &program.declarations {
+            if let Declaration::Actor(a) = decl {
+                let mut state_entries = Vec::new();
+                let mut seen = HashSet::new();
+                let mut dummy_ctx = FnContext {
+                    name: format!("actor {}", a.name),
+                    return_type: Type::Void,
+                    is_main_void: false,
+                    current_self_type: None,
+                    current_actor: None,
+                    loop_depth: 0,
+                    unsafe_depth: 0,
+                };
+                self.enter_scope();
+                for sv in &a.state_vars {
+                    if !seen.insert(sv.name.clone()) {
+                        self.error(
+                            "E0216",
+                            format!("duplicate state variable '{}' in actor '{}'", sv.name, a.name),
+                            sv.span,
+                        );
+                    }
+                    let init_ty = self.check_expr(&sv.initializer, sv.ty.as_ref(), &mut dummy_ctx);
+                    let final_ty = if let Some(ann) = &sv.ty {
+                        if !self.types_compatible(ann, &init_ty) {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "type mismatch for actor state '{}': expected {}, found {}",
+                                    sv.name, ann, init_ty
+                                ),
+                                sv.span,
+                            );
+                        }
+                        ann.clone()
+                    } else {
+                        init_ty
+                    };
+                    self.info.var_types.insert(sv.id, final_ty.clone());
+                    state_entries.push((sv.name.clone(), final_ty, sv.mutable));
+                }
+                self.exit_scope();
+                if let Some(ai) = self.info.actors.get_mut(&a.name) {
+                    ai.state_vars = state_entries;
+                }
+            }
+        }
+
+        // Now check all function bodies, impl methods, and actor methods
+        for decl in &program.declarations {
+            match decl {
+                Declaration::Function(f) => {
+                    self.check_function(f, None, None);
+                }
+                Declaration::Impl(imp) => {
+                    for m in &imp.methods {
+                        self.check_function(m, Some(&imp.target_type), None);
+                    }
+                }
+                Declaration::Actor(a) => {
+                    for m in &a.methods {
+                        self.check_function(m, Some(&a.name), Some(&a.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_function(
+        &mut self,
+        func: &FunctionDecl,
+        self_type_name: Option<&str>,
+        actor_name: Option<&str>,
+    ) {
+        let is_main_void =
+            func.name == "main" && self_type_name.is_none() && func.return_type == Type::Void;
+        let mut ctx = FnContext {
+            name: func.name.clone(),
+            return_type: func.return_type.clone(),
+            is_main_void,
+            current_self_type: self_type_name.map(|n| Type::Named(n.to_string())),
+            current_actor: actor_name.map(|n| n.to_string()),
+            loop_depth: 0,
+            unsafe_depth: 0,
+        };
+
+        self.enter_scope();
+
+        // If inside an actor method, bind actor state variables in outer method scope
+        if let Some(aname) = actor_name {
+            if let Some(ai) = self.info.actors.get(aname).cloned() {
+                for (sname, sty, smutable) in ai.state_vars {
+                    self.bind_local(sname, sty, smutable);
+                }
+            }
+        }
+
+        // Bind function parameters
+        for p in &func.params {
+            let p_mutable = matches!(p.ty, Type::Ref { mutable: true, .. });
+            self.bind_local(p.name.clone(), p.ty.clone(), p_mutable);
+        }
+
+        let guarantees_return = self.check_block_statements(&func.body, &mut ctx);
+        if func.return_type != Type::Void && !guarantees_return {
+            self.error(
+                "E0302",
+                format!(
+                    "function '{}' does not return a value of type '{}' on all paths",
+                    func.name, func.return_type
+                ),
+                func.span,
+            );
+        }
+
+        self.exit_scope();
+    }
+
+    /// Returns true if the block unconditionally terminates via `return`.
+    fn check_block_statements(&mut self, stmts: &[Statement], ctx: &mut FnContext) -> bool {
+        let mut always_returns = false;
+        for stmt in stmts {
+            if self.check_statement(stmt, ctx) {
+                always_returns = true;
+            }
+        }
+        always_returns
+    }
+
+    fn check_statement(&mut self, stmt: &Statement, ctx: &mut FnContext) -> bool {
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } => {
+                if let Some(ann) = ty {
+                    self.validate_type(ann, stmt.span);
+                }
+                let val_ty = self.check_expr(value, ty.as_ref(), ctx);
+                let final_ty = if let Some(ann) = ty {
+                    if !self.types_compatible(ann, &val_ty) {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "type mismatch in declaration of '{}': expected {}, found {}",
+                                name, ann, val_ty
+                            ),
+                            stmt.span,
+                        );
+                    }
+                    ann.clone()
+                } else {
+                    if val_ty == Type::Void {
+                        self.error(
+                            "E0303",
+                            format!("cannot bind variable '{}' to a void expression", name),
+                            stmt.span,
+                        );
+                    }
+                    val_ty
+                };
+                self.info.var_types.insert(stmt.id, final_ty.clone());
+                self.bind_local(name.clone(), final_ty, *mutable);
+                false
+            }
+            StmtKind::Assign { target, value } => {
+                let target_ty = self.check_lvalue(target, ctx);
+                let val_ty = self.check_expr(value, Some(&target_ty), ctx);
+                if !self.types_compatible(&target_ty, &val_ty) {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "type mismatch in assignment: cannot assign {} to {}",
+                            val_ty, target_ty
+                        ),
+                        stmt.span,
+                    );
+                }
+                false
+            }
+            StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let cond_ty = self.check_expr(condition, Some(&Type::Bool), ctx);
+                if cond_ty != Type::Bool {
+                    self.error(
+                        "E0304",
+                        format!("if condition must be 'bool', found '{}'", cond_ty),
+                        condition.span,
+                    );
+                }
+                self.enter_scope();
+                let then_ret = self.check_block_statements(then_branch, ctx);
+                self.exit_scope();
+
+                let else_ret = if let Some(eb) = else_branch {
+                    self.enter_scope();
+                    let r = self.check_block_statements(eb, ctx);
+                    self.exit_scope();
+                    r
+                } else {
+                    false
+                };
+                then_ret && else_ret
+            }
+            StmtKind::While { condition, body } => {
+                let cond_ty = self.check_expr(condition, Some(&Type::Bool), ctx);
+                if cond_ty != Type::Bool {
+                    self.error(
+                        "E0304",
+                        format!("while condition must be 'bool', found '{}'", cond_ty),
+                        condition.span,
+                    );
+                }
+                self.enter_scope();
+                ctx.loop_depth += 1;
+                self.check_block_statements(body, ctx);
+                ctx.loop_depth -= 1;
+                self.exit_scope();
+                false
+            }
+            StmtKind::ForRange {
+                variable,
+                start,
+                end,
+                body,
+            } => {
+                let s_ty = self.check_expr(start, Some(&Type::I32), ctx);
+                let e_ty = self.check_expr(end, Some(&s_ty), ctx);
+                if !s_ty.is_integer() || !e_ty.is_integer() {
+                    self.error(
+                        "E0305",
+                        format!(
+                            "for-range bounds must be integers, found '{}' and '{}'",
+                            s_ty, e_ty
+                        ),
+                        stmt.span,
+                    );
+                }
+                let iter_ty = if s_ty == Type::I64 || e_ty == Type::I64 {
+                    Type::I64
+                } else {
+                    Type::I32
+                };
+                self.info.var_types.insert(stmt.id, iter_ty.clone());
+                self.enter_scope();
+                self.bind_local(variable.clone(), iter_ty, false);
+                ctx.loop_depth += 1;
+                self.check_block_statements(body, ctx);
+                ctx.loop_depth -= 1;
+                self.exit_scope();
+                false
+            }
+            StmtKind::Return(opt_expr) => {
+                match opt_expr {
+                    None => {
+                        if ctx.return_type != Type::Void {
+                            self.error(
+                                "E0306",
+                                format!(
+                                    "missing return value in function '{}' expecting '{}'",
+                                    ctx.name, ctx.return_type
+                                ),
+                                stmt.span,
+                            );
+                        }
+                    }
+                    Some(expr) => {
+                        let expected = if ctx.is_main_void {
+                            Type::I32
+                        } else {
+                            ctx.return_type.clone()
+                        };
+                        let val_ty = self.check_expr(expr, Some(&expected), ctx);
+                        if !self.types_compatible(&expected, &val_ty) {
+                            self.error(
+                                "E0306",
+                                format!(
+                                    "return type mismatch in '{}': expected {}, found {}",
+                                    ctx.name, expected, val_ty
+                                ),
+                                expr.span,
+                            );
+                        }
+                    }
+                }
+                true
+            }
+            StmtKind::Break => {
+                if ctx.loop_depth == 0 {
+                    self.error("E0307", "'break' used outside of a loop", stmt.span);
+                }
+                false
+            }
+            StmtKind::Continue => {
+                if ctx.loop_depth == 0 {
+                    self.error("E0307", "'continue' used outside of a loop", stmt.span);
+                }
+                false
+            }
+            StmtKind::Unsafe(body) => {
+                self.enter_scope();
+                ctx.unsafe_depth += 1;
+                let r = self.check_block_statements(body, ctx);
+                ctx.unsafe_depth -= 1;
+                self.exit_scope();
+                r
+            }
+            StmtKind::Expr(expr) => {
+                self.check_expr(expr, None, ctx);
+                false
+            }
+        }
+    }
+
+    fn check_lvalue(&mut self, target: &Expression, ctx: &mut FnContext) -> Type {
+        match &target.kind {
+            ExprKind::Ident(name) => {
+                if let Some(binding) = self.lookup_local(name).cloned() {
+                    if !binding.mutable {
+                        self.error(
+                            "E0308",
+                            format!("cannot assign to immutable variable '{}'", name),
+                            target.span,
+                        );
+                    }
+                    self.info.expr_types.insert(target.id, binding.ty.clone());
+                    binding.ty
+                } else {
+                    self.error("E0309", format!("undefined variable '{}'", name), target.span);
+                    Type::I32
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                let inner_ty = self.check_expr(operand, None, ctx);
+                let result = match inner_ty {
+                    Type::Ref {
+                        mutable: true,
+                        inner,
+                    } => *inner,
+                    Type::Ref {
+                        mutable: false,
+                        inner,
+                    } => {
+                        self.error(
+                            "E0308",
+                            "cannot assign through an immutable reference '&T'",
+                            target.span,
+                        );
+                        *inner
+                    }
+                    Type::Box(inner) => {
+                        // Box deref assignment requires mutable binding on root
+                        if !self.place_is_mutable(operand) {
+                            self.error(
+                                "E0308",
+                                "cannot mutate through an immutable Box binding",
+                                target.span,
+                            );
+                        }
+                        *inner
+                    }
+                    other => {
+                        self.error(
+                            "E0301",
+                            format!("cannot dereference non-reference type '{}'", other),
+                            target.span,
+                        );
+                        Type::I32
+                    }
+                };
+                self.info.expr_types.insert(target.id, result.clone());
+                result
+            }
+            ExprKind::FieldAccess { receiver, field } => {
+                if !self.place_is_mutable(receiver) {
+                    self.error(
+                        "E0308",
+                        format!("cannot mutate field '{}' of immutable value", field),
+                        target.span,
+                    );
+                }
+                self.check_expr(target, None, ctx)
+            }
+            ExprKind::Index { target: vec_expr, .. } => {
+                if !self.place_is_mutable(vec_expr) {
+                    self.error(
+                        "E0308",
+                        "cannot mutate indexed element of an immutable Vec",
+                        target.span,
+                    );
+                }
+                self.check_expr(target, None, ctx)
+            }
+            _ => {
+                self.error(
+                    "E0308",
+                    "invalid assignment target (must be variable, field, or mutable dereference)",
+                    target.span,
+                );
+                self.check_expr(target, None, ctx)
+            }
+        }
+    }
+
+    fn place_is_mutable(&self, expr: &Expression) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(name) => self
+                .lookup_local(name)
+                .map(|b| b.mutable || matches!(b.ty, Type::Ref { mutable: true, .. }))
+                .unwrap_or(false),
+            ExprKind::SelfValue => self
+                .lookup_local("self")
+                .map(|b| b.mutable || matches!(b.ty, Type::Ref { mutable: true, .. }))
+                .unwrap_or(true), // actor `self` inside actor method
+            ExprKind::FieldAccess { receiver, .. } => self.place_is_mutable(receiver),
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => matches!(
+                self.info.expr_types.get(&operand.id),
+                Some(Type::Ref { mutable: true, .. })
+            ),
+            _ => false,
+        }
+    }
+
+    fn check_expr(
+        &mut self,
+        expr: &Expression,
+        expected: Option<&Type>,
+        ctx: &mut FnContext,
+    ) -> Type {
+        let ty = match &expr.kind {
+            ExprKind::Literal(lit) => match lit {
+                Literal::Int(v) => {
+                    if matches!(expected, Some(Type::I64)) || *v > i32::MAX as i64 || *v < i32::MIN as i64 {
+                        Type::I64
+                    } else {
+                        Type::I32
+                    }
+                }
+                Literal::Float(_) => Type::F64,
+                Literal::Bool(_) => Type::Bool,
+                Literal::Str(_) => Type::Str,
+                Literal::Null => Type::Ptr,
+            },
+            ExprKind::Ident(name) => {
+                if let Some(binding) = self.lookup_local(name) {
+                    binding.ty.clone()
+                } else {
+                    self.error("E0309", format!("undefined variable '{}'", name), expr.span);
+                    Type::I32
+                }
+            }
+            ExprKind::SelfValue => {
+                if let Some(binding) = self.lookup_local("self") {
+                    binding.ty.clone()
+                } else if let Some(st) = &ctx.current_self_type {
+                    Type::Ref {
+                        mutable: true,
+                        inner: Box::new(st.clone()),
+                    }
+                } else {
+                    self.error("E0309", "'self' used outside of a method", expr.span);
+                    Type::I32
+                }
+            }
+            ExprKind::StructInit { name, fields } => {
+                let sinfo = match self.info.structs.get(name).cloned() {
+                    Some(s) => s,
+                    None => {
+                        self.error("E0215", format!("unknown struct/type '{}'", name), expr.span);
+                        return Type::Named(name.clone());
+                    }
+                };
+                let mut provided = HashSet::new();
+                for (fname, fexpr) in fields {
+                    if !provided.insert(fname.clone()) {
+                        self.error(
+                            "E0311",
+                            format!("duplicate field '{}' in initializer for '{}'", fname, name),
+                            fexpr.span,
+                        );
+                    }
+                    match sinfo.fields.iter().find(|(n, _)| n == fname) {
+                        Some((_, expected_ty)) => {
+                            let actual_ty = self.check_expr(fexpr, Some(expected_ty), ctx);
+                            if !self.types_compatible(expected_ty, &actual_ty) {
+                                self.error(
+                                    "E0301",
+                                    format!(
+                                        "field '{}' of '{}' expects {}, found {}",
+                                        fname, name, expected_ty, actual_ty
+                                    ),
+                                    fexpr.span,
+                                );
+                            }
+                        }
+                        None => {
+                            self.error(
+                                "E0312",
+                                format!("type '{}' has no field named '{}'", name, fname),
+                                fexpr.span,
+                            );
+                            self.check_expr(fexpr, None, ctx);
+                        }
+                    }
+                }
+                for (req_field, _) in &sinfo.fields {
+                    if !provided.contains(req_field) {
+                        self.error(
+                            "E0313",
+                            format!("missing field '{}' in initializer for '{}'", req_field, name),
+                            expr.span,
+                        );
+                    }
+                }
+                Type::Named(name.clone())
+            }
+            ExprKind::Binary { left, op, right } => {
+                let l_ty = self.check_expr(left, None, ctx);
+                let r_ty = self.check_expr(right, Some(&l_ty), ctx);
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                        if !l_ty.is_numeric() || !r_ty.is_numeric() {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "arithmetic operator '{}' requires numeric operands, found '{}' and '{}'",
+                                    op, l_ty, r_ty
+                                ),
+                                expr.span,
+                            );
+                            Type::I32
+                        } else if l_ty != r_ty {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "mismatched operand types for '{}': '{}' and '{}'",
+                                    op, l_ty, r_ty
+                                ),
+                                expr.span,
+                            );
+                            l_ty
+                        } else if *op == BinaryOp::Mod && l_ty == Type::F64 {
+                            self.error(
+                                "E0301",
+                                "modulo operator '%' is only valid for integer types",
+                                expr.span,
+                            );
+                            l_ty
+                        } else {
+                            l_ty
+                        }
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne => {
+                        if l_ty != r_ty {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "cannot compare '{}' and '{}' with '{}'",
+                                    l_ty, r_ty, op
+                                ),
+                                expr.span,
+                            );
+                        }
+                        Type::Bool
+                    }
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                        if !l_ty.is_numeric() || l_ty != r_ty {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "ordering operator '{}' requires matching numeric types, found '{}' and '{}'",
+                                    op, l_ty, r_ty
+                                ),
+                                expr.span,
+                            );
+                        }
+                        Type::Bool
+                    }
+                    BinaryOp::And | BinaryOp::Or => {
+                        if l_ty != Type::Bool || r_ty != Type::Bool {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "logical operator '{}' requires 'bool' operands, found '{}' and '{}'",
+                                    op, l_ty, r_ty
+                                ),
+                                expr.span,
+                            );
+                        }
+                        Type::Bool
+                    }
+                }
+            }
+            ExprKind::Unary { op, operand } => match op {
+                UnaryOp::Neg => {
+                    let t = self.check_expr(operand, expected, ctx);
+                    if !t.is_numeric() {
+                        self.error(
+                            "E0301",
+                            format!("unary '-' requires a numeric type, found '{}'", t),
+                            expr.span,
+                        );
+                    }
+                    t
+                }
+                UnaryOp::Not => {
+                    let t = self.check_expr(operand, Some(&Type::Bool), ctx);
+                    if t != Type::Bool {
+                        self.error(
+                            "E0301",
+                            format!("unary '!' requires 'bool', found '{}'", t),
+                            expr.span,
+                        );
+                    }
+                    Type::Bool
+                }
+                UnaryOp::Deref => {
+                    let t = self.check_expr(operand, None, ctx);
+                    match t {
+                        Type::Ref { inner, .. } => *inner,
+                        Type::Box(inner) => *inner,
+                        other => {
+                            self.error(
+                                "E0301",
+                                format!("cannot dereference type '{}'", other),
+                                expr.span,
+                            );
+                            Type::I32
+                        }
+                    }
+                }
+            },
+            ExprKind::Borrow { mutable, operand } => {
+                let inner_ty = self.check_expr(operand, None, ctx);
+                if *mutable && !self.place_is_mutable(operand) {
+                    self.error(
+                        "E0308",
+                        "cannot take mutable borrow '&mut' of an immutable value",
+                        expr.span,
+                    );
+                }
+                Type::Ref {
+                    mutable: *mutable,
+                    inner: Box::new(inner_ty),
+                }
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.check_call(callee, type_args, args, expr.span, ctx),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.check_method_call(expr.id, receiver, method, args, expr.span, ctx),
+            ExprKind::Index { target, index } => {
+                let target_ty = self.check_expr(target, None, ctx);
+                let idx_ty = self.check_expr(index, Some(&Type::I64), ctx);
+                if !idx_ty.is_integer() {
+                    self.error(
+                        "E0301",
+                        format!("index expression must be integer (i32 or i64), found '{}'", idx_ty),
+                        index.span,
+                    );
+                }
+                let base_ty = match &target_ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref(),
+                    other => other,
+                };
+                match base_ty {
+                    Type::Vec(elem) => (**elem).clone(),
+                    other => {
+                        self.error(
+                            "E0301",
+                            format!("cannot index into type '{}' (only Vec<T> supports indexing)", other),
+                            expr.span,
+                        );
+                        Type::I32
+                    }
+                }
+            }
+            ExprKind::FieldAccess { receiver, field } => {
+                let recv_ty = self.check_expr(receiver, None, ctx);
+                let base_ty = match &recv_ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref(),
+                    other => other,
+                };
+                match base_ty {
+                    Type::Named(sname) => {
+                        if let Some(sinfo) = self.info.structs.get(sname) {
+                            if let Some((_, fty)) = sinfo.fields.iter().find(|(n, _)| n == field) {
+                                fty.clone()
+                            } else {
+                                self.error(
+                                    "E0312",
+                                    format!("type '{}' has no field '{}'", sname, field),
+                                    expr.span,
+                                );
+                                Type::I32
+                            }
+                        } else if let Some(ainfo) = self.info.actors.get(sname) {
+                            // Inside actor method via `self.field`
+                            if ctx.current_actor.as_deref() == Some(sname.as_str()) {
+                                if let Some((_, fty, _)) =
+                                    ainfo.state_vars.iter().find(|(n, _, _)| n == field)
+                                {
+                                    fty.clone()
+                                } else {
+                                    self.error(
+                                        "E0312",
+                                        format!("actor '{}' has no state field '{}'", sname, field),
+                                        expr.span,
+                                    );
+                                    Type::I32
+                                }
+                            } else {
+                                self.error(
+                                    "E0314",
+                                    format!(
+                                        "cannot access private state field '{}' of actor '{}'",
+                                        field, sname
+                                    ),
+                                    expr.span,
+                                );
+                                Type::I32
+                            }
+                        } else {
+                            self.error("E0215", format!("unknown type '{}'", sname), expr.span);
+                            Type::I32
+                        }
+                    }
+                    Type::ActorRef(aname) => {
+                        self.error(
+                            "E0314",
+                            format!(
+                                "cannot directly access private state field '{}' of actor '{}'",
+                                field, aname
+                            ),
+                            expr.span,
+                        );
+                        Type::I32
+                    }
+                    other => {
+                        self.error(
+                            "E0312",
+                            format!("type '{}' has no fields (cannot access '.{}')", other, field),
+                            expr.span,
+                        );
+                        Type::I32
+                    }
+                }
+            }
+            ExprKind::Spawn { actor_name } => {
+                if !self.info.actors.contains_key(actor_name) {
+                    self.error(
+                        "E0215",
+                        format!("cannot spawn unknown actor '{}'", actor_name),
+                        expr.span,
+                    );
+                }
+                Type::ActorRef(actor_name.clone())
+            }
+        };
+
+        self.info.expr_types.insert(expr.id, ty.clone());
+        ty
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &str,
+        type_args: &[Type],
+        args: &[Expression],
+        span: Span,
+        ctx: &mut FnContext,
+    ) -> Type {
+        // Core built-ins
+        match callee {
+            "vec_new" => {
+                if type_args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        "vec_new<T>() expects exactly 1 type argument",
+                        span,
+                    );
+                    return Type::Vec(Box::new(Type::I32));
+                }
+                if !args.is_empty() {
+                    self.error("E0315", "vec_new<T>() expects 0 value arguments", span);
+                }
+                self.validate_type(&type_args[0], span);
+                return Type::Vec(Box::new(type_args[0].clone()));
+            }
+            "hashmap_new" => {
+                if type_args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        "hashmap_new<K, V>() expects exactly 2 type arguments",
+                        span,
+                    );
+                    return Type::HashMap(Box::new(Type::OwnedStr), Box::new(Type::I32));
+                }
+                if !args.is_empty() {
+                    self.error("E0315", "hashmap_new<K, V>() expects 0 value arguments", span);
+                }
+                self.validate_type(&type_args[0], span);
+                self.validate_type(&type_args[1], span);
+                if !matches!(type_args[0], Type::OwnedStr | Type::I32 | Type::I64) {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "HashMap key type must be String, i32, or i64; found '{}'",
+                            type_args[0]
+                        ),
+                        span,
+                    );
+                }
+                return Type::HashMap(
+                    Box::new(type_args[0].clone()),
+                    Box::new(type_args[1].clone()),
+                );
+            }
+            "print" => {
+                if args.len() != 1 {
+                    self.error("E0315", "print() expects exactly 1 argument", span);
+                }
+                for a in args {
+                    let t = self.check_expr(a, None, ctx);
+                    let ok = matches!(
+                        t,
+                        Type::I32
+                            | Type::I64
+                            | Type::F64
+                            | Type::Bool
+                            | Type::Str
+                            | Type::OwnedStr
+                            | Type::Ptr
+                    ) || matches!(&t, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::OwnedStr | Type::I32 | Type::I64 | Type::F64 | Type::Bool));
+                    if !ok {
+                        self.error(
+                            "E0301",
+                            format!("print() does not support type '{}'", t),
+                            a.span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "print_int" => {
+                if args.len() != 1 {
+                    self.error("E0315", "print_int() expects 1 integer argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I32), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("print_int() expects i32 or i64, found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "print_str" => {
+                if args.len() != 1 {
+                    self.error("E0315", "print_str() expects 1 string argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], None, ctx);
+                    let ok = matches!(t, Type::Str | Type::OwnedStr)
+                        || matches!(&t, Type::Ref { inner, .. } if **inner == Type::OwnedStr);
+                    if !ok {
+                        self.error(
+                            "E0301",
+                            format!("print_str() expects str or String, found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "string_from" => {
+                if args.len() != 1 {
+                    self.error("E0315", "string_from() expects 1 argument of type 'str'", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::Str), ctx);
+                    if t != Type::Str {
+                        self.error(
+                            "E0301",
+                            format!("string_from() expects 'str', found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "string_concat" => {
+                if args.len() != 2 {
+                    self.error("E0315", "string_concat() expects 2 '&String' arguments", span);
+                } else {
+                    let ref_str = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::OwnedStr),
+                    };
+                    for a in args {
+                        let t = self.check_expr(a, Some(&ref_str), ctx);
+                        if !self.types_compatible(&ref_str, &t) {
+                            self.error(
+                                "E0301",
+                                format!("string_concat() expects '&String', found '{}'", t),
+                                a.span,
+                            );
+                        }
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "string_len" => {
+                if args.len() != 1 {
+                    self.error("E0315", "string_len() expects 1 '&String' argument", span);
+                } else {
+                    let ref_str = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::OwnedStr),
+                    };
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error(
+                            "E0301",
+                            format!("string_len() expects '&String', found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::I64;
+            }
+            "string_eq" => {
+                if args.len() != 2 {
+                    self.error("E0315", "string_eq() expects 2 '&String' arguments", span);
+                } else {
+                    let ref_str = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::OwnedStr),
+                    };
+                    for a in args {
+                        let t = self.check_expr(a, Some(&ref_str), ctx);
+                        if !self.types_compatible(&ref_str, &t) {
+                            self.error(
+                                "E0301",
+                                format!("string_eq() expects '&String', found '{}'", t),
+                                a.span,
+                            );
+                        }
+                    }
+                }
+                return Type::Bool;
+            }
+            "box_new" => {
+                if args.len() != 1 {
+                    self.error("E0315", "box_new() expects 1 argument", span);
+                    return Type::Box(Box::new(Type::I32));
+                }
+                let inner = self.check_expr(&args[0], None, ctx);
+                if inner == Type::Void {
+                    self.error("E0301", "cannot box a void value", args[0].span);
+                }
+                return Type::Box(Box::new(inner));
+            }
+            "drop" => {
+                if args.len() != 1 {
+                    self.error("E0315", "drop() expects 1 argument", span);
+                } else {
+                    self.check_expr(&args[0], None, ctx);
+                }
+                return Type::Void;
+            }
+            _ => {}
+        }
+
+        // User-defined or extern function
+        let sig = match self.info.functions.get(callee).cloned() {
+            Some(s) => s,
+            None => {
+                self.error("E0316", format!("undefined function '{}'", callee), span);
+                for a in args {
+                    self.check_expr(a, None, ctx);
+                }
+                return Type::I32;
+            }
+        };
+
+        if sig.is_extern && ctx.unsafe_depth == 0 {
+            self.error(
+                "E0310",
+                format!(
+                    "call to extern function '{}' requires an 'unsafe {{ ... }}' block",
+                    callee
+                ),
+                span,
+            );
+        }
+
+        if sig.is_variadic {
+            if args.len() < sig.params.len() {
+                self.error(
+                    "E0315",
+                    format!(
+                        "function '{}' expects at least {} arguments, found {}",
+                        callee,
+                        sig.params.len(),
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+        } else if args.len() != sig.params.len() {
+            self.error(
+                "E0315",
+                format!(
+                    "function '{}' expects {} arguments, found {}",
+                    callee,
+                    sig.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+
+        for (i, arg) in args.iter().enumerate() {
+            let expected = sig.params.get(i);
+            let actual = self.check_expr(arg, expected, ctx);
+            if let Some(exp) = expected {
+                let compat = self.types_compatible(exp, &actual)
+                    || (sig.is_extern && *exp == Type::Ptr && actual == Type::Str);
+                if !compat {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "argument {} to '{}' has type {}, expected {}",
+                            i + 1,
+                            callee,
+                            actual,
+                            exp
+                        ),
+                        arg.span,
+                    );
+                }
+            }
+        }
+
+        sig.return_type
+    }
+
+    fn check_method_call(
+        &mut self,
+        node_id: NodeId,
+        receiver: &Expression,
+        method: &str,
+        args: &[Expression],
+        span: Span,
+        ctx: &mut FnContext,
+    ) -> Type {
+        let recv_ty = self.check_expr(receiver, None, ctx);
+
+        // Built-in `.clone()`
+        if method == "clone" {
+            if !args.is_empty() {
+                self.error("E0315", "clone() takes 0 arguments", span);
+            }
+            let cloned_ty = match &recv_ty {
+                Type::Ref { inner, .. } => (**inner).clone(),
+                other => other.clone(),
+            };
+            self.info.method_resolutions.insert(
+                node_id,
+                ResolvedMethod::Clone {
+                    inner_type: cloned_ty.clone(),
+                },
+            );
+            return cloned_ty;
+        }
+
+        // Built-in Vec<T> and HashMap<K, V> methods
+        let unref_recv = match &recv_ty {
+            Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref().clone(),
+            other => other.clone(),
+        };
+        if let Type::Vec(elem_ty) = unref_recv {
+            let elem = *elem_ty;
+            let (is_mut, ret_ty) = match method {
+                "push" => {
+                    if args.len() != 1 {
+                        self.error("E0315", "Vec::push() expects 1 argument", span);
+                    } else {
+                        let a_ty = self.check_expr(&args[0], Some(&elem), ctx);
+                        if !self.types_compatible(&elem, &a_ty) {
+                            self.error(
+                                "E0301",
+                                format!("Vec::push() expected {}, found {}", elem, a_ty),
+                                args[0].span,
+                            );
+                        }
+                    }
+                    (true, Type::Void)
+                }
+                "pop" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "Vec::pop() expects 0 arguments", span);
+                    }
+                    (true, elem.clone())
+                }
+                "len" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "Vec::len() expects 0 arguments", span);
+                    }
+                    (false, Type::I64)
+                }
+                "is_empty" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "Vec::is_empty() expects 0 arguments", span);
+                    }
+                    (false, Type::Bool)
+                }
+                "clear" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "Vec::clear() expects 0 arguments", span);
+                    }
+                    (true, Type::Void)
+                }
+                _ => {
+                    self.error(
+                        "E0317",
+                        format!("Vec<{}> has no method '{}'", elem, method),
+                        span,
+                    );
+                    return Type::I32;
+                }
+            };
+            if is_mut && !self.place_is_mutable(receiver) {
+                self.error(
+                    "E0308",
+                    format!("cannot call mutable method 'Vec::{}' on immutable binding", method),
+                    span,
+                );
+            }
+            self.info.method_resolutions.insert(
+                node_id,
+                ResolvedMethod::VecMethod {
+                    elem_type: elem,
+                    method_name: method.to_string(),
+                    is_mut,
+                },
+            );
+            return ret_ty;
+        }
+        if let Type::HashMap(k_ty, v_ty) = unref_recv {
+            let key_type = *k_ty;
+            let val_type = *v_ty;
+            let ref_key = Type::Ref {
+                mutable: false,
+                inner: Box::new(key_type.clone()),
+            };
+            let (is_mut, ret_ty) = match method {
+                "insert" => {
+                    if args.len() != 2 {
+                        self.error("E0315", "HashMap::insert() expects 2 arguments (key, value)", span);
+                    } else {
+                        let ak = self.check_expr(&args[0], Some(&key_type), ctx);
+                        let av = self.check_expr(&args[1], Some(&val_type), ctx);
+                        if !self.types_compatible(&key_type, &ak) {
+                            self.error(
+                                "E0301",
+                                format!("HashMap::insert() key expected {}, found {}", key_type, ak),
+                                args[0].span,
+                            );
+                        }
+                        if !self.types_compatible(&val_type, &av) {
+                            self.error(
+                                "E0301",
+                                format!("HashMap::insert() value expected {}, found {}", val_type, av),
+                                args[1].span,
+                            );
+                        }
+                    }
+                    (true, Type::Void)
+                }
+                "contains_key" => {
+                    if args.len() != 1 {
+                        self.error("E0315", "HashMap::contains_key() expects 1 argument (&K)", span);
+                    } else {
+                        let ak = self.check_expr(&args[0], Some(&ref_key), ctx);
+                        if !self.types_compatible(&ref_key, &ak) {
+                            self.error(
+                                "E0301",
+                                format!("HashMap::contains_key() expected {}, found {}", ref_key, ak),
+                                args[0].span,
+                            );
+                        }
+                    }
+                    (false, Type::Bool)
+                }
+                "get_or" => {
+                    if args.len() != 2 {
+                        self.error("E0315", "HashMap::get_or() expects 2 arguments (&K, default)", span);
+                    } else {
+                        let ak = self.check_expr(&args[0], Some(&ref_key), ctx);
+                        let ad = self.check_expr(&args[1], Some(&val_type), ctx);
+                        if !self.types_compatible(&ref_key, &ak) {
+                            self.error(
+                                "E0301",
+                                format!("HashMap::get_or() key expected {}, found {}", ref_key, ak),
+                                args[0].span,
+                            );
+                        }
+                        if !self.types_compatible(&val_type, &ad) {
+                            self.error(
+                                "E0301",
+                                format!("HashMap::get_or() default expected {}, found {}", val_type, ad),
+                                args[1].span,
+                            );
+                        }
+                    }
+                    (false, val_type.clone())
+                }
+                "remove" => {
+                    if args.len() != 1 {
+                        self.error("E0315", "HashMap::remove() expects 1 argument (&K)", span);
+                    } else {
+                        let ak = self.check_expr(&args[0], Some(&ref_key), ctx);
+                        if !self.types_compatible(&ref_key, &ak) {
+                            self.error(
+                                "E0301",
+                                format!("HashMap::remove() expected {}, found {}", ref_key, ak),
+                                args[0].span,
+                            );
+                        }
+                    }
+                    (true, Type::Bool)
+                }
+                "len" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "HashMap::len() expects 0 arguments", span);
+                    }
+                    (false, Type::I64)
+                }
+                "clear" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "HashMap::clear() expects 0 arguments", span);
+                    }
+                    (true, Type::Void)
+                }
+                _ => {
+                    self.error(
+                        "E0317",
+                        format!("HashMap<{}, {}> has no method '{}'", key_type, val_type, method),
+                        span,
+                    );
+                    return Type::I32;
+                }
+            };
+            if is_mut && !self.place_is_mutable(receiver) {
+                self.error(
+                    "E0308",
+                    format!("cannot call mutable method 'HashMap::{}' on immutable binding", method),
+                    span,
+                );
+            }
+            self.info.method_resolutions.insert(
+                node_id,
+                ResolvedMethod::HashMapMethod {
+                    key_type,
+                    val_type,
+                    method_name: method.to_string(),
+                    is_mut,
+                },
+            );
+            return ret_ty;
+        }
+
+        let (owner_name, is_actor) = match &recv_ty {
+            Type::Named(n) => (n.clone(), false),
+            Type::Ref { inner, .. } | Type::Box(inner) => match inner.as_ref() {
+                Type::Named(n) => (n.clone(), false),
+                other => {
+                    self.error(
+                        "E0317",
+                        format!("type '{}' has no method '{}'", other, method),
+                        span,
+                    );
+                    return Type::I32;
+                }
+            },
+            Type::ActorRef(a) => (a.clone(), true),
+            other => {
+                self.error(
+                    "E0317",
+                    format!("type '{}' has no method '{}'", other, method),
+                    span,
+                );
+                return Type::I32;
+            }
+        };
+
+        let minfo = match self
+            .info
+            .methods
+            .get(&(owner_name.clone(), method.to_string()))
+            .cloned()
+        {
+            Some(m) => m,
+            None => {
+                self.error(
+                    "E0317",
+                    format!("no method named '{}' found for type '{}'", method, owner_name),
+                    span,
+                );
+                for a in args {
+                    self.check_expr(a, None, ctx);
+                }
+                return Type::I32;
+            }
+        };
+
+        // Check `&mut self` mutability on non-actor receivers
+        if !is_actor && minfo.self_is_mut() && !self.place_is_mutable(receiver) {
+            self.error(
+                "E0308",
+                format!(
+                    "cannot call mutable method '{}' on immutable value",
+                    method
+                ),
+                span,
+            );
+        }
+
+        let expected_params = minfo.non_self_params();
+        if args.len() != expected_params.len() {
+            self.error(
+                "E0315",
+                format!(
+                    "method '{}.{}' expects {} arguments, found {}",
+                    owner_name,
+                    method,
+                    expected_params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+
+        for (i, arg) in args.iter().enumerate() {
+            let exp = expected_params.get(i).map(|p| &p.ty);
+            let actual = self.check_expr(arg, exp, ctx);
+            if let Some(expected_ty) = exp {
+                if !self.types_compatible(expected_ty, &actual) {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "argument {} to '{}.{}' has type {}, expected {}",
+                            i + 1,
+                            owner_name,
+                            method,
+                            actual,
+                            expected_ty
+                        ),
+                        arg.span,
+                    );
+                }
+            }
+        }
+
+        let res = if is_actor {
+            ResolvedMethod::ActorMethod {
+                actor_name: owner_name,
+                method_name: method.to_string(),
+            }
+        } else {
+            ResolvedMethod::StructMethod {
+                type_name: owner_name,
+                method_name: method.to_string(),
+                has_self: minfo.has_self(),
+                self_is_mut: minfo.self_is_mut(),
+            }
+        };
+        self.info.method_resolutions.insert(node_id, res);
+        minfo.return_type
+    }
+
+    fn types_compatible(&self, expected: &Type, actual: &Type) -> bool {
+        if expected == actual {
+            return true;
+        }
+        // Allow `&mut T` to coerce to `&T` (shared reborrow, just like Rust)
+        if let (
+            Type::Ref {
+                mutable: false,
+                inner: e_in,
+            },
+            Type::Ref {
+                mutable: true,
+                inner: a_in,
+            },
+        ) = (expected, actual)
+        {
+            return e_in == a_in;
+        }
+        false
+    }
+
+    // ==================== Scope Helpers ====================
 
     fn enter_scope(&mut self) {
         self.scopes.push(HashMap::new());
@@ -66,289 +1938,77 @@ impl TypeChecker {
         self.scopes.pop();
     }
 
-    pub fn check_program(&mut self, declarations: Vec<Declaration>) -> Result<()> {
-        for decl in &declarations {
-            match decl {
-                Declaration::Function(_) => {
-                    // Function signature registration
-                }
-                Declaration::Actor(_) => {
-                    // Actor registration deferred to v0.9
-                }
-                Declaration::Trait(_) => {
-                    // Trait registration deferred to v0.9
-                }
-                Declaration::TypeDef(_) => {
-                    // Type definition registration deferred to v0.9
-                }
-                Declaration::TraitImpl(_) => {
-                    // Trait implementation registration deferred to v0.9
-                }
-                Declaration::ExternBlock(_) => {
-                    // FFI: extern function registration
-                }
-                Declaration::UiBlock(_) => {
-                    // UI DSL: widget validation deferred to later
-                }
-            }
-        }
-
-        for decl in declarations {
-            self.check_declaration(decl)?;
-        }
-        Ok(())
-    }
-
-    fn check_declaration(&mut self, decl: Declaration) -> Result<()> {
-        match decl {
-            Declaration::Function(f) => self.check_function(f)?,
-            Declaration::Actor(_) => {
-                // Actors: message passing verification deferred to v0.9
-            }
-            Declaration::Trait(_) => {
-                // Traits: method signature verification deferred to v0.9
-            }
-            Declaration::TypeDef(_) => {
-                // Type definitions: field verification deferred to v0.9
-            }
-            Declaration::TraitImpl(_) => {
-                // Trait implementations: method verification deferred to v0.9
-            }
-            Declaration::ExternBlock(_) => {
-                // FFI: extern blocks are validated at parse time
-                // Type checking for FFI calls happens in unsafe blocks
-            }
-            Declaration::UiBlock(_) => {
-                // UI DSL: widget type checking deferred to later
-            }
-        }
-        Ok(())
-    }
-
-    fn check_function(&mut self, f: Function) -> Result<()> {
-        self.enter_scope();
-
-        for (param_name, param_type) in f.params {
-            self.current_scope().insert(
-                param_name,
-                Symbol {
-                    ty: param_type,
-                    mutable: false,
-                    moved: false,
-                },
-            );
-        }
-
-        for stmt in f.body {
-            self.check_statement(stmt)?;
-        }
-
-        self.exit_scope();
-        Ok(())
-    }
-
-    fn check_statement(&mut self, stmt: Statement) -> Result<()> {
-        match stmt {
-            Statement::Let { name, mutable, value } => {
-                let value_ty = self.check_expression(value)?;
-                self.current_scope().insert(
-                    name,
-                    Symbol {
-                        ty: value_ty,
-                        mutable,
-                        moved: false,
-                    },
-                );
-            }
-            Statement::Expr(expr) => {
-                self.check_expression(expr)?;
-            }
-            Statement::Return(expr) => {
-                self.check_expression(expr)?;
-            }
-            Statement::If { condition, then_branch, else_branch } => {
-                let _cond_ty = self.check_expression(condition)?;
-                for stmt in then_branch {
-                    self.check_statement(stmt)?;
-                }
-                if let Some(else_stmts) = else_branch {
-                    for stmt in else_stmts {
-                        self.check_statement(stmt)?;
-                    }
-                }
-            }
-            Statement::While { condition, body } => {
-                let _cond_ty = self.check_expression(condition)?;
-                for stmt in body {
-                    self.check_statement(stmt)?;
-                }
-            }
-            Statement::For { variable, iterable, body } => {
-                let _iter_ty = self.check_expression(iterable)?;
-                self.current_scope().insert(
-                    variable,
-                    Symbol {
-                        ty: Type::I32,
-                        mutable: false,
-                        moved: false,
-                    },
-                );
-                for stmt in body {
-                    self.check_statement(stmt)?;
-                }
-            }
-            Statement::Break | Statement::Continue => {
-                // Valid in loop context
-            }
-            Statement::Unsafe { body } => {
-                // Unsafe blocks: FFI calls and other unsafe operations
-                // Type checking is relaxed but still performed
-                for stmt in body {
-                    self.check_statement(stmt)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn check_expression(&mut self, expr: Expression) -> Result<Type> {
-        match expr {
-            Expression::Literal(lit) => match lit {
-                Literal::Integer(_) => Ok(Type::I32),
-                Literal::String(_) => Ok(Type::Str),
-                Literal::Boolean(_) => Ok(Type::Bool),
-            },
-            Expression::Identifier(name) => {
-                for scope in self.scopes.iter().rev() {
-                    if let Some(symbol) = scope.get(&name) {
-                        if symbol.moved {
-                            return Err(TypeError::InvalidOwnership(format!(
-                                "Cannot use moved value '{}'", name
-                            )));
-                        }
-                        return Ok(symbol.ty.clone());
-                    }
-                }
-                Err(TypeError::UnknownVariable(
-                    name,
-                    "in current scope".to_string(),
-                ))
-            }
-            Expression::FunctionCall { name: _, arguments } => {
-                for arg in arguments {
-                    self.check_expression(arg)?;
-                }
-                Ok(Type::I32)
-            }
-            Expression::MethodCall {
-                receiver,
-                method: _,
-                arguments,
-            } => {
-                let _recv_ty = self.check_expression(Expression::Identifier(receiver))?;
-                for arg in arguments {
-                    self.check_expression(arg)?;
-                }
-                Ok(Type::I32)
-            }
-            Expression::Binary { left, operator: _, right } => {
-                let _left_ty = self.check_expression(*left)?;
-                let _right_ty = self.check_expression(*right)?;
-                Ok(Type::I32)
-            }
-            Expression::Unary { operator: _, operand } => {
-                let _op_ty = self.check_expression(*operand)?;
-                Ok(Type::I32)
-            }
-            Expression::Assignment { target, value } => {
-                let mut found = false;
-                for scope in self.scopes.iter().rev() {
-                    if let Some(symbol) = scope.get(&target) {
-                        if !symbol.mutable {
-                            return Err(TypeError::InvalidOwnership(
-                                "Cannot assign to immutable variable".to_string()
-                            ));
-                        }
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    return Err(TypeError::UnknownVariable(
-                        target.clone(),
-                        "in current scope".to_string(),
-                    ));
-                }
-                let _value_ty = self.check_expression(*value)?;
-                Ok(Type::I32)
-            }
+    fn bind_local(&mut self, name: String, ty: Type, mutable: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, LocalBinding { ty, mutable });
         }
     }
 
-    fn type_to_string(&self, ty: &Type) -> String {
-        match ty {
-            Type::I32 => "i32".to_string(),
-            Type::Str => "str".to_string(),
-            Type::Bool => "bool".to_string(),
-            Type::Ptr => "ptr".to_string(),
-            Type::Option(inner) => format!("Option<{}>", self.type_to_string(inner)),
-            Type::Result(ok, err) => format!("Result<{}, {}>", self.type_to_string(ok), self.type_to_string(err)),
-            Type::Custom(name) => name.clone(),
-            Type::Generic { name, type_args } => {
-                let args = type_args.iter()
-                    .map(|t| self.type_to_string(t))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{}<{}>", name, args)
-            }
-            Type::FunctionPointer { params, return_type } => {
-                let param_str = params.iter()
-                    .map(|t| self.type_to_string(t))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if let Some(ret) = return_type {
-                    format!("fn({}) -> {}", param_str, self.type_to_string(ret))
-                } else {
-                    format!("fn({})", param_str)
-                }
+    fn lookup_local(&self, name: &str) -> Option<&LocalBinding> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(b) = scope.get(name) {
+                return Some(b);
             }
         }
+        None
     }
-}
 
-#[allow(dead_code)]
-fn _check_actor(_actor: Actor) {
-    // Actor verification deferred to v0.9
-}
-
-#[allow(dead_code)]
-fn _check_trait(_trait: Trait) {
-    // Trait verification deferred to v0.9
-}
-
-#[allow(dead_code)]
-fn _check_type_def(_typedef: TypeDef) {
-    // Type definition verification deferred to v0.9
-}
-
-#[allow(dead_code)]
-fn _check_trait_impl(_impl: TraitImpl) {
-    // Trait implementation verification deferred to v0.9
+    fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
+        self.diagnostics.push(Diagnostic::error(code, msg, Some(span)));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lexer::Lexer, parser::Parser};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    fn check_src(src: &str) -> Result<TypeInfo, Vec<Diagnostic>> {
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        TypeChecker::new().check(&prog)
+    }
 
     #[test]
-    fn test_simple_ownership() {
-        let source = "fn main() { let x = 42; }".to_string();
-        let mut lexer = Lexer::new(source);
-        let tokens = lexer.tokenize();
-        let mut parser = Parser::new(tokens);
-        let decls = parser.parse().unwrap();
-        let mut checker = TypeChecker::new();
-        assert!(checker.check_program(decls).is_ok());
+    fn test_catches_type_mismatch() {
+        let err = check_src("fn main() { let x: i32 = \"hello\"; }").unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0301"));
+    }
+
+    #[test]
+    fn test_catches_extern_without_unsafe() {
+        let src = r#"
+            extern "C" { fn puts(s: ptr) -> i32; }
+            fn main() { puts("hi"); }
+        "#;
+        let err = check_src(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0310"));
+    }
+
+    #[test]
+    fn test_catches_missing_trait_method() {
+        let src = r#"
+            trait Foo { fn bar(&self); fn baz(&self) -> i32; }
+            type S { x: i32 }
+            impl Foo for S { fn bar(&self) {} }
+            fn main() {}
+        "#;
+        let err = check_src(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0212"));
+    }
+
+    #[test]
+    fn test_catches_block_scope_leak() {
+        let src = "fn main() { if true { let inner = 1; } print(inner); }";
+        let err = check_src(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0309"));
+    }
+
+    #[test]
+    fn test_catches_missing_return() {
+        let src = "fn f(x: i32) -> i32 { if x > 0 { return 1; } } fn main() {}";
+        let err = check_src(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0302"));
     }
 }

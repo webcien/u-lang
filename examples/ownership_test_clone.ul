@@ -1,0 +1,6 @@
+fn main() {
+    let x = 42;
+    let y = x.clone();
+    let z = x; // OK: x was cloned, still valid
+    print(z);
+}

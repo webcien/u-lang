@@ -1,0 +1,389 @@
+//! Abstract Syntax Tree (AST) for U-Lang with source spans and node IDs.
+
+use crate::diagnostics::Span;
+use std::fmt;
+
+/// Unique identifier for AST expression/statement nodes (used to attach type & drop info).
+pub type NodeId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Type {
+    I32,
+    I64,
+    F64,
+    Bool,
+    Void,
+    /// Borrowed/static string slice (`const char*`), Copy.
+    Str,
+    /// Heap-allocated owned string (`u_string_t`), Move + auto-dropped.
+    OwnedStr,
+    /// Raw C pointer (`void*`), Copy (requires unsafe for FFI).
+    Ptr,
+    /// Heap-allocated owned box (`Box<T>`), Move + auto-dropped.
+    Box(Box<Type>),
+    /// Heap-allocated owned growable vector (`Vec<T>`), Move + auto-dropped.
+    Vec(Box<Type>),
+    /// Heap-allocated owned hash map (`HashMap<K, V>`), Move + auto-dropped.
+    HashMap(Box<Type>, Box<Type>),
+    /// Rust-style reference (`&T` immutable or `&mut T` mutable).
+    Ref {
+        mutable: bool,
+        inner: Box<Type>,
+    },
+    /// User-defined struct/type (`type Foo { ... }`).
+    Named(String),
+    /// Reference to a spawned actor (`spawn Counter`).
+    ActorRef(String),
+    /// Function pointer type.
+    Function {
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
+}
+
+impl Type {
+    /// Returns true if values of this type are trivially copied (Rust `Copy` semantics).
+    /// Owned heap types (`String`, `Box<T>`), user structs (`Named`), and `&mut T` are Move.
+    pub fn is_copy(&self) -> bool {
+        match self {
+            Type::I32
+            | Type::I64
+            | Type::F64
+            | Type::Bool
+            | Type::Void
+            | Type::Str
+            | Type::Ptr
+            | Type::ActorRef(_)
+            | Type::Function { .. } => true,
+            Type::Ref { mutable: false, .. } => true,
+            Type::Ref { mutable: true, .. }
+            | Type::OwnedStr
+            | Type::Box(_)
+            | Type::Vec(_)
+            | Type::HashMap(_, _)
+            | Type::Named(_) => false,
+        }
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Type::I32 | Type::I64 | Type::F64)
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(self, Type::I32 | Type::I64)
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::I32 => write!(f, "i32"),
+            Type::I64 => write!(f, "i64"),
+            Type::F64 => write!(f, "f64"),
+            Type::Bool => write!(f, "bool"),
+            Type::Void => write!(f, "void"),
+            Type::Str => write!(f, "str"),
+            Type::OwnedStr => write!(f, "String"),
+            Type::Ptr => write!(f, "ptr"),
+            Type::Box(inner) => write!(f, "Box<{}>", inner),
+            Type::Vec(inner) => write!(f, "Vec<{}>", inner),
+            Type::HashMap(k, v) => write!(f, "HashMap<{}, {}>", k, v),
+            Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
+            Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
+            Type::Named(name) => write!(f, "{}", name),
+            Type::ActorRef(name) => write!(f, "Actor<{}>", name),
+            Type::Function { params, ret } => {
+                let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                write!(f, "fn({}) -> {}", ps.join(", "), ret)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub declarations: Vec<Declaration>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Declaration {
+    Import(ImportDecl),
+    Function(FunctionDecl),
+    Struct(StructDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+    Actor(ActorDecl),
+    ExternBlock(ExternBlock),
+    UiBlock(UiBlock),
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    /// Either a relative file path (`"utils.ul"`) or a dotted stdlib path (`"std.math"`).
+    pub path: String,
+    pub is_std: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: Type,
+    pub is_self: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FunctionDecl {
+    pub id: NodeId,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub body: Vec<Statement>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructField {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitMethodSig {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TraitDecl {
+    pub name: String,
+    pub methods: Vec<TraitMethodSig>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplDecl {
+    /// `Some(trait_name)` for `impl Trait for Type`, `None` for inherent `impl Type`.
+    pub trait_name: Option<String>,
+    pub target_type: String,
+    pub methods: Vec<FunctionDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActorStateVar {
+    pub id: NodeId,
+    pub name: String,
+    pub mutable: bool,
+    pub ty: Option<Type>,
+    pub initializer: Expression,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActorDecl {
+    pub name: String,
+    pub state_vars: Vec<ActorStateVar>,
+    pub methods: Vec<FunctionDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternFn {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub is_variadic: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternBlock {
+    pub abi: String,
+    pub functions: Vec<ExternFn>,
+    pub span: Span,
+}
+
+/// Preserved UI DSL AST (parsed cleanly; GUI runtime is deferred to a later phase).
+#[derive(Debug, Clone)]
+pub struct UiBlock {
+    pub name: String,
+    pub root: Widget,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Widget {
+    pub kind: String,
+    pub properties: Vec<(String, WidgetValue)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum WidgetValue {
+    String(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Ident(String),
+    Widget(Box<Widget>),
+    List(Vec<WidgetValue>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Statement {
+    pub id: NodeId,
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Let {
+        name: String,
+        mutable: bool,
+        ty: Option<Type>,
+        value: Expression,
+    },
+    Assign {
+        target: Expression,
+        value: Expression,
+    },
+    If {
+        condition: Expression,
+        then_branch: Vec<Statement>,
+        else_branch: Option<Vec<Statement>>,
+    },
+    While {
+        condition: Expression,
+        body: Vec<Statement>,
+    },
+    ForRange {
+        variable: String,
+        start: Expression,
+        end: Expression,
+        body: Vec<Statement>,
+    },
+    Return(Option<Expression>),
+    Break,
+    Continue,
+    Unsafe(Vec<Statement>),
+    Expr(Expression),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expression {
+    pub id: NodeId,
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Literal(Literal),
+    Ident(String),
+    SelfValue,
+    StructInit {
+        name: String,
+        fields: Vec<(String, Expression)>,
+    },
+    Binary {
+        left: Box<Expression>,
+        op: BinaryOp,
+        right: Box<Expression>,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expression>,
+    },
+    Borrow {
+        mutable: bool,
+        operand: Box<Expression>,
+    },
+    Call {
+        callee: String,
+        type_args: Vec<Type>,
+        args: Vec<Expression>,
+    },
+    MethodCall {
+        receiver: Box<Expression>,
+        method: String,
+        args: Vec<Expression>,
+    },
+    FieldAccess {
+        receiver: Box<Expression>,
+        field: String,
+    },
+    Index {
+        target: Box<Expression>,
+        index: Box<Expression>,
+    },
+    Spawn {
+        actor_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Null,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl fmt::Display for BinaryOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Mod => "%",
+            BinaryOp::Eq => "==",
+            BinaryOp::Ne => "!=",
+            BinaryOp::Lt => "<",
+            BinaryOp::Le => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::Ge => ">=",
+            BinaryOp::And => "&&",
+            BinaryOp::Or => "||",
+        };
+        write!(f, "{}", s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Deref,
+}

@@ -1,39 +1,22 @@
-// formatter.rs — U v0.8 Code Formatter
-// MIT License — Copyright (c) 2025 Webcien and U contributors
-//
-// Automatic code formatting for U
-// Features:
-// - Consistent indentation (4 spaces)
-// - Proper spacing around operators
-// - Line length management
-// - Comment preservation
-// - Configurable formatting rules
+//! Safe source formatter for U-Lang.
+//!
+//! Normalizes indentation and trailing whitespace while strictly preserving
+//! strings, comments, and multi-character operators (`->`, `==`, `!=`, `<=`, `>=`, `&&`, `||`).
 
-use crate::lexer::{Lexer, TokenType};
-
-/// Formatting configuration
-#[derive(Debug, Clone)]
 pub struct FormatterConfig {
     pub indent_size: usize,
-    pub line_length: usize,
-    pub spaces_around_operators: bool,
-    pub spaces_after_comma: bool,
-    pub spaces_after_colon: bool,
+    pub use_tabs: bool,
 }
 
 impl Default for FormatterConfig {
     fn default() -> Self {
         Self {
             indent_size: 4,
-            line_length: 100,
-            spaces_around_operators: true,
-            spaces_after_comma: true,
-            spaces_after_colon: true,
+            use_tabs: false,
         }
     }
 }
 
-/// Code formatter
 pub struct Formatter {
     config: FormatterConfig,
 }
@@ -43,144 +26,77 @@ impl Formatter {
         Self { config }
     }
 
-    pub fn default() -> Self {
-        Self::new(FormatterConfig::default())
-    }
-
-    /// Format source code
     pub fn format(&self, source: &str) -> String {
-        let mut output = String::new();
-        let mut indent_level = 0;
-        let mut in_string = false;
-        let mut in_comment = false;
-        let mut prev_char = ' ';
+        let mut out = String::with_capacity(source.len());
+        let mut indent_level: usize = 0;
 
-        for ch in source.chars() {
-            // Handle strings
-            if ch == '"' && prev_char != '\\' {
-                in_string = !in_string;
-                output.push(ch);
-                prev_char = ch;
+        for raw_line in source.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                out.push('\n');
                 continue;
             }
 
-            if in_string {
-                output.push(ch);
-                prev_char = ch;
-                continue;
-            }
+            // Dedent leading closing braces before printing the line
+            let leading_closes = trimmed.chars().take_while(|&c| c == '}').count();
+            let line_indent = indent_level.saturating_sub(leading_closes);
+            self.write_indent(&mut out, line_indent);
+            out.push_str(trimmed);
+            out.push('\n');
 
-            // Handle comments
-            if ch == '/' && prev_char == '/' {
-                in_comment = true;
-                output.push(ch);
-                prev_char = ch;
-                continue;
-            }
-
-            if in_comment && ch == '\n' {
-                in_comment = false;
-                output.push(ch);
-                prev_char = ch;
-                continue;
-            }
-
-            if in_comment {
-                output.push(ch);
-                prev_char = ch;
-                continue;
-            }
-
-            // Handle indentation and braces
-            match ch {
-                '{' => {
-                    if self.config.spaces_around_operators && prev_char != ' ' && prev_char != '\n'
-                    {
-                        output.push(' ');
-                    }
-                    output.push('{');
-                    output.push('\n');
-                    indent_level += 1;
-                    self.add_indent(&mut output, indent_level);
-                }
-                '}' => {
-                    if indent_level > 0 {
-                        indent_level -= 1;
-                    }
-                    // Remove trailing whitespace on current line
-                    while output.ends_with(' ') || output.ends_with('\t') {
-                        output.pop();
-                    }
-                    if !output.ends_with('\n') {
-                        output.push('\n');
-                    }
-                    self.add_indent(&mut output, indent_level);
-                    output.push('}');
-                    output.push('\n');
-                }
-                ';' => {
-                    output.push(';');
-                    output.push('\n');
-                    self.add_indent(&mut output, indent_level);
-                }
-                ',' => {
-                    output.push(',');
-                    if self.config.spaces_after_comma {
-                        output.push(' ');
-                    }
-                }
-                ':' => {
-                    output.push(':');
-                    if self.config.spaces_after_colon {
-                        output.push(' ');
-                    }
-                }
-                '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '!' | '&' | '|' => {
-                    if self.config.spaces_around_operators && prev_char != ' ' && prev_char != '\n'
-                    {
-                        output.push(' ');
-                    }
-                    output.push(ch);
-                    if self.config.spaces_around_operators {
-                        output.push(' ');
-                    }
-                }
-                ' ' | '\t' => {
-                    // Collapse multiple spaces
-                    if !output.ends_with(' ') && !output.ends_with('\n') {
-                        output.push(' ');
-                    }
-                }
-                '\n' => {
-                    // Remove trailing whitespace
-                    while output.ends_with(' ') || output.ends_with('\t') {
-                        output.pop();
-                    }
-                    if !output.ends_with('\n') {
-                        output.push('\n');
-                    }
-                }
-                _ => {
-                    output.push(ch);
-                }
-            }
-
-            prev_char = ch;
+            // Update brace depth while ignoring strings and comments
+            let (opens, closes) = count_braces_outside_strings_and_comments(trimmed);
+            indent_level = indent_level.saturating_add(opens).saturating_sub(closes);
         }
 
-        output
+        out
     }
 
-    fn add_indent(&self, output: &mut String, level: usize) {
-        for _ in 0..level * self.config.indent_size {
-            output.push(' ');
+    fn write_indent(&self, out: &mut String, level: usize) {
+        if self.config.use_tabs {
+            for _ in 0..level {
+                out.push('\t');
+            }
+        } else {
+            for _ in 0..(level * self.config.indent_size) {
+                out.push(' ');
+            }
         }
     }
+}
 
-    /// Check if code is already formatted
-    pub fn is_formatted(&self, source: &str) -> bool {
-        self.format(source) == source
+fn count_braces_outside_strings_and_comments(line: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break; // rest of line is comment
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => opens += 1,
+            '}' => closes += 1,
+            _ => {}
+        }
+        i += 1;
     }
+    (opens, closes)
 }
 
 #[cfg(test)]
@@ -188,29 +104,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_formatter_braces() {
-        let formatter = Formatter::default();
-        let input = "fn main(){print(42);}";
-        let output = formatter.format(input);
-        assert!(output.contains("{\n"));
-        assert!(output.contains("}\n"));
-    }
-
-    #[test]
-    fn test_formatter_spaces() {
-        let formatter = Formatter::default();
-        let input = "let x=10;";
-        let output = formatter.format(input);
-        assert!(output.contains("= "));
-    }
-
-    #[test]
-    fn test_formatter_indentation() {
-        let formatter = Formatter::default();
-        let input = "fn main() {\nprint(42);\n}";
-        let output = formatter.format(input);
-        // Should have proper indentation
-        // The formatter adds indentation after { and before statements
-        assert!(output.contains("print"));
+    fn test_formatter_preserves_operators_and_comments() {
+        let src = "fn add(a: i32, b: i32) -> i32 {\n// comment == != && ||\nif a == b && a != 0 {\nreturn a + b;\n}\nreturn 0;\n}\n";
+        let formatted = Formatter::new(FormatterConfig::default()).format(src);
+        assert!(formatted.contains("-> i32"));
+        assert!(formatted.contains("// comment == != && ||"));
+        assert!(formatted.contains("    if a == b && a != 0 {"));
+        assert!(formatted.contains("        return a + b;"));
     }
 }

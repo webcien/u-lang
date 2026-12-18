@@ -1,0 +1,6 @@
+fn main() {
+    let x = string_from("owned");
+    let y = x;
+    let z = x; // Error E0401: use of moved value 'x'
+    print(z);
+}

@@ -1,0 +1,20 @@
+// U-Lang Standard Library: String utilities
+
+fn str_is_empty(s: &String) -> bool {
+    return string_len(s) == 0;
+}
+
+fn str_join_with(a: &String, sep: &String, b: &String) -> String {
+    let first = string_concat(a, sep);
+    return string_concat(&first, b);
+}
+
+fn str_repeat(s: &String, count: i32) -> String {
+    var out = string_from("");
+    var i = 0;
+    while i < count {
+        out = string_concat(&out, s);
+        i = i + 1;
+    }
+    return out;
+}

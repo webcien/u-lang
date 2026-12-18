@@ -1,0 +1,27 @@
+// U-Lang Standard Library: Core assertions
+
+extern "C" {
+    fn abort();
+}
+
+fn assert_true(cond: bool, msg: str) {
+    if !cond {
+        print("ASSERTION FAILED:");
+        print(msg);
+        unsafe {
+            abort();
+        }
+    }
+}
+
+fn assert_eq_i32(actual: i32, expected: i32, msg: str) {
+    if actual != expected {
+        print("ASSERT_EQ FAILED:");
+        print(msg);
+        print(actual);
+        print(expected);
+        unsafe {
+            abort();
+        }
+    }
+}
