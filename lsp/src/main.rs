@@ -5,6 +5,8 @@
 //! - In-memory diagnostics via `u_compiler` (lex, parse, type, ownership, concurrency)
 //! - UTF-8 <-> LSP UTF-16 safe position conversion (never panics on non-ASCII)
 //! - AST-backed document symbols, hover, go-to-definition, completion, and formatting
+//! - Multi-file import-aware indexing across local, `std.*`, and `ul.toml` package modules
+//! - Safe lexer-backed `textDocument/prepareRename` and `textDocument/rename`
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::{
@@ -14,16 +16,17 @@ use lsp_types::{
     DocumentFormattingParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
     GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
     HoverProviderCapability, Location, MarkupContent, MarkupKind, NumberOrString, OneOf, Position,
-    PublishDiagnosticsParams, Range, ServerCapabilities, SymbolKind, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextEdit, Url,
+    PrepareRenameResponse, PublishDiagnosticsParams, Range, RenameOptions, RenameParams,
+    ServerCapabilities, SymbolKind, TextDocumentPositionParams, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::path::PathBuf;
-use u_compiler::ast::{Declaration, Program};
+use std::path::{Path, PathBuf};
+use u_compiler::ast::{Declaration, ImportDecl, Program};
 use u_compiler::diagnostics::{Diagnostic as CompilerDiag, Severity, Span};
 use u_compiler::formatter::{Formatter, FormatterConfig};
-use u_compiler::lexer::Lexer;
+use u_compiler::lexer::{Lexer, TokenKind};
 use u_compiler::parser::Parser;
 
 struct ULanguageServer {
@@ -149,6 +152,22 @@ impl ULanguageServer {
                             .map_err(|e| (ErrorCode::InternalError, e.to_string()))
                     })
             }
+            "textDocument/prepareRename" => {
+                serde_json::from_value::<TextDocumentPositionParams>(req.params)
+                    .map_err(|e| (ErrorCode::InvalidParams, e.to_string()))
+                    .and_then(|p| {
+                        let prep = self.compute_prepare_rename(&p);
+                        serde_json::to_value(prep)
+                            .map_err(|e| (ErrorCode::InternalError, e.to_string()))
+                    })
+            }
+            "textDocument/rename" => serde_json::from_value::<RenameParams>(req.params)
+                .map_err(|e| (ErrorCode::InvalidParams, e.to_string()))
+                .and_then(|p| {
+                    let edit = self.compute_rename(&p)?;
+                    serde_json::to_value(edit)
+                        .map_err(|e| (ErrorCode::InternalError, e.to_string()))
+                }),
             other => Err((
                 ErrorCode::MethodNotFound,
                 format!("unsupported LSP method '{}'", other),
@@ -196,26 +215,31 @@ impl ULanguageServer {
 
     fn compute_completions(&self, params: &CompletionParams) -> Vec<CompletionItem> {
         let mut items = Vec::new();
+        let mut seen = HashSet::new();
         for kw in [
             "fn", "async", "await", "let", "var", "mut", "if", "else", "match", "while", "for",
             "in", "return", "break", "continue", "true", "false", "type", "struct", "enum",
             "trait", "impl", "actor", "spawn", "extern", "unsafe", "import", "self",
         ] {
-            items.push(CompletionItem {
-                label: kw.to_string(),
-                kind: Some(CompletionItemKind::KEYWORD),
-                ..Default::default()
-            });
+            if seen.insert(kw.to_string()) {
+                items.push(CompletionItem {
+                    label: kw.to_string(),
+                    kind: Some(CompletionItemKind::KEYWORD),
+                    ..Default::default()
+                });
+            }
         }
         for ty in [
             "i32", "i64", "f64", "bool", "str", "String", "Box", "Vec", "HashMap", "Future",
             "Option", "Result", "ptr", "void",
         ] {
-            items.push(CompletionItem {
-                label: ty.to_string(),
-                kind: Some(CompletionItemKind::TYPE_PARAMETER),
-                ..Default::default()
-            });
+            if seen.insert(ty.to_string()) {
+                items.push(CompletionItem {
+                    label: ty.to_string(),
+                    kind: Some(CompletionItemKind::TYPE_PARAMETER),
+                    ..Default::default()
+                });
+            }
         }
         for (name, detail) in [
             ("print", "fn print(value)"),
@@ -235,47 +259,29 @@ impl ULanguageServer {
             ("time_now_ms", "fn time_now_ms() -> i64"),
             ("time_sleep_ms", "fn time_sleep_ms(ms: i64)"),
         ] {
-            items.push(CompletionItem {
-                label: name.to_string(),
-                kind: Some(CompletionItemKind::FUNCTION),
-                detail: Some(detail.to_string()),
-                ..Default::default()
-            });
+            if seen.insert(name.to_string()) {
+                items.push(CompletionItem {
+                    label: name.to_string(),
+                    kind: Some(CompletionItemKind::FUNCTION),
+                    detail: Some(detail.to_string()),
+                    ..Default::default()
+                });
+            }
         }
 
-        if let Some(text) = self.documents.get(&params.text_document_position.text_document.uri) {
+        let uri = &params.text_document_position.text_document.uri;
+        if let Some(text) = self.documents.get(uri) {
             if let Some(prog) = parse_lenient(text) {
-                for decl in &prog.declarations {
-                    match decl {
-                        Declaration::Function(f) => items.push(CompletionItem {
-                            label: f.name.clone(),
-                            kind: Some(CompletionItemKind::FUNCTION),
-                            detail: Some(format_fn_sig(f)),
-                            ..Default::default()
-                        }),
-                        Declaration::Struct(s) => items.push(CompletionItem {
-                            label: s.name.clone(),
-                            kind: Some(CompletionItemKind::STRUCT),
-                            ..Default::default()
-                        }),
-                        Declaration::Enum(e) => items.push(CompletionItem {
-                            label: e.name.clone(),
-                            kind: Some(CompletionItemKind::ENUM),
-                            ..Default::default()
-                        }),
-                        Declaration::Trait(t) => items.push(CompletionItem {
-                            label: t.name.clone(),
-                            kind: Some(CompletionItemKind::INTERFACE),
-                            ..Default::default()
-                        }),
-                        Declaration::Actor(a) => items.push(CompletionItem {
-                            label: a.name.clone(),
-                            kind: Some(CompletionItemKind::CLASS),
-                            ..Default::default()
-                        }),
-                        _ => {}
-                    }
-                }
+                push_program_completions(&prog, None, &mut items, &mut seen);
+            }
+            let base_dir = uri
+                .to_file_path()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from));
+            for (mod_path, _mod_text, mod_prog) in collect_imported_modules(text, base_dir.as_deref())
+            {
+                let file_label = mod_path.file_name().and_then(|n| n.to_str());
+                push_program_completions(&mod_prog, file_label, &mut items, &mut seen);
             }
         }
         items
@@ -287,14 +293,36 @@ impl ULanguageServer {
         let text = self.documents.get(uri)?;
         let word = word_at_utf16_position(text, pos)?;
 
-        let doc = hover_for_word(text, &word)?;
-        Some(Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: doc,
-            }),
-            range: None,
-        })
+        if let Some(doc) = hover_for_word(text, &word) {
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: doc,
+                }),
+                range: None,
+            });
+        }
+
+        let base_dir = uri
+            .to_file_path()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from));
+        for (mod_path, _mod_text, mod_prog) in collect_imported_modules(text, base_dir.as_deref()) {
+            if let Some(sig) = hover_in_program(&mod_prog, &word) {
+                let file_label = mod_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("module");
+                return Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: format!("{}\n*from `{}`*", sig, file_label),
+                    }),
+                    range: None,
+                });
+            }
+        }
+        None
     }
 
     fn compute_definition(&self, params: &GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
@@ -302,25 +330,87 @@ impl ULanguageServer {
         let pos = params.text_document_position_params.position;
         let text = self.documents.get(uri)?;
         let word = word_at_utf16_position(text, pos)?;
-        let prog = parse_lenient(text)?;
 
-        for decl in &prog.declarations {
-            let matched_span = match decl {
-                Declaration::Function(f) if f.name == word => Some(f.span),
-                Declaration::Struct(s) if s.name == word => Some(s.span),
-                Declaration::Enum(e) if e.name == word => Some(e.span),
-                Declaration::Trait(t) if t.name == word => Some(t.span),
-                Declaration::Actor(a) if a.name == word => Some(a.span),
-                _ => None,
-            };
-            if let Some(span) = matched_span {
+        if let Some(prog) = parse_lenient(text) {
+            if let Some(span) = find_decl_span(&prog, &word) {
                 return Some(GotoDefinitionResponse::Scalar(Location {
                     uri: uri.clone(),
                     range: span_to_lsp_range(text, span),
                 }));
             }
         }
+
+        let base_dir = uri
+            .to_file_path()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from));
+        for (mod_path, mod_text, mod_prog) in collect_imported_modules(text, base_dir.as_deref()) {
+            if let Some(span) = find_decl_span(&mod_prog, &word) {
+                if let Ok(mod_uri) = Url::from_file_path(&mod_path) {
+                    return Some(GotoDefinitionResponse::Scalar(Location {
+                        uri: mod_uri,
+                        range: span_to_lsp_range(&mod_text, span),
+                    }));
+                }
+            }
+        }
         None
+    }
+
+    fn compute_prepare_rename(
+        &self,
+        params: &TextDocumentPositionParams,
+    ) -> Option<PrepareRenameResponse> {
+        let text = self.documents.get(&params.text_document.uri)?;
+        let (_name, span) = ident_token_at_position(text, params.position)?;
+        Some(PrepareRenameResponse::Range(span_to_lsp_range(text, span)))
+    }
+
+    fn compute_rename(
+        &self,
+        params: &RenameParams,
+    ) -> Result<Option<WorkspaceEdit>, (ErrorCode, String)> {
+        if !is_valid_u_identifier(&params.new_name) {
+            return Err((
+                ErrorCode::InvalidParams,
+                format!("'{}' is not a valid U identifier", params.new_name),
+            ));
+        }
+
+        let uri = &params.text_document_position.text_document.uri;
+        let Some(text) = self.documents.get(uri) else {
+            return Ok(None);
+        };
+        let Some((target_name, _)) =
+            ident_token_at_position(text, params.text_document_position.position)
+        else {
+            return Ok(None);
+        };
+        let Ok(tokens) = Lexer::new(text).tokenize() else {
+            return Ok(None);
+        };
+
+        let edits: Vec<TextEdit> = tokens
+            .into_iter()
+            .filter_map(|tok| match tok.kind {
+                TokenKind::Ident(n) if n == target_name => Some(TextEdit {
+                    range: span_to_lsp_range(text, tok.span),
+                    new_text: params.new_name.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+
+        if edits.is_empty() {
+            return Ok(None);
+        }
+
+        let mut changes = HashMap::new();
+        changes.insert(uri.clone(), edits);
+        Ok(Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        }))
     }
 
     fn compute_document_symbols(&self, params: &DocumentSymbolParams) -> Vec<DocumentSymbol> {
@@ -370,11 +460,15 @@ fn server_capabilities() -> ServerCapabilities {
         definition_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         document_formatting_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
         ..Default::default()
     }
 }
 
-fn analyze_source(text: &str, base_dir: Option<&std::path::Path>) -> Vec<LspDiagnostic> {
+fn analyze_source(text: &str, base_dir: Option<&Path>) -> Vec<LspDiagnostic> {
     match u_compiler::check_source_with_dir(text, base_dir) {
         Ok(()) => Vec::new(),
         Err(diags) => diags
@@ -414,6 +508,296 @@ fn parse_lenient(text: &str) -> Option<Program> {
     Parser::new(tokens).parse().ok()
 }
 
+fn collect_imported_modules(
+    source: &str,
+    base_dir: Option<&Path>,
+) -> Vec<(PathBuf, String, Program)> {
+    let Some(root_prog) = parse_lenient(source) else {
+        return Vec::new();
+    };
+    let root_imports: Vec<ImportDecl> = root_prog
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            Declaration::Import(imp) => Some(imp.clone()),
+            _ => None,
+        })
+        .collect();
+    if root_imports.is_empty() {
+        return Vec::new();
+    }
+
+    let stdlib_dir = u_compiler::module_loader::discover_stdlib_dir();
+    let package_roots = discover_package_roots(base_dir);
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    collect_imports_list(
+        &root_imports,
+        base_dir,
+        stdlib_dir.as_deref(),
+        &package_roots,
+        &mut visited,
+        &mut out,
+    );
+    out
+}
+
+fn collect_imports_list(
+    imports: &[ImportDecl],
+    base_dir: Option<&Path>,
+    stdlib_dir: Option<&Path>,
+    package_roots: &HashMap<String, PathBuf>,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<(PathBuf, String, Program)>,
+) {
+    for imp in imports {
+        let Some(resolved) = resolve_import_for_lsp(imp, base_dir, stdlib_dir, package_roots)
+        else {
+            continue;
+        };
+        let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        if !visited.insert(canonical.clone()) {
+            continue;
+        }
+        let Ok(mod_text) = std::fs::read_to_string(&canonical) else {
+            continue;
+        };
+        let Some(mod_prog) = parse_lenient(&mod_text) else {
+            continue;
+        };
+        let nested_imports: Vec<ImportDecl> = mod_prog
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Declaration::Import(i) => Some(i.clone()),
+                _ => None,
+            })
+            .collect();
+        let nested_base = canonical.parent().map(PathBuf::from);
+        out.push((canonical, mod_text, mod_prog));
+        if !nested_imports.is_empty() {
+            collect_imports_list(
+                &nested_imports,
+                nested_base.as_deref(),
+                stdlib_dir,
+                package_roots,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+fn discover_package_roots(base_dir: Option<&Path>) -> HashMap<String, PathBuf> {
+    let Some(dir) = base_dir else {
+        return HashMap::new();
+    };
+    let Some(manifest_path) = u_compiler::package_manager::discover_manifest(dir) else {
+        return HashMap::new();
+    };
+    let Ok(pkg) = u_compiler::package_manager::PackageManager::new().read_manifest(&manifest_path)
+    else {
+        return HashMap::new();
+    };
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let cache_dir = u_compiler::package_manager::default_cache_dir();
+    pkg.resolve_dependency_roots(manifest_dir, &cache_dir, None)
+}
+
+fn lookup_package_root<'a>(
+    package_roots: &'a HashMap<String, PathBuf>,
+    pkg_name: &str,
+) -> Option<&'a PathBuf> {
+    if let Some(root) = package_roots.get(pkg_name) {
+        return Some(root);
+    }
+    let hyphenated = pkg_name.replace('_', "-");
+    if let Some(root) = package_roots.get(&hyphenated) {
+        return Some(root);
+    }
+    let underscored = pkg_name.replace('-', "_");
+    if let Some(root) = package_roots.get(&underscored) {
+        return Some(root);
+    }
+    package_roots
+        .iter()
+        .find(|(k, _)| k.replace('-', "_") == underscored)
+        .map(|(_, v)| v)
+}
+
+fn resolve_import_for_lsp(
+    imp: &ImportDecl,
+    base_dir: Option<&Path>,
+    stdlib_dir: Option<&Path>,
+    package_roots: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    if imp.is_std {
+        let stdlib = stdlib_dir?;
+        let rel = imp
+            .path
+            .strip_prefix("std.")
+            .unwrap_or(&imp.path)
+            .replace('.', std::path::MAIN_SEPARATOR_STR);
+        let candidate = stdlib.join(format!("{}.ul", rel));
+        return candidate.is_file().then_some(candidate);
+    }
+
+    if imp.path.ends_with(".ul") {
+        if let Some(base) = base_dir {
+            let candidate = base.join(&imp.path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(stdlib) = stdlib_dir {
+            let candidate = stdlib.join(&imp.path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        return None;
+    }
+
+    let rel = format!(
+        "{}.ul",
+        imp.path.replace('.', std::path::MAIN_SEPARATOR_STR)
+    );
+    if let Some(base) = base_dir {
+        let candidate = base.join(&rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let mut parts = imp.path.split('.');
+    if let Some(pkg_name) = parts.next() {
+        if let Some(root_dir) = lookup_package_root(package_roots, pkg_name) {
+            let rest: Vec<&str> = parts.collect();
+            if rest.is_empty() {
+                let candidates = [
+                    root_dir.join("lib.ul"),
+                    root_dir.join(format!("{}.ul", pkg_name)),
+                    root_dir.join(format!("{}.ul", pkg_name.replace('_', "-"))),
+                    root_dir.join("src").join("lib.ul"),
+                ];
+                for cand in candidates {
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            } else {
+                let mut sub_rel = PathBuf::new();
+                for (idx, seg) in rest.iter().enumerate() {
+                    if idx + 1 == rest.len() {
+                        sub_rel.push(format!("{}.ul", seg));
+                    } else {
+                        sub_rel.push(seg);
+                    }
+                }
+                let candidates = [root_dir.join(&sub_rel), root_dir.join("src").join(&sub_rel)];
+                for cand in candidates {
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(stdlib) = stdlib_dir {
+        let candidate = stdlib.join(&rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_decl_span(prog: &Program, word: &str) -> Option<Span> {
+    for decl in &prog.declarations {
+        let matched_span = match decl {
+            Declaration::Function(f) if f.name == word => Some(f.span),
+            Declaration::Struct(s) if s.name == word => Some(s.span),
+            Declaration::Enum(e) if e.name == word => Some(e.span),
+            Declaration::Trait(t) if t.name == word => Some(t.span),
+            Declaration::Actor(a) if a.name == word => Some(a.span),
+            _ => None,
+        };
+        if matched_span.is_some() {
+            return matched_span;
+        }
+    }
+    None
+}
+
+fn push_program_completions(
+    prog: &Program,
+    source_label: Option<&str>,
+    items: &mut Vec<CompletionItem>,
+    seen: &mut HashSet<String>,
+) {
+    for decl in &prog.declarations {
+        match decl {
+            Declaration::Function(f) => {
+                if seen.insert(f.name.clone()) {
+                    let sig = format_fn_sig(f);
+                    let detail = match source_label {
+                        Some(src) => format!("{} (from {})", sig, src),
+                        None => sig,
+                    };
+                    items.push(CompletionItem {
+                        label: f.name.clone(),
+                        kind: Some(CompletionItemKind::FUNCTION),
+                        detail: Some(detail),
+                        ..Default::default()
+                    });
+                }
+            }
+            Declaration::Struct(s) => {
+                if seen.insert(s.name.clone()) {
+                    items.push(CompletionItem {
+                        label: s.name.clone(),
+                        kind: Some(CompletionItemKind::STRUCT),
+                        detail: source_label.map(|src| format!("from {}", src)),
+                        ..Default::default()
+                    });
+                }
+            }
+            Declaration::Enum(e) => {
+                if seen.insert(e.name.clone()) {
+                    items.push(CompletionItem {
+                        label: e.name.clone(),
+                        kind: Some(CompletionItemKind::ENUM),
+                        detail: source_label.map(|src| format!("from {}", src)),
+                        ..Default::default()
+                    });
+                }
+            }
+            Declaration::Trait(t) => {
+                if seen.insert(t.name.clone()) {
+                    items.push(CompletionItem {
+                        label: t.name.clone(),
+                        kind: Some(CompletionItemKind::INTERFACE),
+                        detail: source_label.map(|src| format!("from {}", src)),
+                        ..Default::default()
+                    });
+                }
+            }
+            Declaration::Actor(a) => {
+                if seen.insert(a.name.clone()) {
+                    items.push(CompletionItem {
+                        label: a.name.clone(),
+                        kind: Some(CompletionItemKind::CLASS),
+                        detail: source_label.map(|src| format!("from {}", src)),
+                        ..Default::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn format_fn_sig(f: &u_compiler::ast::FunctionDecl) -> String {
     let params: Vec<String> = f
         .params
@@ -429,48 +813,55 @@ fn format_fn_sig(f: &u_compiler::ast::FunctionDecl) -> String {
     format!("fn {}({}) -> {}", f.name, params.join(", "), f.return_type)
 }
 
+fn hover_in_program(prog: &Program, word: &str) -> Option<String> {
+    for decl in &prog.declarations {
+        match decl {
+            Declaration::Function(f) if f.name == word => {
+                return Some(format!("```u\n{}\n```", format_fn_sig(f)));
+            }
+            Declaration::Struct(s) if s.name == word => {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| format!("    {}: {},", f.name, f.ty))
+                    .collect();
+                return Some(format!(
+                    "```u\ntype {} {{\n{}\n}}\n```",
+                    s.name,
+                    fields.join("\n")
+                ));
+            }
+            Declaration::Enum(e) if e.name == word => {
+                let variants: Vec<String> = e
+                    .variants
+                    .iter()
+                    .map(|v| match &v.payload {
+                        Some(p) => format!("    {}({}),", v.name, p),
+                        None => format!("    {},", v.name),
+                    })
+                    .collect();
+                return Some(format!(
+                    "```u\nenum {} {{\n{}\n}}\n```",
+                    e.name,
+                    variants.join("\n")
+                ));
+            }
+            Declaration::Trait(t) if t.name == word => {
+                return Some(format!("```u\ntrait {}\n```", t.name));
+            }
+            Declaration::Actor(a) if a.name == word => {
+                return Some(format!("```u\nactor {}\n```", a.name));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn hover_for_word(text: &str, word: &str) -> Option<String> {
     if let Some(prog) = parse_lenient(text) {
-        for decl in &prog.declarations {
-            match decl {
-                Declaration::Function(f) if f.name == word => {
-                    return Some(format!("```u\n{}\n```", format_fn_sig(f)));
-                }
-                Declaration::Struct(s) if s.name == word => {
-                    let fields: Vec<String> = s
-                        .fields
-                        .iter()
-                        .map(|f| format!("    {}: {},", f.name, f.ty))
-                        .collect();
-                    return Some(format!(
-                        "```u\ntype {} {{\n{}\n}}\n```",
-                        s.name,
-                        fields.join("\n")
-                    ));
-                }
-                Declaration::Enum(e) if e.name == word => {
-                    let variants: Vec<String> = e
-                        .variants
-                        .iter()
-                        .map(|v| match &v.payload {
-                            Some(p) => format!("    {}({}),", v.name, p),
-                            None => format!("    {},", v.name),
-                        })
-                        .collect();
-                    return Some(format!(
-                        "```u\nenum {} {{\n{}\n}}\n```",
-                        e.name,
-                        variants.join("\n")
-                    ));
-                }
-                Declaration::Trait(t) if t.name == word => {
-                    return Some(format!("```u\ntrait {}\n```", t.name));
-                }
-                Declaration::Actor(a) if a.name == word => {
-                    return Some(format!("```u\nactor {}\n```", a.name));
-                }
-                _ => {}
-            }
+        if let Some(doc) = hover_in_program(&prog, word) {
+            return Some(doc);
         }
     }
 
@@ -588,6 +979,98 @@ fn byte_offset_to_utf16_pos(text: &str, byte_offset: usize) -> Position {
     Position::new(line, utf16_col)
 }
 
+fn utf16_pos_to_byte_offset(text: &str, pos: Position) -> Option<usize> {
+    let mut cur_line = 0u32;
+    let mut cur_utf16 = 0u32;
+
+    for (idx, ch) in text.char_indices() {
+        if cur_line == pos.line {
+            if cur_utf16 >= pos.character {
+                return Some(idx);
+            }
+            if ch == '\n' {
+                return Some(idx);
+            }
+            cur_utf16 += ch.len_utf16() as u32;
+        } else if ch == '\n' {
+            cur_line += 1;
+        }
+    }
+
+    if cur_line == pos.line {
+        Some(text.len())
+    } else {
+        None
+    }
+}
+
+fn ident_token_at_position(text: &str, pos: Position) -> Option<(String, Span)> {
+    let byte_offset = utf16_pos_to_byte_offset(text, pos)?;
+    let tokens = Lexer::new(text).tokenize().ok()?;
+
+    for tok in &tokens {
+        if let TokenKind::Ident(ref name) = tok.kind {
+            if byte_offset >= tok.span.start && byte_offset < tok.span.end {
+                return Some((name.clone(), tok.span));
+            }
+        }
+    }
+    for tok in &tokens {
+        if let TokenKind::Ident(ref name) = tok.kind {
+            if byte_offset == tok.span.end {
+                return Some((name.clone(), tok.span));
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_u_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        name,
+        "fn" | "let"
+            | "var"
+            | "mut"
+            | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "in"
+            | "return"
+            | "break"
+            | "continue"
+            | "true"
+            | "false"
+            | "null"
+            | "nil"
+            | "type"
+            | "struct"
+            | "enum"
+            | "match"
+            | "trait"
+            | "impl"
+            | "actor"
+            | "spawn"
+            | "async"
+            | "await"
+            | "extern"
+            | "unsafe"
+            | "ui"
+            | "import"
+            | "self"
+    )
+}
+
 fn span_to_lsp_range(text: &str, span: Span) -> Range {
     let start = byte_offset_to_utf16_pos(text, span.start);
     let end_byte = if span.end > span.start {
@@ -659,6 +1142,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lsp_types::TextDocumentIdentifier;
 
     #[test]
     fn test_utf16_conversion_with_multibyte_and_emoji() {
@@ -701,5 +1185,206 @@ mod tests {
 
         let hover = hover_for_word(src, "add").unwrap();
         assert!(hover.contains("fn add(a: i32, b: i32) -> i32"));
+    }
+
+    #[test]
+    fn test_cross_file_goto_definition_and_hover() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "u_lsp_cross_file_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let helper_path = tmp_dir.join("helper.ul");
+        let main_path = tmp_dir.join("main.ul");
+
+        let helper_src = "fn helper_add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n";
+        let main_src =
+            "import \"helper.ul\";\n\nfn main() -> i32 {\n    return helper_add(1, 2);\n}\n";
+
+        std::fs::write(&helper_path, helper_src).unwrap();
+        std::fs::write(&main_path, main_src).unwrap();
+
+        let main_uri = Url::from_file_path(&main_path).unwrap();
+        let mut server = ULanguageServer::new();
+        server.documents.insert(main_uri.clone(), main_src.to_string());
+
+        let call_offset = main_src.find("helper_add").unwrap();
+        let call_pos = byte_offset_to_utf16_pos(main_src, call_offset + 2);
+
+        let def = server.compute_definition(&GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: main_uri.clone(),
+                },
+                position: call_pos,
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        });
+
+        match def {
+            Some(GotoDefinitionResponse::Scalar(loc)) => {
+                let target_path = loc.uri.to_file_path().unwrap();
+                assert_eq!(
+                    std::fs::canonicalize(&target_path).unwrap(),
+                    std::fs::canonicalize(&helper_path).unwrap()
+                );
+                assert_eq!(loc.range.start.line, 0);
+            }
+            other => panic!("expected Scalar definition in helper.ul, got {:?}", other),
+        }
+
+        let hover = server
+            .compute_hover(&HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: main_uri.clone(),
+                    },
+                    position: call_pos,
+                },
+                work_done_progress_params: Default::default(),
+            })
+            .expect("expected hover for imported helper_add");
+
+        match hover.contents {
+            HoverContents::Markup(m) => {
+                assert!(
+                    m.value.contains("fn helper_add(a: i32, b: i32) -> i32"),
+                    "unexpected hover value: {}",
+                    m.value
+                );
+                assert!(
+                    m.value.contains("helper.ul"),
+                    "expected source filename in hover: {}",
+                    m.value
+                );
+            }
+            other => panic!("expected Markup hover, got {:?}", other),
+        }
+
+        let completions = server.compute_completions(&CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: main_uri },
+                position: call_pos,
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        });
+        assert!(completions.iter().any(|c| c.label == "helper_add"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_safe_rename_ignores_comments_and_strings() {
+        let src = concat!(
+            "// foo in line comment\n",
+            "/* foo in block comment */\n",
+            "fn foo(x: i32) -> i32 {\n",
+            "    let msg = \"foo\";\n",
+            "    let foobar = x + 1;\n",
+            "    return foobar;\n",
+            "}\n",
+            "fn main() -> i32 {\n",
+            "    return foo(41);\n",
+            "}\n",
+        );
+        let uri = Url::parse("file:///test_rename.ul").unwrap();
+        let mut server = ULanguageServer::new();
+        server.documents.insert(uri.clone(), src.to_string());
+
+        let call_offset = src.find("foo(41)").unwrap();
+        let call_pos = byte_offset_to_utf16_pos(src, call_offset + 1);
+
+        let prep = server.compute_prepare_rename(&TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: call_pos,
+        });
+        assert!(matches!(prep, Some(PrepareRenameResponse::Range(_))));
+
+        let comment_offset = src.find("// foo").unwrap() + 3;
+        let comment_pos = byte_offset_to_utf16_pos(src, comment_offset);
+        assert!(server
+            .compute_prepare_rename(&TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: comment_pos,
+            })
+            .is_none());
+
+        let str_offset = src.find("\"foo\"").unwrap() + 1;
+        let str_pos = byte_offset_to_utf16_pos(src, str_offset);
+        assert!(server
+            .compute_prepare_rename(&TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: str_pos,
+            })
+            .is_none());
+
+        assert!(server
+            .compute_rename(&RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: call_pos,
+                },
+                new_name: "fn".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .is_err());
+
+        assert!(server
+            .compute_rename(&RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: call_pos,
+                },
+                new_name: "123invalid".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .is_err());
+
+        let edit = server
+            .compute_rename(&RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: call_pos,
+                },
+                new_name: "bar_baz".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .expect("rename should succeed")
+            .expect("workspace edit should be returned");
+
+        let changes = edit.changes.expect("changes map should be present");
+        let edits = changes.get(&uri).expect("edits for document");
+        assert_eq!(edits.len(), 2);
+
+        let mut byte_edits: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                let s = utf16_pos_to_byte_offset(src, e.range.start).unwrap();
+                let end = utf16_pos_to_byte_offset(src, e.range.end).unwrap();
+                (s, end, e.new_text.as_str())
+            })
+            .collect();
+        byte_edits.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut updated = src.to_string();
+        for (start, end, replacement) in byte_edits {
+            updated.replace_range(start..end, replacement);
+        }
+
+        assert!(updated.contains("// foo in line comment"));
+        assert!(updated.contains("/* foo in block comment */"));
+        assert!(updated.contains("let msg = \"foo\";"));
+        assert!(updated.contains("let foobar = x + 1;"));
+        assert!(updated.contains("fn bar_baz(x: i32) -> i32"));
+        assert!(updated.contains("return bar_baz(41);"));
     }
 }

@@ -1332,6 +1332,138 @@ fn e2e_all_examples_pass_static_check_and_showcase_examples_run() {
     }
 }
 
+#[test]
+fn e2e_try_operator_for_each_casts_pub_and_process_json_stdlib() {
+    let src = r#"
+        import std.result;
+        import std.option;
+        import std.str;
+        import std.process;
+        import std.json;
+        import std.core;
+
+        pub fn parse_and_double(raw: &String) -> Result<i64, String> {
+            // Allocate an owned local BEFORE `?` to prove early-return drops it with 0 leaks!
+            let _temp_owned = string_from("must-drop-on-early-err");
+            let parsed = str_parse_int(raw)?;
+            return Result<i64, String>::Ok(parsed * 2);
+        }
+
+        pub fn find_positive(n: i32) -> Option<i32> {
+            if n > 0 {
+                return Option<i32>::Some(n);
+            }
+            return Option<i32>::None;
+        }
+
+        pub fn double_positive(n: i32) -> Option<i32> {
+            let _guard = string_from("must-drop-on-none");
+            let v = find_positive(n)?;
+            return Option<i32>::Some(v * 2);
+        }
+
+        pub fn main() {
+            // 1. `?` on Result<i64, String> (both Ok and Err paths, 0 leaks!)
+            let good_s = string_from("  21  ");
+            let r_ok = parse_and_double(&good_s);
+            match r_ok {
+                Result::Ok(v) => { print(v); }
+                Result::Err(e) => { print(e); }
+            }
+
+            let bad_s = string_from("not_a_number");
+            let r_err = parse_and_double(&bad_s);
+            assert_true(r_err.is_err(), "expected Err");
+
+            // 2. `?` on Option<i32> (both Some and None paths, 0 leaks!)
+            let o1 = double_positive(15);
+            print(option_unwrap_or(o1, -1));
+            let o2 = double_positive(-5);
+            print(option_unwrap_or(o2, -1));
+
+            // 3. Explicit `as` numeric casts (i32 <-> i64 <-> f64, bool as i32)
+            let a: i32 = 7;
+            let b: i64 = a as i64;
+            let c: f64 = (b as f64) / 2.0;
+            let d: i32 = (c as i32) + (true as i32);
+            print(d);
+
+            // 4. `for x in vec` (Copy), `for x in &mut vec`, and `for s in &vec_str` (non-Copy borrow!)
+            var nums = vec_new<i32>();
+            nums.push(10);
+            nums.push(20);
+            nums.push(30);
+            for x in &mut nums {
+                *x = *x + 1;
+            }
+            var total: i32 = 0;
+            for n in nums {
+                total = total + n;
+            }
+            print(total);
+
+            // 5. `str_trim_ws`, `str_split_by`, and `for part in &parts`
+            let csv = string_from("  alpha,beta,gamma  ");
+            let trimmed = str_trim_ws(&csv);
+            let comma = string_from(",");
+            let parts = str_split_by(&trimmed, &comma);
+            for part in &parts {
+                print(part);
+            }
+
+            // 6. `std.process` (`arg_count` >= 1 for argv[0]) & `std.json`
+            assert_true(arg_count() >= 1, "argv[0] present");
+            var fields = vec_new<String>();
+            let k_name = string_from("lang");
+            let v_name_raw = string_from("U");
+            let v_name = json_string(&v_name_raw);
+            fields.push(json_field(&k_name, &v_name));
+            let k_ver = string_from("ver");
+            let v_ver = json_int(2);
+            fields.push(json_field(&k_ver, &v_ver));
+            let k_ok = string_from("safe");
+            let v_ok = json_bool(true);
+            fields.push(json_field(&k_ok, &v_ok));
+            let obj = json_object(&fields);
+            print(obj);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "42\n30\n-1\n4\n63\nalpha\nbeta\ngamma\n{\"lang\":\"U\",\"ver\":2,\"safe\":true}\n"
+    );
+
+    // Ownership safety: `for s in vec_of_strings` (moving non-Copy) rejected with E0409!
+    expect_error_code(
+        r#"
+            fn main() {
+                var v = vec_new<String>();
+                v.push(string_from("a"));
+                for s in v {
+                    print(s);
+                }
+            }
+        "#,
+        "E0409",
+    );
+
+    // Type safety: `?` inside a non-Result/Option function rejected with E0324!
+    expect_error_code(
+        r#"
+            import std.option;
+            fn main() {
+                let o = Option<i32>::Some(1);
+                let x = o?;
+                print(x);
+            }
+        "#,
+        "E0324",
+    );
+}
+
+
 
 
 

@@ -34,6 +34,8 @@ pub enum TokenKind {
     Unsafe,
     Ui,
     Import,
+    Pub,
+    As,
     SelfValue,
 
     // Literals & identifiers
@@ -76,6 +78,7 @@ pub enum TokenKind {
     Dot,        // .
     DotDot,     // ..
     Ellipsis,   // ...
+    Question,   // ?
 
     Eof,
 }
@@ -232,6 +235,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             ';' => TokenKind::Semicolon,
+            '?' => TokenKind::Question,
             '+' => TokenKind::Plus,
             '*' => TokenKind::Star,
             '/' => TokenKind::Slash,
@@ -516,6 +520,8 @@ impl<'a> Lexer<'a> {
             "unsafe" => TokenKind::Unsafe,
             "ui" => TokenKind::Ui,
             "import" => TokenKind::Import,
+            "pub" => TokenKind::Pub,
+            "as" => TokenKind::As,
             "self" => TokenKind::SelfValue,
             _ => TokenKind::Ident(text.to_string()),
         }

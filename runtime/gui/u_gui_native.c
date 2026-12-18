@@ -10,10 +10,14 @@
  *   - Native Win32 HWND + GDI desktop window, StretchDIBits blit, ClearType GDI text,
  *     button/textfield hit-testing, WM_CHAR input, and WM_MOUSEWHEEL scrolling (_WIN32)
  *   - Dynamic libX11.so.6 desktop window via dlopen/dlsym with automatic headless fallback (__linux__)
+ *   - Dynamic Cocoa/AppKit/CoreGraphics desktop window via dlopen/dlsym with automatic headless fallback (__APPLE__)
+ *   - Fixed-capacity reactive dynamic state slots (U_GUI_MAX_STATE_SLOTS) and redraw invalidation
  */
 
 #include "u_gui.h"
 
+#include <inttypes.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,7 +29,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
 #endif
 
@@ -63,6 +67,13 @@ typedef struct u_gui_textfield {
     uint32_t draw_order;
 } u_gui_textfield_t;
 
+typedef struct u_gui_state_slot {
+    char text[256];
+    int32_t int_val;
+    bool has_text;
+    bool has_int;
+} u_gui_state_slot_t;
+
 struct u_gui_ctx {
     char* title;
     int32_t width;
@@ -83,6 +94,9 @@ struct u_gui_ctx {
     int32_t focused_textfield_id;
     int32_t next_auto_textfield_id;
     uint32_t textfield_draw_seq;
+
+    u_gui_state_slot_t state_slots[U_GUI_MAX_STATE_SLOTS];
+    bool needs_redraw;
 
     int32_t clip_x;
     int32_t clip_y;
@@ -484,7 +498,7 @@ static void u_gui_put_pixel(u_gui_ctx_t* ctx, int32_t x, int32_t y, u_gui_color_
     }
 }
 
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 static int u_gui_handle_mouse_down(u_gui_ctx_t* ctx, int32_t mx, int32_t my) {
     if (!ctx) {
         return 0;
@@ -992,6 +1006,102 @@ void u_gui_scroll_by(u_gui_ctx_t* ctx, int32_t delta_y) {
     ctx->scroll_y = (int32_t)next;
 }
 
+/* ==================== Reactive Dynamic State API ==================== */
+
+void u_gui_request_redraw(u_gui_ctx_t* ctx) {
+    if (!ctx) {
+        return;
+    }
+    ctx->needs_redraw = true;
+#ifdef _WIN32
+    if (ctx->hwnd) {
+        InvalidateRect(ctx->hwnd, NULL, FALSE);
+    }
+#endif
+}
+
+void u_gui_set_state_text(u_gui_ctx_t* ctx, int32_t slot, const char* text) {
+    if (!ctx || slot < 0 || slot >= U_GUI_MAX_STATE_SLOTS) {
+        return;
+    }
+    u_gui_state_slot_t* s = &ctx->state_slots[slot];
+    if (text && text[0] != '\0') {
+        size_t len = strlen(text);
+        if (len >= sizeof(s->text)) {
+            len = sizeof(s->text) - 1u;
+        }
+        memcpy(s->text, text, len);
+        s->text[len] = '\0';
+        s->has_text = true;
+    } else {
+        s->text[0] = '\0';
+        s->has_text = false;
+    }
+    u_gui_request_redraw(ctx);
+}
+
+const char* u_gui_get_state_text(const u_gui_ctx_t* ctx, int32_t slot) {
+    if (!ctx || slot < 0 || slot >= U_GUI_MAX_STATE_SLOTS) {
+        return "";
+    }
+    const u_gui_state_slot_t* s = &ctx->state_slots[slot];
+    return s->has_text ? s->text : "";
+}
+
+void u_gui_set_state_int(u_gui_ctx_t* ctx, int32_t slot, int32_t value) {
+    if (!ctx || slot < 0 || slot >= U_GUI_MAX_STATE_SLOTS) {
+        return;
+    }
+    u_gui_state_slot_t* s = &ctx->state_slots[slot];
+    s->int_val = value;
+    s->has_int = true;
+    u_gui_request_redraw(ctx);
+}
+
+int32_t u_gui_get_state_int(const u_gui_ctx_t* ctx, int32_t slot) {
+    if (!ctx || slot < 0 || slot >= U_GUI_MAX_STATE_SLOTS) {
+        return 0;
+    }
+    const u_gui_state_slot_t* s = &ctx->state_slots[slot];
+    return s->has_int ? s->int_val : 0;
+}
+
+void u_gui_draw_dynamic_text(u_gui_ctx_t* ctx,
+                             int32_t slot,
+                             int32_t x,
+                             int32_t y,
+                             int32_t font_size,
+                             u_gui_color_t color,
+                             const char* fallback) {
+    if (!ctx) {
+        return;
+    }
+    if (slot >= 0 && slot < U_GUI_MAX_STATE_SLOTS) {
+        const u_gui_state_slot_t* s = &ctx->state_slots[slot];
+        if (s->has_text) {
+            u_gui_draw_text(ctx, x, y, s->text, font_size, color);
+            return;
+        }
+        if (s->has_int) {
+            char num_buf[32];
+            snprintf(num_buf, sizeof(num_buf), "%" PRId32, s->int_val);
+            u_gui_draw_text(ctx, x, y, num_buf, font_size, color);
+            return;
+        }
+    }
+    if (fallback) {
+        u_gui_draw_text(ctx, x, y, fallback, font_size, color);
+    }
+}
+
+void u_gui_sync_textfield_to_state(u_gui_ctx_t* ctx, int32_t textfield_id, int32_t state_slot) {
+    if (!ctx || state_slot < 0 || state_slot >= U_GUI_MAX_STATE_SLOTS) {
+        return;
+    }
+    const char* tf_text = u_gui_get_textfield_text(ctx, textfield_id);
+    u_gui_set_state_text(ctx, state_slot, tf_text);
+}
+
 int32_t u_gui_save_ppm(const u_gui_ctx_t* ctx, const char* path) {
     if (!ctx || !ctx->pixels || !path || path[0] == '\0' || ctx->width <= 0 || ctx->height <= 0) {
         return -1;
@@ -1012,6 +1122,51 @@ int32_t u_gui_save_ppm(const u_gui_ctx_t* ctx, const char* path) {
     return 0;
 }
 
+/* ==================== Headless Framebuffer Runner ==================== */
+
+static int u_gui_is_truthy_env(const char* val) {
+    return val != NULL && val[0] != '\0' && strcmp(val, "0") != 0;
+}
+
+static int32_t u_gui_run_headless(u_gui_ctx_t* ctx, const char* headless_env) {
+    u_gui_reset_frame_lists(ctx);
+    ctx->use_gdi_text = 0;
+    ctx->needs_redraw = false;
+    if (ctx->render_fn) {
+        ctx->render_fn(ctx);
+    }
+
+    const char* ppm_path = getenv("U_GUI_OUTPUT_PPM");
+    int32_t save_rc = 0;
+    int saved = 0;
+    if (ppm_path && ppm_path[0] != '\0') {
+        save_rc = u_gui_save_ppm(ctx, ppm_path);
+        saved = (save_rc == 0);
+    }
+
+    const char* summary_env = getenv("U_GUI_SUMMARY");
+    int want_summary = u_gui_is_truthy_env(summary_env) ||
+                       (headless_env && strcmp(headless_env, "verbose") == 0);
+    if (want_summary) {
+        if (saved) {
+            printf("[u_gui] rendered \"%s\" (%dx%d, %lu button(s)) -> %s\n",
+                   ctx->title ? ctx->title : "",
+                   (int)ctx->width,
+                   (int)ctx->height,
+                   (unsigned long)ctx->button_count,
+                   ppm_path);
+        } else {
+            printf("[u_gui] rendered \"%s\" (%dx%d, %lu button(s))\n",
+                   ctx->title ? ctx->title : "",
+                   (int)ctx->width,
+                   (int)ctx->height,
+                   (unsigned long)ctx->button_count);
+        }
+    }
+
+    return save_rc;
+}
+
 /* ==================== Win32 Native Window Backend ==================== */
 
 #ifdef _WIN32
@@ -1023,6 +1178,7 @@ static void u_gui_win32_blit_and_paint(u_gui_ctx_t* ctx, HDC hdc) {
 
     u_gui_reset_frame_lists(ctx);
     ctx->use_gdi_text = 1;
+    ctx->needs_redraw = false;
     if (ctx->render_fn) {
         ctx->render_fn(ctx);
     }
@@ -1134,7 +1290,8 @@ static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
             if (ctx) {
                 int32_t mx = (int32_t)(int16_t)(LOWORD(lParam));
                 int32_t my = (int32_t)(int16_t)(HIWORD(lParam));
-                if (u_gui_handle_mouse_down(ctx, mx, my)) {
+                int repaint = u_gui_handle_mouse_down(ctx, mx, my);
+                if (repaint || ctx->needs_redraw) {
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
             }
@@ -1466,6 +1623,7 @@ static void u_gui_x11_render_and_blit(u_gui_ctx_t* ctx,
                                       int depth) {
     u_gui_reset_frame_lists(ctx);
     ctx->use_gdi_text = 0;
+    ctx->needs_redraw = false;
     if (ctx->render_fn) {
         ctx->render_fn(ctx);
     }
@@ -1502,8 +1660,6 @@ static void u_gui_x11_render_and_blit(u_gui_ctx_t* ctx,
                    (unsigned int)ctx->height);
     api->XFlush(dpy);
 }
-
-static int32_t u_gui_run_headless(u_gui_ctx_t* ctx, const char* headless_env);
 
 static int32_t u_gui_run_x11(u_gui_ctx_t* ctx) {
     const char* display_env = getenv("DISPLAY");
@@ -1614,7 +1770,7 @@ static int32_t u_gui_run_x11(u_gui_ctx_t* ctx) {
                     u_gui_scroll_by(ctx, 40);
                     repaint = (ctx->scroll_y != old_y);
                 }
-                if (repaint) {
+                if (repaint || ctx->needs_redraw) {
                     u_gui_x11_render_and_blit(ctx, &api, dpy, win, gc, ximage, xbuf, depth);
                 }
                 break;
@@ -1667,51 +1823,496 @@ static int32_t u_gui_run_x11(u_gui_ctx_t* ctx) {
     return 0;
 }
 
-#endif /* _WIN32 / __linux__ */
+#elif defined(__APPLE__)
 
-/* ==================== Run Loop & Cleanup ==================== */
+/* ==================== Dynamic macOS Cocoa Window Backend ==================== */
 
-static int u_gui_is_truthy_env(const char* val) {
-    return val != NULL && val[0] != '\0' && strcmp(val, "0") != 0;
+typedef double u_cg_float_t;
+
+typedef struct u_cg_point {
+    u_cg_float_t x;
+    u_cg_float_t y;
+} u_cg_point_t;
+
+typedef struct u_cg_size {
+    u_cg_float_t width;
+    u_cg_float_t height;
+} u_cg_size_t;
+
+typedef struct u_cg_rect {
+    u_cg_point_t origin;
+    u_cg_size_t size;
+} u_cg_rect_t;
+
+enum {
+    U_COCOA_WINDOW_STYLE_TITLED         = 1 << 0,
+    U_COCOA_WINDOW_STYLE_CLOSABLE       = 1 << 1,
+    U_COCOA_WINDOW_STYLE_MINIATURIZABLE = 1 << 2,
+    U_COCOA_BACKING_STORE_BUFFERED      = 2,
+    U_COCOA_EVENT_LEFT_MOUSE_DOWN       = 1,
+    U_COCOA_EVENT_KEY_DOWN              = 10,
+    U_COCOA_EVENT_SCROLL_WHEEL          = 22,
+    U_COCOA_CG_ALPHA_NONE_SKIP_LAST     = 5
+};
+
+#define U_COCOA_EVENT_MASK_ANY          (~(uint64_t)0)
+#define U_COCOA_MODIFIER_FLAG_COMMAND   (1UL << 20)
+
+typedef void* (*u_objc_get_class_fn)(const char*);
+typedef void* (*u_objc_sel_register_fn)(const char*);
+typedef void* (*u_objc_pool_push_fn)(void);
+typedef void (*u_objc_pool_pop_fn)(void*);
+
+typedef void* (*u_objc_msg_id_fn)(void*, void*);
+typedef void (*u_objc_msg_void_fn)(void*, void*);
+typedef void (*u_objc_msg_void_id_fn)(void*, void*, void*);
+typedef void (*u_objc_msg_void_bool_fn)(void*, void*, unsigned char);
+typedef unsigned char (*u_objc_msg_bool_fn)(void*, void*);
+typedef unsigned char (*u_objc_msg_bool_long_fn)(void*, void*, long);
+typedef unsigned long (*u_objc_msg_ulong_fn)(void*, void*);
+typedef void* (*u_objc_msg_id_cstr_fn)(void*, void*, const char*);
+typedef const char* (*u_objc_msg_cstr_fn)(void*, void*);
+typedef void* (*u_objc_msg_id_rect_fn)(void*, void*, u_cg_rect_t);
+typedef void* (*u_objc_msg_init_window_fn)(void*, void*, u_cg_rect_t, unsigned long, unsigned long, unsigned char);
+typedef void* (*u_objc_msg_init_cgimage_fn)(void*, void*, void*, u_cg_size_t);
+typedef void* (*u_objc_msg_next_event_fn)(void*, void*, uint64_t, void*, void*, unsigned char);
+typedef u_cg_point_t (*u_objc_msg_point_fn)(void*, void*);
+typedef u_cg_float_t (*u_objc_msg_float_fn)(void*, void*);
+
+typedef uint32_t (*u_cg_main_display_id_fn)(void);
+typedef void* (*u_cg_colorspace_rgb_fn)(void);
+typedef void (*u_cg_colorspace_release_fn)(void*);
+typedef void* (*u_cg_data_provider_fn)(void*, const void*, size_t, void (*)(void*, const void*, size_t));
+typedef void (*u_cg_data_provider_release_fn)(void*);
+typedef void* (*u_cg_image_create_fn)(size_t,
+                                      size_t,
+                                      size_t,
+                                      size_t,
+                                      size_t,
+                                      void*,
+                                      uint32_t,
+                                      void*,
+                                      const u_cg_float_t*,
+                                      int,
+                                      int);
+typedef void (*u_cg_image_release_fn)(void*);
+
+typedef struct u_cocoa_api {
+    void* lib_objc;
+    void* lib_foundation;
+    void* lib_appkit;
+    void* lib_cg;
+
+    u_objc_get_class_fn objc_getClass;
+    u_objc_sel_register_fn sel_registerName;
+    u_objc_pool_push_fn pool_push;
+    u_objc_pool_pop_fn pool_pop;
+
+    u_objc_msg_id_fn msg_id;
+    u_objc_msg_void_fn msg_void;
+    u_objc_msg_void_id_fn msg_void_id;
+    u_objc_msg_void_bool_fn msg_void_bool;
+    u_objc_msg_bool_fn msg_bool;
+    u_objc_msg_bool_long_fn msg_bool_long;
+    u_objc_msg_ulong_fn msg_ulong;
+    u_objc_msg_id_cstr_fn msg_id_cstr;
+    u_objc_msg_cstr_fn msg_cstr;
+    u_objc_msg_id_rect_fn msg_id_rect;
+    u_objc_msg_init_window_fn msg_init_window;
+    u_objc_msg_init_cgimage_fn msg_init_cgimage;
+    u_objc_msg_next_event_fn msg_next_event;
+    u_objc_msg_point_fn msg_point;
+    u_objc_msg_float_fn msg_float;
+
+    u_cg_main_display_id_fn CGMainDisplayID;
+    u_cg_colorspace_rgb_fn CGColorSpaceCreateDeviceRGB;
+    u_cg_colorspace_release_fn CGColorSpaceRelease;
+    u_cg_data_provider_fn CGDataProviderCreateWithData;
+    u_cg_data_provider_release_fn CGDataProviderRelease;
+    u_cg_image_create_fn CGImageCreate;
+    u_cg_image_release_fn CGImageRelease;
+} u_cocoa_api_t;
+
+static int u_cocoa_load_sym(void* lib, void* fn_dst, size_t fn_size, const char* name) {
+    void* sym = dlsym(lib, name);
+    if (!sym) {
+        return 0;
+    }
+    memcpy(fn_dst, &sym, fn_size);
+    return 1;
 }
 
-static int32_t u_gui_run_headless(u_gui_ctx_t* ctx, const char* headless_env) {
+static void u_cocoa_bind_msg(void* msg_sym, void* fn_dst, size_t fn_size) {
+    memcpy(fn_dst, &msg_sym, fn_size);
+}
+
+static void u_cocoa_unload_api(u_cocoa_api_t* api) {
+    if (!api) {
+        return;
+    }
+    if (api->lib_cg) {
+        dlclose(api->lib_cg);
+    }
+    if (api->lib_appkit) {
+        dlclose(api->lib_appkit);
+    }
+    if (api->lib_foundation) {
+        dlclose(api->lib_foundation);
+    }
+    if (api->lib_objc) {
+        dlclose(api->lib_objc);
+    }
+    memset(api, 0, sizeof(*api));
+}
+
+static int u_cocoa_load_api(u_cocoa_api_t* api) {
+    memset(api, 0, sizeof(*api));
+
+    api->lib_objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_GLOBAL);
+    if (!api->lib_objc) {
+        api->lib_objc = dlopen("libobjc.dylib", RTLD_LAZY | RTLD_GLOBAL);
+    }
+    api->lib_foundation = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation",
+                                 RTLD_LAZY | RTLD_GLOBAL);
+    api->lib_appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit",
+                             RTLD_LAZY | RTLD_GLOBAL);
+    api->lib_cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+                         RTLD_LAZY);
+
+    if (!api->lib_objc || !api->lib_foundation || !api->lib_appkit || !api->lib_cg) {
+        u_cocoa_unload_api(api);
+        return 0;
+    }
+
+    void* msg_send = dlsym(api->lib_objc, "objc_msgSend");
+    int ok = (msg_send != NULL);
+    ok &= u_cocoa_load_sym(api->lib_objc, &api->objc_getClass, sizeof(api->objc_getClass), "objc_getClass");
+    ok &= u_cocoa_load_sym(api->lib_objc, &api->sel_registerName, sizeof(api->sel_registerName), "sel_registerName");
+    ok &= u_cocoa_load_sym(api->lib_cg,
+                           &api->CGColorSpaceCreateDeviceRGB,
+                           sizeof(api->CGColorSpaceCreateDeviceRGB),
+                           "CGColorSpaceCreateDeviceRGB");
+    ok &= u_cocoa_load_sym(api->lib_cg,
+                           &api->CGColorSpaceRelease,
+                           sizeof(api->CGColorSpaceRelease),
+                           "CGColorSpaceRelease");
+    ok &= u_cocoa_load_sym(api->lib_cg,
+                           &api->CGDataProviderCreateWithData,
+                           sizeof(api->CGDataProviderCreateWithData),
+                           "CGDataProviderCreateWithData");
+    ok &= u_cocoa_load_sym(api->lib_cg,
+                           &api->CGDataProviderRelease,
+                           sizeof(api->CGDataProviderRelease),
+                           "CGDataProviderRelease");
+    ok &= u_cocoa_load_sym(api->lib_cg, &api->CGImageCreate, sizeof(api->CGImageCreate), "CGImageCreate");
+    ok &= u_cocoa_load_sym(api->lib_cg, &api->CGImageRelease, sizeof(api->CGImageRelease), "CGImageRelease");
+
+    /* Optional runtime helpers */
+    (void)u_cocoa_load_sym(api->lib_objc, &api->pool_push, sizeof(api->pool_push), "objc_autoreleasePoolPush");
+    (void)u_cocoa_load_sym(api->lib_objc, &api->pool_pop, sizeof(api->pool_pop), "objc_autoreleasePoolPop");
+    (void)u_cocoa_load_sym(api->lib_cg, &api->CGMainDisplayID, sizeof(api->CGMainDisplayID), "CGMainDisplayID");
+
+    if (!ok) {
+        u_cocoa_unload_api(api);
+        return 0;
+    }
+
+    u_cocoa_bind_msg(msg_send, &api->msg_id, sizeof(api->msg_id));
+    u_cocoa_bind_msg(msg_send, &api->msg_void, sizeof(api->msg_void));
+    u_cocoa_bind_msg(msg_send, &api->msg_void_id, sizeof(api->msg_void_id));
+    u_cocoa_bind_msg(msg_send, &api->msg_void_bool, sizeof(api->msg_void_bool));
+    u_cocoa_bind_msg(msg_send, &api->msg_bool, sizeof(api->msg_bool));
+    u_cocoa_bind_msg(msg_send, &api->msg_bool_long, sizeof(api->msg_bool_long));
+    u_cocoa_bind_msg(msg_send, &api->msg_ulong, sizeof(api->msg_ulong));
+    u_cocoa_bind_msg(msg_send, &api->msg_id_cstr, sizeof(api->msg_id_cstr));
+    u_cocoa_bind_msg(msg_send, &api->msg_cstr, sizeof(api->msg_cstr));
+    u_cocoa_bind_msg(msg_send, &api->msg_id_rect, sizeof(api->msg_id_rect));
+    u_cocoa_bind_msg(msg_send, &api->msg_init_window, sizeof(api->msg_init_window));
+    u_cocoa_bind_msg(msg_send, &api->msg_init_cgimage, sizeof(api->msg_init_cgimage));
+    u_cocoa_bind_msg(msg_send, &api->msg_next_event, sizeof(api->msg_next_event));
+    u_cocoa_bind_msg(msg_send, &api->msg_point, sizeof(api->msg_point));
+    u_cocoa_bind_msg(msg_send, &api->msg_float, sizeof(api->msg_float));
+
+    return 1;
+}
+
+static void u_gui_cocoa_render_and_blit(u_gui_ctx_t* ctx,
+                                        const u_cocoa_api_t* api,
+                                        void* window,
+                                        void* image_view,
+                                        void* colorspace,
+                                        uint8_t* rgba_buf) {
     u_gui_reset_frame_lists(ctx);
     ctx->use_gdi_text = 0;
+    ctx->needs_redraw = false;
     if (ctx->render_fn) {
         ctx->render_fn(ctx);
     }
 
-    const char* ppm_path = getenv("U_GUI_OUTPUT_PPM");
-    int32_t save_rc = 0;
-    int saved = 0;
-    if (ppm_path && ppm_path[0] != '\0') {
-        save_rc = u_gui_save_ppm(ctx, ppm_path);
-        saved = (save_rc == 0);
+    size_t pixel_count = (size_t)ctx->width * (size_t)ctx->height;
+    for (size_t i = 0u; i < pixel_count; ++i) {
+        const uint8_t* src = ctx->pixels + i * 3u;
+        uint8_t* dst = rgba_buf + i * 4u;
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = 255u;
     }
 
-    const char* summary_env = getenv("U_GUI_SUMMARY");
-    int want_summary = u_gui_is_truthy_env(summary_env) ||
-                       (headless_env && strcmp(headless_env, "verbose") == 0);
-    if (want_summary) {
-        if (saved) {
-            printf("[u_gui] rendered \"%s\" (%dx%d, %lu button(s)) -> %s\n",
-                   ctx->title ? ctx->title : "",
-                   (int)ctx->width,
-                   (int)ctx->height,
-                   (unsigned long)ctx->button_count,
-                   ppm_path);
-        } else {
-            printf("[u_gui] rendered \"%s\" (%dx%d, %lu button(s))\n",
-                   ctx->title ? ctx->title : "",
-                   (int)ctx->width,
-                   (int)ctx->height,
-                   (unsigned long)ctx->button_count);
+    size_t row_bytes = (size_t)ctx->width * 4u;
+    size_t total_bytes = row_bytes * (size_t)ctx->height;
+    void* provider = api->CGDataProviderCreateWithData(NULL, rgba_buf, total_bytes, NULL);
+    if (!provider) {
+        return;
+    }
+
+    void* cg_img = api->CGImageCreate((size_t)ctx->width,
+                                      (size_t)ctx->height,
+                                      8u,
+                                      32u,
+                                      row_bytes,
+                                      colorspace,
+                                      (uint32_t)U_COCOA_CG_ALPHA_NONE_SKIP_LAST,
+                                      provider,
+                                      NULL,
+                                      0,
+                                      0);
+    if (cg_img) {
+        void* cls_ns_image = api->objc_getClass("NSImage");
+        if (cls_ns_image) {
+            void* img_alloc = api->msg_id(cls_ns_image, api->sel_registerName("alloc"));
+            if (img_alloc) {
+                u_cg_size_t sz;
+                sz.width = (u_cg_float_t)ctx->width;
+                sz.height = (u_cg_float_t)ctx->height;
+                void* ns_img = api->msg_init_cgimage(img_alloc,
+                                                     api->sel_registerName("initWithCGImage:size:"),
+                                                     cg_img,
+                                                     sz);
+                if (ns_img) {
+                    api->msg_void_id(image_view, api->sel_registerName("setImage:"), ns_img);
+                    api->msg_void(ns_img, api->sel_registerName("release"));
+                    api->msg_void(window, api->sel_registerName("displayIfNeeded"));
+                }
+            }
+        }
+        api->CGImageRelease(cg_img);
+    }
+
+    api->CGDataProviderRelease(provider);
+}
+
+static int32_t u_gui_run_cocoa(u_gui_ctx_t* ctx) {
+    u_cocoa_api_t api;
+    if (!u_cocoa_load_api(&api)) {
+        return u_gui_run_headless(ctx, NULL);
+    }
+
+    /* Detect headless SSH / CI sessions with no active WindowServer display */
+    if (api.CGMainDisplayID && api.CGMainDisplayID() == 0u) {
+        u_cocoa_unload_api(&api);
+        return u_gui_run_headless(ctx, NULL);
+    }
+
+    void* outer_pool = api.pool_push ? api.pool_push() : NULL;
+
+    void* cls_app = api.objc_getClass("NSApplication");
+    void* cls_win = api.objc_getClass("NSWindow");
+    void* cls_img_view = api.objc_getClass("NSImageView");
+    void* cls_str = api.objc_getClass("NSString");
+    void* cls_date = api.objc_getClass("NSDate");
+
+    if (!cls_app || !cls_win || !cls_img_view || !cls_str || !cls_date) {
+        if (api.pool_pop && outer_pool) {
+            api.pool_pop(outer_pool);
+        }
+        u_cocoa_unload_api(&api);
+        return u_gui_run_headless(ctx, NULL);
+    }
+
+    void* app = api.msg_id(cls_app, api.sel_registerName("sharedApplication"));
+    if (!app) {
+        if (api.pool_pop && outer_pool) {
+            api.pool_pop(outer_pool);
+        }
+        u_cocoa_unload_api(&api);
+        return u_gui_run_headless(ctx, NULL);
+    }
+
+    (void)api.msg_bool_long(app, api.sel_registerName("setActivationPolicy:"), 0L);
+
+    void* colorspace = api.CGColorSpaceCreateDeviceRGB();
+    if (!colorspace) {
+        if (api.pool_pop && outer_pool) {
+            api.pool_pop(outer_pool);
+        }
+        u_cocoa_unload_api(&api);
+        return u_gui_run_headless(ctx, NULL);
+    }
+
+    size_t rgba_bytes = (size_t)ctx->width * (size_t)ctx->height * 4u;
+    uint8_t* rgba_buf = (uint8_t*)calloc(rgba_bytes, 1u);
+    if (!rgba_buf) {
+        api.CGColorSpaceRelease(colorspace);
+        if (api.pool_pop && outer_pool) {
+            api.pool_pop(outer_pool);
+        }
+        u_cocoa_unload_api(&api);
+        return -1;
+    }
+
+    u_cg_rect_t frame;
+    frame.origin.x = 0.0;
+    frame.origin.y = 0.0;
+    frame.size.width = (u_cg_float_t)ctx->width;
+    frame.size.height = (u_cg_float_t)ctx->height;
+
+    unsigned long style = (unsigned long)(U_COCOA_WINDOW_STYLE_TITLED |
+                                          U_COCOA_WINDOW_STYLE_CLOSABLE |
+                                          U_COCOA_WINDOW_STYLE_MINIATURIZABLE);
+
+    void* win_alloc = api.msg_id(cls_win, api.sel_registerName("alloc"));
+    void* window = win_alloc
+                       ? api.msg_init_window(win_alloc,
+                                             api.sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+                                             frame,
+                                             style,
+                                             (unsigned long)U_COCOA_BACKING_STORE_BUFFERED,
+                                             0u)
+                       : NULL;
+    void* view_alloc = api.msg_id(cls_img_view, api.sel_registerName("alloc"));
+    void* image_view = view_alloc
+                           ? api.msg_id_rect(view_alloc, api.sel_registerName("initWithFrame:"), frame)
+                           : NULL;
+
+    if (!window || !image_view) {
+        if (image_view) {
+            api.msg_void(image_view, api.sel_registerName("release"));
+        }
+        if (window) {
+            api.msg_void(window, api.sel_registerName("release"));
+        }
+        free(rgba_buf);
+        api.CGColorSpaceRelease(colorspace);
+        if (api.pool_pop && outer_pool) {
+            api.pool_pop(outer_pool);
+        }
+        u_cocoa_unload_api(&api);
+        return u_gui_run_headless(ctx, NULL);
+    }
+
+    void* title_str = api.msg_id_cstr(cls_str,
+                                      api.sel_registerName("stringWithUTF8String:"),
+                                      ctx->title ? ctx->title : "U-Lang App");
+    if (title_str) {
+        api.msg_void_id(window, api.sel_registerName("setTitle:"), title_str);
+    }
+
+    api.msg_void_bool(window, api.sel_registerName("setReleasedWhenClosed:"), 0u);
+    api.msg_void_id(window, api.sel_registerName("setContentView:"), image_view);
+    api.msg_void(window, api.sel_registerName("center"));
+    api.msg_void_id(window, api.sel_registerName("makeKeyAndOrderFront:"), NULL);
+    api.msg_void(app, api.sel_registerName("finishLaunching"));
+    api.msg_void_bool(app, api.sel_registerName("activateIgnoringOtherApps:"), 1u);
+
+    void* run_loop_mode = NULL;
+    void** default_mode_sym = (void**)dlsym(api.lib_appkit, "NSDefaultRunLoopMode");
+    if (default_mode_sym && *default_mode_sym) {
+        run_loop_mode = *default_mode_sym;
+    } else {
+        run_loop_mode = api.msg_id_cstr(cls_str,
+                                        api.sel_registerName("stringWithUTF8String:"),
+                                        "kCFRunLoopDefaultMode");
+    }
+
+    void* sel_distant_future = api.sel_registerName("distantFuture");
+    void* sel_next_event = api.sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:");
+    void* sel_send_event = api.sel_registerName("sendEvent:");
+    void* sel_update_windows = api.sel_registerName("updateWindows");
+    void* sel_is_visible = api.sel_registerName("isVisible");
+    void* sel_type = api.sel_registerName("type");
+    void* sel_location = api.sel_registerName("locationInWindow");
+    void* sel_characters = api.sel_registerName("characters");
+    void* sel_utf8 = api.sel_registerName("UTF8String");
+    void* sel_modifiers = api.sel_registerName("modifierFlags");
+    void* sel_scroll_dy = api.sel_registerName("scrollingDeltaY");
+
+    u_gui_cocoa_render_and_blit(ctx, &api, window, image_view, colorspace, rgba_buf);
+
+    while (api.msg_bool(window, sel_is_visible)) {
+        void* iter_pool = api.pool_push ? api.pool_push() : NULL;
+        void* until_date = api.msg_id(cls_date, sel_distant_future);
+        void* event = api.msg_next_event(app,
+                                         sel_next_event,
+                                         U_COCOA_EVENT_MASK_ANY,
+                                         until_date,
+                                         run_loop_mode,
+                                         1u);
+        if (event) {
+            unsigned long ev_type = api.msg_ulong(event, sel_type);
+            int repaint = 0;
+
+            if (ev_type == (unsigned long)U_COCOA_EVENT_LEFT_MOUSE_DOWN) {
+                u_cg_point_t pt = api.msg_point(event, sel_location);
+                int32_t mx = (int32_t)pt.x;
+                int32_t my = ctx->height - 1 - (int32_t)pt.y;
+                repaint = u_gui_handle_mouse_down(ctx, mx, my);
+                api.msg_void_id(app, sel_send_event, event);
+            } else if (ev_type == (unsigned long)U_COCOA_EVENT_KEY_DOWN) {
+                unsigned long mods = api.msg_ulong(event, sel_modifiers);
+                if (ctx->focused_textfield_id >= 0 && (mods & U_COCOA_MODIFIER_FLAG_COMMAND) == 0UL) {
+                    void* chars_obj = api.msg_id(event, sel_characters);
+                    const char* utf8 = chars_obj ? api.msg_cstr(chars_obj, sel_utf8) : NULL;
+                    if (utf8) {
+                        for (const char* p = utf8; *p != '\0'; ++p) {
+                            u_gui_inject_char(ctx, *p);
+                            repaint = 1;
+                        }
+                    }
+                } else {
+                    api.msg_void_id(app, sel_send_event, event);
+                }
+            } else if (ev_type == (unsigned long)U_COCOA_EVENT_SCROLL_WHEEL) {
+                u_cg_float_t dy = api.msg_float(event, sel_scroll_dy);
+                int32_t step = (int32_t)(-dy * 10.0);
+                if (dy != 0.0 && step == 0) {
+                    step = (dy > 0.0) ? -1 : 1;
+                }
+                int32_t old_y = ctx->scroll_y;
+                u_gui_scroll_by(ctx, step);
+                if (ctx->scroll_y != old_y) {
+                    repaint = 1;
+                }
+                api.msg_void_id(app, sel_send_event, event);
+            } else {
+                api.msg_void_id(app, sel_send_event, event);
+            }
+
+            api.msg_void(app, sel_update_windows);
+            if ((repaint || ctx->needs_redraw) && api.msg_bool(window, sel_is_visible)) {
+                u_gui_cocoa_render_and_blit(ctx, &api, window, image_view, colorspace, rgba_buf);
+            }
+        }
+
+        if (api.pool_pop && iter_pool) {
+            api.pool_pop(iter_pool);
         }
     }
 
-    return save_rc;
+    api.msg_void(image_view, api.sel_registerName("release"));
+    api.msg_void(window, api.sel_registerName("release"));
+    free(rgba_buf);
+    api.CGColorSpaceRelease(colorspace);
+    if (api.pool_pop && outer_pool) {
+        api.pool_pop(outer_pool);
+    }
+    u_cocoa_unload_api(&api);
+    return 0;
 }
+
+#endif /* _WIN32 / __linux__ / __APPLE__ */
+
+/* ==================== Run Loop & Cleanup ==================== */
 
 int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*)) {
     if (!ctx) {
@@ -1728,6 +2329,8 @@ int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*)) {
     return u_gui_run_win32(ctx);
 #elif defined(__linux__)
     return u_gui_run_x11(ctx);
+#elif defined(__APPLE__)
+    return u_gui_run_cocoa(ctx);
 #else
     return u_gui_run_headless(ctx, NULL);
 #endif

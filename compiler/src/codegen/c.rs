@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::ownership_checker::DropPlan;
-use crate::type_checker::{ResolvedMethod, TypeInfo};
+use crate::type_checker::{ResolvedMethod, TryKind, TypeInfo};
 use std::collections::HashSet;
 
 pub struct CGenerator<'a> {
@@ -21,6 +21,7 @@ pub struct CGenerator<'a> {
     future_types_seen: HashSet<String>,
     uses_async: bool,
     uses_sys_time: bool,
+    pre_stmts: Vec<String>,
     current_actor_state: HashSet<String>,
     current_fn_return: Type,
     current_is_main: bool,
@@ -44,6 +45,7 @@ impl<'a> CGenerator<'a> {
             future_types_seen: HashSet::new(),
             uses_async: false,
             uses_sys_time: false,
+            pre_stmts: Vec::new(),
             current_actor_state: HashSet::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
@@ -85,7 +87,7 @@ impl<'a> CGenerator<'a> {
                     _ => None,
                 }) {
                     self.emit_line(&format!(
-                        "\nint main(void) {{\n    return u_launch_ui_{}();\n}}",
+                        "\nint main(int argc, char** argv) {{\n    u__argc = argc; u__argv = argv;\n    return u_launch_ui_{}();\n}}",
                         first_ui
                     ));
                 }
@@ -174,6 +176,7 @@ impl<'a> CGenerator<'a> {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #ifdef U_CHECK_LEAKS
 #if defined(__GNUC__) || defined(__clang__)
@@ -424,6 +427,47 @@ static inline u_string_t u_env_get_raw(const u_string_t* key) {
     if (!key || !key->data) return u_string_from("");
     const char* val = getenv(key->data);
     return u_string_from(val ? val : "");
+}
+
+static int u__argc = 0;
+static char** u__argv = NULL;
+
+static inline bool u__is_ascii_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static inline u_string_t u_str_trim(const u_string_t* s) {
+    if (!s || !s->data || s->len == 0) return u_string_from("");
+    size_t start = 0;
+    size_t end = s->len;
+    while (start < end && u__is_ascii_space(s->data[start])) start++;
+    while (end > start && u__is_ascii_space(s->data[end - 1])) end--;
+    return u_str_slice(s, (int64_t)start, (int64_t)end);
+}
+
+static inline int64_t u_str_parse_i64(const u_string_t* s) {
+    u__io_last_ok = false;
+    u_string_t trimmed = u_str_trim(s);
+    if (trimmed.len == 0) {
+        u_string_drop(&trimmed);
+        return 0;
+    }
+    errno = 0;
+    char* endp = NULL;
+    long long v = strtoll(trimmed.data, &endp, 10);
+    bool ok = (errno == 0 && endp != trimmed.data && *endp == '\0');
+    u_string_drop(&trimmed);
+    u__io_last_ok = ok;
+    return ok ? (int64_t)v : 0;
+}
+
+static inline int32_t u_proc_exec(const u_string_t* cmd) {
+    if (!cmd || !cmd->data) return -1;
+    return (int32_t)system(cmd->data);
+}
+
+static inline void u_proc_exit(int32_t code) {
+    exit((int)code);
 }
 
 "#,
@@ -880,6 +924,41 @@ static inline void u_thread_join(u_thread_t t) {
             self.emit_line("return dst;");
             self.indent -= 1;
             self.emit_line("}\n");
+        }
+        if self.vec_types_seen.contains("String") {
+            self.out.push_str(
+                r#"static inline u_vec_String u_str_split(const u_string_t* s, const u_string_t* sep) {
+    u_vec_String out = u_vec_new_String();
+    if (!s || !s->data) return out;
+    if (!sep || !sep->data || sep->len == 0) {
+        u_vec_push_String(&out, u_string_clone(s));
+        return out;
+    }
+    size_t start = 0;
+    size_t i = 0;
+    while (i + sep->len <= s->len) {
+        if (memcmp(s->data + i, sep->data, sep->len) == 0) {
+            u_vec_push_String(&out, u_str_slice(s, (int64_t)start, (int64_t)i));
+            i += sep->len;
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    u_vec_push_String(&out, u_str_slice(s, (int64_t)start, (int64_t)s->len));
+    return out;
+}
+
+static inline u_vec_String u_env_args(void) {
+    u_vec_String out = u_vec_new_String();
+    for (int i = 0; i < u__argc; i++) {
+        u_vec_push_String(&out, u_string_from(u__argv && u__argv[i] ? u__argv[i] : ""));
+    }
+    return out;
+}
+
+"#,
+            );
         }
     }
 
@@ -1428,7 +1507,7 @@ static inline void u_thread_join(u_thread_t t) {
 
     fn fn_signature(&self, f: &FunctionDecl, owner: Option<&str>, is_actor: bool) -> String {
         if owner.is_none() && f.name == "main" {
-            return "int main(void)".to_string();
+            return "int main(int argc, char** argv)".to_string();
         }
         let ret = if f.is_async && owner.is_none() {
             format!("u_future_{}*", mangle_type(&f.return_type))
@@ -1482,6 +1561,7 @@ static inline void u_thread_join(u_thread_t t) {
         self.indent += 1;
 
         if self.current_is_main {
+            self.emit_line("u__argc = argc; u__argv = argv;");
             self.emit_line("#ifdef U_CHECK_LEAKS");
             self.emit_line("atexit(u__check_leaks_atexit);");
             self.emit_line("#endif");
@@ -1641,6 +1721,7 @@ static inline void u_thread_join(u_thread_t t) {
                     .unwrap_or(Type::I32);
                 let cname = c_ident(name);
                 let rhs = self.emit_expr(value);
+                self.flush_pre_stmts();
                 self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&ty) {
@@ -1654,6 +1735,7 @@ static inline void u_thread_join(u_thread_t t) {
                     // Compute RHS first into a temp (handles `s = string_concat(&s, &other)` safely!)
                     let tmp = self.next_tmp("rhs");
                     let rhs = self.emit_expr(value);
+                    self.flush_pre_stmts();
                     self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &var_ty), rhs));
                     let drop_call = self.emit_drop_call(&format!("&{}", cname), &var_ty);
                     self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, drop_call));
@@ -1674,6 +1756,7 @@ static inline void u_thread_join(u_thread_t t) {
                     let v_code = self.emit_vec_ptr(vec_expr);
                     let i_code = self.emit_expr(index);
                     let rhs = self.emit_expr(value);
+                    self.flush_pre_stmts();
                     if self.type_info.type_needs_drop(&elem_ty) {
                         let tmp = self.next_tmp("rhs");
                         let slot = self.next_tmp("slot");
@@ -1699,6 +1782,7 @@ static inline void u_thread_join(u_thread_t t) {
                 } else {
                     let lhs = self.emit_lvalue(target);
                     let rhs = self.emit_expr(value);
+                    self.flush_pre_stmts();
                     self.emit_line(&format!("{} = {};", lhs, rhs));
                     // If re-initializing a moved owned variable, restore drop flag
                     if let ExprKind::Ident(var_name) = &target.kind {
@@ -1718,6 +1802,7 @@ static inline void u_thread_join(u_thread_t t) {
                 else_branch,
             } => {
                 let cond = self.emit_expr(condition);
+                self.flush_pre_stmts();
                 self.emit_line(&format!("if ({}) {{", cond));
                 self.indent += 1;
                 for s in then_branch {
@@ -1758,6 +1843,7 @@ static inline void u_thread_join(u_thread_t t) {
                     _ => (false, String::new()),
                 };
                 let scr_val = self.emit_expr(scrutinee);
+                self.flush_pre_stmts();
                 let mtmp = self.next_tmp("match");
                 self.emit_line("{");
                 self.indent += 1;
@@ -1900,6 +1986,149 @@ static inline void u_thread_join(u_thread_t t) {
                 self.indent -= 1;
                 self.emit_line("}");
             }
+            StmtKind::ForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let iter_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&iterable.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let item_ty = self
+                    .type_info
+                    .var_types
+                    .get(&stmt.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let cvar = c_ident(variable);
+
+                match &iter_ty {
+                    Type::I32 | Type::I64 => {
+                        let cty = self.type_to_c(&iter_ty);
+                        let e_expr = self.emit_expr(iterable);
+                        self.flush_pre_stmts();
+                        let end_tmp = self.next_tmp("end");
+                        self.emit_line("{");
+                        self.indent += 1;
+                        self.emit_line(&format!("{} {} = {};", cty, end_tmp, e_expr));
+                        self.emit_line(&format!(
+                            "for ({0} {1} = 0; {1} < {2}; {1}++) {{",
+                            cty, cvar, end_tmp
+                        ));
+                        self.indent += 1;
+                        self.emit_line(&format!("(void){};", cvar));
+                        for s in body {
+                            self.emit_stmt(s);
+                        }
+                        if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
+                            self.emit_drops(&drops);
+                        }
+                        self.indent -= 1;
+                        self.emit_line("}");
+                        self.indent -= 1;
+                        self.emit_line("}");
+                    }
+                    Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Vec(_)) => {
+                        let it_code = self.emit_expr(iterable);
+                        self.flush_pre_stmts();
+                        let it_tmp = self.next_tmp("iter");
+                        let idx_tmp = self.next_tmp("idx");
+                        self.emit_line("{");
+                        self.indent += 1;
+                        self.emit_line(&format!(
+                            "{} = {};",
+                            self.param_to_c(&it_tmp, &iter_ty),
+                            it_code
+                        ));
+                        self.emit_line(&format!(
+                            "for (size_t {0} = 0; {0} < {1}->len; {0}++) {{",
+                            idx_tmp, it_tmp
+                        ));
+                        self.indent += 1;
+                        self.emit_line(&format!(
+                            "{} = &({}->data[{}]);",
+                            self.param_to_c(&cvar, &item_ty),
+                            it_tmp,
+                            idx_tmp
+                        ));
+                        self.emit_line(&format!("(void){};", cvar));
+                        for s in body {
+                            self.emit_stmt(s);
+                        }
+                        if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
+                            self.emit_drops(&drops);
+                        }
+                        self.indent -= 1;
+                        self.emit_line("}");
+                        self.indent -= 1;
+                        self.emit_line("}");
+                    }
+                    Type::Vec(_) => {
+                        let is_place = is_place_expr(iterable);
+                        let it_code = self.emit_expr(iterable);
+                        self.flush_pre_stmts();
+                        let it_tmp = self.next_tmp("iter");
+                        let idx_tmp = self.next_tmp("idx");
+                        self.emit_line("{");
+                        self.indent += 1;
+                        if is_place {
+                            self.emit_line(&format!(
+                                "{} const* {} = &({});",
+                                self.type_to_c(&iter_ty),
+                                it_tmp,
+                                it_code
+                            ));
+                            self.emit_line(&format!(
+                                "for (size_t {0} = 0; {0} < {1}->len; {0}++) {{",
+                                idx_tmp, it_tmp
+                            ));
+                            self.indent += 1;
+                            self.emit_line(&format!(
+                                "{} = {}->data[{}];",
+                                self.param_to_c(&cvar, &item_ty),
+                                it_tmp,
+                                idx_tmp
+                            ));
+                        } else {
+                            self.emit_line(&format!(
+                                "{} = {};",
+                                self.param_to_c(&it_tmp, &iter_ty),
+                                it_code
+                            ));
+                            self.emit_line(&format!(
+                                "for (size_t {0} = 0; {0} < {1}.len; {0}++) {{",
+                                idx_tmp, it_tmp
+                            ));
+                            self.indent += 1;
+                            self.emit_line(&format!(
+                                "{} = {}.data[{}];",
+                                self.param_to_c(&cvar, &item_ty),
+                                it_tmp,
+                                idx_tmp
+                            ));
+                        }
+                        self.emit_line(&format!("(void){};", cvar));
+                        for s in body {
+                            self.emit_stmt(s);
+                        }
+                        if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
+                            self.emit_drops(&drops);
+                        }
+                        self.indent -= 1;
+                        self.emit_line("}");
+                        if !is_place {
+                            let dcall = self.emit_drop_call(&format!("&{}", it_tmp), &iter_ty);
+                            self.emit_line(&dcall);
+                        }
+                        self.indent -= 1;
+                        self.emit_line("}");
+                    }
+                    _ => {}
+                }
+            }
             StmtKind::Return(opt_expr) => {
                 let early_drops = self
                     .drop_plan
@@ -1924,6 +2153,7 @@ static inline void u_thread_join(u_thread_t t) {
                             self.current_fn_return.clone()
                         };
                         let val = self.emit_expr(expr);
+                        self.flush_pre_stmts();
                         if early_drops.is_empty() {
                             self.emit_line(&format!("return {};", val));
                         } else {
@@ -2026,6 +2256,7 @@ static inline void u_thread_join(u_thread_t t) {
                     .cloned()
                     .unwrap_or(Type::Void);
                 let code = self.emit_expr(expr);
+                self.flush_pre_stmts();
                 if self.type_info.type_needs_drop(&expr_ty) {
                     // Unused owned rvalue statement: drop immediately so it doesn't leak!
                     let tmp = self.next_tmp("unused");
@@ -2054,6 +2285,16 @@ static inline void u_thread_join(u_thread_t t) {
                 let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
                 self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, dcall));
             }
+        }
+    }
+
+    fn flush_pre_stmts(&mut self) {
+        if self.pre_stmts.is_empty() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.pre_stmts);
+        for line in lines {
+            self.emit_line(&line);
         }
     }
 
@@ -2193,6 +2434,84 @@ static inline void u_thread_join(u_thread_t t) {
                 };
                 let fut_code = self.emit_expr(operand);
                 format!("u_future_await_{}({})", mangle_type(&inner_ty), fut_code)
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                let val = self.emit_expr(inner);
+                format!("(({})({}))", self.type_to_c(ty), val)
+            }
+            ExprKind::Try(operand) => {
+                let val = self.emit_expr(operand);
+                let early_drops = self
+                    .drop_plan
+                    .early_exit_drops
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or_default();
+                match self.type_info.try_info.get(&expr.id).cloned() {
+                    Some(TryKind::Result {
+                        expr_enum,
+                        ret_enum,
+                        ok_tag,
+                        err_tag,
+                        err_ty,
+                    }) => {
+                        let t = self.next_tmp("try");
+                        let e_var = self.next_tmp("err");
+                        self.pre_stmts
+                            .push(format!("u_type_{} {} = {};", expr_enum, t, val));
+                        self.pre_stmts
+                            .push(format!("if ({}.tag == {}) {{", t, err_tag));
+                        self.pre_stmts.push(format!(
+                            "    {} = {}.data.v{};",
+                            self.param_to_c(&e_var, &err_ty),
+                            t,
+                            err_tag
+                        ));
+                        for (var_name, ty) in &early_drops {
+                            if self.type_info.type_needs_drop(ty)
+                                && !self.current_actor_state.contains(var_name)
+                            {
+                                let cname = c_ident(var_name);
+                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                                self.pre_stmts
+                                    .push(format!("    if (__drop_{}) {{ {} }}", cname, dcall));
+                            }
+                        }
+                        self.pre_stmts.push(format!(
+                            "    return u_make_{}__Err({});",
+                            ret_enum, e_var
+                        ));
+                        self.pre_stmts.push("}".to_string());
+                        format!("{}.data.v{}", t, ok_tag)
+                    }
+                    Some(TryKind::Option {
+                        expr_enum,
+                        ret_enum,
+                        some_tag,
+                        none_tag,
+                    }) => {
+                        let t = self.next_tmp("try");
+                        self.pre_stmts
+                            .push(format!("u_type_{} {} = {};", expr_enum, t, val));
+                        self.pre_stmts
+                            .push(format!("if ({}.tag == {}) {{", t, none_tag));
+                        for (var_name, ty) in &early_drops {
+                            if self.type_info.type_needs_drop(ty)
+                                && !self.current_actor_state.contains(var_name)
+                            {
+                                let cname = c_ident(var_name);
+                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                                self.pre_stmts
+                                    .push(format!("    if (__drop_{}) {{ {} }}", cname, dcall));
+                            }
+                        }
+                        self.pre_stmts
+                            .push(format!("    return u_make_{}__None();", ret_enum));
+                        self.pre_stmts.push("}".to_string());
+                        format!("{}.data.v{}", t, some_tag)
+                    }
+                    None => val,
+                }
             }
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
@@ -2335,6 +2654,16 @@ static inline void u_thread_join(u_thread_t t) {
                 self.emit_expr(&args[0]),
                 self.emit_expr(&args[1])
             ),
+            "str_trim" => format!("u_str_trim({})", self.emit_expr(&args[0])),
+            "str_parse_i64" => format!("u_str_parse_i64({})", self.emit_expr(&args[0])),
+            "str_split" => format!(
+                "u_str_split({}, {})",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "env_args" => "u_env_args()".to_string(),
+            "proc_exec" => format!("u_proc_exec({})", self.emit_expr(&args[0])),
+            "proc_exit" => format!("u_proc_exit((int32_t)({}))", self.emit_expr(&args[0])),
             "vec_new" => {
                 let inner_ty = match self.type_info.expr_types.get(&call_id) {
                     Some(Type::Vec(inner)) => (**inner).clone(),
@@ -2619,7 +2948,9 @@ fn program_uses_time(program: &Program) -> bool {
             ExprKind::Binary { left, right, .. } => expr_uses_time(left) || expr_uses_time(right),
             ExprKind::Unary { operand, .. }
             | ExprKind::Borrow { operand, .. }
-            | ExprKind::Await(operand) => expr_uses_time(operand),
+            | ExprKind::Await(operand)
+            | ExprKind::Try(operand)
+            | ExprKind::Cast { expr: operand, .. } => expr_uses_time(operand),
             ExprKind::MethodCall { receiver, args, .. } => {
                 expr_uses_time(receiver) || args.iter().any(expr_uses_time)
             }
@@ -2660,6 +2991,9 @@ fn program_uses_time(program: &Program) -> bool {
                 StmtKind::ForRange {
                     start, end, body, ..
                 } => expr_uses_time(start) || expr_uses_time(end) || stmts_use_time(body),
+                StmtKind::ForEach { iterable, body, .. } => {
+                    expr_uses_time(iterable) || stmts_use_time(body)
+                }
                 StmtKind::Return(opt) => opt.as_ref().map(expr_uses_time).unwrap_or(false),
                 StmtKind::Unsafe(body) => stmts_use_time(body),
                 StmtKind::Expr(e) => expr_uses_time(e),

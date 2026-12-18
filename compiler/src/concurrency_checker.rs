@@ -135,6 +135,7 @@ impl<'a> ConcurrencyChecker<'a> {
                 }
                 StmtKind::While { body, .. }
                 | StmtKind::ForRange { body, .. }
+                | StmtKind::ForEach { body, .. }
                 | StmtKind::Unsafe(body) => {
                     self.check_method_stmts(actor_name, state_names, body);
                 }

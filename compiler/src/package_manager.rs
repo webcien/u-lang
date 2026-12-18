@@ -320,6 +320,29 @@ pub struct PackageBundle {
     pub sha256: Option<String>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+/// A registry package search result entry returned by `GET /api/v1/search?q=...`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub name: String,
+    #[serde(default)]
+    pub latest: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub versions: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub keywords: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct PackageIndexEntry {
     #[allow(dead_code)]
@@ -449,17 +472,26 @@ path = "src/main.ul"
         let cache_path = self.cache_dir.join(package_name).join(&version);
         if cache_path.exists() {
             println!("Package already in cache: {}", cache_path.display());
+            let existing_sha = lockfile
+                .as_ref()
+                .and_then(|lf| lf.find_package(package_name, &version))
+                .map(|p| p.sha256.clone())
+                .filter(|s| !s.is_empty());
+            let sha256 = existing_sha.unwrap_or_else(|| {
+                let manifest = fs::read_to_string(cache_path.join("ul.toml")).unwrap_or_default();
+                let files = self.collect_package_files(&cache_path).unwrap_or_default();
+                compute_bundle_sha256(&manifest, &files)
+            });
             let locked = LockedPackage {
                 name: package_name.to_string(),
                 version: version.clone(),
                 source: format!("registry+{}", self.registry_url),
-                sha256: lockfile
-                    .as_ref()
-                    .and_then(|lf| lf.find_package(package_name, &version))
-                    .map(|p| p.sha256.clone())
-                    .unwrap_or_default(),
+                sha256,
                 dependencies: Vec::new(),
             };
+            if let Some(lf) = lockfile {
+                lf.upsert_package(locked.clone());
+            }
             return Ok(locked);
         }
 
@@ -864,6 +896,198 @@ path = "src/main.ul"
     }
 
     // ========================================================================
+    // ul search
+    // ========================================================================
+
+    pub fn search(&self, query: &str) -> Result<Vec<SearchResult>, String> {
+        let encoded = percent_encode_query(query);
+        let url = format!(
+            "{}/search?q={}",
+            self.registry_url.trim_end_matches('/'),
+            encoded
+        );
+        let (status, body) = self.http_request("GET", &url, None)?;
+        if status != 200 {
+            return Err(format!(
+                "Registry search failed (HTTP {}): {}",
+                status, body
+            ));
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| format!("Invalid registry search response: {}", e))
+    }
+
+    // ========================================================================
+    // ul add
+    // ========================================================================
+
+    pub fn add_dependency(
+        &self,
+        manifest_path: &Path,
+        package_name: &str,
+        version_req: Option<&str>,
+    ) -> Result<String, String> {
+        validate_package_name(package_name)?;
+
+        let mut package = self.read_manifest(manifest_path)?;
+
+        let req_str = match version_req {
+            Some(r) => {
+                let trimmed = r.trim();
+                if trimmed.parse::<VersionReq>().is_err() && trimmed.parse::<Version>().is_err() {
+                    return Err(format!(
+                        "Invalid version requirement '{}' for '{}'",
+                        trimmed, package_name
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => {
+                let latest = self.resolve_latest(package_name)?;
+                if !self.is_valid_semver(&latest) {
+                    return Err(format!(
+                        "Registry returned invalid semver version '{}' for '{}'",
+                        latest, package_name
+                    ));
+                }
+                format!("^{}", latest)
+            }
+        };
+
+        let lock_path = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(LOCKFILE_NAME);
+        let mut lockfile = if lock_path.is_file() {
+            Lockfile::read_from(&lock_path)?
+        } else {
+            Lockfile::new()
+        };
+
+        // Install and record first so ul.toml is never mutated if resolution/download fails.
+        let locked = self.install_and_record(package_name, Some(&req_str), Some(&mut lockfile))?;
+
+        package
+            .dependencies
+            .insert(package_name.to_string(), Dependency::Simple(req_str));
+
+        let toml_val = toml::Value::try_from(&package)
+            .map_err(|e| format!("Failed to serialize ul.toml: {}", e))?;
+        let updated_toml = toml::to_string_pretty(&toml_val)
+            .map_err(|e| format!("Failed to serialize ul.toml: {}", e))?;
+        fs::write(manifest_path, updated_toml)
+            .map_err(|e| format!("Failed to write {}: {}", manifest_path.display(), e))?;
+
+        lockfile.write_to(&lock_path)?;
+
+        Ok(locked.version)
+    }
+
+    // ========================================================================
+    // Strict Lockfile Verification (--locked)
+    // ========================================================================
+
+    pub fn verify_lockfile(&self, manifest_path: &Path) -> Result<(), String> {
+        let package = self.read_manifest(manifest_path)?;
+
+        let mut registry_deps: Vec<(&str, &str)> = Vec::new();
+        for (dep_name, dep_spec) in &package.dependencies {
+            match dep_spec {
+                Dependency::Simple(req) => {
+                    registry_deps.push((dep_name.as_str(), req.as_str()));
+                }
+                Dependency::Detailed(d) if d.path.is_none() && d.git.is_none() => {
+                    let req = d.version.as_deref().unwrap_or("*");
+                    registry_deps.push((dep_name.as_str(), req));
+                }
+                Dependency::Detailed(_) => {}
+            }
+        }
+
+        if registry_deps.is_empty() {
+            return Ok(());
+        }
+
+        registry_deps.sort_by_key(|(name, _)| *name);
+
+        let lock_path = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(LOCKFILE_NAME);
+        if !lock_path.is_file() {
+            return Err(
+                "--locked build requires 'ul.lock' (run 'ul pkg update' to generate it)".to_string(),
+            );
+        }
+
+        let lockfile = Lockfile::read_from(&lock_path)?;
+
+        for (dep_name, raw_req) in registry_deps {
+            let req: VersionReq = raw_req.trim().parse().map_err(|e| {
+                format!(
+                    "Invalid version requirement '{}' for dependency '{}' in ul.toml: {}",
+                    raw_req, dep_name, e
+                )
+            })?;
+
+            let candidates: Vec<&LockedPackage> = lockfile
+                .packages
+                .iter()
+                .filter(|p| p.name == dep_name)
+                .collect();
+
+            if candidates.is_empty() {
+                return Err(format!(
+                    "Dependency '{}' is missing from ul.lock (run 'ul pkg update')",
+                    dep_name
+                ));
+            }
+
+            let mut parsed_candidates: Vec<(&LockedPackage, Version)> =
+                Vec::with_capacity(candidates.len());
+            for &pkg in &candidates {
+                let ver: Version = pkg.version.parse().map_err(|e| {
+                    format!(
+                        "Locked package '{}' has invalid semver version '{}' in ul.lock: {}",
+                        dep_name, pkg.version, e
+                    )
+                })?;
+                parsed_candidates.push((pkg, ver));
+            }
+
+            let matching: Vec<&LockedPackage> = parsed_candidates
+                .iter()
+                .filter(|(_, ver)| req.matches(ver))
+                .map(|(pkg, _)| *pkg)
+                .collect();
+
+            if matching.is_empty() {
+                let locked_vers: Vec<&str> =
+                    candidates.iter().map(|p| p.version.as_str()).collect();
+                return Err(format!(
+                    "Dependency '{}' requirement '{}' is not satisfied by locked version(s) [{}] in ul.lock",
+                    dep_name,
+                    raw_req,
+                    locked_vers.join(", ")
+                ));
+            }
+
+            for pkg in matching {
+                if pkg.sha256.len() != 64 || !pkg.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "Locked package '{} {}' has missing or invalid SHA-256 checksum in ul.lock",
+                        pkg.name, pkg.version
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    // ========================================================================
     // Helper Methods
     // ========================================================================
 
@@ -931,6 +1155,23 @@ impl DependencyResolver {
 // ============================================================================
 // URL Validation Helpers
 // ============================================================================
+
+/// Percent-encode a query parameter value per RFC 3986 unreserved characters
+/// (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`), encoding all other UTF-8 bytes as `%XX`.
+pub fn percent_encode_query(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
 
 /// Parse an `http://` or `https://` URL into `(host, port, path)`, rejecting CRLF/whitespace injection.
 fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
@@ -1398,6 +1639,213 @@ linux-dep = { path = "../linux-dep" }
         assert_eq!(
             roots_linux.get("linux-dep"),
             Some(&fs::canonicalize(&linux_dep_src).unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_percent_encode_query() {
+        assert_eq!(percent_encode_query("abc-XYZ_0.9~"), "abc-XYZ_0.9~");
+        assert_eq!(percent_encode_query("http client"), "http%20client");
+        assert_eq!(percent_encode_query("a&b=c?d#e"), "a%26b%3Dc%3Fd%23e");
+        assert_eq!(
+            percent_encode_query("foo\r\nX-Injected: 1"),
+            "foo%0D%0AX-Injected%3A%201"
+        );
+        // UTF-8 multi-byte sequence ("café" -> c, a, f, 0xC3, 0xA9)
+        assert_eq!(percent_encode_query("café"), "caf%C3%A9");
+        assert_eq!(percent_encode_query(""), "");
+    }
+
+    #[test]
+    fn test_search_result_deserializes_registry_json() {
+        // Matches u-registry PackageEntry JSON including `"description": null`.
+        let raw = r#"[
+            {
+                "name": "http-kit",
+                "versions": ["1.0.0", "1.2.0"],
+                "latest": "1.2.0",
+                "description": "Fast HTTP toolkit",
+                "keywords": ["http", "web"]
+            },
+            {
+                "name": "minimal-pkg",
+                "versions": ["0.1.0"],
+                "latest": "0.1.0",
+                "description": null,
+                "keywords": []
+            },
+            {
+                "name": "sparse-pkg"
+            }
+        ]"#;
+
+        let results: Vec<SearchResult> =
+            serde_json::from_str(raw).expect("should deserialize u-registry search response");
+        assert_eq!(results.len(), 3);
+
+        assert_eq!(results[0].name, "http-kit");
+        assert_eq!(results[0].latest.as_deref(), Some("1.2.0"));
+        assert_eq!(results[0].versions, vec!["1.0.0", "1.2.0"]);
+        assert_eq!(results[0].description, "Fast HTTP toolkit");
+        assert_eq!(results[0].keywords, vec!["http", "web"]);
+
+        assert_eq!(results[1].name, "minimal-pkg");
+        assert_eq!(results[1].description, "");
+        assert!(results[1].keywords.is_empty());
+
+        assert_eq!(results[2].name, "sparse-pkg");
+        assert_eq!(results[2].latest, None);
+        assert!(results[2].versions.is_empty());
+        assert_eq!(results[2].description, "");
+        assert!(results[2].keywords.is_empty());
+    }
+
+    #[test]
+    fn test_verify_lockfile_scenarios() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "u_lang_pm_verify_lock_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&tmp_root).unwrap();
+
+        let pm = PackageManager::new();
+        let valid_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        // 1. Path-only and git-only manifest without ul.lock passes.
+        let path_only_dir = tmp_root.join("path_only");
+        fs::create_dir_all(&path_only_dir).unwrap();
+        let path_only_manifest = path_only_dir.join("ul.toml");
+        fs::write(
+            &path_only_manifest,
+            r#"
+[package]
+name = "local-app"
+version = "0.1.0"
+
+[dependencies]
+local-lib = { path = "../local-lib" }
+git-lib = { git = "https://github.com/example/git-lib.git" }
+"#,
+        )
+        .unwrap();
+        assert!(pm.verify_lockfile(&path_only_manifest).is_ok());
+
+        // 2. Registry dependency with missing ul.lock fails.
+        let reg_dir = tmp_root.join("reg_app");
+        fs::create_dir_all(&reg_dir).unwrap();
+        let reg_manifest = reg_dir.join("ul.toml");
+        fs::write(
+            &reg_manifest,
+            r#"
+[package]
+name = "reg-app"
+version = "0.1.0"
+
+[dependencies]
+u-http = "^1.0.0"
+u-json = { version = ">=0.2.0, <1.0.0" }
+local-lib = { path = "../local-lib" }
+"#,
+        )
+        .unwrap();
+        let err_missing = pm
+            .verify_lockfile(&reg_manifest)
+            .expect_err("missing ul.lock must fail");
+        assert!(
+            err_missing.contains("--locked") && err_missing.contains("ul.lock"),
+            "unexpected error: {}",
+            err_missing
+        );
+
+        // 3. Valid lockfile passes.
+        let lock_path = reg_dir.join(LOCKFILE_NAME);
+        let mut lockfile = Lockfile::new();
+        lockfile.upsert_package(LockedPackage {
+            name: "u-http".to_string(),
+            version: "1.2.3".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+        });
+        lockfile.upsert_package(LockedPackage {
+            name: "u-json".to_string(),
+            version: "0.5.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+        });
+        lockfile.write_to(&lock_path).unwrap();
+        assert!(pm.verify_lockfile(&reg_manifest).is_ok());
+
+        // 4. Incompatible version in ul.lock fails.
+        let mut bad_ver_lock = Lockfile::new();
+        bad_ver_lock.upsert_package(LockedPackage {
+            name: "u-http".to_string(),
+            version: "2.0.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+        });
+        bad_ver_lock.upsert_package(LockedPackage {
+            name: "u-json".to_string(),
+            version: "0.5.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+        });
+        bad_ver_lock.write_to(&lock_path).unwrap();
+        let err_ver = pm
+            .verify_lockfile(&reg_manifest)
+            .expect_err("incompatible version must fail");
+        assert!(
+            err_ver.contains("u-http"),
+            "expected error to name offending package u-http, got: {}",
+            err_ver
+        );
+
+        // 5. Missing/empty SHA-256 fails.
+        let mut empty_sha_lock = lockfile.clone();
+        empty_sha_lock.upsert_package(LockedPackage {
+            name: "u-http".to_string(),
+            version: "1.2.3".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: String::new(),
+            dependencies: vec![],
+        });
+        empty_sha_lock.write_to(&lock_path).unwrap();
+        let err_empty_sha = pm
+            .verify_lockfile(&reg_manifest)
+            .expect_err("empty sha256 must fail");
+        assert!(
+            err_empty_sha.contains("u-http"),
+            "expected error to name offending package u-http, got: {}",
+            err_empty_sha
+        );
+
+        // 6. Corrupt (non-hex) SHA-256 fails.
+        let mut bad_sha_lock = lockfile.clone();
+        bad_sha_lock.upsert_package(LockedPackage {
+            name: "u-json".to_string(),
+            version: "0.5.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: "z".repeat(64),
+            dependencies: vec![],
+        });
+        bad_sha_lock.write_to(&lock_path).unwrap();
+        let err_bad_sha = pm
+            .verify_lockfile(&reg_manifest)
+            .expect_err("corrupt sha256 must fail");
+        assert!(
+            err_bad_sha.contains("u-json"),
+            "expected error to name offending package u-json, got: {}",
+            err_bad_sha
         );
 
         let _ = fs::remove_dir_all(&tmp_root);

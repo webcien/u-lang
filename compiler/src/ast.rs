@@ -321,6 +321,11 @@ pub enum StmtKind {
         end: Expression,
         body: Vec<Statement>,
     },
+    ForEach {
+        variable: String,
+        iterable: Expression,
+        body: Vec<Statement>,
+    },
     Return(Option<Expression>),
     Break,
     Continue,
@@ -406,6 +411,11 @@ pub enum ExprKind {
         actor_name: String,
     },
     Await(Box<Expression>),
+    Try(Box<Expression>),
+    Cast {
+        expr: Box<Expression>,
+        ty: Type,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

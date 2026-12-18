@@ -111,6 +111,23 @@ pub enum ResolvedMethod {
     },
 }
 
+#[derive(Debug, Clone)]
+pub enum TryKind {
+    Result {
+        expr_enum: String,
+        ret_enum: String,
+        ok_tag: usize,
+        err_tag: usize,
+        err_ty: Type,
+    },
+    Option {
+        expr_enum: String,
+        ret_enum: String,
+        some_tag: usize,
+        none_tag: usize,
+    },
+}
+
 /// Side table produced by `TypeChecker` so downstream passes never guess types.
 #[derive(Debug, Default, Clone)]
 pub struct TypeInfo {
@@ -125,6 +142,8 @@ pub struct TypeInfo {
     pub method_resolutions: HashMap<NodeId, ResolvedMethod>,
     /// Match arm `NodeId` -> resolved `(enum_name, variant_tag, binding_type)` (None tag = wildcard).
     pub match_arm_info: HashMap<NodeId, (String, Option<usize>, Option<Type>)>,
+    /// `?` try expression `NodeId` -> resolved propagation metadata for C codegen.
+    pub try_info: HashMap<NodeId, TryKind>,
 }
 
 impl TypeInfo {
@@ -1004,6 +1023,49 @@ impl TypeChecker {
                 self.exit_scope();
                 false
             }
+            StmtKind::ForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let it_ty = self.check_expr(iterable, None, ctx);
+                let item_ty = match &it_ty {
+                    Type::Ref { mutable, inner } => match inner.as_ref() {
+                        Type::Vec(elem) => Type::Ref {
+                            mutable: *mutable,
+                            inner: elem.clone(),
+                        },
+                        other => {
+                            self.error(
+                                "E0305",
+                                format!("cannot iterate over '&{}' (expected Vec<T> or integer)", other),
+                                iterable.span,
+                            );
+                            Type::I32
+                        }
+                    },
+                    Type::Vec(elem) => (**elem).clone(),
+                    Type::I32 => Type::I32,
+                    Type::I64 => Type::I64,
+                    other => {
+                        self.error(
+                            "E0305",
+                            format!("cannot iterate over type '{}' (expected Vec<T>, &Vec<T>, or integer)", other),
+                            iterable.span,
+                        );
+                        Type::I32
+                    }
+                };
+                self.info.var_types.insert(stmt.id, item_ty.clone());
+                self.enter_scope();
+                let item_mut = matches!(item_ty, Type::Ref { mutable: true, .. });
+                self.bind_local(variable.clone(), item_ty, item_mut);
+                ctx.loop_depth += 1;
+                self.check_block_statements(body, ctx);
+                ctx.loop_depth -= 1;
+                self.exit_scope();
+                false
+            }
             StmtKind::Return(opt_expr) => {
                 match opt_expr {
                     None => {
@@ -1485,6 +1547,22 @@ impl TypeChecker {
                     }
                 }
             }
+            ExprKind::Cast { expr: inner, ty } => {
+                self.validate_type(ty, expr.span);
+                let src_ty = self.check_expr(inner, None, ctx);
+                let valid = (src_ty.is_numeric() && ty.is_numeric())
+                    || (src_ty == Type::Bool && ty.is_integer())
+                    || src_ty == *ty;
+                if !valid {
+                    self.error(
+                        "E0301",
+                        format!("invalid cast from '{}' to '{}'", src_ty, ty),
+                        expr.span,
+                    );
+                }
+                ty.clone()
+            }
+            ExprKind::Try(operand) => self.check_try_expr(expr.id, operand, expr.span, ctx),
             ExprKind::Call {
                 callee,
                 type_args,
@@ -1606,6 +1684,134 @@ impl TypeChecker {
 
         self.info.expr_types.insert(expr.id, ty.clone());
         ty
+    }
+
+    fn check_try_expr(
+        &mut self,
+        node_id: NodeId,
+        operand: &Expression,
+        span: Span,
+        ctx: &mut FnContext,
+    ) -> Type {
+        let op_ty = self.check_expr(operand, None, ctx);
+        let Type::Named(expr_enum) = &op_ty else {
+            self.error(
+                "E0324",
+                format!("'?' operator can only be applied to Result or Option, found '{}'", op_ty),
+                span,
+            );
+            return Type::Void;
+        };
+        let Some(expr_einfo) = self.info.enums.get(expr_enum).cloned() else {
+            self.error(
+                "E0324",
+                format!("'?' operator requires a Result or Option enum, found '{}'", op_ty),
+                span,
+            );
+            return Type::Void;
+        };
+
+        // Check Result<U, E> pattern (variants Ok(U) and Err(E))
+        let ok_v = expr_einfo.variants.iter().find(|v| v.name == "Ok");
+        let err_v = expr_einfo.variants.iter().find(|v| v.name == "Err");
+        if let (Some(ok_v), Some(err_v)) = (ok_v, err_v) {
+            if let (Some(ok_ty), Some(err_ty)) = (&ok_v.payload, &err_v.payload) {
+                let Type::Named(ret_enum) = &ctx.return_type else {
+                    self.error(
+                        "E0324",
+                        format!(
+                            "'?' on '{}' requires enclosing function '{}' to return a compatible Result<_, {}>",
+                            expr_enum, ctx.name, err_ty
+                        ),
+                        span,
+                    );
+                    return ok_ty.clone();
+                };
+                let ret_err_ok = self
+                    .info
+                    .enums
+                    .get(ret_enum)
+                    .and_then(|re| re.variants.iter().find(|v| v.name == "Err"))
+                    .and_then(|v| v.payload.as_ref())
+                    .map(|re_ty| re_ty == err_ty)
+                    .unwrap_or(false);
+                if !ret_err_ok {
+                    self.error(
+                        "E0324",
+                        format!(
+                            "incompatible error type in '?' operator: expression error is '{}', but function '{}' returns '{}'",
+                            err_ty, ctx.name, ctx.return_type
+                        ),
+                        span,
+                    );
+                } else {
+                    self.info.try_info.insert(
+                        node_id,
+                        TryKind::Result {
+                            expr_enum: expr_enum.clone(),
+                            ret_enum: ret_enum.clone(),
+                            ok_tag: ok_v.tag,
+                            err_tag: err_v.tag,
+                            err_ty: err_ty.clone(),
+                        },
+                    );
+                }
+                return ok_ty.clone();
+            }
+        }
+
+        // Check Option<U> pattern (variants Some(U) and None)
+        let some_v = expr_einfo.variants.iter().find(|v| v.name == "Some");
+        let none_v = expr_einfo.variants.iter().find(|v| v.name == "None");
+        if let (Some(some_v), Some(none_v)) = (some_v, none_v) {
+            if let Some(some_ty) = &some_v.payload {
+                let Type::Named(ret_enum) = &ctx.return_type else {
+                    self.error(
+                        "E0324",
+                        format!(
+                            "'?' on '{}' requires enclosing function '{}' to return an Option<...>",
+                            expr_enum, ctx.name
+                        ),
+                        span,
+                    );
+                    return some_ty.clone();
+                };
+                let ret_has_none = self
+                    .info
+                    .enums
+                    .get(ret_enum)
+                    .map(|re| re.variants.iter().any(|v| v.name == "None" && v.payload.is_none()))
+                    .unwrap_or(false);
+                if !ret_has_none {
+                    self.error(
+                        "E0324",
+                        format!(
+                            "'?' on Option requires enclosing function '{}' to return Option, found '{}'",
+                            ctx.name, ctx.return_type
+                        ),
+                        span,
+                    );
+                } else {
+                    self.info.try_info.insert(
+                        node_id,
+                        TryKind::Option {
+                            expr_enum: expr_enum.clone(),
+                            ret_enum: ret_enum.clone(),
+                            some_tag: some_v.tag,
+                            none_tag: none_v.tag,
+                        },
+                    );
+                }
+                return some_ty.clone();
+            }
+        }
+
+        self.error(
+            "E0324",
+            format!("'?' operator requires Result<T, E> or Option<T>, found '{}'", op_ty),
+            span,
+        );
+        Type::Void
     }
 
     fn check_call(
@@ -1815,7 +2021,7 @@ impl TypeChecker {
                 }
                 return Type::Void;
             }
-            "fs_read_raw" | "env_get_raw" => {
+            "fs_read_raw" | "env_get_raw" | "str_trim" => {
                 let ref_str = Type::Ref {
                     mutable: false,
                     inner: Box::new(Type::OwnedStr),
@@ -1963,6 +2169,70 @@ impl TypeChecker {
                     }
                 }
                 return Type::OwnedStr;
+            }
+            "str_parse_i64" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "str_parse_i64() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error("E0301", format!("str_parse_i64() expects '&String', found '{}'", t), args[0].span);
+                    }
+                }
+                return Type::I64;
+            }
+            "str_split" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 2 {
+                    self.error("E0315", "str_split() expects 2 '&String' arguments", span);
+                } else {
+                    for a in args {
+                        let t = self.check_expr(a, Some(&ref_str), ctx);
+                        if !self.types_compatible(&ref_str, &t) {
+                            self.error("E0301", format!("str_split() expects '&String', found '{}'", t), a.span);
+                        }
+                    }
+                }
+                return Type::Vec(Box::new(Type::OwnedStr));
+            }
+            "env_args" => {
+                if !args.is_empty() {
+                    self.error("E0315", "env_args() expects 0 arguments", span);
+                }
+                return Type::Vec(Box::new(Type::OwnedStr));
+            }
+            "proc_exec" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "proc_exec() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error("E0301", format!("proc_exec() expects '&String', found '{}'", t), args[0].span);
+                    }
+                }
+                return Type::I32;
+            }
+            "proc_exit" => {
+                if args.len() != 1 {
+                    self.error("E0315", "proc_exit() expects 1 'i32' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I32), ctx);
+                    if !t.is_integer() {
+                        self.error("E0301", format!("proc_exit() expects integer, found '{}'", t), args[0].span);
+                    }
+                }
+                return Type::Void;
             }
             _ => {}
         }

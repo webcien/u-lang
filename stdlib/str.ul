@@ -1,5 +1,7 @@
 // U-Lang Standard Library: String utilities
 
+import std.result;
+
 fn str_is_empty(s: &String) -> bool {
     return string_len(s) == 0;
 }
@@ -37,4 +39,21 @@ fn str_substr(s: &String, start: i64, end: i64) -> String {
 
 fn i64_to_string(n: i64) -> String {
     return int_to_string(n);
+}
+
+fn str_trim_ws(s: &String) -> String {
+    return str_trim(s);
+}
+
+fn str_split_by(s: &String, sep: &String) -> Vec<String> {
+    return str_split(s, sep);
+}
+
+fn str_parse_int(s: &String) -> Result<i64, String> {
+    let v = str_parse_i64(s);
+    if io_last_ok() {
+        return Result<i64, String>::Ok(v);
+    }
+    let p = string_from("invalid integer: ");
+    return Result<i64, String>::Err(string_concat(&p, s));
 }

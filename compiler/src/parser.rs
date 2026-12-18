@@ -121,6 +121,7 @@ impl Parser {
     // ==================== Declarations ====================
 
     fn parse_declaration(&mut self) -> Result<Declaration, Diagnostic> {
+        let _is_pub = self.match_kind(&TokenKind::Pub);
         match &self.peek().kind {
             TokenKind::Import => Ok(Declaration::Import(self.parse_import()?)),
             TokenKind::Async | TokenKind::Fn => Ok(Declaration::Function(self.parse_function(None)?)),
@@ -330,6 +331,7 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "expected '{' to start impl block")?;
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            let _is_pub = self.match_kind(&TokenKind::Pub);
             methods.push(self.parse_function(Some(&target_type))?);
         }
         let end = self
@@ -977,40 +979,77 @@ impl Parser {
         let prev = self.allow_struct_literal;
         self.allow_struct_literal = false;
         let first_expr = self.parse_expression()?;
-        let (range_start, range_end) = if self.match_kind(&TokenKind::DotDot) {
-            let end_expr = self.parse_expression()?;
-            (first_expr, end_expr)
+        let is_range = self.match_kind(&TokenKind::DotDot);
+        let range_end = if is_range {
+            Some(self.parse_expression()?)
         } else {
-            // Support `for i in range(a, b)` AND `for i in 10` (0..10)
-            match first_expr.kind {
-                ExprKind::Call {
-                    ref callee,
-                    ref args,
-                    ..
-                } if callee == "range" && args.len() == 2 => (args[0].clone(), args[1].clone()),
-                _ => {
-                    let zero_span = first_expr.span;
-                    let zero = Expression {
-                        id: self.alloc_id(),
-                        kind: ExprKind::Literal(Literal::Int(0)),
-                        span: zero_span,
-                    };
-                    (zero, first_expr)
-                }
-            }
+            None
         };
         self.allow_struct_literal = prev;
 
         let (body, end) = self.parse_block()?;
+        let span = start.merge(end);
+
+        if let Some(end_expr) = range_end {
+            return Ok(Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::ForRange {
+                    variable,
+                    start: first_expr,
+                    end: end_expr,
+                    body,
+                },
+                span,
+            });
+        }
+
+        // Support `for i in range(a, b)` and `for i in 10` (0..10), otherwise `for item in collection`
+        if let ExprKind::Call {
+            ref callee,
+            ref args,
+            ..
+        } = first_expr.kind
+        {
+            if callee == "range" && args.len() == 2 {
+                return Ok(Statement {
+                    id: self.alloc_id(),
+                    kind: StmtKind::ForRange {
+                        variable,
+                        start: args[0].clone(),
+                        end: args[1].clone(),
+                        body,
+                    },
+                    span,
+                });
+            }
+        }
+        if matches!(first_expr.kind, ExprKind::Literal(Literal::Int(_))) {
+            let zero_span = first_expr.span;
+            let zero = Expression {
+                id: self.alloc_id(),
+                kind: ExprKind::Literal(Literal::Int(0)),
+                span: zero_span,
+            };
+            return Ok(Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::ForRange {
+                    variable,
+                    start: zero,
+                    end: first_expr,
+                    body,
+                },
+                span,
+            });
+        }
+
         Ok(Statement {
             id: self.alloc_id(),
-            kind: StmtKind::ForRange {
+            kind: StmtKind::ForEach {
                 variable,
-                start: range_start,
-                end: range_end,
+                iterable: first_expr,
                 body,
             },
-            span: start.merge(end),
+            span,
         })
     }
 
@@ -1186,7 +1225,7 @@ impl Parser {
     }
 
     fn parse_factor(&mut self) -> Result<Expression, Diagnostic> {
-        let mut expr = self.parse_unary()?;
+        let mut expr = self.parse_cast()?;
         loop {
             let op = if self.match_kind(&TokenKind::Star) {
                 BinaryOp::Mul
@@ -1197,7 +1236,7 @@ impl Parser {
             } else {
                 break;
             };
-            let right = self.parse_unary()?;
+            let right = self.parse_cast()?;
             let span = expr.span.merge(right.span);
             expr = Expression {
                 id: self.alloc_id(),
@@ -1205,6 +1244,23 @@ impl Parser {
                     left: Box::new(expr),
                     op,
                     right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_cast(&mut self) -> Result<Expression, Diagnostic> {
+        let mut expr = self.parse_unary()?;
+        while self.match_kind(&TokenKind::As) {
+            let ty = self.parse_type()?;
+            let span = expr.span.merge(self.previous().span);
+            expr = Expression {
+                id: self.alloc_id(),
+                kind: ExprKind::Cast {
+                    expr: Box::new(expr),
+                    ty,
                 },
                 span,
             };
@@ -1321,6 +1377,14 @@ impl Parser {
                         target: Box::new(expr),
                         index: Box::new(idx),
                     },
+                    span,
+                };
+            } else if self.match_kind(&TokenKind::Question) {
+                let q_span = self.previous().span;
+                let span = expr.span.merge(q_span);
+                expr = Expression {
+                    id: self.alloc_id(),
+                    kind: ExprKind::Try(Box::new(expr)),
                     span,
                 };
             } else {

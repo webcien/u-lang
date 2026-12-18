@@ -4,6 +4,7 @@
  *   - Software RGB24 framebuffer + P6 PPM export (all platforms & headless CI)
  *   - Native Win32 HWND/GDI desktop window + event loop on Windows (_WIN32)
  *   - Dynamic libX11.so.6 desktop window + event loop on Linux (__linux__)
+ *   - Dynamic Cocoa/AppKit desktop window + event loop on macOS (__APPLE__)
  */
 
 #ifndef U_GUI_H
@@ -43,6 +44,23 @@ void u_gui_focus_textfield(u_gui_ctx_t* ctx, int32_t id);
 void u_gui_begin_scroll(u_gui_ctx_t* ctx, int32_t x, int32_t y, int32_t w, int32_t h, int32_t content_height);
 void u_gui_end_scroll(u_gui_ctx_t* ctx);
 void u_gui_scroll_by(u_gui_ctx_t* ctx, int32_t delta_y);
+
+/* Reactive Dynamic State API */
+#define U_GUI_MAX_STATE_SLOTS 32
+
+void u_gui_set_state_text(u_gui_ctx_t* ctx, int32_t slot, const char* text);
+const char* u_gui_get_state_text(const u_gui_ctx_t* ctx, int32_t slot);
+void u_gui_set_state_int(u_gui_ctx_t* ctx, int32_t slot, int32_t value);
+int32_t u_gui_get_state_int(const u_gui_ctx_t* ctx, int32_t slot);
+void u_gui_draw_dynamic_text(u_gui_ctx_t* ctx,
+                             int32_t slot,
+                             int32_t x,
+                             int32_t y,
+                             int32_t font_size,
+                             u_gui_color_t color,
+                             const char* fallback);
+void u_gui_sync_textfield_to_state(u_gui_ctx_t* ctx, int32_t textfield_id, int32_t state_slot);
+void u_gui_request_redraw(u_gui_ctx_t* ctx);
 
 int32_t u_gui_save_ppm(const u_gui_ctx_t* ctx, const char* path);
 int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*));

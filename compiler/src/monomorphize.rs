@@ -675,6 +675,20 @@ impl Monomorphizer {
                 Type::Future(inner) => Some(*inner),
                 _ => None,
             },
+            ExprKind::Cast { ty, .. } => Some(ty.clone()),
+            ExprKind::Try(operand) => {
+                let inner = self.infer_expr_type(operand, env)?;
+                if let Type::Named(ename) = inner {
+                    let vars = self.enum_variants.get(&ename)?;
+                    if let Some(Some(ok_ty)) = vars.get("Ok") {
+                        return Some(ok_ty.clone());
+                    }
+                    if let Some(Some(some_ty)) = vars.get("Some") {
+                        return Some(some_ty.clone());
+                    }
+                }
+                None
+            }
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::Not => Some(Type::Bool),
                 UnaryOp::Neg => self.infer_expr_type(operand, env),
@@ -729,8 +743,11 @@ impl Monomorphizer {
                 | "io_read_line"
                 | "env_get_raw"
                 | "int_to_string"
-                | "str_slice" => Some(Type::OwnedStr),
-                "string_len" | "time_now_ms" => Some(Type::I64),
+                | "str_slice"
+                | "str_trim" => Some(Type::OwnedStr),
+                "str_split" | "env_args" => Some(Type::Vec(Box::new(Type::OwnedStr))),
+                "proc_exec" => Some(Type::I32),
+                "string_len" | "time_now_ms" | "str_parse_i64" => Some(Type::I64),
                 "string_eq"
                 | "fs_write_raw"
                 | "fs_exists"
@@ -740,7 +757,7 @@ impl Monomorphizer {
                 | "str_contains"
                 | "str_starts_with"
                 | "str_ends_with" => Some(Type::Bool),
-                "io_eprint" | "time_sleep_ms" => Some(Type::Void),
+                "io_eprint" | "time_sleep_ms" | "proc_exit" => Some(Type::Void),
                 "box_new" => {
                     let inner = self.infer_expr_type(args.first()?, env)?;
                     Some(Type::Box(Box::new(inner)))
@@ -1049,6 +1066,40 @@ impl Monomorphizer {
                     body: b,
                 }
             }
+            StmtKind::ForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let it_expr = self.rewrite_expr(iterable, subst, env, reallocate_ids);
+                let item_ty = self.infer_expr_type(&it_expr, env).and_then(|t| match t {
+                    Type::Ref { mutable, inner } => match *inner {
+                        Type::Vec(elem) => Some(Type::Ref {
+                            mutable,
+                            inner: elem,
+                        }),
+                        _ => None,
+                    },
+                    Type::Vec(elem) => Some(*elem),
+                    Type::I32 => Some(Type::I32),
+                    Type::I64 => Some(Type::I64),
+                    _ => None,
+                });
+                env.enter();
+                if let Some(ty) = item_ty {
+                    env.bind(variable.clone(), ty);
+                }
+                let b = body
+                    .into_iter()
+                    .map(|s| self.rewrite_stmt(s, subst, env, reallocate_ids))
+                    .collect();
+                env.exit();
+                StmtKind::ForEach {
+                    variable,
+                    iterable: it_expr,
+                    body: b,
+                }
+            }
             StmtKind::Return(opt) => {
                 StmtKind::Return(opt.map(|e| self.rewrite_expr(e, subst, env, reallocate_ids)))
             }
@@ -1241,6 +1292,16 @@ impl Monomorphizer {
                 env,
                 reallocate_ids,
             ))),
+            ExprKind::Try(operand) => ExprKind::Try(Box::new(self.rewrite_expr(
+                *operand,
+                subst,
+                env,
+                reallocate_ids,
+            ))),
+            ExprKind::Cast { expr, ty } => ExprKind::Cast {
+                expr: Box::new(self.rewrite_expr(*expr, subst, env, reallocate_ids)),
+                ty: self.rewrite_type(ty, subst, span),
+            },
             ExprKind::MethodCall {
                 receiver,
                 method,

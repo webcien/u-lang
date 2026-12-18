@@ -45,7 +45,7 @@
         },
         {
           "name": "keyword.other.modifier.u",
-          "match": "\\b(async|pub|priv|mut|const|impl|trait|type|match|spawn|send)\\b"
+          "match": "\\b(async|as|pub|priv|mut|const|impl|trait|type|match|spawn|send)\\b"
         },
         {
           "name": "constant.language.u",

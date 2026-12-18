@@ -120,6 +120,15 @@ impl Optimizer {
                 end: self.optimize_expr(end),
                 body: self.optimize_stmts(body),
             },
+            StmtKind::ForEach {
+                variable,
+                iterable,
+                body,
+            } => StmtKind::ForEach {
+                variable,
+                iterable: self.optimize_expr(iterable),
+                body: self.optimize_stmts(body),
+            },
             StmtKind::Return(opt) => StmtKind::Return(opt.map(|e| self.optimize_expr(e))),
             StmtKind::Unsafe(body) => StmtKind::Unsafe(self.optimize_stmts(body)),
             StmtKind::Expr(e) => StmtKind::Expr(self.optimize_expr(e)),
@@ -181,6 +190,11 @@ impl Optimizer {
             ExprKind::Await(operand) => {
                 ExprKind::Await(Box::new(self.optimize_expr(*operand)))
             }
+            ExprKind::Try(operand) => ExprKind::Try(Box::new(self.optimize_expr(*operand))),
+            ExprKind::Cast { expr, ty } => ExprKind::Cast {
+                expr: Box::new(self.optimize_expr(*expr)),
+                ty,
+            },
             ExprKind::Call {
                 callee,
                 type_args,

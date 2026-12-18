@@ -1654,6 +1654,68 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 self.indent -= 1;
                 self.emit_line("}");
             }
+            StmtKind::ForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let iter_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&iterable.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let item_ty = self
+                    .type_info
+                    .var_types
+                    .get(&stmt.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let cvar = c_ident(variable);
+                let it_code = self.emit_expr(iterable);
+                let it_tmp = self.next_tmp("iter");
+                let idx_tmp = self.next_tmp("idx");
+                self.emit_line("{");
+                self.indent += 1;
+                if matches!(iter_ty, Type::I32 | Type::I64) {
+                    let cty = self.type_to_c(&iter_ty);
+                    self.emit_line(&format!("{} {} = {};", cty, it_tmp, it_code));
+                    self.emit_line(&format!(
+                        "for ({0} {1} = 0; {1} < {2}; {1}++) {{",
+                        cty, cvar, it_tmp
+                    ));
+                } else {
+                    self.emit_line(&format!(
+                        "{} = {};",
+                        self.param_to_c(&it_tmp, &iter_ty),
+                        it_code
+                    ));
+                    let (len_expr, item_expr) = if matches!(iter_ty, Type::Ref { .. }) {
+                        (format!("{}->len", it_tmp), format!("&({}->data[{}])", it_tmp, idx_tmp))
+                    } else {
+                        (format!("{}.len", it_tmp), format!("{}.data[{}]", it_tmp, idx_tmp))
+                    };
+                    self.emit_line(&format!(
+                        "for (size_t {0} = 0u; {0} < {1}; {0}++) {{",
+                        idx_tmp, len_expr
+                    ));
+                    self.indent += 1;
+                    self.emit_line(&format!("{} = {};", self.param_to_c(&cvar, &item_ty), item_expr));
+                    self.indent -= 1;
+                }
+                self.indent += 1;
+                self.emit_line(&format!("(void){};", cvar));
+                for s in body {
+                    self.emit_stmt(s);
+                }
+                if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
+                    self.emit_drops(&drops);
+                }
+                self.indent -= 1;
+                self.emit_line("}");
+                self.indent -= 1;
+                self.emit_line("}");
+            }
             StmtKind::Return(opt_expr) => {
                 let early_drops = self
                     .drop_plan
@@ -1941,6 +2003,10 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
             }
             ExprKind::Spawn { actor_name } => format!("u_spawn_{}()", actor_name),
             ExprKind::Await(operand) => self.emit_expr(operand),
+            ExprKind::Try(operand) => self.emit_expr(operand),
+            ExprKind::Cast { expr: inner, ty } => {
+                format!("(({})({}))", self.type_to_c(ty), self.emit_expr(inner))
+            }
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
                 let recv_ty = self.type_info.expr_types.get(&receiver.id);

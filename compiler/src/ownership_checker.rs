@@ -587,6 +587,70 @@ impl<'a> OwnershipChecker<'a> {
                 *state = joined;
                 false
             }
+            StmtKind::ForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let iter_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&iterable.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                // Reject moving non-Copy Vec elements in `for x in vec` (require `for x in &vec`)
+                if let Type::Vec(elem) = &iter_ty {
+                    if !elem.is_copy() {
+                        self.error(
+                            "E0409",
+                            format!(
+                                "cannot iterate by value over Vec<{}> of non-Copy elements; use 'for {} in &vec' to borrow",
+                                elem, variable
+                            ),
+                            iterable.span,
+                        );
+                    }
+                }
+                // Borrow the iterable for the duration of the loop if it's a reference borrow
+                let it_borrows = self.extract_borrow_source(iterable, state);
+                self.check_expr(iterable, false, state, record_plan);
+                state.release_temp_borrows();
+
+                let item_ty = self
+                    .type_info
+                    .var_types
+                    .get(&stmt.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let item_mut = matches!(item_ty, Type::Ref { mutable: true, .. });
+
+                let pre_loop = state.clone();
+                let mut iter_state = state.clone();
+                let body_depth = iter_state.depth();
+                iter_state.loop_depths.push(body_depth);
+                iter_state.enter_scope();
+                iter_state.bind(variable.clone(), item_ty.clone(), item_mut, false, it_borrows.clone());
+                self.check_stmts(body, &mut iter_state, record_plan);
+                let body_drops = iter_state.exit_scope(self.type_info);
+                iter_state.loop_depths.pop();
+                if record_plan {
+                    self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
+                }
+
+                // Second iteration fixed-point check for outer variables moved inside loop
+                let mut joined = pre_loop;
+                joined.join_from(&iter_state);
+                let mut second_pass = joined.clone();
+                second_pass.loop_depths.push(second_pass.depth());
+                second_pass.enter_scope();
+                second_pass.bind(variable.clone(), item_ty, item_mut, false, it_borrows);
+                self.check_stmts(body, &mut second_pass, false);
+                second_pass.exit_scope(self.type_info);
+                second_pass.loop_depths.pop();
+
+                *state = joined;
+                false
+            }
             StmtKind::Return(opt_expr) => {
                 let mut returned_var: Option<String> = None;
                 if let Some(expr) = opt_expr {
@@ -854,6 +918,17 @@ impl<'a> OwnershipChecker<'a> {
             ExprKind::Await(operand) => {
                 // `await fut` consumes ownership of the `Future<T>` so it cannot be awaited twice.
                 self.check_expr(operand, true, state, record_plan);
+            }
+            ExprKind::Cast { expr: inner, .. } => {
+                self.check_expr(inner, false, state, record_plan);
+            }
+            ExprKind::Try(operand) => {
+                // `?` consumes the Result/Option and may early-return, dropping all live outer locals.
+                self.check_expr(operand, true, state, record_plan);
+                if record_plan {
+                    let drops = state.collect_drops_down_to(0, self.type_info, None);
+                    self.plan.early_exit_drops.insert(expr.id, drops);
+                }
             }
             ExprKind::Binary { left, right, .. } => {
                 self.check_expr(left, false, state, record_plan);

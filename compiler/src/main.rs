@@ -53,6 +53,10 @@ enum Commands {
         /// Include DWARF debug symbols (`-g`, honors `[profile.dev]` in `ul.toml`)
         #[arg(long)]
         debug: bool,
+
+        /// Require `ul.lock` to exist and strictly match all `ul.toml` dependencies
+        #[arg(long)]
+        locked: bool,
     },
 
     /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
@@ -112,6 +116,8 @@ enum Commands {
 enum PkgCommands {
     Init { name: String },
     Install { package: String, version: Option<String> },
+    Add { package: String, version: Option<String> },
+    Search { query: String },
     Publish,
     Update,
 }
@@ -129,7 +135,14 @@ fn main() -> ExitCode {
             check_leaks,
             release,
             debug,
+            locked,
         } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
+            if locked {
+                let start_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
+                let manifest = u_compiler::package_manager::discover_manifest(start_dir)
+                    .ok_or_else(|| "--locked requires a 'ul.toml' manifest".to_string())?;
+                PackageManager::new().verify_lockfile(&manifest)?;
+            }
             let (prof_opt, prof_debug) = resolve_build_profile(&resolved, release, debug);
             let opt_level = if no_opt { 0 } else { prof_opt };
             cmd_build(
@@ -485,6 +498,25 @@ fn cmd_pkg(subcommand: PkgCommands) -> Result<ExitCode, String> {
     let res = match subcommand {
         PkgCommands::Init { name } => pm.init(&name, Path::new(".")),
         PkgCommands::Install { package, version } => pm.install(&package, version.as_deref()),
+        PkgCommands::Add { package, version } => pm
+            .add_dependency(Path::new("ul.toml"), &package, version.as_deref())
+            .map(|ver| {
+                println!("Added {} ({}) to ul.toml and ul.lock", package, ver);
+            }),
+        PkgCommands::Search { query } => pm.search(&query).map(|results| {
+            if results.is_empty() {
+                println!("No packages matched '{}'", query);
+            } else {
+                for r in results {
+                    let ver = r.latest.unwrap_or_else(|| "0.0.0".to_string());
+                    if r.description.is_empty() {
+                        println!("{} ({})", r.name, ver);
+                    } else {
+                        println!("{} ({}) - {}", r.name, ver, r.description);
+                    }
+                }
+            }
+        }),
         PkgCommands::Publish => pm.publish(Path::new("ul.toml")),
         PkgCommands::Update => pm.update(Path::new("ul.toml")),
     };
