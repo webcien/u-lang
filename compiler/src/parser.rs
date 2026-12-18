@@ -1462,6 +1462,54 @@ impl Parser {
                     span: tok.span.merge(name_span),
                 })
             }
+            TokenKind::Match => {
+                let start = self.advance().span;
+                let prev = self.allow_struct_literal;
+                self.allow_struct_literal = false;
+                let scrutinee = self.parse_expression()?;
+                self.allow_struct_literal = prev;
+
+                self.expect(&TokenKind::LBrace, "expected '{' after match scrutinee")?;
+                let mut arms = Vec::new();
+                while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+                    let arm_start = self.peek().span;
+                    let pattern = self.parse_match_pattern()?;
+                    self.expect(&TokenKind::FatArrow, "expected '=>' after match pattern")?;
+                    let prev_arm = self.allow_struct_literal;
+                    self.allow_struct_literal = true;
+                    let (value, arm_end) = if self.match_kind(&TokenKind::LBrace) {
+                        let e = self.parse_expression()?;
+                        self.match_kind(&TokenKind::Semicolon);
+                        let rb = self
+                            .expect(&TokenKind::RBrace, "expected '}' after match arm expression")?
+                            .span;
+                        (e, rb)
+                    } else {
+                        let e = self.parse_expression()?;
+                        let sp = e.span;
+                        (e, sp)
+                    };
+                    self.allow_struct_literal = prev_arm;
+                    self.match_kind(&TokenKind::Comma);
+                    arms.push(MatchExprArm {
+                        id: self.alloc_id(),
+                        pattern,
+                        value,
+                        span: arm_start.merge(arm_end),
+                    });
+                }
+                let end = self
+                    .expect(&TokenKind::RBrace, "expected '}' after match expression")?
+                    .span;
+                Ok(Expression {
+                    id: self.alloc_id(),
+                    kind: ExprKind::Match {
+                        scrutinee: Box::new(scrutinee),
+                        arms,
+                    },
+                    span: start.merge(end),
+                })
+            }
             TokenKind::LParen => {
                 self.advance();
                 let prev = self.allow_struct_literal;

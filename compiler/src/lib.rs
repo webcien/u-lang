@@ -29,6 +29,7 @@ pub struct CompileOutput {
     pub c_code: String,
     pub has_gui: bool,
     pub uses_async: bool,
+    pub uses_net: bool,
 }
 
 /// Check an in-memory U source string (resolving imports relative to `base_dir` if provided).
@@ -83,11 +84,13 @@ pub fn compile_to_c_with_dir(
         .declarations
         .iter()
         .any(|d| matches!(d, ast::Declaration::Function(f) if f.is_async));
+    let uses_net = codegen::c::program_uses_net(&program);
     let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
     Ok(CompileOutput {
         c_code,
         has_gui,
         uses_async,
+        uses_net,
     })
 }
 
@@ -118,6 +121,7 @@ pub fn compile_to_wasm_c_with_dir(
         c_code,
         has_gui: false,
         uses_async: false,
+        uses_net: false,
     })
 }
 
@@ -246,12 +250,14 @@ pub fn compile_tests_to_c_with_dir(
         .declarations
         .iter()
         .any(|d| matches!(d, ast::Declaration::Function(f) if f.is_async));
+    let uses_net = codegen::c::program_uses_net(&program);
     let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
     Ok((
         CompileOutput {
             c_code,
             has_gui,
             uses_async,
+            uses_net,
         },
         test_names,
     ))

@@ -930,6 +930,49 @@ impl<'a> OwnershipChecker<'a> {
                     self.plan.early_exit_drops.insert(expr.id, drops);
                 }
             }
+            ExprKind::Match { scrutinee, arms } => {
+                let scr_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&scrutinee.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let consumes_scrutinee = !scr_ty.is_copy();
+                self.check_expr(scrutinee, consumes_scrutinee, state, record_plan);
+                state.release_temp_borrows();
+
+                let mut merged_post: Option<FlowState> = None;
+                for arm in arms {
+                    let mut arm_state = state.clone();
+                    arm_state.enter_scope();
+                    if let MatchPattern::Variant {
+                        binding: Some(bname),
+                        ..
+                    } = &arm.pattern
+                    {
+                        if bname != "_" {
+                            if let Some((_, _, Some(bty))) =
+                                self.type_info.match_arm_info.get(&arm.id)
+                            {
+                                arm_state.bind(bname.clone(), bty.clone(), false, false, None);
+                            }
+                        }
+                    }
+                    self.check_expr(&arm.value, true, &mut arm_state, record_plan);
+                    arm_state.release_temp_borrows();
+                    let arm_drops = arm_state.exit_scope(self.type_info);
+                    if record_plan {
+                        self.plan.block_exit_drops.insert((arm.id, 0), arm_drops);
+                    }
+                    match &mut merged_post {
+                        None => merged_post = Some(arm_state),
+                        Some(acc) => acc.join_from(&arm_state),
+                    }
+                }
+                if let Some(post) = merged_post {
+                    *state = post;
+                }
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.check_expr(left, false, state, record_plan);
                 self.check_expr(right, false, state, record_plan);

@@ -414,6 +414,13 @@ fn compile_ul_for_debug(program: &Path) -> Result<DebugBuildArtifact, String> {
         .arg("-o")
         .arg(&binary_path);
 
+    if compiled.uses_async && !cfg!(windows) {
+        cmd.arg("-pthread");
+    }
+    if compiled.uses_net && cfg!(windows) {
+        cmd.arg("-lws2_32");
+    }
+
     let output = match cmd.output() {
         Ok(o) => o,
         Err(e) => {
@@ -439,8 +446,25 @@ fn compile_ul_for_debug(program: &Path) -> Result<DebugBuildArtifact, String> {
 }
 
 // ============================================================================
-// Optional GDB/MI2 Backend
+// Optional GDB/MI2 & LLDB-MI Backends
 // ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebuggerBackendKind {
+    GdbMi,
+    LldbMi,
+    DirectFallback,
+}
+
+impl DebuggerBackendKind {
+    fn label(self) -> &'static str {
+        match self {
+            DebuggerBackendKind::GdbMi => "gdb/MI2",
+            DebuggerBackendKind::LldbMi => "lldb-mi",
+            DebuggerBackendKind::DirectFallback => "direct",
+        }
+    }
+}
 
 fn is_gdb_available() -> bool {
     Command::new("gdb")
@@ -450,6 +474,75 @@ fn is_gdb_available() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+fn is_lldb_mi_available() -> bool {
+    Command::new("lldb-mi")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn select_debugger_backend_for_os(
+    requested: Option<&str>,
+    has_gdb: bool,
+    has_lldb_mi: bool,
+    prefer_lldb: bool,
+) -> Result<DebuggerBackendKind, String> {
+    let norm = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    match norm.as_deref() {
+        None | Some("auto") => {
+            if prefer_lldb {
+                if has_lldb_mi {
+                    Ok(DebuggerBackendKind::LldbMi)
+                } else if has_gdb {
+                    Ok(DebuggerBackendKind::GdbMi)
+                } else {
+                    Ok(DebuggerBackendKind::DirectFallback)
+                }
+            } else if has_gdb {
+                Ok(DebuggerBackendKind::GdbMi)
+            } else if has_lldb_mi {
+                Ok(DebuggerBackendKind::LldbMi)
+            } else {
+                Ok(DebuggerBackendKind::DirectFallback)
+            }
+        }
+        Some("gdb") => {
+            if has_gdb {
+                Ok(DebuggerBackendKind::GdbMi)
+            } else {
+                Err("Requested debugger 'gdb' was not found on PATH".to_string())
+            }
+        }
+        Some("lldb") | Some("lldb-mi") => {
+            if has_lldb_mi {
+                Ok(DebuggerBackendKind::LldbMi)
+            } else {
+                Err("Requested debugger 'lldb-mi' was not found on PATH".to_string())
+            }
+        }
+        Some("direct") => Ok(DebuggerBackendKind::DirectFallback),
+        Some(other) => Err(format!(
+            "Unsupported debugger backend '{}'; expected 'auto', 'gdb', 'lldb', or 'direct'",
+            other
+        )),
+    }
+}
+
+fn select_debugger_backend(
+    requested: Option<&str>,
+    has_gdb: bool,
+    has_lldb_mi: bool,
+) -> Result<DebuggerBackendKind, String> {
+    select_debugger_backend_for_os(requested, has_gdb, has_lldb_mi, cfg!(target_os = "macos"))
 }
 
 #[derive(Debug, Default)]
@@ -476,6 +569,7 @@ enum MiStopOutcome {
 }
 
 struct GdbMiClient {
+    backend: DebuggerBackendKind,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -483,12 +577,29 @@ struct GdbMiClient {
 }
 
 impl GdbMiClient {
-    fn spawn(binary: &Path, args: &[String], cwd: Option<&Path>) -> Result<Self, String> {
-        let mut cmd = Command::new("gdb");
-        cmd.arg("--interpreter=mi2")
-            .arg("--quiet")
-            .arg(binary)
-            .stdin(Stdio::piped())
+    fn spawn(
+        backend: DebuggerBackendKind,
+        binary: &Path,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut cmd = match backend {
+            DebuggerBackendKind::GdbMi => {
+                let mut c = Command::new("gdb");
+                c.arg("--interpreter=mi2").arg("--quiet").arg(binary);
+                c
+            }
+            DebuggerBackendKind::LldbMi => {
+                let mut c = Command::new("lldb-mi");
+                c.arg("--interpreter").arg(binary);
+                c
+            }
+            DebuggerBackendKind::DirectFallback => {
+                return Err("Cannot spawn MI client for direct fallback backend".to_string());
+            }
+        };
+
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -498,25 +609,26 @@ impl GdbMiClient {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("failed to start gdb --interpreter=mi2: {}", e))?;
+            .map_err(|e| format!("failed to start {}: {}", backend.label(), e))?;
 
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "failed to open gdb stdin pipe".to_string())?;
+            .ok_or_else(|| format!("failed to open {} stdin pipe", backend.label()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "failed to open gdb stdout pipe".to_string())?;
+            .ok_or_else(|| format!("failed to open {} stdout pipe", backend.label()))?;
 
         let mut client = Self {
+            backend,
             child,
             stdin,
             stdout: BufReader::new(stdout),
             gdb_bkpt_numbers: HashMap::new(),
         };
 
-        // Drain initial GDB banner up to first `(gdb)` prompt.
+        // Drain initial MI banner up to first `(gdb)` prompt.
         let _ = client.read_until_prompt();
 
         if let Some(dir) = cwd {
@@ -530,6 +642,10 @@ impl GdbMiClient {
         }
 
         Ok(client)
+    }
+
+    fn backend_label(&self) -> &'static str {
+        self.backend.label()
     }
 
     fn read_until_prompt(&mut self) -> Result<MiCommandOutput, String> {
@@ -707,6 +823,18 @@ impl GdbMiClient {
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn evaluate_expression(&mut self, expr: &str, frame_id: Option<u64>) -> Result<String, String> {
+        if let Some(fid) = frame_id {
+            let _ = self.send_command(&format!("-stack-select-frame {}", fid));
+        }
+        let out = self.send_command(&format!("-data-evaluate-expression {}", mi_quote(expr)))?;
+        let line = out
+            .result_line
+            .as_deref()
+            .ok_or_else(|| "No MI result received for expression evaluation".to_string())?;
+        parse_mi_evaluate_value(line)
     }
 
     fn shutdown(&mut self) {
@@ -966,6 +1094,19 @@ fn parse_mi_variables(result_line: &str) -> Vec<DapVariable> {
     vars
 }
 
+fn parse_mi_evaluate_value(result_line: &str) -> Result<String, String> {
+    if result_line.starts_with("^done") {
+        mi_extract_field(result_line, "value")
+            .ok_or_else(|| "Missing 'value' field in MI evaluate response".to_string())
+    } else if result_line.starts_with("^error") {
+        let msg = mi_extract_field(result_line, "msg")
+            .unwrap_or_else(|| "Expression evaluation failed".to_string());
+        Err(msg)
+    } else {
+        Err(format!("Unexpected MI evaluate response: {}", result_line))
+    }
+}
+
 // ============================================================================
 // DAP Session State Machine
 // ============================================================================
@@ -1175,6 +1316,7 @@ impl DapSession {
             "stackTrace" => self.on_stack_trace(req),
             "scopes" => self.on_scopes(req),
             "variables" => self.on_variables(req),
+            "evaluate" => self.on_evaluate(req),
             "continue" => self.on_continue(req),
             "next" => self.on_step(req, "-exec-next"),
             "stepIn" => self.on_step(req, "-exec-step"),
@@ -1194,7 +1336,7 @@ impl DapSession {
         let capabilities = DapCapabilities {
             supports_configuration_done_request: true,
             supports_function_breakpoints: false,
-            supports_evaluate_for_hovers: false,
+            supports_evaluate_for_hovers: true,
             supports_terminate_request: true,
         };
         let body = serde_json::to_value(capabilities).ok();
@@ -1253,8 +1395,33 @@ impl DapSession {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let debugger = req
+            .arguments
+            .get("debugger")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         // Shut down any previous active debug target before building a new one.
         self.cleanup_target();
+
+        let selected_backend = if no_debug {
+            DebuggerBackendKind::DirectFallback
+        } else {
+            match select_debugger_backend(
+                debugger.as_deref(),
+                is_gdb_available(),
+                is_lldb_mi_available(),
+            ) {
+                Ok(kind) => kind,
+                Err(err_msg) => {
+                    let err_resp = self.build_error_response(req.seq, &req.command, &err_msg);
+                    let out_evt = self.build_output_event("stderr", &format!("{}\n", err_msg));
+                    return vec![err_resp, out_evt];
+                }
+            }
+        };
 
         let program_path = PathBuf::from(&program_str);
         let artifact = match compile_ul_for_debug(&program_path) {
@@ -1273,40 +1440,49 @@ impl DapSession {
             no_debug,
         };
 
-        if !self.launch_config.no_debug && is_gdb_available() {
-            match GdbMiClient::spawn(
-                &artifact.binary_path,
-                &self.launch_config.args,
-                self.launch_config.cwd.as_deref(),
-            ) {
-                Ok(client) => {
-                    self.gdb = Some(client);
+        if !self.launch_config.no_debug {
+            match selected_backend {
+                DebuggerBackendKind::GdbMi | DebuggerBackendKind::LldbMi => {
+                    match GdbMiClient::spawn(
+                        selected_backend,
+                        &artifact.binary_path,
+                        &self.launch_config.args,
+                        self.launch_config.cwd.as_deref(),
+                    ) {
+                        Ok(client) => {
+                            let label = client.backend_label();
+                            self.gdb = Some(client);
+                            events.push(self.build_output_event(
+                                "console",
+                                &format!(
+                                    "u-dap: compiled '{}' with debug info (-g -O0) and attached {}\n",
+                                    program_path.display(),
+                                    label
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            events.push(self.build_output_event(
+                                "console",
+                                &format!(
+                                    "u-dap: {} found but failed to attach ({}); falling back to direct execution\n",
+                                    selected_backend.label(),
+                                    err
+                                ),
+                            ));
+                        }
+                    }
+                }
+                DebuggerBackendKind::DirectFallback => {
                     events.push(self.build_output_event(
                         "console",
                         &format!(
-                            "u-dap: compiled '{}' with debug info (-g -O0) and attached gdb/MI2\n",
+                            "u-dap: compiled '{}' with debug info (-g -O0); running binary directly (no MI debugger attached)\n",
                             program_path.display()
                         ),
                     ));
                 }
-                Err(err) => {
-                    events.push(self.build_output_event(
-                        "console",
-                        &format!(
-                            "u-dap: gdb found but failed to attach ({}); falling back to direct execution\n",
-                            err
-                        ),
-                    ));
-                }
             }
-        } else if !self.launch_config.no_debug {
-            events.push(self.build_output_event(
-                "console",
-                &format!(
-                    "u-dap: compiled '{}' with debug info (-g -O0); 'gdb' was not found on PATH, running binary directly\n",
-                    program_path.display()
-                ),
-            ));
         }
 
         self.artifact = Some(artifact);
@@ -1551,6 +1727,52 @@ impl DapSession {
             &req.command,
             Some(json!({ "variables": variables })),
         )]
+    }
+
+    fn on_evaluate(&mut self, req: DapRequest) -> Vec<Value> {
+        let expression = match req
+            .arguments
+            .get("expression")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(expr) => expr.to_string(),
+            None => {
+                return vec![self.build_error_response(
+                    req.seq,
+                    &req.command,
+                    "Missing required 'expression' argument in evaluate request",
+                )];
+            }
+        };
+
+        let frame_id = req.arguments.get("frameId").and_then(Value::as_u64);
+
+        let result = if let Some(ref mut gdb) = self.gdb {
+            if self.state == ExecutionState::Stopped {
+                gdb.evaluate_expression(&expression, frame_id)
+            } else {
+                Err("Cannot evaluate expression while target is not stopped".to_string())
+            }
+        } else {
+            Err(
+                "Expression evaluation requires an active GDB/MI or LLDB-MI debug session"
+                    .to_string(),
+            )
+        };
+
+        match result {
+            Ok(value) => vec![self.build_response(
+                req.seq,
+                &req.command,
+                Some(json!({
+                    "result": value,
+                    "variablesReference": 0,
+                })),
+            )],
+            Err(err) => vec![self.build_error_response(req.seq, &req.command, &err)],
+        }
     }
 
     fn on_continue(&mut self, req: DapRequest) -> Vec<Value> {
@@ -1935,7 +2157,7 @@ mod tests {
         assert_eq!(responses[0]["success"], true);
         assert_eq!(responses[0]["body"]["supportsConfigurationDoneRequest"], true);
         assert_eq!(responses[0]["body"]["supportsFunctionBreakpoints"], false);
-        assert_eq!(responses[0]["body"]["supportsEvaluateForHovers"], false);
+        assert_eq!(responses[0]["body"]["supportsEvaluateForHovers"], true);
         assert_eq!(responses[0]["body"]["supportsTerminateRequest"], true);
 
         // 2. initialized event
@@ -2260,5 +2482,96 @@ fn main() {
             &json!({"seq": 5, "type": "request", "command": "disconnect"}).to_string(),
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_parse_mi_evaluate_value() {
+        assert_eq!(
+            parse_mi_evaluate_value(r#"^done,value="42""#),
+            Ok("42".to_string())
+        );
+        assert_eq!(
+            parse_mi_evaluate_value(r#"^done,value="\"hello\"""#),
+            Ok("\"hello\"".to_string())
+        );
+        let err = parse_mi_evaluate_value(r#"^error,msg="No symbol \"foo\" in current context.""#)
+            .expect_err("expected MI error");
+        assert!(err.contains("No symbol"));
+    }
+
+    #[test]
+    fn test_select_debugger_backend() {
+        // Auto mode on Linux/Windows prefers GDB -> LLDB-MI -> DirectFallback
+        assert_eq!(
+            select_debugger_backend_for_os(None, true, true, false),
+            Ok(DebuggerBackendKind::GdbMi)
+        );
+        assert_eq!(
+            select_debugger_backend_for_os(Some("auto"), false, true, false),
+            Ok(DebuggerBackendKind::LldbMi)
+        );
+        assert_eq!(
+            select_debugger_backend_for_os(Some("auto"), false, false, false),
+            Ok(DebuggerBackendKind::DirectFallback)
+        );
+        // Auto mode on macOS prefers LLDB-MI -> GDB -> DirectFallback
+        assert_eq!(
+            select_debugger_backend_for_os(None, true, true, true),
+            Ok(DebuggerBackendKind::LldbMi)
+        );
+        assert_eq!(
+            select_debugger_backend_for_os(Some("auto"), true, false, true),
+            Ok(DebuggerBackendKind::GdbMi)
+        );
+        // Explicit selections and error cases
+        assert_eq!(
+            select_debugger_backend_for_os(Some("lldb"), true, true, false),
+            Ok(DebuggerBackendKind::LldbMi)
+        );
+        assert_eq!(
+            select_debugger_backend_for_os(Some("direct"), true, true, false),
+            Ok(DebuggerBackendKind::DirectFallback)
+        );
+        assert!(select_debugger_backend_for_os(Some("gdb"), false, true, false).is_err());
+        assert!(select_debugger_backend_for_os(Some("lldb"), true, false, false).is_err());
+        assert!(select_debugger_backend_for_os(Some("unknown"), true, true, false).is_err());
+    }
+
+    #[test]
+    fn test_evaluate_request_error_handling() {
+        let mut session = DapSession::new();
+        // Missing expression
+        let missing = session.handle_raw_message(
+            &json!({
+                "seq": 1,
+                "type": "request",
+                "command": "evaluate",
+                "arguments": {}
+            })
+            .to_string(),
+        );
+        assert_eq!(missing[0]["command"], "evaluate");
+        assert_eq!(missing[0]["success"], false);
+        assert!(missing[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("expression"));
+
+        // Valid expression when no MI debugger is attached returns a clean DAP error
+        let no_dbg = session.handle_raw_message(
+            &json!({
+                "seq": 2,
+                "type": "request",
+                "command": "evaluate",
+                "arguments": { "expression": "a + b", "frameId": 0 }
+            })
+            .to_string(),
+        );
+        assert_eq!(no_dbg[0]["command"], "evaluate");
+        assert_eq!(no_dbg[0]["success"], false);
+        assert!(no_dbg[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("debug session"));
     }
 }

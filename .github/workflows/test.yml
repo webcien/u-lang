@@ -8,11 +8,11 @@ on:
 
 jobs:
   compiler:
-    name: Compiler Unit & Native E2E (${{ matrix.os }})
+    name: Workspace & C99 Runtimes (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -43,6 +43,17 @@ jobs:
       - name: Run all workspace unit & native E2E tests (with -Werror and leak checks)
         run: cargo test --workspace
 
+      - name: Strict C99 runtime checks (actor_runtime & u_gui_native)
+        shell: bash
+        run: |
+          CC_BIN="${CC:-gcc}"
+          if ! command -v "$CC_BIN" >/dev/null 2>&1; then
+            CC_BIN="cc"
+          fi
+          "$CC_BIN" -std=c99 -Wall -Wextra -Werror -c runtime/actor_runtime.c -o /tmp/actor_runtime.o
+          "$CC_BIN" -std=c99 -Wall -Wextra -Werror -Iruntime/gui -c runtime/gui/u_gui_native.c -o /tmp/u_gui_native.o
+          rm -f /tmp/actor_runtime.o /tmp/u_gui_native.o
+
       - name: Verify negative ownership examples are rejected
         shell: bash
         run: |
@@ -55,8 +66,8 @@ jobs:
             exit 1
           fi
 
-  vscode:
-    name: VS Code Extension TypeCheck
+  tooling:
+    name: VS Code Extension & WASM Glue Checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -67,8 +78,12 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install dependencies and type-check
+      - name: Install dependencies, type-check, and compile VS Code extension
         working-directory: editors/vscode
         run: |
           npm ci
           npx tsc --noEmit
+          npm run compile
+
+      - name: Validate WASM browser JS glue syntax
+        run: node --check examples/wasm-browser/u-wasm-glue.js

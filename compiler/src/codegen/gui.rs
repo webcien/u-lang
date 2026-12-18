@@ -305,15 +305,28 @@ impl<'a> GuiEmitter<'a> {
                     .unwrap_or(16)
                     .max(6);
                 let color = prop_color(widget, &["color"]).unwrap_or(DEFAULT_TEXT_COLOR);
-                let _ = writeln!(
-                    out,
-                    "    u_gui_draw_text(ctx, {}, {}, \"{}\", {}, {});",
-                    wx,
-                    wy,
-                    escape_c_string(text),
-                    font_size,
-                    color.to_c_literal()
-                );
+                if let Some(slot) = prop_int(widget, "stateSlot") {
+                    let _ = writeln!(
+                        out,
+                        "    u_gui_draw_dynamic_text(ctx, {}, {}, {}, {}, {}, \"{}\");",
+                        slot,
+                        wx,
+                        wy,
+                        font_size,
+                        color.to_c_literal(),
+                        escape_c_string(text)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    u_gui_draw_text(ctx, {}, {}, \"{}\", {}, {});",
+                        wx,
+                        wy,
+                        escape_c_string(text),
+                        font_size,
+                        color.to_c_literal()
+                    );
+                }
             }
 
             "Button" => {
@@ -358,6 +371,13 @@ impl<'a> GuiEmitter<'a> {
                     th,
                     escape_c_string(placeholder)
                 );
+                if let Some(sync_slot) = prop_int(widget, "syncSlot") {
+                    let _ = writeln!(
+                        out,
+                        "    u_gui_sync_textfield_to_state(ctx, {}, {});",
+                        tf_id, sync_slot
+                    );
+                }
             }
 
             "ScrollView" => {
@@ -1076,5 +1096,64 @@ mod tests {
         assert!(code.contains("u_gui_begin_scroll(ctx, 0, 0, 300, 150,"));
         assert!(code.contains("u_gui_draw_textfield_id(ctx, 0,"));
         assert!(code.contains("u_gui_end_scroll(ctx);"));
+    }
+
+    #[test]
+    fn emits_reactive_state_slot_and_sync_slot_bindings() {
+        let root = widget(
+            "Column",
+            vec![
+                ("padding", WidgetValue::Int(10)),
+                (
+                    "children",
+                    WidgetValue::List(vec![
+                        WidgetValue::Widget(Box::new(widget(
+                            "Text",
+                            vec![
+                                ("content", WidgetValue::String("Count: 0".to_string())),
+                                ("stateSlot", WidgetValue::Int(2)),
+                                ("fontSize", WidgetValue::Int(18)),
+                            ],
+                        ))),
+                        WidgetValue::Widget(Box::new(widget(
+                            "TextField",
+                            vec![
+                                ("id", WidgetValue::Int(7)),
+                                ("placeholder", WidgetValue::String("Type...".to_string())),
+                                ("syncSlot", WidgetValue::Int(3)),
+                            ],
+                        ))),
+                    ]),
+                ),
+            ],
+        );
+        let program = Program {
+            declarations: vec![Declaration::UiBlock(UiBlock {
+                name: "reactive_view".to_string(),
+                root,
+                span: Span::default(),
+            })],
+        };
+        let code = emit_ui_blocks(&program).expect("expected UI codegen output");
+        assert!(
+            code.contains("u_gui_draw_dynamic_text(ctx, 2, 10, 10, 18,"),
+            "expected u_gui_draw_dynamic_text for stateSlot: 2, got:\n{}",
+            code
+        );
+        assert!(
+            code.contains("\"Count: 0\");"),
+            "expected fallback text in dynamic text call, got:\n{}",
+            code
+        );
+        assert!(
+            code.contains("u_gui_draw_textfield_id(ctx, 7,"),
+            "expected textfield with explicit id 7, got:\n{}",
+            code
+        );
+        assert!(
+            code.contains("u_gui_sync_textfield_to_state(ctx, 7, 3);"),
+            "expected u_gui_sync_textfield_to_state(ctx, 7, 3), got:\n{}",
+            code
+        );
     }
 }

@@ -21,6 +21,7 @@ pub struct CGenerator<'a> {
     future_types_seen: HashSet<String>,
     uses_async: bool,
     uses_sys_time: bool,
+    uses_net: bool,
     pre_stmts: Vec<String>,
     current_actor_state: HashSet<String>,
     current_fn_return: Type,
@@ -45,6 +46,7 @@ impl<'a> CGenerator<'a> {
             future_types_seen: HashSet::new(),
             uses_async: false,
             uses_sys_time: false,
+            uses_net: false,
             pre_stmts: Vec::new(),
             current_actor_state: HashSet::new(),
             current_fn_return: Type::Void,
@@ -60,6 +62,7 @@ impl<'a> CGenerator<'a> {
                 .iter()
                 .any(|d| matches!(d, Declaration::Function(f) if f.is_async));
         self.uses_sys_time = program_uses_time(program);
+        self.uses_net = program_uses_net(program);
         self.emit_preamble();
         self.emit_extern_decls(program);
         self.emit_struct_forward_decls(program);
@@ -472,6 +475,161 @@ static inline void u_proc_exit(int32_t code) {
 
 "#,
         );
+        if self.uses_net {
+            self.out.push_str(
+                r#"/* Portable TCP Networking runtime (Winsock2 / POSIX sockets) */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET u_sock_t;
+#define U_INVALID_SOCK INVALID_SOCKET
+typedef int u_socklen_t;
+static inline void u_net_init(void) {
+    WSADATA wsa;
+    (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+}
+static inline void u_sock_close_raw(u_sock_t s) { closesocket(s); }
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
+typedef int u_sock_t;
+#define U_INVALID_SOCK (-1)
+typedef socklen_t u_socklen_t;
+static inline void u_net_init(void) {}
+static inline void u_sock_close_raw(u_sock_t s) { close(s); }
+#endif
+
+static inline bool u_net_fill_ipv4(const char* host, int32_t port, struct sockaddr_in* out) {
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons((uint16_t)port);
+    if (!host || host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
+        out->sin_addr.s_addr = htonl(INADDR_ANY);
+        return true;
+    }
+    if (strcmp(host, "localhost") == 0) {
+        out->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return true;
+    }
+    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) {
+        return true;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) == 0 && res) {
+        struct sockaddr_in* sin = (struct sockaddr_in*)res->ai_addr;
+        out->sin_addr = sin->sin_addr;
+        freeaddrinfo(res);
+        return true;
+    }
+    return false;
+}
+
+static inline int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
+    u_net_init();
+    struct sockaddr_in addr;
+    if (!u_net_fill_ipv4(host ? host->data : NULL, port, &addr)) return -1;
+    u_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == U_INVALID_SOCK) return -1;
+    int opt = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, (u_socklen_t)sizeof(opt));
+    if (bind(s, (struct sockaddr*)&addr, (u_socklen_t)sizeof(addr)) != 0) {
+        u_sock_close_raw(s);
+        return -1;
+    }
+    if (listen(s, 64) != 0) {
+        u_sock_close_raw(s);
+        return -1;
+    }
+    return (int64_t)s;
+}
+
+static inline int32_t u_net_tcp_local_port(int64_t fd) {
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    u_socklen_t len = (u_socklen_t)sizeof(addr);
+    memset(&addr, 0, sizeof(addr));
+    if (getsockname((u_sock_t)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
+    return (int32_t)ntohs(addr.sin_port);
+}
+
+static inline int64_t u_net_tcp_accept(int64_t fd) {
+    if (fd < 0) return -1;
+    u_sock_t c = accept((u_sock_t)fd, NULL, NULL);
+    if (c == U_INVALID_SOCK) return -1;
+    return (int64_t)c;
+}
+
+static inline int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
+    u_net_init();
+    struct sockaddr_in addr;
+    if (!u_net_fill_ipv4(host ? host->data : NULL, port, &addr)) return -1;
+    u_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == U_INVALID_SOCK) return -1;
+    if (connect(s, (struct sockaddr*)&addr, (u_socklen_t)sizeof(addr)) != 0) {
+        u_sock_close_raw(s);
+        return -1;
+    }
+    return (int64_t)s;
+}
+
+static inline int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
+    if (fd < 0 || !data) return -1;
+    size_t sent = 0;
+    while (sent < data->len) {
+        size_t rem = data->len - sent;
+#ifdef _WIN32
+        int chunk = rem > 65536u ? 65536 : (int)rem;
+        int n = send((u_sock_t)fd, data->data + sent, chunk, 0);
+#else
+        ssize_t n = send((u_sock_t)fd, data->data + sent, rem, 0);
+#endif
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return (int64_t)sent;
+}
+
+static inline u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
+    u__io_last_ok = false;
+    if (fd < 0 || max_bytes <= 0) return u_string_from("");
+    size_t cap = (size_t)max_bytes;
+    char* buf = (char*)u_alloc(cap + 1);
+#ifdef _WIN32
+    int req = cap > 65536u ? 65536 : (int)cap;
+    int n = recv((u_sock_t)fd, buf, req, 0);
+#else
+    ssize_t n = recv((u_sock_t)fd, buf, cap, 0);
+#endif
+    if (n < 0) {
+        u_dealloc(buf);
+        return u_string_from("");
+    }
+    buf[(size_t)n] = '\0';
+    u__io_last_ok = true;
+    u_string_t out;
+    out.data = buf;
+    out.len = (size_t)n;
+    return out;
+}
+
+static inline void u_net_tcp_close(int64_t fd) {
+    if (fd >= 0) u_sock_close_raw((u_sock_t)fd);
+}
+
+"#,
+            );
+        }
         if self.uses_sys_time {
             self.out.push_str(
                 r#"/* Portable millisecond wall-clock time & sleep helpers */
@@ -2513,6 +2671,151 @@ static inline u_vec_String u_env_args(void) {
                     None => val,
                 }
             }
+            ExprKind::Match { scrutinee, arms } => {
+                let res_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or(Type::Void);
+                let scr_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&scrutinee.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let (is_ref, enum_name) = match &scr_ty {
+                    Type::Ref { inner, .. } => match inner.as_ref() {
+                        Type::Named(n) => (true, n.clone()),
+                        _ => (true, String::new()),
+                    },
+                    Type::Named(n) => (false, n.clone()),
+                    _ => (false, String::new()),
+                };
+                let scr_val = self.emit_expr(scrutinee);
+                let mtmp = self.next_tmp("mscr");
+                let res_var = self.next_tmp("mres");
+                let is_void = res_ty == Type::Void;
+                if !is_void {
+                    self.pre_stmts
+                        .push(format!("{};", self.param_to_c(&res_var, &res_ty)));
+                }
+                self.pre_stmts.push("{".to_string());
+                self.pre_stmts.push(format!(
+                    "    {} = {};",
+                    self.param_to_c(&mtmp, &scr_ty),
+                    scr_val
+                ));
+                let tag_expr = if is_ref {
+                    format!("{}->tag", mtmp)
+                } else {
+                    format!("{}.tag", mtmp)
+                };
+                self.pre_stmts.push(format!("    switch ({}) {{", tag_expr));
+
+                let enum_needs_drop = self
+                    .type_info
+                    .enums
+                    .get(&enum_name)
+                    .map(|e| e.needs_drop)
+                    .unwrap_or(false);
+                let has_wildcard = arms
+                    .iter()
+                    .any(|a| matches!(a.pattern, MatchPattern::Wildcard));
+
+                for arm in arms {
+                    let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
+                    match &arm.pattern {
+                        MatchPattern::Wildcard => {
+                            self.pre_stmts.push("        default: {".to_string());
+                            if !is_ref && enum_needs_drop {
+                                self.pre_stmts
+                                    .push(format!("            u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                        }
+                        MatchPattern::Variant { binding, .. } => {
+                            let tag = arm_info.as_ref().and_then(|(_, t, _)| *t).unwrap_or(0);
+                            self.pre_stmts.push(format!("        case {}: {{", tag));
+                            if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info) {
+                                if bname != "_" {
+                                    let cb = c_ident(bname);
+                                    if is_ref {
+                                        self.pre_stmts.push(format!(
+                                            "            {} = &({}->data.v{});",
+                                            self.param_to_c(&cb, bty),
+                                            mtmp,
+                                            tag
+                                        ));
+                                        self.pre_stmts.push(format!("            (void){};", cb));
+                                    } else {
+                                        self.pre_stmts.push(format!(
+                                            "            {} = {}.data.v{};",
+                                            self.param_to_c(&cb, bty),
+                                            mtmp,
+                                            tag
+                                        ));
+                                        self.pre_stmts.push(format!("            (void){};", cb));
+                                        if self.type_info.type_needs_drop(bty) {
+                                            self.pre_stmts.push(format!(
+                                                "            bool __drop_{0} = true; (void)__drop_{0};",
+                                                cb
+                                            ));
+                                        }
+                                    }
+                                } else if !is_ref && enum_needs_drop {
+                                    self.pre_stmts.push(format!(
+                                        "            u_drop_{}(&{});",
+                                        enum_name, mtmp
+                                    ));
+                                }
+                            } else if !is_ref && enum_needs_drop {
+                                self.pre_stmts
+                                    .push(format!("            u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                        }
+                    }
+
+                    // Isolate nested pre_stmts emitted inside this arm expression!
+                    let saved = std::mem::take(&mut self.pre_stmts);
+                    let arm_val = self.emit_expr(&arm.value);
+                    let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                    for line in inner_pre {
+                        self.pre_stmts.push(format!("            {}", line));
+                    }
+                    if is_void {
+                        self.pre_stmts.push(format!("            {};", arm_val));
+                    } else {
+                        self.pre_stmts
+                            .push(format!("            {} = {};", res_var, arm_val));
+                    }
+                    if let Some(drops) = self.drop_plan.block_exit_drops.get(&(arm.id, 0)).cloned()
+                    {
+                        for (var_name, ty) in &drops {
+                            if self.type_info.type_needs_drop(ty)
+                                && !self.current_actor_state.contains(var_name)
+                            {
+                                let cname = c_ident(var_name);
+                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                                self.pre_stmts.push(format!(
+                                    "            if (__drop_{}) {{ {} }}",
+                                    cname, dcall
+                                ));
+                            }
+                        }
+                    }
+                    self.pre_stmts.push("        } break;".to_string());
+                }
+                if !has_wildcard {
+                    self.pre_stmts.push("        default: abort();".to_string());
+                }
+                self.pre_stmts.push("    }".to_string());
+                self.pre_stmts.push("}".to_string());
+                if is_void {
+                    "((void)0)".to_string()
+                } else {
+                    res_var
+                }
+            }
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
                 let recv_ty = self.type_info.expr_types.get(&receiver.id);
@@ -2664,6 +2967,33 @@ static inline u_vec_String u_env_args(void) {
             "env_args" => "u_env_args()".to_string(),
             "proc_exec" => format!("u_proc_exec({})", self.emit_expr(&args[0])),
             "proc_exit" => format!("u_proc_exit((int32_t)({}))", self.emit_expr(&args[0])),
+            "net_tcp_listen" => format!(
+                "u_net_tcp_listen({}, (int32_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "net_tcp_local_port" => {
+                format!("u_net_tcp_local_port((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "net_tcp_accept" => {
+                format!("u_net_tcp_accept((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "net_tcp_connect" => format!(
+                "u_net_tcp_connect({}, (int32_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "net_tcp_write" => format!(
+                "u_net_tcp_write((int64_t)({}), {})",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "net_tcp_read" => format!(
+                "u_net_tcp_read((int64_t)({}), (int64_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "net_tcp_close" => format!("u_net_tcp_close((int64_t)({}))", self.emit_expr(&args[0])),
             "vec_new" => {
                 let inner_ty = match self.type_info.expr_types.get(&call_id) {
                     Some(Type::Vec(inner)) => (**inner).clone(),
@@ -2960,6 +3290,9 @@ fn program_uses_time(program: &Program) -> bool {
             ExprKind::EnumInit { payload, .. } => {
                 payload.as_ref().map(|p| expr_uses_time(p)).unwrap_or(false)
             }
+            ExprKind::Match { scrutinee, arms } => {
+                expr_uses_time(scrutinee) || arms.iter().any(|a| expr_uses_time(&a.value))
+            }
             _ => false,
         }
     }
@@ -3014,6 +3347,93 @@ fn program_uses_time(program: &Program) -> bool {
             Declaration::Actor(a)
                 if a.state_vars.iter().any(|sv| expr_uses_time(&sv.initializer))
                     || a.methods.iter().any(|m| stmts_use_time(&m.body)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn program_uses_net(program: &Program) -> bool {
+    fn expr_uses_net(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call { callee, args, .. } => {
+                callee.starts_with("net_tcp_") || args.iter().any(expr_uses_net)
+            }
+            ExprKind::Binary { left, right, .. } => expr_uses_net(left) || expr_uses_net(right),
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Borrow { operand, .. }
+            | ExprKind::Await(operand)
+            | ExprKind::Try(operand)
+            | ExprKind::Cast { expr: operand, .. } => expr_uses_net(operand),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                expr_uses_net(receiver) || args.iter().any(expr_uses_net)
+            }
+            ExprKind::FieldAccess { receiver, .. } => expr_uses_net(receiver),
+            ExprKind::Index { target, index } => expr_uses_net(target) || expr_uses_net(index),
+            ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_net(v)),
+            ExprKind::EnumInit { payload, .. } => {
+                payload.as_ref().map(|p| expr_uses_net(p)).unwrap_or(false)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                expr_uses_net(scrutinee) || arms.iter().any(|a| expr_uses_net(&a.value))
+            }
+            _ => false,
+        }
+    }
+    fn stmts_use_net(stmts: &[Statement]) -> bool {
+        for s in stmts {
+            let hit = match &s.kind {
+                StmtKind::Let { value, .. } => expr_uses_net(value),
+                StmtKind::Assign { target, value } => {
+                    expr_uses_net(target) || expr_uses_net(value)
+                }
+                StmtKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    expr_uses_net(condition)
+                        || stmts_use_net(then_branch)
+                        || else_branch
+                            .as_ref()
+                            .map(|b| stmts_use_net(b))
+                            .unwrap_or(false)
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    expr_uses_net(scrutinee) || arms.iter().any(|a| stmts_use_net(&a.body))
+                }
+                StmtKind::While { condition, body } => {
+                    expr_uses_net(condition) || stmts_use_net(body)
+                }
+                StmtKind::ForRange {
+                    start, end, body, ..
+                } => expr_uses_net(start) || expr_uses_net(end) || stmts_use_net(body),
+                StmtKind::ForEach { iterable, body, .. } => {
+                    expr_uses_net(iterable) || stmts_use_net(body)
+                }
+                StmtKind::Return(opt) => opt.as_ref().map(expr_uses_net).unwrap_or(false),
+                StmtKind::Unsafe(body) => stmts_use_net(body),
+                StmtKind::Expr(e) => expr_uses_net(e),
+                StmtKind::Break | StmtKind::Continue => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Function(f) if stmts_use_net(&f.body) => return true,
+            Declaration::Impl(imp) if imp.methods.iter().any(|m| stmts_use_net(&m.body)) => {
+                return true;
+            }
+            Declaration::Actor(a)
+                if a.state_vars.iter().any(|sv| expr_uses_net(&sv.initializer))
+                    || a.methods.iter().any(|m| stmts_use_net(&m.body)) =>
             {
                 return true;
             }

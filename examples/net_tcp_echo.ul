@@ -1,0 +1,39 @@
+// Concurrent TCP loopback echo server + client using std.net, async/await, and `?`
+import std.net;
+import std.result;
+
+async fn serve_one(listener: TcpListener) -> Result<i64, String> {
+    let client = listener.accept()?;
+    let msg = client.read_str(1024)?;
+    let written = client.write_str(&msg)?;
+    client.close();
+    listener.close();
+    return Result<i64, String>::Ok(written);
+}
+
+fn run_echo() -> Result<String, String> {
+    let host = string_from("127.0.0.1");
+    let listener = tcp_listen(&host, 0)?;
+    let port = listener.local_port();
+
+    let server_task = serve_one(listener);
+
+    let conn = tcp_connect(&host, port)?;
+    let payload = string_from("Hello U-Lang TCP!");
+    let _sent = conn.write_str(&payload)?;
+    let reply = conn.read_str(1024)?;
+    conn.close();
+
+    let srv_res = await server_task;
+    let _echoed = srv_res?;
+    return Result<String, String>::Ok(reply);
+}
+
+fn main() {
+    let res = run_echo();
+    let output = match res {
+        Result::Ok(s) => s,
+        Result::Err(e) => e,
+    };
+    print(output);
+}

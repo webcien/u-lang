@@ -75,6 +75,9 @@ fn compile_and_run(source: &str) -> (i32, String) {
     if compiled.uses_async && !cfg!(windows) {
         cmd.arg("-pthread");
     }
+    if compiled.uses_net && cfg!(windows) {
+        cmd.arg("-lws2_32");
+    }
     cmd.arg("-o").arg(&bin_path);
 
     let cc_out = cmd.output().expect("failed to invoke C compiler");
@@ -1323,6 +1326,7 @@ fn e2e_all_examples_pass_static_check_and_showcase_examples_run() {
         "generics_adt.ul",
         "collections_demo.ul",
         "stdlib_usage.ul",
+        "net_tcp_echo.ul",
     ] {
         let src = std::fs::read_to_string(examples_dir.join(showcase))
             .unwrap_or_else(|e| panic!("failed to read {}: {}", showcase, e));
@@ -1462,6 +1466,86 @@ fn e2e_try_operator_for_each_casts_pub_and_process_json_stdlib() {
         "E0324",
     );
 }
+
+#[test]
+fn e2e_match_expressions_and_tcp_networking_zero_leaks() {
+    let src = r#"
+        import std.option;
+        import std.result;
+
+        enum Level {
+            Low,
+            Medium(i32),
+            High(String),
+        }
+
+        fn score(lvl: Level) -> i32 {
+            // Consuming match expression: must drop owned String in High(msg) without leaking!
+            let pts = match lvl {
+                Level::Low => 1,
+                Level::Medium(n) => n * 10,
+                Level::High(msg) => (string_len(&msg) as i32) * 100,
+            };
+            return pts;
+        }
+
+        fn main() {
+            print(score(Level::Low));
+            print(score(Level::Medium(3)));
+            print(score(Level::High(string_from("alert"))));
+
+            // Match expression returning owned String
+            let opt = Option<String>::Some(string_from("matched-owned"));
+            let label = match opt {
+                Option::Some(v) => v,
+                Option::None => string_from("empty"),
+            };
+            print(label);
+
+            let none_opt = Option<String>::None;
+            let fallback = match none_opt {
+                Option::Some(v) => v,
+                Option::None => string_from("fallback-owned"),
+            };
+            print(fallback);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "1\n30\n500\nmatched-owned\nfallback-owned\n");
+
+    // Non-exhaustive match expression rejected with E0320
+    expect_error_code(
+        r#"
+            import std.option;
+            fn main() {
+                let o = Option<i32>::Some(1);
+                let x = match o {
+                    Option::Some(v) => v,
+                };
+                print(x);
+            }
+        "#,
+        "E0320",
+    );
+
+    // Incompatible arm types in match expression rejected with E0301
+    expect_error_code(
+        r#"
+            import std.option;
+            fn main() {
+                let o = Option<i32>::Some(1);
+                let x = match o {
+                    Option::Some(v) => v,
+                    Option::None => "wrong",
+                };
+                print(x);
+            }
+        "#,
+        "E0301",
+    );
+}
+
 
 
 

@@ -1563,6 +1563,9 @@ impl TypeChecker {
                 ty.clone()
             }
             ExprKind::Try(operand) => self.check_try_expr(expr.id, operand, expr.span, ctx),
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_match_expr(scrutinee, arms, expected, expr.span, ctx)
+            }
             ExprKind::Call {
                 callee,
                 type_args,
@@ -1684,6 +1687,182 @@ impl TypeChecker {
 
         self.info.expr_types.insert(expr.id, ty.clone());
         ty
+    }
+
+    fn check_match_expr(
+        &mut self,
+        scrutinee: &Expression,
+        arms: &[MatchExprArm],
+        expected: Option<&Type>,
+        span: Span,
+        ctx: &mut FnContext,
+    ) -> Type {
+        let scr_ty = self.check_expr(scrutinee, None, ctx);
+        let (is_ref, ref_mut, enum_name) = match &scr_ty {
+            Type::Named(n) => (false, false, n.clone()),
+            Type::Ref { mutable, inner } => match inner.as_ref() {
+                Type::Named(n) => (true, *mutable, n.clone()),
+                other => {
+                    self.error(
+                        "E0318",
+                        format!("cannot match on non-enum type '{}'", other),
+                        scrutinee.span,
+                    );
+                    return expected.cloned().unwrap_or(Type::Void);
+                }
+            },
+            other => {
+                self.error(
+                    "E0318",
+                    format!("cannot match on non-enum type '{}'", other),
+                    scrutinee.span,
+                );
+                return expected.cloned().unwrap_or(Type::Void);
+            }
+        };
+
+        let einfo = match self.info.enums.get(&enum_name).cloned() {
+            Some(e) => e,
+            None => {
+                self.error(
+                    "E0318",
+                    format!("match scrutinee '{}' is not an enum type", enum_name),
+                    scrutinee.span,
+                );
+                return expected.cloned().unwrap_or(Type::Void);
+            }
+        };
+
+        let mut covered = HashSet::new();
+        let mut has_wildcard = false;
+        let mut unified_ty: Option<Type> = expected.cloned();
+
+        for arm in arms {
+            self.enter_scope();
+            match &arm.pattern {
+                MatchPattern::Wildcard => {
+                    has_wildcard = true;
+                    self.info
+                        .match_arm_info
+                        .insert(arm.id, (enum_name.clone(), None, None));
+                }
+                MatchPattern::Variant {
+                    enum_name: pat_enum,
+                    variant_name,
+                    binding,
+                } => {
+                    if let Some(pe) = pat_enum {
+                        let matches_base = pe == &enum_name
+                            || enum_name.starts_with(&format!("{}__", pe));
+                        if !matches_base {
+                            self.error(
+                                "E0319",
+                                format!(
+                                    "match pattern '{}::{}' does not match scrutinee enum '{}'",
+                                    pe, variant_name, enum_name
+                                ),
+                                arm.span,
+                            );
+                        }
+                    }
+                    match einfo.variants.iter().find(|v| &v.name == variant_name) {
+                        None => {
+                            self.error(
+                                "E0319",
+                                format!("enum '{}' has no variant '{}'", enum_name, variant_name),
+                                arm.span,
+                            );
+                        }
+                        Some(vinfo) => {
+                            covered.insert(vinfo.tag);
+                            let bound_ty = match (&vinfo.payload, binding) {
+                                (Some(pty), Some(bname)) => {
+                                    let bty = if is_ref {
+                                        Type::Ref {
+                                            mutable: ref_mut,
+                                            inner: Box::new(pty.clone()),
+                                        }
+                                    } else {
+                                        pty.clone()
+                                    };
+                                    if bname != "_" {
+                                        self.bind_local(bname.clone(), bty.clone(), false);
+                                    }
+                                    Some(bty)
+                                }
+                                (Some(_), None) => {
+                                    self.error(
+                                        "E0319",
+                                        format!(
+                                            "variant '{}::{}' carries a payload; bind it as `{}(x)` or `{}(_)`",
+                                            enum_name, variant_name, variant_name, variant_name
+                                        ),
+                                        arm.span,
+                                    );
+                                    None
+                                }
+                                (None, Some(_)) => {
+                                    self.error(
+                                        "E0319",
+                                        format!(
+                                            "variant '{}::{}' does not carry a payload",
+                                            enum_name, variant_name
+                                        ),
+                                        arm.span,
+                                    );
+                                    None
+                                }
+                                (None, None) => None,
+                            };
+                            self.info.match_arm_info.insert(
+                                arm.id,
+                                (enum_name.clone(), Some(vinfo.tag), bound_ty),
+                            );
+                        }
+                    }
+                }
+            }
+            let arm_ty = self.check_expr(&arm.value, unified_ty.as_ref(), ctx);
+            self.exit_scope();
+
+            match &unified_ty {
+                None => unified_ty = Some(arm_ty),
+                Some(exp_ty) => {
+                    if !self.types_compatible(exp_ty, &arm_ty) {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "match arms have incompatible types: expected '{}', found '{}'",
+                                exp_ty, arm_ty
+                            ),
+                            arm.value.span,
+                        );
+                    }
+                }
+            }
+        }
+
+        if !has_wildcard {
+            let missing: Vec<&str> = einfo
+                .variants
+                .iter()
+                .filter(|v| !covered.contains(&v.tag))
+                .map(|v| v.name.as_str())
+                .collect();
+            if !missing.is_empty() {
+                self.error(
+                    "E0320",
+                    format!(
+                        "non-exhaustive match on '{}': missing variant(s) {}",
+                        enum_name,
+                        missing.join(", ")
+                    ),
+                    span,
+                );
+            }
+        }
+
+        unified_ty.unwrap_or(Type::Void)
     }
 
     fn check_try_expr(
@@ -2230,6 +2409,92 @@ impl TypeChecker {
                     let t = self.check_expr(&args[0], Some(&Type::I32), ctx);
                     if !t.is_integer() {
                         self.error("E0301", format!("proc_exit() expects integer, found '{}'", t), args[0].span);
+                    }
+                }
+                return Type::Void;
+            }
+            "net_tcp_listen" | "net_tcp_connect" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 2 {
+                    self.error("E0315", format!("{}() expects 2 arguments (&String, i32)", callee), span);
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t0) {
+                        self.error("E0301", format!("{}() arg 1 expects '&String', found '{}'", callee, t0), args[0].span);
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I32), ctx);
+                    if !t1.is_integer() {
+                        self.error("E0301", format!("{}() arg 2 expects integer port, found '{}'", callee, t1), args[1].span);
+                    }
+                }
+                return Type::I64;
+            }
+            "net_tcp_local_port" => {
+                if args.len() != 1 {
+                    self.error("E0315", "net_tcp_local_port() expects 1 'i64' fd argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error("E0301", format!("net_tcp_local_port() expects i64, found '{}'", t), args[0].span);
+                    }
+                }
+                return Type::I32;
+            }
+            "net_tcp_accept" => {
+                if args.len() != 1 {
+                    self.error("E0315", "net_tcp_accept() expects 1 'i64' fd argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error("E0301", format!("net_tcp_accept() expects i64, found '{}'", t), args[0].span);
+                    }
+                }
+                return Type::I64;
+            }
+            "net_tcp_write" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 2 {
+                    self.error("E0315", "net_tcp_write() expects 2 arguments (i64, &String)", span);
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error("E0301", format!("net_tcp_write() arg 1 expects i64, found '{}'", t0), args[0].span);
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t1) {
+                        self.error("E0301", format!("net_tcp_write() arg 2 expects '&String', found '{}'", t1), args[1].span);
+                    }
+                }
+                return Type::I64;
+            }
+            "net_tcp_read" => {
+                if args.len() != 2 {
+                    self.error("E0315", "net_tcp_read() expects 2 arguments (i64, i64)", span);
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error("E0301", format!("net_tcp_read() arg 1 expects i64, found '{}'", t0), args[0].span);
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !t1.is_integer() {
+                        self.error("E0301", format!("net_tcp_read() arg 2 expects i64, found '{}'", t1), args[1].span);
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "net_tcp_close" => {
+                if args.len() != 1 {
+                    self.error("E0315", "net_tcp_close() expects 1 'i64' fd argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error("E0301", format!("net_tcp_close() expects i64, found '{}'", t), args[0].span);
                     }
                 }
                 return Type::Void;

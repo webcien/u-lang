@@ -676,6 +676,33 @@ impl Monomorphizer {
                 _ => None,
             },
             ExprKind::Cast { ty, .. } => Some(ty.clone()),
+            ExprKind::Match { scrutinee, arms } => {
+                let scr_ty = self.infer_expr_type(scrutinee, env);
+                for arm in arms {
+                    let mut arm_env = InferEnv {
+                        scopes: env.scopes.clone(),
+                    };
+                    arm_env.enter();
+                    if let MatchPattern::Variant {
+                        variant_name,
+                        binding: Some(bname),
+                        ..
+                    } = &arm.pattern
+                    {
+                        if bname != "_" {
+                            if let Some(pty) =
+                                self.infer_match_binding_type(scr_ty.as_ref(), variant_name)
+                            {
+                                arm_env.bind(bname.clone(), pty);
+                            }
+                        }
+                    }
+                    if let Some(t) = self.infer_expr_type(&arm.value, &arm_env) {
+                        return Some(t);
+                    }
+                }
+                None
+            }
             ExprKind::Try(operand) => {
                 let inner = self.infer_expr_type(operand, env)?;
                 if let Type::Named(ename) = inner {
@@ -744,10 +771,17 @@ impl Monomorphizer {
                 | "env_get_raw"
                 | "int_to_string"
                 | "str_slice"
-                | "str_trim" => Some(Type::OwnedStr),
+                | "str_trim"
+                | "net_tcp_read" => Some(Type::OwnedStr),
                 "str_split" | "env_args" => Some(Type::Vec(Box::new(Type::OwnedStr))),
-                "proc_exec" => Some(Type::I32),
-                "string_len" | "time_now_ms" | "str_parse_i64" => Some(Type::I64),
+                "proc_exec" | "net_tcp_local_port" => Some(Type::I32),
+                "string_len"
+                | "time_now_ms"
+                | "str_parse_i64"
+                | "net_tcp_listen"
+                | "net_tcp_accept"
+                | "net_tcp_connect"
+                | "net_tcp_write" => Some(Type::I64),
                 "string_eq"
                 | "fs_write_raw"
                 | "fs_exists"
@@ -757,7 +791,7 @@ impl Monomorphizer {
                 | "str_contains"
                 | "str_starts_with"
                 | "str_ends_with" => Some(Type::Bool),
-                "io_eprint" | "time_sleep_ms" | "proc_exit" => Some(Type::Void),
+                "io_eprint" | "time_sleep_ms" | "proc_exit" | "net_tcp_close" => Some(Type::Void),
                 "box_new" => {
                     let inner = self.infer_expr_type(args.first()?, env)?;
                     Some(Type::Box(Box::new(inner)))
@@ -1302,6 +1336,42 @@ impl Monomorphizer {
                 expr: Box::new(self.rewrite_expr(*expr, subst, env, reallocate_ids)),
                 ty: self.rewrite_type(ty, subst, span),
             },
+            ExprKind::Match { scrutinee, arms } => {
+                let scr = self.rewrite_expr(*scrutinee, subst, env, reallocate_ids);
+                let scr_ty = self.infer_expr_type(&scr, env);
+                let new_arms = arms
+                    .into_iter()
+                    .map(|mut arm| {
+                        if reallocate_ids {
+                            arm.id = self.alloc_id();
+                        }
+                        let mut arm_env = InferEnv {
+                            scopes: env.scopes.clone(),
+                        };
+                        arm_env.enter();
+                        if let MatchPattern::Variant {
+                            variant_name,
+                            binding: Some(bname),
+                            ..
+                        } = &arm.pattern
+                        {
+                            if bname != "_" {
+                                if let Some(pty) =
+                                    self.infer_match_binding_type(scr_ty.as_ref(), variant_name)
+                                {
+                                    arm_env.bind(bname.clone(), pty);
+                                }
+                            }
+                        }
+                        arm.value = self.rewrite_expr(arm.value, subst, &arm_env, reallocate_ids);
+                        arm
+                    })
+                    .collect();
+                ExprKind::Match {
+                    scrutinee: Box::new(scr),
+                    arms: new_arms,
+                }
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,

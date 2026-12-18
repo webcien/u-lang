@@ -1,0 +1,68 @@
+// std.net — Portable TCP networking (Winsock2 on Windows, POSIX sockets on Unix)
+import std.result;
+
+pub type TcpStream {
+    fd: i64,
+}
+
+impl TcpStream {
+    pub fn write_str(&self, data: &String) -> Result<i64, String> {
+        let written = net_tcp_write(self.fd, data);
+        if written >= 0 {
+            return Result<i64, String>::Ok(written);
+        }
+        return Result<i64, String>::Err(string_from("tcp write failed"));
+    }
+
+    pub fn read_str(&self, max_bytes: i64) -> Result<String, String> {
+        let chunk = net_tcp_read(self.fd, max_bytes);
+        if io_last_ok() {
+            return Result<String, String>::Ok(chunk);
+        }
+        return Result<String, String>::Err(string_from("tcp read failed"));
+    }
+
+    pub fn close(&self) {
+        net_tcp_close(self.fd);
+    }
+}
+
+pub type TcpListener {
+    fd: i64,
+}
+
+impl TcpListener {
+    pub fn local_port(&self) -> i32 {
+        return net_tcp_local_port(self.fd);
+    }
+
+    pub fn accept(&self) -> Result<TcpStream, String> {
+        let cfd = net_tcp_accept(self.fd);
+        if cfd >= 0 {
+            return Result<TcpStream, String>::Ok(TcpStream { fd: cfd });
+        }
+        return Result<TcpStream, String>::Err(string_from("tcp accept failed"));
+    }
+
+    pub fn close(&self) {
+        net_tcp_close(self.fd);
+    }
+}
+
+pub fn tcp_listen(host: &String, port: i32) -> Result<TcpListener, String> {
+    let lfd = net_tcp_listen(host, port);
+    if lfd >= 0 {
+        return Result<TcpListener, String>::Ok(TcpListener { fd: lfd });
+    }
+    let prefix = string_from("failed to listen on ");
+    return Result<TcpListener, String>::Err(string_concat(&prefix, host));
+}
+
+pub fn tcp_connect(host: &String, port: i32) -> Result<TcpStream, String> {
+    let sfd = net_tcp_connect(host, port);
+    if sfd >= 0 {
+        return Result<TcpStream, String>::Ok(TcpStream { fd: sfd });
+    }
+    let prefix = string_from("failed to connect to ");
+    return Result<TcpStream, String>::Err(string_concat(&prefix, host));
+}

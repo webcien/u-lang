@@ -4,67 +4,119 @@ on:
   push:
     tags:
       - 'v*'
-
-env:
-  CARGO_TERM_COLOR: always
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag label (dry-run when manually dispatched)'
+        required: false
+        default: 'v0.2.0-alpha'
 
 jobs:
-  create-release:
-    name: Create Release
-    runs-on: ubuntu-latest
-    outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
-    steps:
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ github.ref }}
-          release_name: Release ${{ github.ref }}
-          draft: false
-          prerelease: false
-
-  build-release:
-    name: Build Release
-    needs: create-release
-    runs-on: ${{ matrix.os }}
+  build-binaries:
+    name: Build Release (${{ matrix.target }})
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact_name: ul
-            asset_name: ul-linux-x86_64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: ul
-            asset_name: ul-macos-x86_64
+            ext: ""
+            archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact_name: ul.exe
-            asset_name: ul-windows-x86_64.exe
+            ext: ".exe"
+            archive: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Install Rust
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      
-      - name: Build
-        run: |
-          cd compiler
-          cargo build --release --target ${{ matrix.target }}
-      
-      - name: Upload Release Asset
-        uses: actions/upload-release-asset@v1
+
+      - name: Build release binaries
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release --workspace
+
+      - name: Package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          PKG="u-lang-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}/bin"
+          cp target/release/ul target/release/u-lsp target/release/u-dap target/release/u-registry "dist/${PKG}/bin/"
+          cp -r stdlib runtime LICENSE.txt README.md "dist/${PKG}/"
+          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $pkg = "u-lang-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist\$pkg\bin" | Out-Null
+          Copy-Item target\release\ul.exe, target\release\u-lsp.exe, target\release\u-dap.exe, target\release\u-registry.exe "dist\$pkg\bin\"
+          Copy-Item -Recurse stdlib, runtime "dist\$pkg\"
+          Copy-Item LICENSE.txt, README.md "dist\$pkg\"
+          Compress-Archive -Path "dist\$pkg" -DestinationPath "dist\$pkg.zip" -Force
+
+      - name: Upload platform archive
+        uses: actions/upload-artifact@v4
         with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ./compiler/target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
-          asset_name: ${{ matrix.asset_name }}
-          asset_content_type: application/octet-stream
+          name: release-${{ matrix.target }}
+          path: dist/u-lang-${{ matrix.target }}.${{ matrix.archive }}
+
+  build-vscode:
+    name: Package VS Code Extension (.vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build and package .vsix
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run compile
+          npx --yes @vscode/vsce package --out u-language.vsix
+
+      - name: Upload VS Code .vsix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vscode-extension
+          path: editors/vscode/u-language.vsix
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-vscode]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

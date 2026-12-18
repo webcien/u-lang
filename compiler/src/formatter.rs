@@ -37,14 +37,14 @@ impl Formatter {
                 continue;
             }
 
-            // Dedent leading closing braces before printing the line
-            let leading_closes = trimmed.chars().take_while(|&c| c == '}').count();
+            // Dedent leading closing braces/brackets before printing the line
+            let leading_closes = trimmed.chars().take_while(|&c| c == '}' || c == ']').count();
             let line_indent = indent_level.saturating_sub(leading_closes);
             self.write_indent(&mut out, line_indent);
             out.push_str(trimmed);
             out.push('\n');
 
-            // Update brace depth while ignoring strings and comments
+            // Update brace/bracket depth while ignoring strings and comments
             let (opens, closes) = count_braces_outside_strings_and_comments(trimmed);
             indent_level = indent_level.saturating_add(opens).saturating_sub(closes);
         }
@@ -90,8 +90,8 @@ fn count_braces_outside_strings_and_comments(line: &str) -> (usize, usize) {
         }
         match c {
             '"' => in_string = true,
-            '{' => opens += 1,
-            '}' => closes += 1,
+            '{' | '[' => opens += 1,
+            '}' | ']' => closes += 1,
             _ => {}
         }
         i += 1;
@@ -111,5 +111,17 @@ mod tests {
         assert!(formatted.contains("// comment == != && ||"));
         assert!(formatted.contains("    if a == b && a != 0 {"));
         assert!(formatted.contains("        return a + b;"));
+    }
+
+    #[test]
+    fn test_formatter_modern_syntax_and_idempotency() {
+        let src = "pub async fn fetch(s: &String) -> Result<i64, String> {\nlet n = str_parse_int(s)?;\nlet out = match Option<i64>::Some(n) {\nOption::Some(v) => v as i64,\nOption::None => 0,\n};\nreturn Result<i64, String>::Ok(out);\n}\n";
+        let fmt = Formatter::new(FormatterConfig::default());
+        let once = fmt.format(src);
+        let twice = fmt.format(&once);
+        assert_eq!(once, twice, "formatter must be idempotent");
+        assert!(once.contains("    let n = str_parse_int(s)?;"));
+        assert!(once.contains("        Option::Some(v) => v as i64,"));
+        assert!(once.contains("    return Result<i64, String>::Ok(out);"));
     }
 }

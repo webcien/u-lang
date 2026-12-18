@@ -356,6 +356,7 @@ fn cmd_build(
         check_leaks,
         compiled.has_gui,
         compiled.uses_async,
+        compiled.uses_net,
         is_wasm_target,
         is_windows_target,
     );
@@ -441,6 +442,7 @@ fn cmd_test(file: &Path, filter: Option<&str>, check_leaks: bool) -> Result<Exit
         check_leaks,
         compiled.has_gui,
         compiled.uses_async,
+        compiled.uses_net,
         false,
         cfg!(windows),
     );
@@ -636,6 +638,7 @@ fn invoke_c_compiler(
     check_leaks: bool,
     has_gui: bool,
     uses_async: bool,
+    uses_net: bool,
     is_wasm_target: bool,
     is_windows_target: bool,
 ) -> Result<(), String> {
@@ -696,6 +699,9 @@ fn invoke_c_compiler(
         }
         if uses_async && !is_windows_target {
             cmd.arg("-pthread");
+        }
+        if uses_net && is_windows_target {
+            cmd.arg("-lws2_32");
         }
         cmd.arg("-o").arg(bin_out);
     }

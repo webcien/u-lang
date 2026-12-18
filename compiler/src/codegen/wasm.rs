@@ -2007,6 +2007,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
             ExprKind::Cast { expr: inner, ty } => {
                 format!("(({})({}))", self.type_to_c(ty), self.emit_expr(inner))
             }
+            ExprKind::Match { .. } => "0".to_string(),
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
                 let recv_ty = self.type_info.expr_types.get(&receiver.id);

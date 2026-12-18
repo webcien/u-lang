@@ -354,6 +354,14 @@ pub enum MatchPattern {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MatchExprArm {
+    pub id: NodeId,
+    pub pattern: MatchPattern,
+    pub value: Expression,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Expression {
     pub id: NodeId,
     pub kind: ExprKind,
@@ -415,6 +423,10 @@ pub enum ExprKind {
     Cast {
         expr: Box<Expression>,
         ty: Type,
+    },
+    Match {
+        scrutinee: Box<Expression>,
+        arms: Vec<MatchExprArm>,
     },
 }
 

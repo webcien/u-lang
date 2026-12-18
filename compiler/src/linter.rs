@@ -68,10 +68,19 @@ impl Linter {
                             ));
                         }
                     }
+                    Declaration::Enum(e) => {
+                        if self.config.check_naming_conventions && !is_pascal_case(&e.name) {
+                            bag.push(Diagnostic::warning(
+                                "W0007",
+                                format!("enum '{}' should use PascalCase naming", e.name),
+                                Some(e.span),
+                            ));
+                        }
+                    }
                     Declaration::Trait(t) => {
                         if self.config.check_naming_conventions && !is_pascal_case(&t.name) {
                             bag.push(Diagnostic::warning(
-                                "W0201",
+                                "W0007",
                                 format!("trait '{}' should use PascalCase naming", t.name),
                                 Some(t.span),
                             ));
@@ -125,6 +134,80 @@ impl Linter {
                 ));
             }
         }
+
+        self.lint_stmts(&f.body, bag);
+    }
+
+    fn lint_stmts(&self, stmts: &[Statement], bag: &mut DiagnosticBag) {
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    if then_branch.is_empty() {
+                        bag.push(Diagnostic::warning(
+                            "W0006",
+                            "empty 'if' block",
+                            Some(stmt.span),
+                        ));
+                    } else {
+                        self.lint_stmts(then_branch, bag);
+                    }
+                    if let Some(eb) = else_branch {
+                        if eb.is_empty() {
+                            bag.push(Diagnostic::warning(
+                                "W0006",
+                                "empty 'else' block",
+                                Some(stmt.span),
+                            ));
+                        } else {
+                            self.lint_stmts(eb, bag);
+                        }
+                    }
+                }
+                StmtKind::While { body, .. } => {
+                    if body.is_empty() {
+                        bag.push(Diagnostic::warning(
+                            "W0006",
+                            "empty 'while' loop body",
+                            Some(stmt.span),
+                        ));
+                    } else {
+                        self.lint_stmts(body, bag);
+                    }
+                }
+                StmtKind::ForRange { body, .. } | StmtKind::ForEach { body, .. } => {
+                    if body.is_empty() {
+                        bag.push(Diagnostic::warning(
+                            "W0006",
+                            "empty 'for' loop body",
+                            Some(stmt.span),
+                        ));
+                    } else {
+                        self.lint_stmts(body, bag);
+                    }
+                }
+                StmtKind::Unsafe(body) => {
+                    if body.is_empty() {
+                        bag.push(Diagnostic::warning(
+                            "W0006",
+                            "empty 'unsafe' block",
+                            Some(stmt.span),
+                        ));
+                    } else {
+                        self.lint_stmts(body, bag);
+                    }
+                }
+                StmtKind::Match { arms, .. } => {
+                    for arm in arms {
+                        self.lint_stmts(&arm.body, bag);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -157,5 +240,15 @@ mod tests {
         let prog = Parser::new(tokens).parse().unwrap();
         let bag = Linter::new(LinterConfig::default()).lint(src, Some(&prog));
         assert!(bag.diagnostics().iter().any(|d| d.code == "W0202"));
+    }
+
+    #[test]
+    fn test_linter_detects_empty_blocks_and_enum_trait_naming() {
+        let src = "enum bad_enum { A }\ntrait bad_trait { fn f(&self); }\nfn ok_fn() {\n    if true {}\n    unsafe {}\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let bag = Linter::new(LinterConfig::default()).lint(src, Some(&prog));
+        assert!(bag.diagnostics().iter().any(|d| d.code == "W0006"));
+        assert!(bag.diagnostics().iter().any(|d| d.code == "W0007"));
     }
 }

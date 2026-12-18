@@ -195,6 +195,16 @@ impl Optimizer {
                 expr: Box::new(self.optimize_expr(*expr)),
                 ty,
             },
+            ExprKind::Match { scrutinee, arms } => ExprKind::Match {
+                scrutinee: Box::new(self.optimize_expr(*scrutinee)),
+                arms: arms
+                    .into_iter()
+                    .map(|mut arm| {
+                        arm.value = self.optimize_expr(arm.value);
+                        arm
+                    })
+                    .collect(),
+            },
             ExprKind::Call {
                 callee,
                 type_args,
