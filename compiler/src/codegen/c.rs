@@ -22,10 +22,15 @@ pub struct CGenerator<'a> {
     fn_types: Vec<(Vec<Type>, Type)>,
     fn_types_seen: HashSet<String>,
     uses_async: bool,
+    uses_actors: bool,
     uses_sys_time: bool,
     uses_net: bool,
     pre_stmts: Vec<String>,
+    current_actor_name: Option<String>,
     current_actor_state: HashSet<String>,
+    current_in_sm: bool,
+    current_sm_frame_vars: HashSet<String>,
+    current_sm_await_results: HashMap<NodeId, String>,
     current_fn_return: Type,
     current_is_main: bool,
 }
@@ -49,10 +54,15 @@ impl<'a> CGenerator<'a> {
             fn_types: Vec::new(),
             fn_types_seen: HashSet::new(),
             uses_async: false,
+            uses_actors: false,
             uses_sys_time: false,
             uses_net: false,
             pre_stmts: Vec::new(),
+            current_actor_name: None,
             current_actor_state: HashSet::new(),
+            current_in_sm: false,
+            current_sm_frame_vars: HashSet::new(),
+            current_sm_await_results: HashMap::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
         }
@@ -65,6 +75,10 @@ impl<'a> CGenerator<'a> {
                 .declarations
                 .iter()
                 .any(|d| matches!(d, Declaration::Function(f) if f.is_async));
+        self.uses_actors = program
+            .declarations
+            .iter()
+            .any(|d| matches!(d, Declaration::Actor(_)));
         self.uses_sys_time = program_uses_time(program);
         self.uses_net = program_uses_net(program);
         self.emit_preamble();
@@ -723,16 +737,26 @@ static inline void u_time_sleep_ms(int64_t ms) {
 "#,
             );
         }
-        if self.uses_async {
+        if self.uses_async || self.uses_actors {
+            if self.uses_actors {
+                self.out.push_str("#define U_HAS_ACTORS 1\n");
+                self.out.push_str("static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void);\n");
+            }
             self.out.push_str(
-                r#"/* Portable bounded cooperative thread-pool executor for U-Lang async/await Futures */
+                r#"/* Portable bounded cooperative thread-pool executor for U-Lang async/await & Actors */
 #define U_ASYNC_POOL_WORKERS 4
-#define U_ASYNC_QUEUE_CAP 1024
+#define U_ASYNC_QUEUE_CAP 4096
 typedef void (*u_async_task_fn_t)(void*);
 typedef struct {
     u_async_task_fn_t fn;
     void* arg;
 } u_async_task_t;
+
+typedef struct {
+    volatile bool done;
+    u_async_task_fn_t waiter_fn;
+    void* waiter_arg;
+} u_future_hdr_t;
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -762,7 +786,7 @@ static inline void u_async_broadcast_work(void) { WakeAllConditionVariable(&u__a
 static inline void u_async_wait_done(void) { SleepConditionVariableCS(&u__async_pool.done_cv, &u__async_pool.lock, INFINITE); }
 static inline void u_async_broadcast_done(void) { WakeAllConditionVariable(&u__async_pool.done_cv); }
 
-static DWORD WINAPI u_async_worker_main(LPVOID unused) {
+static U_MAYBE_UNUSED DWORD WINAPI u_async_worker_main(LPVOID unused) {
     (void)unused;
     for (;;) {
         u_async_task_t task;
@@ -783,8 +807,11 @@ static DWORD WINAPI u_async_worker_main(LPVOID unused) {
     return 0;
 }
 
-static void u_async_pool_shutdown(void) {
+static U_MAYBE_UNUSED void u_async_pool_shutdown(void) {
     if (!u__async_pool.initialized) return;
+#ifdef U_HAS_ACTORS
+    u_actor_drain_and_shutdown();
+#endif
     u_async_lock();
     u__async_pool.shutdown = true;
     u_async_broadcast_work();
@@ -800,7 +827,7 @@ static void u_async_pool_shutdown(void) {
     u__async_pool.initialized = false;
 }
 
-static BOOL CALLBACK u_async_init_once_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+static U_MAYBE_UNUSED BOOL CALLBACK u_async_init_once_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
     (void)once; (void)param; (void)ctx;
     memset(&u__async_pool, 0, sizeof(u__async_pool));
     InitializeCriticalSection(&u__async_pool.lock);
@@ -844,7 +871,7 @@ static inline void u_async_broadcast_work(void) { pthread_cond_broadcast(&u__asy
 static inline void u_async_wait_done(void) { pthread_cond_wait(&u__async_pool.done_cv, &u__async_pool.lock); }
 static inline void u_async_broadcast_done(void) { pthread_cond_broadcast(&u__async_pool.done_cv); }
 
-static void* u_async_worker_main(void* unused) {
+static U_MAYBE_UNUSED void* u_async_worker_main(void* unused) {
     (void)unused;
     for (;;) {
         u_async_task_t task;
@@ -865,8 +892,11 @@ static void* u_async_worker_main(void* unused) {
     return NULL;
 }
 
-static void u_async_pool_shutdown(void) {
+static U_MAYBE_UNUSED void u_async_pool_shutdown(void) {
     if (!u__async_pool.initialized) return;
+#ifdef U_HAS_ACTORS
+    u_actor_drain_and_shutdown();
+#endif
     u_async_lock();
     u__async_pool.shutdown = true;
     u_async_broadcast_work();
@@ -880,7 +910,7 @@ static void u_async_pool_shutdown(void) {
     u__async_pool.initialized = false;
 }
 
-static void u_async_init_once_cb(void) {
+static U_MAYBE_UNUSED void u_async_init_once_cb(void) {
     memset(&u__async_pool, 0, sizeof(u__async_pool));
     pthread_mutex_init(&u__async_pool.lock, NULL);
     pthread_cond_init(&u__async_pool.work_cv, NULL);
@@ -916,11 +946,31 @@ static inline void u_async_pool_submit(u_async_task_fn_t fn, void* arg) {
     }
 }
 
-static inline void u_async_complete(volatile bool* done_flag) {
+static inline void u_async_complete_hdr(u_future_hdr_t* h) {
     u_async_lock();
-    *done_flag = true;
+    h->done = true;
+    u_async_task_fn_t fn = h->waiter_fn;
+    void* arg = h->waiter_arg;
+    h->waiter_fn = NULL;
+    h->waiter_arg = NULL;
     u_async_broadcast_done();
     u_async_unlock();
+    if (fn) {
+        u_async_pool_submit(fn, arg);
+    }
+}
+
+static inline bool u_async_try_suspend(u_future_hdr_t* child, u_async_task_fn_t resume_fn, void* frame) {
+    u_async_pool_ensure_init();
+    u_async_lock();
+    if (child->done) {
+        u_async_unlock();
+        return false;
+    }
+    child->waiter_fn = resume_fn;
+    child->waiter_arg = frame;
+    u_async_unlock();
+    return true;
 }
 
 static inline void u_async_await_flag(volatile bool* done_flag) {
@@ -943,6 +993,155 @@ static inline void u_async_await_flag(volatile bool* done_flag) {
 
 "#,
             );
+            if self.uses_actors {
+                self.out.push_str(
+                    r#"/* Thread-safe FIFO Actor Mailboxes & Actor Registry on the Shared Worker Pool */
+typedef struct u_actor_msg {
+    void (*dispatch)(void* actor, void* msg);
+    void* actor;
+    struct u_actor_msg* next;
+    bool has_reply;
+    volatile bool done;
+} u_actor_msg_t;
+
+typedef struct {
+    u_actor_msg_t* head;
+    u_actor_msg_t* tail;
+    bool scheduled;
+} u_actor_mbox_t;
+
+typedef struct u_actor_reg_node {
+    void* actor;
+    void (*drop_fn)(void* actor);
+    struct u_actor_reg_node* next;
+} u_actor_reg_node_t;
+
+static u_actor_reg_node_t* u__actor_reg_head = NULL;
+
+static U_MAYBE_UNUSED void u_actor_mbox_pump(void* raw_mbox) {
+    u_actor_mbox_t* mbox = (u_actor_mbox_t*)raw_mbox;
+    for (;;) {
+        u_async_lock();
+        u_actor_msg_t* msg = mbox->head;
+        if (!msg) {
+            mbox->scheduled = false;
+            u_async_broadcast_done();
+            u_async_unlock();
+            return;
+        }
+        mbox->head = msg->next;
+        if (!mbox->head) {
+            mbox->tail = NULL;
+        }
+        msg->next = NULL;
+        u_async_unlock();
+
+        bool has_reply = msg->has_reply;
+        msg->dispatch(msg->actor, msg);
+
+        if (has_reply) {
+            u_async_lock();
+            msg->done = true;
+            u_async_broadcast_done();
+            u_async_unlock();
+        } else {
+            u_dealloc(msg);
+        }
+    }
+}
+
+static inline void u_actor_enqueue_mbox(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+    u_async_pool_ensure_init();
+    bool need_schedule = false;
+    u_async_lock();
+    msg->next = NULL;
+    if (mbox->tail) {
+        mbox->tail->next = msg;
+        mbox->tail = msg;
+    } else {
+        mbox->head = msg;
+        mbox->tail = msg;
+    }
+    if (!mbox->scheduled) {
+        mbox->scheduled = true;
+        need_schedule = true;
+    }
+    u_async_unlock();
+    if (need_schedule) {
+        u_async_pool_submit(u_actor_mbox_pump, mbox);
+    }
+}
+
+static inline void u_actor_post(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+    msg->has_reply = false;
+    msg->done = false;
+    u_actor_enqueue_mbox(mbox, msg);
+}
+
+static inline void u_actor_call(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+    msg->has_reply = true;
+    msg->done = false;
+    u_actor_enqueue_mbox(mbox, msg);
+    u_async_await_flag(&msg->done);
+}
+
+static inline void u_actor_registry_register(void* actor, void (*drop_fn)(void* actor)) {
+    u_async_pool_ensure_init();
+    u_actor_reg_node_t* node = (u_actor_reg_node_t*)u_alloc(sizeof(u_actor_reg_node_t));
+    node->actor = actor;
+    node->drop_fn = drop_fn;
+    u_async_lock();
+    node->next = u__actor_reg_head;
+    u__actor_reg_head = node;
+    u_async_unlock();
+}
+
+static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
+    if (!u__async_pool.initialized) return;
+    u_async_lock();
+    for (;;) {
+        bool busy = (u__async_pool.count > 0);
+        if (!busy) {
+            for (u_actor_reg_node_t* n = u__actor_reg_head; n != NULL; n = n->next) {
+                u_actor_mbox_t* mbox = (u_actor_mbox_t*)n->actor;
+                if (mbox->scheduled || mbox->head != NULL) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+        if (!busy) {
+            break;
+        }
+        if (u__async_pool.count > 0) {
+            u_async_task_t task = u__async_pool.queue[u__async_pool.head];
+            u__async_pool.head = (u__async_pool.head + 1) % U_ASYNC_QUEUE_CAP;
+            u__async_pool.count--;
+            u_async_unlock();
+            task.fn(task.arg);
+            u_async_lock();
+        } else {
+            u_async_wait_done();
+        }
+    }
+    u_actor_reg_node_t* list = u__actor_reg_head;
+    u__actor_reg_head = NULL;
+    u_async_unlock();
+
+    while (list) {
+        u_actor_reg_node_t* next = list->next;
+        if (list->drop_fn) {
+            list->drop_fn(list->actor);
+        }
+        u_dealloc(list->actor);
+        u_dealloc(list);
+        list = next;
+    }
+}
+
+"#,
+                );
+            }
         }
     }
 
@@ -1791,7 +1990,7 @@ static inline u_vec_String u_env_args(void) {
             if inner == Type::Void {
                 self.emit_line(&format!("struct u_future_{} {{", m));
                 self.indent += 1;
-                self.emit_line("volatile bool done;");
+                self.emit_line("u_future_hdr_t hdr;");
                 self.indent -= 1;
                 self.emit_line("};");
 
@@ -1801,7 +2000,7 @@ static inline u_vec_String u_env_args(void) {
                 ));
                 self.indent += 1;
                 self.emit_line("if (!f) return;");
-                self.emit_line("u_async_await_flag(&f->done);");
+                self.emit_line("u_async_await_flag(&f->hdr.done);");
                 self.emit_line("u_dealloc(f);");
                 self.indent -= 1;
                 self.emit_line("}");
@@ -1821,7 +2020,7 @@ static inline u_vec_String u_env_args(void) {
                 let cty = self.type_to_c(&inner);
                 self.emit_line(&format!("struct u_future_{} {{", m));
                 self.indent += 1;
-                self.emit_line("volatile bool done;");
+                self.emit_line("u_future_hdr_t hdr;");
                 self.emit_line(&format!("{};", self.param_to_c("result", &inner)));
                 self.indent -= 1;
                 self.emit_line("};");
@@ -1834,7 +2033,7 @@ static inline u_vec_String u_env_args(void) {
                 self.emit_line(
                     "if (!f) { fprintf(stderr, \"u async runtime: await on null future\\n\"); abort(); }",
                 );
-                self.emit_line("u_async_await_flag(&f->done);");
+                self.emit_line("u_async_await_flag(&f->hdr.done);");
                 self.emit_line(&format!("{} = f->result;", self.param_to_c("__res", &inner)));
                 self.emit_line("u_dealloc(f);");
                 self.emit_line("return __res;");
@@ -1873,37 +2072,65 @@ static inline u_vec_String u_env_args(void) {
             if let Declaration::Actor(a) = decl {
                 self.emit_line(&format!("typedef struct u_actor_{0} {{", a.name));
                 self.indent += 1;
-                if a.state_vars.is_empty() {
-                    self.emit_line("uint8_t _empty;");
-                } else {
-                    for sv in &a.state_vars {
-                        let ty = self
-                            .type_info
-                            .var_types
-                            .get(&sv.id)
-                            .cloned()
-                            .unwrap_or(Type::I32);
-                        self.emit_line(&format!("{};", self.param_to_c(&sv.name, &ty)));
-                    }
+                self.emit_line("u_actor_mbox_t mbox;");
+                for sv in &a.state_vars {
+                    let ty = self
+                        .type_info
+                        .var_types
+                        .get(&sv.id)
+                        .cloned()
+                        .unwrap_or(Type::I32);
+                    self.emit_line(&format!("{};", self.param_to_c(&sv.name, &ty)));
                 }
                 self.indent -= 1;
                 self.emit_line(&format!("}} u_actor_{};", a.name));
 
-                // Spawn constructor
+                // Actor state destructor invoked during u_actor_drain_and_shutdown()
+                self.emit_line(&format!(
+                    "static U_MAYBE_UNUSED void u_actor_drop_{}(void* __raw) {{",
+                    a.name
+                ));
+                self.indent += 1;
+                self.emit_line(&format!(
+                    "u_actor_{0}* self = (u_actor_{0}*)__raw;",
+                    a.name
+                ));
+                self.emit_line("(void)self;");
+                for sv in a.state_vars.iter().rev() {
+                    let ty = self
+                        .type_info
+                        .var_types
+                        .get(&sv.id)
+                        .cloned()
+                        .unwrap_or(Type::I32);
+                    if self.type_info.type_needs_drop(&ty) {
+                        let dcall = self.emit_drop_call(&format!("(&self->{})", sv.name), &ty);
+                        self.emit_line(&dcall);
+                    }
+                }
+                self.indent -= 1;
+                self.emit_line("}");
+
+                // Spawn constructor: tracked via u_alloc and registered for clean shutdown
                 self.emit_line(&format!(
                     "static inline u_actor_{0}* u_spawn_{0}(void) {{",
                     a.name
                 ));
                 self.indent += 1;
                 self.emit_line(&format!(
-                    "u_actor_{0}* self = (u_actor_{0}*)calloc(1, sizeof(u_actor_{0}));",
+                    "u_actor_{0}* self = (u_actor_{0}*)u_alloc(sizeof(u_actor_{0}));",
                     a.name
                 ));
-                self.emit_line("if (!self) abort();");
+                self.emit_line(&format!("memset(self, 0, sizeof(u_actor_{}));", a.name));
                 for sv in &a.state_vars {
                     let init = self.emit_expr(&sv.initializer);
+                    self.flush_pre_stmts();
                     self.emit_line(&format!("self->{} = {};", sv.name, init));
                 }
+                self.emit_line(&format!(
+                    "u_actor_registry_register(self, u_actor_drop_{});",
+                    a.name
+                ));
                 self.emit_line("return self;");
                 self.indent -= 1;
                 self.emit_line("}\n");
@@ -1930,6 +2157,7 @@ static inline u_vec_String u_env_args(void) {
                 }
                 Declaration::Actor(a) => {
                     for m in &a.methods {
+                        self.emit_line(&format!("{};", self.actor_impl_signature(m, &a.name)));
                         self.emit_line(&format!(
                             "{};",
                             self.fn_signature(m, Some(&a.name), true)
@@ -2118,16 +2346,145 @@ static inline u_vec_String u_env_args(void) {
                     }
                 }
                 Declaration::Actor(a) => {
+                    self.current_actor_name = Some(a.name.clone());
                     self.current_actor_state =
                         a.state_vars.iter().map(|sv| sv.name.clone()).collect();
                     for m in &a.methods {
-                        self.emit_function(m, Some(&a.name), true);
+                        self.emit_actor_method(&a.name, m);
                     }
+                    self.current_actor_name = None;
                     self.current_actor_state.clear();
                 }
                 _ => {}
             }
         }
+    }
+
+    fn actor_impl_signature(&self, f: &FunctionDecl, actor_name: &str) -> String {
+        let ret = self.type_to_c(&f.return_type);
+        let mut params = vec![format!("u_actor_{}* self", actor_name)];
+        for p in &f.params {
+            if p.is_self {
+                continue;
+            }
+            params.push(self.param_to_c(&c_ident(&p.name), &p.ty));
+        }
+        format!(
+            "static inline {} u_actor_{}__{}_impl({})",
+            ret,
+            actor_name,
+            f.name,
+            params.join(", ")
+        )
+    }
+
+    fn emit_actor_method(&mut self, actor_name: &str, m: &FunctionDecl) {
+        self.current_is_main = false;
+        self.current_fn_return = m.return_type.clone();
+
+        // 1. Synchronous internal implementation (invoked exclusively by mailbox pump or self-call)
+        let impl_sig = self.actor_impl_signature(m, actor_name);
+        self.emit_line(&format!("{} {{", impl_sig));
+        self.indent += 1;
+        self.emit_line("(void)self;");
+        for p in &m.params {
+            if !p.is_self {
+                let cname = c_ident(&p.name);
+                self.emit_line(&format!("(void){};", cname));
+                if self.type_info.type_needs_drop(&p.ty) {
+                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+                }
+            }
+        }
+        for stmt in &m.body {
+            self.emit_stmt(stmt);
+        }
+        if let Some(drops) = self.drop_plan.block_exit_drops.get(&(m.id, 0)).cloned() {
+            self.emit_drops(&drops);
+        }
+        self.indent -= 1;
+        self.emit_line("}");
+
+        // 2. Typed mailbox message struct
+        let non_self_params: Vec<&Param> = m.params.iter().filter(|p| !p.is_self).collect();
+        let msg_ty = format!("u_actor_msg_{}__{}", actor_name, m.name);
+        self.emit_line(&format!("typedef struct {} {{", msg_ty));
+        self.indent += 1;
+        self.emit_line("u_actor_msg_t base;");
+        for p in &non_self_params {
+            self.emit_line(&format!("{};", self.param_to_c(&c_ident(&p.name), &p.ty)));
+        }
+        if m.return_type != Type::Void {
+            self.emit_line(&format!("{};", self.param_to_c("__reply", &m.return_type)));
+        }
+        self.indent -= 1;
+        self.emit_line(&format!("}} {};", msg_ty));
+
+        // 3. Mailbox dispatch callback executed serialized on the actor's pump
+        let dispatch_fn = format!("u_actor_dispatch_{}__{}", actor_name, m.name);
+        self.emit_line(&format!(
+            "static U_MAYBE_UNUSED void {}(void* __raw_actor, void* __raw_msg) {{",
+            dispatch_fn
+        ));
+        self.indent += 1;
+        self.emit_line(&format!(
+            "u_actor_{0}* __actor = (u_actor_{0}*)__raw_actor;",
+            actor_name
+        ));
+        self.emit_line(&format!("{0}* __m = ({0}*)__raw_msg;", msg_ty));
+        self.emit_line("(void)__m;");
+        let mut call_args = vec!["__actor".to_string()];
+        for p in &non_self_params {
+            call_args.push(format!("__m->{}", c_ident(&p.name)));
+        }
+        if m.return_type == Type::Void {
+            self.emit_line(&format!(
+                "u_actor_{}__{}_impl({});",
+                actor_name,
+                m.name,
+                call_args.join(", ")
+            ));
+        } else {
+            self.emit_line(&format!(
+                "__m->__reply = u_actor_{}__{}_impl({});",
+                actor_name,
+                m.name,
+                call_args.join(", ")
+            ));
+        }
+        self.indent -= 1;
+        self.emit_line("}");
+
+        // 4. Public mailbox-enqueueing method wrapper:
+        //    - void methods: fire-and-forget `u_actor_post`
+        //    - value-returning methods: FIFO request-reply `u_actor_call`
+        let pub_sig = self.fn_signature(m, Some(actor_name), true);
+        self.emit_line(&format!("{} {{", pub_sig));
+        self.indent += 1;
+        self.emit_line(&format!(
+            "{0}* __m = ({0}*)u_alloc(sizeof({0}));",
+            msg_ty
+        ));
+        self.emit_line(&format!("memset(__m, 0, sizeof({}));", msg_ty));
+        self.emit_line(&format!("__m->base.dispatch = {};", dispatch_fn));
+        self.emit_line("__m->base.actor = self;");
+        for p in &non_self_params {
+            let cname = c_ident(&p.name);
+            self.emit_line(&format!("__m->{0} = {0};", cname));
+        }
+        if m.return_type == Type::Void {
+            self.emit_line("u_actor_post(&self->mbox, &__m->base);");
+        } else {
+            self.emit_line("u_actor_call(&self->mbox, &__m->base);");
+            self.emit_line(&format!(
+                "{} = __m->__reply;",
+                self.param_to_c("__res", &m.return_type)
+            ));
+            self.emit_line("u_dealloc(__m);");
+            self.emit_line("return __res;");
+        }
+        self.indent -= 1;
+        self.emit_line("}\n");
     }
 
     fn fn_signature(&self, f: &FunctionDecl, owner: Option<&str>, is_actor: bool) -> String {
@@ -2215,6 +2572,10 @@ static inline u_vec_String u_env_args(void) {
             self.emit_drops(&drops);
         }
 
+        if self.current_is_main && self.uses_actors {
+            self.emit_line("u_actor_drain_and_shutdown();");
+        }
+
         if self.current_is_main && f.return_type == Type::Void {
             self.emit_line("return 0;");
         }
@@ -2225,6 +2586,10 @@ static inline u_vec_String u_env_args(void) {
     }
 
     fn emit_async_function(&mut self, f: &FunctionDecl) {
+        if can_lower_async_state_machine(f) {
+            self.emit_async_state_machine(f);
+            return;
+        }
         let inner_m = mangle_type(&f.return_type);
         let inner_ret_c = self.type_to_c(&f.return_type);
         let params_sig: Vec<String> = f
@@ -2274,7 +2639,7 @@ static inline u_vec_String u_env_args(void) {
 
         // 3. Thread-pool task entry trampoline
         self.emit_line(&format!(
-            "static void u_async_entry_{}(void* __raw) {{",
+            "static U_MAYBE_UNUSED void u_async_entry_{}(void* __raw) {{",
             f.name
         ));
         self.indent += 1;
@@ -2302,7 +2667,7 @@ static inline u_vec_String u_env_args(void) {
             ));
         }
         self.emit_line("u_dealloc(__a);");
-        self.emit_line("u_async_complete(&__fut->done);");
+        self.emit_line("u_async_complete_hdr(&__fut->hdr);");
         self.indent -= 1;
         self.emit_line("}");
 
@@ -2332,6 +2697,218 @@ static inline u_vec_String u_env_args(void) {
         self.emit_line("}\n");
     }
 
+    fn emit_async_state_machine(&mut self, f: &FunctionDecl) {
+        let inner_m = mangle_type(&f.return_type);
+
+        // Collect all top-level persisted locals and all await points in post-order
+        let mut top_locals: Vec<(String, Type)> = Vec::new();
+        let mut awaits: Vec<(NodeId, Type)> = Vec::new();
+        for stmt in &f.body {
+            let mut stmt_awaits: Vec<&Expression> = Vec::new();
+            collect_stmt_awaits(stmt, &mut stmt_awaits);
+            for aw in stmt_awaits {
+                let inner_ty = if let ExprKind::Await(operand) = &aw.kind {
+                    match self.type_info.expr_types.get(&operand.id) {
+                        Some(Type::Future(inner)) => (**inner).clone(),
+                        _ => self
+                            .type_info
+                            .expr_types
+                            .get(&aw.id)
+                            .cloned()
+                            .unwrap_or(Type::Void),
+                    }
+                } else {
+                    Type::Void
+                };
+                awaits.push((aw.id, inner_ty));
+            }
+            if let StmtKind::Let { name, .. } = &stmt.kind {
+                let ty = self
+                    .type_info
+                    .var_types
+                    .get(&stmt.id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                top_locals.push((name.clone(), ty));
+            }
+        }
+
+        let num_states = awaits.len() + 1;
+        self.emit_line(&format!(
+            "/* stackless async state machine: {} states */",
+            num_states
+        ));
+
+        // 1. Heap-allocated continuation state frame
+        self.emit_line(&format!("typedef struct u_sm_{} {{", f.name));
+        self.indent += 1;
+        self.emit_line("int32_t __state;");
+        self.emit_line(&format!("u_future_{}* __out_fut;", inner_m));
+        for p in &f.params {
+            let cname = c_ident(&p.name);
+            self.emit_line(&format!("{};", self.param_to_c(&cname, &p.ty)));
+            if self.type_info.type_needs_drop(&p.ty) {
+                self.emit_line(&format!("bool __drop_{};", cname));
+            }
+        }
+        for (name, ty) in &top_locals {
+            let cname = c_ident(name);
+            self.emit_line(&format!("{};", self.param_to_c(&cname, ty)));
+            if self.type_info.type_needs_drop(ty) {
+                self.emit_line(&format!("bool __drop_{};", cname));
+            }
+        }
+        for (idx, (_, inner_ty)) in awaits.iter().enumerate() {
+            let wm = mangle_type(inner_ty);
+            self.emit_line(&format!("u_future_{}* __wait_{};", wm, idx));
+            if *inner_ty != Type::Void {
+                self.emit_line(&format!(
+                    "{};",
+                    self.param_to_c(&format!("__ares_{}", idx), inner_ty)
+                ));
+            }
+        }
+        self.indent -= 1;
+        self.emit_line(&format!("}} u_sm_{};", f.name));
+
+        // 2. Continuation-passing state machine poll function (zero OS thread blocking!)
+        let mut frame_vars: HashSet<String> = HashSet::new();
+        for p in &f.params {
+            frame_vars.insert(p.name.clone());
+        }
+        for (name, _) in &top_locals {
+            frame_vars.insert(name.clone());
+        }
+
+        let saved_is_main = self.current_is_main;
+        let saved_fn_return = self.current_fn_return.clone();
+        let saved_in_sm = self.current_in_sm;
+        let saved_sm_vars = std::mem::replace(&mut self.current_sm_frame_vars, frame_vars);
+        let saved_sm_awaits = std::mem::take(&mut self.current_sm_await_results);
+        self.current_is_main = false;
+        self.current_fn_return = f.return_type.clone();
+        self.current_in_sm = true;
+
+        self.emit_line(&format!(
+            "static U_MAYBE_UNUSED void u_sm_poll_{}(void* __raw) {{",
+            f.name
+        ));
+        self.indent += 1;
+        self.emit_line(&format!("u_sm_{0}* __sm = (u_sm_{0}*)__raw;", f.name));
+        self.emit_line(&format!("u_future_{}* __out_fut = __sm->__out_fut;", inner_m));
+        self.emit_line("for (;;) {");
+        self.indent += 1;
+        self.emit_line("switch (__sm->__state) {");
+        self.emit_line("case 0: {");
+        self.indent += 1;
+
+        let mut cur_state: usize = 0;
+        let mut next_await_idx: usize = 0;
+        let mut ended_with_return = false;
+
+        for stmt in &f.body {
+            let mut stmt_awaits: Vec<&Expression> = Vec::new();
+            collect_stmt_awaits(stmt, &mut stmt_awaits);
+            for aw in stmt_awaits {
+                let k = next_await_idx;
+                next_await_idx += 1;
+                let next_state = cur_state + 1;
+                let inner_ty = awaits[k].1.clone();
+                if let ExprKind::Await(operand) = &aw.kind {
+                    let fut_code = self.emit_expr(operand);
+                    self.flush_pre_stmts();
+                    self.emit_line(&format!("__sm->__wait_{} = {};", k, fut_code));
+                    self.emit_line(&format!(
+                        "if (!__sm->__wait_{}) {{ fprintf(stderr, \"u async runtime: await on null future\\n\"); abort(); }}",
+                        k
+                    ));
+                    self.emit_line(&format!("__sm->__state = {};", next_state));
+                    self.emit_line(&format!(
+                        "if (u_async_try_suspend(&__sm->__wait_{}->hdr, u_sm_poll_{}, __sm)) return;",
+                        k, f.name
+                    ));
+                }
+                self.indent -= 1;
+                self.emit_line("} break;");
+                self.emit_line(&format!("case {}: {{", next_state));
+                self.indent += 1;
+                cur_state = next_state;
+
+                if inner_ty != Type::Void {
+                    self.emit_line(&format!(
+                        "__sm->__ares_{0} = __sm->__wait_{0}->result;",
+                        k
+                    ));
+                    self.current_sm_await_results
+                        .insert(aw.id, format!("__sm->__ares_{}", k));
+                } else {
+                    self.current_sm_await_results
+                        .insert(aw.id, "((void)0)".to_string());
+                }
+                self.emit_line(&format!("u_dealloc(__sm->__wait_{});", k));
+                self.emit_line(&format!("__sm->__wait_{} = NULL;", k));
+            }
+
+            self.emit_stmt(stmt);
+            if matches!(stmt.kind, StmtKind::Return(_)) {
+                ended_with_return = true;
+            }
+        }
+
+        if !ended_with_return {
+            if let Some(drops) = self.drop_plan.block_exit_drops.get(&(f.id, 0)).cloned() {
+                self.emit_drops(&drops);
+            }
+            self.emit_line("u_dealloc(__sm);");
+            self.emit_line("u_async_complete_hdr(&__out_fut->hdr);");
+            self.emit_line("return;");
+        }
+        self.indent -= 1;
+        self.emit_line("}");
+        self.emit_line("default: abort();");
+        self.emit_line("}");
+        self.indent -= 1;
+        self.emit_line("}");
+        self.indent -= 1;
+        self.emit_line("}");
+
+        self.current_is_main = saved_is_main;
+        self.current_fn_return = saved_fn_return;
+        self.current_in_sm = saved_in_sm;
+        self.current_sm_frame_vars = saved_sm_vars;
+        self.current_sm_await_results = saved_sm_awaits;
+
+        // 3. Async launcher `u_fn_<name>` allocating the future + state frame and submitting poll
+        self.emit_line(&format!("{} {{", self.fn_signature(f, None, false)));
+        self.indent += 1;
+        self.emit_line(&format!(
+            "u_future_{0}* __fut = (u_future_{0}*)u_alloc(sizeof(u_future_{0}));",
+            inner_m
+        ));
+        self.emit_line(&format!("memset(__fut, 0, sizeof(u_future_{}));", inner_m));
+        self.emit_line(&format!(
+            "u_sm_{0}* __sm = (u_sm_{0}*)u_alloc(sizeof(u_sm_{0}));",
+            f.name
+        ));
+        self.emit_line(&format!("memset(__sm, 0, sizeof(u_sm_{}));", f.name));
+        self.emit_line("__sm->__state = 0;");
+        self.emit_line("__sm->__out_fut = __fut;");
+        for p in &f.params {
+            let cname = c_ident(&p.name);
+            self.emit_line(&format!("__sm->{0} = {0};", cname));
+            if self.type_info.type_needs_drop(&p.ty) {
+                self.emit_line(&format!("__sm->__drop_{} = true;", cname));
+            }
+        }
+        self.emit_line(&format!(
+            "u_async_pool_submit(u_sm_poll_{}, __sm);",
+            f.name
+        ));
+        self.emit_line("return __fut;");
+        self.indent -= 1;
+        self.emit_line("}\n");
+    }
+
     // ==================== Statements ====================
 
     fn emit_stmt(&mut self, stmt: &Statement) {
@@ -2346,25 +2923,43 @@ static inline u_vec_String u_env_args(void) {
                 let cname = c_ident(name);
                 let rhs = self.emit_expr(value);
                 self.flush_pre_stmts();
-                self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
-                self.emit_line(&format!("(void){};", cname));
-                if self.type_info.type_needs_drop(&ty) {
-                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+                if self.current_sm_frame_vars.contains(name) {
+                    self.emit_line(&format!("__sm->{} = {};", cname, rhs));
+                    if self.type_info.type_needs_drop(&ty) {
+                        self.emit_line(&format!("__sm->__drop_{} = true;", cname));
+                    }
+                } else {
+                    self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
+                    self.emit_line(&format!("(void){};", cname));
+                    if self.type_info.type_needs_drop(&ty) {
+                        self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+                    }
                 }
             }
             StmtKind::Assign { target, value } => {
                 if let Some((var_name, var_ty)) = self.drop_plan.overwrite_drops.get(&stmt.id).cloned()
                 {
                     let cname = c_ident(&var_name);
+                    let is_sm = self.current_sm_frame_vars.contains(&var_name);
+                    let var_access = if is_sm {
+                        format!("__sm->{}", cname)
+                    } else {
+                        cname.clone()
+                    };
+                    let drop_flag = if is_sm {
+                        format!("__sm->__drop_{}", cname)
+                    } else {
+                        format!("__drop_{}", cname)
+                    };
                     // Compute RHS first into a temp (handles `s = string_concat(&s, &other)` safely!)
                     let tmp = self.next_tmp("rhs");
                     let rhs = self.emit_expr(value);
                     self.flush_pre_stmts();
                     self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &var_ty), rhs));
-                    let drop_call = self.emit_drop_call(&format!("&{}", cname), &var_ty);
-                    self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, drop_call));
-                    self.emit_line(&format!("{} = {};", cname, tmp));
-                    self.emit_line(&format!("__drop_{} = true;", cname));
+                    let drop_call = self.emit_drop_call(&format!("&{}", var_access), &var_ty);
+                    self.emit_line(&format!("if ({}) {{ {} }}", drop_flag, drop_call));
+                    self.emit_line(&format!("{} = {};", var_access, tmp));
+                    self.emit_line(&format!("{} = true;", drop_flag));
                 } else if let ExprKind::Index {
                     target: vec_expr,
                     index,
@@ -2404,17 +2999,55 @@ static inline u_vec_String u_env_args(void) {
                         self.emit_line(&format!("(*u_vec_at_{}({}, {})) = {};", m, v_code, i_code, rhs));
                     }
                 } else {
+                    let target_ty = self.type_info.expr_types.get(&target.id).cloned();
+                    let is_owned_place_overwrite = target_ty
+                        .as_ref()
+                        .map(|t| self.type_info.type_needs_drop(t))
+                        .unwrap_or(false)
+                        && match &target.kind {
+                            ExprKind::Ident(var_name) => {
+                                self.current_actor_state.contains(var_name)
+                            }
+                            ExprKind::FieldAccess { .. }
+                            | ExprKind::Unary {
+                                op: UnaryOp::Deref, ..
+                            } => true,
+                            _ => false,
+                        };
                     let lhs = self.emit_lvalue(target);
                     let rhs = self.emit_expr(value);
                     self.flush_pre_stmts();
-                    self.emit_line(&format!("{} = {};", lhs, rhs));
-                    // If re-initializing a moved owned variable, restore drop flag
-                    if let ExprKind::Ident(var_name) = &target.kind {
-                        if let Some(ty) = self.type_info.expr_types.get(&target.id) {
-                            if self.type_info.type_needs_drop(ty)
-                                && !self.current_actor_state.contains(var_name)
-                            {
-                                self.emit_line(&format!("__drop_{} = true;", c_ident(var_name)));
+                    if is_owned_place_overwrite {
+                        let ty = target_ty.unwrap();
+                        let tmp = self.next_tmp("rhs");
+                        let dcall = self.emit_drop_call(&format!("&({})", lhs), &ty);
+                        self.emit_line("{");
+                        self.indent += 1;
+                        self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &ty), rhs));
+                        self.emit_line(&dcall);
+                        self.emit_line(&format!("{} = {};", lhs, tmp));
+                        self.indent -= 1;
+                        self.emit_line("}");
+                    } else {
+                        self.emit_line(&format!("{} = {};", lhs, rhs));
+                        // If re-initializing a moved owned variable, restore drop flag
+                        if let ExprKind::Ident(var_name) = &target.kind {
+                            if let Some(ty) = target_ty.as_ref() {
+                                if self.type_info.type_needs_drop(ty)
+                                    && !self.current_actor_state.contains(var_name)
+                                {
+                                    if self.current_sm_frame_vars.contains(var_name) {
+                                        self.emit_line(&format!(
+                                            "__sm->__drop_{} = true;",
+                                            c_ident(var_name)
+                                        ));
+                                    } else {
+                                        self.emit_line(&format!(
+                                            "__drop_{} = true;",
+                                            c_ident(var_name)
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2851,10 +3484,33 @@ static inline u_vec_String u_env_args(void) {
                     .get(&stmt.id)
                     .cloned()
                     .unwrap_or_default();
+                if self.current_in_sm {
+                    match opt_expr {
+                        None => {
+                            self.emit_drops(&early_drops);
+                            self.emit_line("u_dealloc(__sm);");
+                            self.emit_line("u_async_complete_hdr(&__out_fut->hdr);");
+                            self.emit_line("return;");
+                        }
+                        Some(expr) => {
+                            let val = self.emit_expr(expr);
+                            self.flush_pre_stmts();
+                            self.emit_line(&format!("__out_fut->result = {};", val));
+                            self.emit_drops(&early_drops);
+                            self.emit_line("u_dealloc(__sm);");
+                            self.emit_line("u_async_complete_hdr(&__out_fut->hdr);");
+                            self.emit_line("return;");
+                        }
+                    }
+                    return;
+                }
                 match opt_expr {
                     None => {
                         self.emit_drops(&early_drops);
                         if self.current_is_main {
+                            if self.uses_actors {
+                                self.emit_line("u_actor_drain_and_shutdown();");
+                            }
                             self.emit_line("return 0;");
                         } else {
                             self.emit_line("return;");
@@ -2869,7 +3525,8 @@ static inline u_vec_String u_env_args(void) {
                         };
                         let val = self.emit_expr(expr);
                         self.flush_pre_stmts();
-                        if early_drops.is_empty() {
+                        let need_shutdown = self.current_is_main && self.uses_actors;
+                        if early_drops.is_empty() && !need_shutdown {
                             self.emit_line(&format!("return {};", val));
                         } else {
                             let tmp = self.next_tmp("ret");
@@ -2881,6 +3538,9 @@ static inline u_vec_String u_env_args(void) {
                                 val
                             ));
                             self.emit_drops(&early_drops);
+                            if need_shutdown {
+                                self.emit_line("u_actor_drain_and_shutdown();");
+                            }
                             self.emit_line(&format!("return {};", tmp));
                             self.indent -= 1;
                             self.emit_line("}");
@@ -2999,8 +3659,13 @@ static inline u_vec_String u_env_args(void) {
         for (var_name, ty) in drops {
             if self.type_info.type_needs_drop(ty) && !self.current_actor_state.contains(var_name) {
                 let cname = c_ident(var_name);
-                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, dcall));
+                if self.current_sm_frame_vars.contains(var_name) {
+                    let dcall = self.emit_drop_call(&format!("&__sm->{}", cname), ty);
+                    self.emit_line(&format!("if (__sm->__drop_{}) {{ {} }}", cname, dcall));
+                } else {
+                    let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                    self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, dcall));
+                }
             }
         }
     }
@@ -3022,6 +3687,8 @@ static inline u_vec_String u_env_args(void) {
             ExprKind::Ident(name) => {
                 if self.current_actor_state.contains(name) {
                     format!("self->{}", name)
+                } else if self.current_sm_frame_vars.contains(name) {
+                    format!("__sm->{}", c_ident(name))
                 } else {
                     c_ident(name)
                 }
@@ -3103,14 +3770,22 @@ static inline u_vec_String u_env_args(void) {
                     return format!("self->{}", name);
                 }
                 let cname = c_ident(name);
+                let is_sm_var = self.current_sm_frame_vars.contains(name);
                 if let Some(moved_var) = self.drop_plan.moved_ident_exprs.get(&expr.id) {
                     let ty = self.type_info.expr_types.get(&expr.id);
                     if ty.map(|t| self.type_info.type_needs_drop(t)).unwrap_or(false) {
                         let cmoved = c_ident(moved_var);
+                        if self.current_sm_frame_vars.contains(moved_var) {
+                            return format!("(__sm->__drop_{0} = false, __sm->{0})", cmoved);
+                        }
                         return format!("(__drop_{0} = false, {0})", cmoved);
                     }
                 }
-                cname
+                if is_sm_var {
+                    format!("__sm->{}", cname)
+                } else {
+                    cname
+                }
             }
             ExprKind::StructInit { name, fields, .. } => {
                 if fields.is_empty() {
@@ -3157,6 +3832,9 @@ static inline u_vec_String u_env_args(void) {
             }
             ExprKind::Spawn { actor_name } => format!("u_spawn_{}()", actor_name),
             ExprKind::Await(operand) => {
+                if let Some(res_expr) = self.current_sm_await_results.get(&expr.id).cloned() {
+                    return res_expr;
+                }
                 let inner_ty = match self.type_info.expr_types.get(&operand.id) {
                     Some(Type::Future(inner)) => (**inner).clone(),
                     _ => self
@@ -3689,6 +4367,8 @@ static inline u_vec_String u_env_args(void) {
                                 let cname = c_ident(cap_name);
                                 let val = if self.current_actor_state.contains(cap_name) {
                                     format!("self->{}", cap_name)
+                                } else if self.current_sm_frame_vars.contains(cap_name) {
+                                    format!("__sm->{}", cname)
                                 } else {
                                     cname.clone()
                                 };
@@ -3717,6 +4397,8 @@ static inline u_vec_String u_env_args(void) {
         if self.type_info.indirect_calls.contains(&call_id) {
             let fn_var = if self.current_actor_state.contains(callee) {
                 format!("self->{}", callee)
+            } else if self.current_sm_frame_vars.contains(callee) {
+                format!("__sm->{}", c_ident(callee))
             } else {
                 c_ident(callee)
             };
@@ -4017,11 +4699,27 @@ static inline u_vec_String u_env_args(void) {
                 actor_name,
                 method_name,
             }) => {
+                let is_self_call = self.current_actor_name.as_deref() == Some(actor_name.as_str())
+                    && matches!(receiver.kind, ExprKind::SelfValue);
                 let mut call_args = vec![self.emit_expr(receiver)];
                 for a in args {
                     call_args.push(self.emit_expr(a));
                 }
-                format!("u_actor_{}__{}({})", actor_name, method_name, call_args.join(", "))
+                if is_self_call {
+                    format!(
+                        "u_actor_{}__{}_impl({})",
+                        actor_name,
+                        method_name,
+                        call_args.join(", ")
+                    )
+                } else {
+                    format!(
+                        "u_actor_{}__{}({})",
+                        actor_name,
+                        method_name,
+                        call_args.join(", ")
+                    )
+                }
             }
             Some(ResolvedMethod::FieldCall {
                 field_name,
@@ -4726,6 +5424,524 @@ fn escape_c_string(s: &str) -> String {
     out
 }
 
+fn can_lower_async_state_machine(f: &FunctionDecl) -> bool {
+    let mut seen_vars: HashSet<String> = HashSet::new();
+    for p in &f.params {
+        if !seen_vars.insert(p.name.clone()) {
+            return false;
+        }
+    }
+    if !collect_unique_var_names_stmts(&f.body, &mut seen_vars) {
+        return false;
+    }
+
+    let mut has_await = false;
+    for (idx, stmt) in f.body.iter().enumerate() {
+        if stmt_contains_try(stmt) {
+            return false;
+        }
+        match &stmt.kind {
+            StmtKind::Let { value, .. } => {
+                if !expr_awaits_are_eager(value) {
+                    return false;
+                }
+                if expr_contains_await(value) {
+                    has_await = true;
+                }
+            }
+            StmtKind::Assign { target, value } => {
+                if expr_contains_await(target) || !expr_awaits_are_eager(value) {
+                    return false;
+                }
+                if expr_contains_await(value) {
+                    has_await = true;
+                }
+            }
+            StmtKind::Expr(e) => {
+                if !expr_awaits_are_eager(e) {
+                    return false;
+                }
+                if expr_contains_await(e) {
+                    has_await = true;
+                }
+            }
+            StmtKind::Return(opt) => {
+                if idx + 1 != f.body.len() {
+                    return false;
+                }
+                if let Some(e) = opt {
+                    if !expr_awaits_are_eager(e) {
+                        return false;
+                    }
+                    if expr_contains_await(e) {
+                        has_await = true;
+                    }
+                }
+            }
+            StmtKind::If { .. }
+            | StmtKind::Match { .. }
+            | StmtKind::While { .. }
+            | StmtKind::ForRange { .. }
+            | StmtKind::ForEach { .. }
+            | StmtKind::Unsafe(_) => {
+                if stmt_contains_await_or_return(stmt) {
+                    return false;
+                }
+            }
+            StmtKind::Break | StmtKind::Continue => return false,
+        }
+    }
+    has_await
+}
+
+fn collect_unique_var_names_stmts(stmts: &[Statement], seen: &mut HashSet<String>) -> bool {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let { name, value, .. } => {
+                if !seen.insert(name.clone()) {
+                    return false;
+                }
+                if !collect_unique_var_names_expr(value, seen) {
+                    return false;
+                }
+            }
+            StmtKind::Assign { target, value } => {
+                if !collect_unique_var_names_expr(target, seen)
+                    || !collect_unique_var_names_expr(value, seen)
+                {
+                    return false;
+                }
+            }
+            StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if !collect_unique_var_names_expr(condition, seen)
+                    || !collect_unique_var_names_stmts(then_branch, seen)
+                {
+                    return false;
+                }
+                if let Some(eb) = else_branch {
+                    if !collect_unique_var_names_stmts(eb, seen) {
+                        return false;
+                    }
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                if !collect_unique_var_names_expr(scrutinee, seen) {
+                    return false;
+                }
+                for arm in arms {
+                    if let MatchPattern::Variant {
+                        binding: Some(b), ..
+                    } = &arm.pattern
+                    {
+                        if b != "_" && !seen.insert(b.clone()) {
+                            return false;
+                        }
+                    }
+                    if !collect_unique_var_names_stmts(&arm.body, seen) {
+                        return false;
+                    }
+                }
+            }
+            StmtKind::While { condition, body } => {
+                if !collect_unique_var_names_expr(condition, seen)
+                    || !collect_unique_var_names_stmts(body, seen)
+                {
+                    return false;
+                }
+            }
+            StmtKind::ForRange {
+                variable,
+                start,
+                end,
+                body,
+            } => {
+                if !seen.insert(variable.clone())
+                    || !collect_unique_var_names_expr(start, seen)
+                    || !collect_unique_var_names_expr(end, seen)
+                    || !collect_unique_var_names_stmts(body, seen)
+                {
+                    return false;
+                }
+            }
+            StmtKind::ForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                if !seen.insert(variable.clone())
+                    || !collect_unique_var_names_expr(iterable, seen)
+                    || !collect_unique_var_names_stmts(body, seen)
+                {
+                    return false;
+                }
+            }
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    if !collect_unique_var_names_expr(e, seen) {
+                        return false;
+                    }
+                }
+            }
+            StmtKind::Unsafe(body) => {
+                if !collect_unique_var_names_stmts(body, seen) {
+                    return false;
+                }
+            }
+            StmtKind::Expr(e) => {
+                if !collect_unique_var_names_expr(e, seen) {
+                    return false;
+                }
+            }
+            StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+    true
+}
+
+fn collect_unique_var_names_expr(expr: &Expression, seen: &mut HashSet<String>) -> bool {
+    match &expr.kind {
+        ExprKind::Binary { left, right, .. } => {
+            collect_unique_var_names_expr(left, seen) && collect_unique_var_names_expr(right, seen)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Borrow { operand, .. }
+        | ExprKind::Await(operand)
+        | ExprKind::Try(operand)
+        | ExprKind::Cast { expr: operand, .. } => collect_unique_var_names_expr(operand, seen),
+        ExprKind::FieldAccess { receiver, .. } => collect_unique_var_names_expr(receiver, seen),
+        ExprKind::Index { target, index } => {
+            collect_unique_var_names_expr(target, seen)
+                && collect_unique_var_names_expr(index, seen)
+        }
+        ExprKind::Call { args, .. } => args.iter().all(|a| collect_unique_var_names_expr(a, seen)),
+        ExprKind::CallExpr { callee, args } => {
+            collect_unique_var_names_expr(callee, seen)
+                && args.iter().all(|a| collect_unique_var_names_expr(a, seen))
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_unique_var_names_expr(receiver, seen)
+                && args.iter().all(|a| collect_unique_var_names_expr(a, seen))
+        }
+        ExprKind::StructInit { fields, .. } => fields
+            .iter()
+            .all(|(_, v)| collect_unique_var_names_expr(v, seen)),
+        ExprKind::EnumInit { payload, .. } => payload
+            .as_ref()
+            .map_or(true, |p| collect_unique_var_names_expr(p, seen)),
+        ExprKind::Match { scrutinee, arms } => {
+            if !collect_unique_var_names_expr(scrutinee, seen) {
+                return false;
+            }
+            for arm in arms {
+                if let MatchPattern::Variant {
+                    binding: Some(b), ..
+                } = &arm.pattern
+                {
+                    if b != "_" && !seen.insert(b.clone()) {
+                        return false;
+                    }
+                }
+                if !collect_unique_var_names_expr(&arm.value, seen) {
+                    return false;
+                }
+            }
+            true
+        }
+        ExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_unique_var_names_expr(condition, seen)
+                && collect_unique_var_names_expr(then_expr, seen)
+                && collect_unique_var_names_expr(else_expr, seen)
+        }
+        ExprKind::Block { stmts, tail } => {
+            collect_unique_var_names_stmts(stmts, seen)
+                && collect_unique_var_names_expr(tail, seen)
+        }
+        ExprKind::Closure { .. }
+        | ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::SelfValue
+        | ExprKind::Spawn { .. } => true,
+    }
+}
+
+fn expr_contains_try(expr: &Expression) -> bool {
+    match &expr.kind {
+        ExprKind::Try(_) => true,
+        ExprKind::Binary { left, right, .. } => expr_contains_try(left) || expr_contains_try(right),
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Borrow { operand, .. }
+        | ExprKind::Await(operand)
+        | ExprKind::Cast { expr: operand, .. } => expr_contains_try(operand),
+        ExprKind::FieldAccess { receiver, .. } => expr_contains_try(receiver),
+        ExprKind::Index { target, index } => expr_contains_try(target) || expr_contains_try(index),
+        ExprKind::Call { args, .. } => args.iter().any(expr_contains_try),
+        ExprKind::CallExpr { callee, args } => {
+            expr_contains_try(callee) || args.iter().any(expr_contains_try)
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_contains_try(receiver) || args.iter().any(expr_contains_try)
+        }
+        ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_contains_try(v)),
+        ExprKind::EnumInit { payload, .. } => payload.as_ref().map_or(false, |p| expr_contains_try(p)),
+        ExprKind::Match { scrutinee, arms } => {
+            expr_contains_try(scrutinee) || arms.iter().any(|a| expr_contains_try(&a.value))
+        }
+        ExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_try(condition)
+                || expr_contains_try(then_expr)
+                || expr_contains_try(else_expr)
+        }
+        ExprKind::Block { stmts, tail } => {
+            stmts.iter().any(stmt_contains_try) || expr_contains_try(tail)
+        }
+        ExprKind::Closure { .. }
+        | ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::SelfValue
+        | ExprKind::Spawn { .. } => false,
+    }
+}
+
+fn stmt_contains_try(stmt: &Statement) -> bool {
+    match &stmt.kind {
+        StmtKind::Let { value, .. } => expr_contains_try(value),
+        StmtKind::Assign { target, value } => expr_contains_try(target) || expr_contains_try(value),
+        StmtKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains_try(condition)
+                || then_branch.iter().any(stmt_contains_try)
+                || else_branch
+                    .as_ref()
+                    .map_or(false, |b| b.iter().any(stmt_contains_try))
+        }
+        StmtKind::Match { scrutinee, arms } => {
+            expr_contains_try(scrutinee)
+                || arms.iter().any(|a| a.body.iter().any(stmt_contains_try))
+        }
+        StmtKind::While { condition, body } => {
+            expr_contains_try(condition) || body.iter().any(stmt_contains_try)
+        }
+        StmtKind::ForRange {
+            start, end, body, ..
+        } => expr_contains_try(start) || expr_contains_try(end) || body.iter().any(stmt_contains_try),
+        StmtKind::ForEach { iterable, body, .. } => {
+            expr_contains_try(iterable) || body.iter().any(stmt_contains_try)
+        }
+        StmtKind::Return(opt) => opt.as_ref().map_or(false, expr_contains_try),
+        StmtKind::Unsafe(body) => body.iter().any(stmt_contains_try),
+        StmtKind::Expr(e) => expr_contains_try(e),
+        StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+
+fn expr_contains_await(expr: &Expression) -> bool {
+    match &expr.kind {
+        ExprKind::Await(_) => true,
+        ExprKind::Binary { left, right, .. } => {
+            expr_contains_await(left) || expr_contains_await(right)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Borrow { operand, .. }
+        | ExprKind::Try(operand)
+        | ExprKind::Cast { expr: operand, .. } => expr_contains_await(operand),
+        ExprKind::FieldAccess { receiver, .. } => expr_contains_await(receiver),
+        ExprKind::Index { target, index } => {
+            expr_contains_await(target) || expr_contains_await(index)
+        }
+        ExprKind::Call { args, .. } => args.iter().any(expr_contains_await),
+        ExprKind::CallExpr { callee, args } => {
+            expr_contains_await(callee) || args.iter().any(expr_contains_await)
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_contains_await(receiver) || args.iter().any(expr_contains_await)
+        }
+        ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_contains_await(v)),
+        ExprKind::EnumInit { payload, .. } => {
+            payload.as_ref().map_or(false, |p| expr_contains_await(p))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_contains_await(scrutinee) || arms.iter().any(|a| expr_contains_await(&a.value))
+        }
+        ExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_await(condition)
+                || expr_contains_await(then_expr)
+                || expr_contains_await(else_expr)
+        }
+        ExprKind::Block { stmts, tail } => {
+            stmts.iter().any(stmt_contains_await_or_return) || expr_contains_await(tail)
+        }
+        ExprKind::Closure { body, .. } => expr_contains_await(body),
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::SelfValue
+        | ExprKind::Spawn { .. } => false,
+    }
+}
+
+fn stmt_contains_await_or_return(stmt: &Statement) -> bool {
+    match &stmt.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::Let { value, .. } => expr_contains_await(value),
+        StmtKind::Assign { target, value } => {
+            expr_contains_await(target) || expr_contains_await(value)
+        }
+        StmtKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains_await(condition)
+                || then_branch.iter().any(stmt_contains_await_or_return)
+                || else_branch
+                    .as_ref()
+                    .map_or(false, |b| b.iter().any(stmt_contains_await_or_return))
+        }
+        StmtKind::Match { scrutinee, arms } => {
+            expr_contains_await(scrutinee)
+                || arms
+                    .iter()
+                    .any(|a| a.body.iter().any(stmt_contains_await_or_return))
+        }
+        StmtKind::While { condition, body } => {
+            expr_contains_await(condition) || body.iter().any(stmt_contains_await_or_return)
+        }
+        StmtKind::ForRange {
+            start, end, body, ..
+        } => {
+            expr_contains_await(start)
+                || expr_contains_await(end)
+                || body.iter().any(stmt_contains_await_or_return)
+        }
+        StmtKind::ForEach { iterable, body, .. } => {
+            expr_contains_await(iterable) || body.iter().any(stmt_contains_await_or_return)
+        }
+        StmtKind::Unsafe(body) => body.iter().any(stmt_contains_await_or_return),
+        StmtKind::Expr(e) => expr_contains_await(e),
+        StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+
+fn expr_awaits_are_eager(expr: &Expression) -> bool {
+    match &expr.kind {
+        ExprKind::Await(inner) => expr_awaits_are_eager(inner),
+        ExprKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            left,
+            right,
+        } => !expr_contains_await(left) && !expr_contains_await(right),
+        ExprKind::Binary { left, right, .. } => {
+            expr_awaits_are_eager(left) && expr_awaits_are_eager(right)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Borrow { operand, .. }
+        | ExprKind::Cast { expr: operand, .. } => expr_awaits_are_eager(operand),
+        ExprKind::FieldAccess { receiver, .. } => expr_awaits_are_eager(receiver),
+        ExprKind::Index { target, index } => {
+            expr_awaits_are_eager(target) && expr_awaits_are_eager(index)
+        }
+        ExprKind::Call { args, .. } => args.iter().all(expr_awaits_are_eager),
+        ExprKind::CallExpr { callee, args } => {
+            expr_awaits_are_eager(callee) && args.iter().all(expr_awaits_are_eager)
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_awaits_are_eager(receiver) && args.iter().all(expr_awaits_are_eager)
+        }
+        ExprKind::StructInit { fields, .. } => {
+            fields.iter().all(|(_, v)| expr_awaits_are_eager(v))
+        }
+        ExprKind::EnumInit { payload, .. } => {
+            payload.as_ref().map_or(true, |p| expr_awaits_are_eager(p))
+        }
+        ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::Block { .. }
+        | ExprKind::Closure { .. } => !expr_contains_await(expr),
+        ExprKind::Try(_) => false,
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::SelfValue
+        | ExprKind::Spawn { .. } => true,
+    }
+}
+
+fn collect_stmt_awaits<'a>(stmt: &'a Statement, out: &mut Vec<&'a Expression>) {
+    match &stmt.kind {
+        StmtKind::Let { value, .. } => collect_expr_awaits(value, out),
+        StmtKind::Assign { value, .. } => collect_expr_awaits(value, out),
+        StmtKind::Expr(e) => collect_expr_awaits(e, out),
+        StmtKind::Return(Some(e)) => collect_expr_awaits(e, out),
+        _ => {}
+    }
+}
+
+fn collect_expr_awaits<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
+    match &expr.kind {
+        ExprKind::Await(inner) => {
+            collect_expr_awaits(inner, out);
+            out.push(expr);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_awaits(left, out);
+            collect_expr_awaits(right, out);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Borrow { operand, .. }
+        | ExprKind::Cast { expr: operand, .. } => collect_expr_awaits(operand, out),
+        ExprKind::FieldAccess { receiver, .. } => collect_expr_awaits(receiver, out),
+        ExprKind::Index { target, index } => {
+            collect_expr_awaits(target, out);
+            collect_expr_awaits(index, out);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                collect_expr_awaits(a, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_expr_awaits(callee, out);
+            for a in args {
+                collect_expr_awaits(a, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_awaits(receiver, out);
+            for a in args {
+                collect_expr_awaits(a, out);
+            }
+        }
+        ExprKind::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_awaits(v, out);
+            }
+        }
+        ExprKind::EnumInit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_expr_awaits(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4749,5 +5965,35 @@ mod tests {
         let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
         assert!(c_code.contains("u_string_from(\"hello\")"));
         assert!(c_code.contains("u_string_drop(&s)"));
+    }
+
+    #[test]
+    fn test_codegen_stackless_async_state_machine() {
+        let src = r#"
+            async fn leaf(x: i32) -> i32 {
+                return x * 2;
+            }
+
+            async fn pipeline(n: i32) -> i32 {
+                let a = await leaf(n);
+                let b = await leaf(a + 1);
+                return a + b;
+            }
+
+            fn main() {
+                let f = pipeline(5);
+                print(await f);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+        assert!(c_code.contains("/* stackless async state machine: 3 states */"));
+        assert!(c_code.contains("u_sm_poll_pipeline"));
+        assert!(c_code.contains("u_async_try_suspend"));
+        assert!(c_code.contains("switch (__sm->__state)"));
+        assert!(c_code.contains("u_async_complete_hdr"));
     }
 }

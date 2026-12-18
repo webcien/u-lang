@@ -29,6 +29,7 @@ pub struct CompileOutput {
     pub c_code: String,
     pub has_gui: bool,
     pub uses_async: bool,
+    pub uses_actors: bool,
     pub uses_net: bool,
 }
 
@@ -84,12 +85,17 @@ pub fn compile_to_c_with_dir(
         .declarations
         .iter()
         .any(|d| matches!(d, ast::Declaration::Function(f) if f.is_async));
+    let uses_actors = program
+        .declarations
+        .iter()
+        .any(|d| matches!(d, ast::Declaration::Actor(_)));
     let uses_net = codegen::c::program_uses_net(&program);
     let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
     Ok(CompileOutput {
         c_code,
         has_gui,
         uses_async,
+        uses_actors,
         uses_net,
     })
 }
@@ -121,6 +127,7 @@ pub fn compile_to_wasm_c_with_dir(
         c_code,
         has_gui: false,
         uses_async: false,
+        uses_actors: false,
         uses_net: false,
     })
 }
@@ -252,6 +259,10 @@ pub fn compile_tests_to_c_with_dir(
         .declarations
         .iter()
         .any(|d| matches!(d, ast::Declaration::Function(f) if f.is_async));
+    let uses_actors = program
+        .declarations
+        .iter()
+        .any(|d| matches!(d, ast::Declaration::Actor(_)));
     let uses_net = codegen::c::program_uses_net(&program);
     let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
     Ok((
@@ -259,6 +270,7 @@ pub fn compile_tests_to_c_with_dir(
             c_code,
             has_gui,
             uses_async,
+            uses_actors,
             uses_net,
         },
         test_names,

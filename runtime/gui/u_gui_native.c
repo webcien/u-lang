@@ -9,10 +9,15 @@
  *   - Headless rendering mode via U_GUI_HEADLESS / U_GUI_OUTPUT_PPM / U_GUI_SUMMARY
  *   - Native Win32 HWND + GDI desktop window, StretchDIBits blit, ClearType GDI text,
  *     button/textfield hit-testing, WM_CHAR input, and WM_MOUSEWHEEL scrolling (_WIN32)
- *   - Dynamic libX11.so.6 desktop window via dlopen/dlsym with automatic headless fallback (__linux__)
+ *   - Dynamic libwayland-client.so.0 (xdg-shell + wl_shm) desktop window via dlopen/dlsym
+ *     with automatic fallback to dynamic libX11.so.6 and headless PPM (__linux__)
  *   - Dynamic Cocoa/AppKit/CoreGraphics desktop window via dlopen/dlsym with automatic headless fallback (__APPLE__)
  *   - Fixed-capacity reactive dynamic state slots (U_GUI_MAX_STATE_SLOTS) and redraw invalidation
  */
+
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "u_gui.h"
 
@@ -29,7 +34,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__linux__)
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/types.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
 #include <dlfcn.h>
 #endif
 
@@ -1389,6 +1401,1421 @@ static int32_t u_gui_run_win32(u_gui_ctx_t* ctx) {
 
 #elif defined(__linux__)
 
+/* ==================== Dynamic Linux Wayland Window Backend ==================== */
+
+typedef struct u_wl_interface u_wl_interface_t;
+
+typedef struct u_wl_message {
+    const char* name;
+    const char* signature;
+    const u_wl_interface_t** types;
+} u_wl_message_t;
+
+struct u_wl_interface {
+    const char* name;
+    int version;
+    int method_count;
+    const u_wl_message_t* methods;
+    int event_count;
+    const u_wl_message_t* events;
+};
+
+typedef int32_t u_wl_fixed_t;
+
+typedef struct u_wl_array {
+    size_t size;
+    size_t alloc;
+    void* data;
+} u_wl_array_t;
+
+enum {
+    U_WL_DISPLAY_GET_REGISTRY         = 1,
+    U_WL_REGISTRY_BIND                = 0,
+    U_WL_COMPOSITOR_CREATE_SURFACE    = 0,
+    U_WL_SURFACE_DESTROY              = 0,
+    U_WL_SURFACE_ATTACH               = 1,
+    U_WL_SURFACE_DAMAGE               = 2,
+    U_WL_SURFACE_COMMIT               = 6,
+    U_WL_SHM_CREATE_POOL              = 0,
+    U_WL_SHM_FORMAT_XRGB8888          = 1,
+    U_WL_SHM_POOL_CREATE_BUFFER       = 0,
+    U_WL_SHM_POOL_DESTROY             = 1,
+    U_WL_BUFFER_DESTROY               = 0,
+    U_WL_SEAT_GET_POINTER             = 0,
+    U_WL_SEAT_GET_KEYBOARD            = 1,
+    U_WL_SEAT_CAP_POINTER             = 1,
+    U_WL_SEAT_CAP_KEYBOARD            = 2,
+    U_WL_POINTER_BUTTON_STATE_PRESSED = 1,
+    U_WL_POINTER_AXIS_VERTICAL_SCROLL = 0,
+    U_WL_KEYBOARD_KEY_STATE_PRESSED   = 1,
+    U_WL_BTN_LEFT                     = 0x110,
+    U_XDG_WM_BASE_DESTROY             = 0,
+    U_XDG_WM_BASE_GET_XDG_SURFACE     = 2,
+    U_XDG_WM_BASE_PONG                = 3,
+    U_XDG_SURFACE_DESTROY             = 0,
+    U_XDG_SURFACE_GET_TOPLEVEL        = 1,
+    U_XDG_SURFACE_ACK_CONFIGURE       = 4,
+    U_XDG_TOPLEVEL_DESTROY            = 0,
+    U_XDG_TOPLEVEL_SET_TITLE          = 2,
+    U_XDG_TOPLEVEL_SET_APP_ID         = 3
+};
+
+enum {
+    U_WL_KEY_ESC        = 1,
+    U_WL_KEY_BACKSPACE  = 14,
+    U_WL_KEY_ENTER      = 28,
+    U_WL_KEY_LEFTCTRL   = 29,
+    U_WL_KEY_LEFTSHIFT  = 42,
+    U_WL_KEY_RIGHTSHIFT = 54,
+    U_WL_KEY_LEFTALT    = 56,
+    U_WL_KEY_CAPSLOCK   = 58,
+    U_WL_KEY_KPENTER    = 96,
+    U_WL_KEY_RIGHTCTRL  = 97,
+    U_WL_KEY_RIGHTALT   = 100,
+    U_WL_KEY_UP         = 103,
+    U_WL_KEY_PAGEUP     = 104,
+    U_WL_KEY_DOWN       = 108,
+    U_WL_KEY_PAGEDOWN   = 109,
+    U_WL_KEY_DELETE     = 111
+};
+
+typedef void* (*u_wl_display_connect_fn)(const char*);
+typedef void (*u_wl_display_disconnect_fn)(void*);
+typedef int (*u_wl_display_roundtrip_fn)(void*);
+typedef int (*u_wl_display_dispatch_fn)(void*);
+typedef int (*u_wl_display_dispatch_pending_fn)(void*);
+typedef int (*u_wl_display_flush_fn)(void*);
+typedef int (*u_wl_display_get_fd_fn)(void*);
+typedef void* (*u_wl_proxy_marshal_constructor_fn)(void*, uint32_t, const u_wl_interface_t*, ...);
+typedef void* (*u_wl_proxy_marshal_constructor_versioned_fn)(void*,
+                                                             uint32_t,
+                                                             const u_wl_interface_t*,
+                                                             uint32_t,
+                                                             ...);
+typedef void (*u_wl_proxy_marshal_fn)(void*, uint32_t, ...);
+typedef int (*u_wl_proxy_add_listener_fn)(void*, void (**)(void), void*);
+typedef void (*u_wl_proxy_destroy_fn)(void*);
+
+typedef struct u_wl_api {
+    void* lib;
+
+    u_wl_display_connect_fn wl_display_connect;
+    u_wl_display_disconnect_fn wl_display_disconnect;
+    u_wl_display_roundtrip_fn wl_display_roundtrip;
+    u_wl_display_dispatch_fn wl_display_dispatch;
+    u_wl_display_dispatch_pending_fn wl_display_dispatch_pending;
+    u_wl_display_flush_fn wl_display_flush;
+    u_wl_display_get_fd_fn wl_display_get_fd;
+
+    u_wl_proxy_marshal_constructor_fn wl_proxy_marshal_constructor;
+    u_wl_proxy_marshal_constructor_versioned_fn wl_proxy_marshal_constructor_versioned;
+    u_wl_proxy_marshal_fn wl_proxy_marshal;
+    u_wl_proxy_add_listener_fn wl_proxy_add_listener;
+    u_wl_proxy_destroy_fn wl_proxy_destroy;
+
+    const u_wl_interface_t* wl_display_interface;
+    const u_wl_interface_t* wl_registry_interface;
+    const u_wl_interface_t* wl_compositor_interface;
+    const u_wl_interface_t* wl_surface_interface;
+    const u_wl_interface_t* wl_shm_interface;
+    const u_wl_interface_t* wl_shm_pool_interface;
+    const u_wl_interface_t* wl_buffer_interface;
+    const u_wl_interface_t* wl_seat_interface;
+    const u_wl_interface_t* wl_pointer_interface;
+    const u_wl_interface_t* wl_keyboard_interface;
+
+    /* ABI-compatible xdg-shell stable (v1) interface tables */
+    const u_wl_interface_t* null_types[4];
+    const u_wl_interface_t* types_create_positioner[1];
+    const u_wl_interface_t* types_get_xdg_surface[2];
+    const u_wl_interface_t* types_get_toplevel[1];
+    const u_wl_interface_t* types_get_popup[3];
+    const u_wl_interface_t* types_set_parent[1];
+    const u_wl_interface_t* types_seat_args[4];
+
+    u_wl_message_t xdg_wm_base_methods[4];
+    u_wl_message_t xdg_wm_base_events[1];
+    u_wl_message_t xdg_surface_methods[5];
+    u_wl_message_t xdg_surface_events[1];
+    u_wl_message_t xdg_toplevel_methods[14];
+    u_wl_message_t xdg_toplevel_events[2];
+
+    u_wl_interface_t xdg_positioner_interface;
+    u_wl_interface_t xdg_popup_interface;
+    u_wl_interface_t xdg_wm_base_interface;
+    u_wl_interface_t xdg_surface_interface;
+    u_wl_interface_t xdg_toplevel_interface;
+} u_wl_api_t;
+
+typedef struct u_wl_registry_listener {
+    void (*global)(void* data, void* registry, uint32_t name, const char* interface, uint32_t version);
+    void (*global_remove)(void* data, void* registry, uint32_t name);
+} u_wl_registry_listener_t;
+
+typedef struct u_wl_buffer_listener {
+    void (*release)(void* data, void* buffer);
+} u_wl_buffer_listener_t;
+
+typedef struct u_wl_seat_listener {
+    void (*capabilities)(void* data, void* seat, uint32_t capabilities);
+    void (*name)(void* data, void* seat, const char* name);
+} u_wl_seat_listener_t;
+
+typedef struct u_wl_pointer_listener {
+    void (*enter)(void* data, void* pointer, uint32_t serial, void* surface, u_wl_fixed_t sx, u_wl_fixed_t sy);
+    void (*leave)(void* data, void* pointer, uint32_t serial, void* surface);
+    void (*motion)(void* data, void* pointer, uint32_t time, u_wl_fixed_t sx, u_wl_fixed_t sy);
+    void (*button)(void* data, void* pointer, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
+    void (*axis)(void* data, void* pointer, uint32_t time, uint32_t axis, u_wl_fixed_t value);
+    void (*frame)(void* data, void* pointer);
+    void (*axis_source)(void* data, void* pointer, uint32_t axis_source);
+    void (*axis_stop)(void* data, void* pointer, uint32_t time, uint32_t axis);
+    void (*axis_discrete)(void* data, void* pointer, uint32_t axis, int32_t discrete);
+    void (*axis_value120)(void* data, void* pointer, uint32_t axis, int32_t value120);
+    void (*axis_relative_direction)(void* data, void* pointer, uint32_t axis, uint32_t direction);
+} u_wl_pointer_listener_t;
+
+typedef struct u_wl_keyboard_listener {
+    void (*keymap)(void* data, void* keyboard, uint32_t format, int32_t fd, uint32_t size);
+    void (*enter)(void* data, void* keyboard, uint32_t serial, void* surface, u_wl_array_t* keys);
+    void (*leave)(void* data, void* keyboard, uint32_t serial, void* surface);
+    void (*key)(void* data, void* keyboard, uint32_t serial, uint32_t time, uint32_t key, uint32_t state);
+    void (*modifiers)(void* data,
+                      void* keyboard,
+                      uint32_t serial,
+                      uint32_t mods_depressed,
+                      uint32_t mods_latched,
+                      uint32_t mods_locked,
+                      uint32_t group);
+    void (*repeat_info)(void* data, void* keyboard, int32_t rate, int32_t delay);
+} u_wl_keyboard_listener_t;
+
+typedef struct u_xdg_wm_base_listener {
+    void (*ping)(void* data, void* xdg_wm_base, uint32_t serial);
+} u_xdg_wm_base_listener_t;
+
+typedef struct u_xdg_surface_listener {
+    void (*configure)(void* data, void* xdg_surface, uint32_t serial);
+} u_xdg_surface_listener_t;
+
+typedef struct u_xdg_toplevel_listener {
+    void (*configure)(void* data, void* xdg_toplevel, int32_t width, int32_t height, u_wl_array_t* states);
+    void (*close)(void* data, void* xdg_toplevel);
+} u_xdg_toplevel_listener_t;
+
+typedef struct u_wl_state {
+    u_gui_ctx_t* ctx;
+    u_wl_api_t api;
+
+    void* display;
+    void* registry;
+    void* compositor;
+    void* shm;
+    void* xdg_wm_base;
+    void* seat;
+    void* pointer;
+    void* keyboard;
+    void* surface;
+    void* xdg_surface;
+    void* xdg_toplevel;
+
+    int shm_fd;
+    uint8_t* shm_data;
+    size_t shm_size;
+    size_t frame_bytes;
+    void* shm_pool;
+    void* buffers[2];
+    int buffer_busy[2];
+
+    int configured;
+    int running;
+    int dirty;
+
+    int32_t pointer_x;
+    int32_t pointer_y;
+
+    int has_mods_event;
+    uint32_t mods_depressed;
+    uint32_t mods_locked;
+    int key_shift_l;
+    int key_shift_r;
+    int key_ctrl_l;
+    int key_ctrl_r;
+    int key_alt_l;
+    int key_alt_r;
+    int key_caps_lock;
+} u_wl_state_t;
+
+static int u_wl_load_sym(void* lib, void* fn_dst, size_t fn_size, const char* name) {
+    void* sym = dlsym(lib, name);
+    if (!sym) {
+        return 0;
+    }
+    memcpy(fn_dst, &sym, fn_size);
+    return 1;
+}
+
+static int u_wl_load_iface(void* lib, const u_wl_interface_t** iface_dst, const char* name) {
+    void* sym = dlsym(lib, name);
+    if (!sym) {
+        return 0;
+    }
+    *iface_dst = (const u_wl_interface_t*)sym;
+    return 1;
+}
+
+static void u_wl_init_xdg_interfaces(u_wl_api_t* api) {
+    api->null_types[0] = NULL;
+    api->null_types[1] = NULL;
+    api->null_types[2] = NULL;
+    api->null_types[3] = NULL;
+
+    api->types_create_positioner[0] = &api->xdg_positioner_interface;
+
+    api->types_get_xdg_surface[0] = &api->xdg_surface_interface;
+    api->types_get_xdg_surface[1] = api->wl_surface_interface;
+
+    api->types_get_toplevel[0] = &api->xdg_toplevel_interface;
+
+    api->types_get_popup[0] = &api->xdg_popup_interface;
+    api->types_get_popup[1] = &api->xdg_surface_interface;
+    api->types_get_popup[2] = &api->xdg_positioner_interface;
+
+    api->types_set_parent[0] = &api->xdg_toplevel_interface;
+
+    api->types_seat_args[0] = api->wl_seat_interface;
+    api->types_seat_args[1] = NULL;
+    api->types_seat_args[2] = NULL;
+    api->types_seat_args[3] = NULL;
+
+    api->xdg_positioner_interface.name = "xdg_positioner";
+    api->xdg_positioner_interface.version = 1;
+    api->xdg_positioner_interface.method_count = 0;
+    api->xdg_positioner_interface.methods = NULL;
+    api->xdg_positioner_interface.event_count = 0;
+    api->xdg_positioner_interface.events = NULL;
+
+    api->xdg_popup_interface.name = "xdg_popup";
+    api->xdg_popup_interface.version = 1;
+    api->xdg_popup_interface.method_count = 0;
+    api->xdg_popup_interface.methods = NULL;
+    api->xdg_popup_interface.event_count = 0;
+    api->xdg_popup_interface.events = NULL;
+
+    /* xdg_wm_base (stable v1) */
+    api->xdg_wm_base_methods[0].name = "destroy";
+    api->xdg_wm_base_methods[0].signature = "";
+    api->xdg_wm_base_methods[0].types = api->null_types;
+
+    api->xdg_wm_base_methods[1].name = "create_positioner";
+    api->xdg_wm_base_methods[1].signature = "n";
+    api->xdg_wm_base_methods[1].types = api->types_create_positioner;
+
+    api->xdg_wm_base_methods[2].name = "get_xdg_surface";
+    api->xdg_wm_base_methods[2].signature = "no";
+    api->xdg_wm_base_methods[2].types = api->types_get_xdg_surface;
+
+    api->xdg_wm_base_methods[3].name = "pong";
+    api->xdg_wm_base_methods[3].signature = "u";
+    api->xdg_wm_base_methods[3].types = api->null_types;
+
+    api->xdg_wm_base_events[0].name = "ping";
+    api->xdg_wm_base_events[0].signature = "u";
+    api->xdg_wm_base_events[0].types = api->null_types;
+
+    api->xdg_wm_base_interface.name = "xdg_wm_base";
+    api->xdg_wm_base_interface.version = 1;
+    api->xdg_wm_base_interface.method_count = 4;
+    api->xdg_wm_base_interface.methods = api->xdg_wm_base_methods;
+    api->xdg_wm_base_interface.event_count = 1;
+    api->xdg_wm_base_interface.events = api->xdg_wm_base_events;
+
+    /* xdg_surface (stable v1) */
+    api->xdg_surface_methods[0].name = "destroy";
+    api->xdg_surface_methods[0].signature = "";
+    api->xdg_surface_methods[0].types = api->null_types;
+
+    api->xdg_surface_methods[1].name = "get_toplevel";
+    api->xdg_surface_methods[1].signature = "n";
+    api->xdg_surface_methods[1].types = api->types_get_toplevel;
+
+    api->xdg_surface_methods[2].name = "get_popup";
+    api->xdg_surface_methods[2].signature = "n?oo";
+    api->xdg_surface_methods[2].types = api->types_get_popup;
+
+    api->xdg_surface_methods[3].name = "set_window_geometry";
+    api->xdg_surface_methods[3].signature = "iiii";
+    api->xdg_surface_methods[3].types = api->null_types;
+
+    api->xdg_surface_methods[4].name = "ack_configure";
+    api->xdg_surface_methods[4].signature = "u";
+    api->xdg_surface_methods[4].types = api->null_types;
+
+    api->xdg_surface_events[0].name = "configure";
+    api->xdg_surface_events[0].signature = "u";
+    api->xdg_surface_events[0].types = api->null_types;
+
+    api->xdg_surface_interface.name = "xdg_surface";
+    api->xdg_surface_interface.version = 1;
+    api->xdg_surface_interface.method_count = 5;
+    api->xdg_surface_interface.methods = api->xdg_surface_methods;
+    api->xdg_surface_interface.event_count = 1;
+    api->xdg_surface_interface.events = api->xdg_surface_events;
+
+    /* xdg_toplevel (stable v1) */
+    api->xdg_toplevel_methods[0].name = "destroy";
+    api->xdg_toplevel_methods[0].signature = "";
+    api->xdg_toplevel_methods[0].types = api->null_types;
+
+    api->xdg_toplevel_methods[1].name = "set_parent";
+    api->xdg_toplevel_methods[1].signature = "?o";
+    api->xdg_toplevel_methods[1].types = api->types_set_parent;
+
+    api->xdg_toplevel_methods[2].name = "set_title";
+    api->xdg_toplevel_methods[2].signature = "s";
+    api->xdg_toplevel_methods[2].types = api->null_types;
+
+    api->xdg_toplevel_methods[3].name = "set_app_id";
+    api->xdg_toplevel_methods[3].signature = "s";
+    api->xdg_toplevel_methods[3].types = api->null_types;
+
+    api->xdg_toplevel_methods[4].name = "show_window_menu";
+    api->xdg_toplevel_methods[4].signature = "ouii";
+    api->xdg_toplevel_methods[4].types = api->types_seat_args;
+
+    api->xdg_toplevel_methods[5].name = "move";
+    api->xdg_toplevel_methods[5].signature = "ou";
+    api->xdg_toplevel_methods[5].types = api->types_seat_args;
+
+    api->xdg_toplevel_methods[6].name = "resize";
+    api->xdg_toplevel_methods[6].signature = "ouu";
+    api->xdg_toplevel_methods[6].types = api->types_seat_args;
+
+    api->xdg_toplevel_methods[7].name = "set_max_size";
+    api->xdg_toplevel_methods[7].signature = "ii";
+    api->xdg_toplevel_methods[7].types = api->null_types;
+
+    api->xdg_toplevel_methods[8].name = "set_min_size";
+    api->xdg_toplevel_methods[8].signature = "ii";
+    api->xdg_toplevel_methods[8].types = api->null_types;
+
+    api->xdg_toplevel_methods[9].name = "set_maximized";
+    api->xdg_toplevel_methods[9].signature = "";
+    api->xdg_toplevel_methods[9].types = api->null_types;
+
+    api->xdg_toplevel_methods[10].name = "unset_maximized";
+    api->xdg_toplevel_methods[10].signature = "";
+    api->xdg_toplevel_methods[10].types = api->null_types;
+
+    api->xdg_toplevel_methods[11].name = "set_fullscreen";
+    api->xdg_toplevel_methods[11].signature = "?o";
+    api->xdg_toplevel_methods[11].types = api->null_types;
+
+    api->xdg_toplevel_methods[12].name = "unset_fullscreen";
+    api->xdg_toplevel_methods[12].signature = "";
+    api->xdg_toplevel_methods[12].types = api->null_types;
+
+    api->xdg_toplevel_methods[13].name = "set_minimized";
+    api->xdg_toplevel_methods[13].signature = "";
+    api->xdg_toplevel_methods[13].types = api->null_types;
+
+    api->xdg_toplevel_events[0].name = "configure";
+    api->xdg_toplevel_events[0].signature = "iia";
+    api->xdg_toplevel_events[0].types = api->null_types;
+
+    api->xdg_toplevel_events[1].name = "close";
+    api->xdg_toplevel_events[1].signature = "";
+    api->xdg_toplevel_events[1].types = api->null_types;
+
+    api->xdg_toplevel_interface.name = "xdg_toplevel";
+    api->xdg_toplevel_interface.version = 1;
+    api->xdg_toplevel_interface.method_count = 14;
+    api->xdg_toplevel_interface.methods = api->xdg_toplevel_methods;
+    api->xdg_toplevel_interface.event_count = 2;
+    api->xdg_toplevel_interface.events = api->xdg_toplevel_events;
+}
+
+static int u_wl_load_api(u_wl_api_t* api) {
+    memset(api, 0, sizeof(*api));
+    api->lib = dlopen("libwayland-client.so.0", RTLD_LAZY);
+    if (!api->lib) {
+        api->lib = dlopen("libwayland-client.so", RTLD_LAZY);
+    }
+    if (!api->lib) {
+        return 0;
+    }
+
+    int ok = 1;
+    ok &= u_wl_load_sym(api->lib, &api->wl_display_connect, sizeof(api->wl_display_connect), "wl_display_connect");
+    ok &= u_wl_load_sym(api->lib, &api->wl_display_disconnect, sizeof(api->wl_display_disconnect), "wl_display_disconnect");
+    ok &= u_wl_load_sym(api->lib, &api->wl_display_roundtrip, sizeof(api->wl_display_roundtrip), "wl_display_roundtrip");
+    ok &= u_wl_load_sym(api->lib, &api->wl_display_dispatch, sizeof(api->wl_display_dispatch), "wl_display_dispatch");
+    ok &= u_wl_load_sym(api->lib, &api->wl_display_dispatch_pending, sizeof(api->wl_display_dispatch_pending), "wl_display_dispatch_pending");
+    ok &= u_wl_load_sym(api->lib, &api->wl_display_flush, sizeof(api->wl_display_flush), "wl_display_flush");
+    ok &= u_wl_load_sym(api->lib, &api->wl_display_get_fd, sizeof(api->wl_display_get_fd), "wl_display_get_fd");
+    ok &= u_wl_load_sym(api->lib,
+                        &api->wl_proxy_marshal_constructor,
+                        sizeof(api->wl_proxy_marshal_constructor),
+                        "wl_proxy_marshal_constructor");
+    ok &= u_wl_load_sym(api->lib,
+                        &api->wl_proxy_marshal_constructor_versioned,
+                        sizeof(api->wl_proxy_marshal_constructor_versioned),
+                        "wl_proxy_marshal_constructor_versioned");
+    ok &= u_wl_load_sym(api->lib, &api->wl_proxy_marshal, sizeof(api->wl_proxy_marshal), "wl_proxy_marshal");
+    ok &= u_wl_load_sym(api->lib, &api->wl_proxy_add_listener, sizeof(api->wl_proxy_add_listener), "wl_proxy_add_listener");
+    ok &= u_wl_load_sym(api->lib, &api->wl_proxy_destroy, sizeof(api->wl_proxy_destroy), "wl_proxy_destroy");
+
+    ok &= u_wl_load_iface(api->lib, &api->wl_display_interface, "wl_display_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_registry_interface, "wl_registry_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_compositor_interface, "wl_compositor_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_surface_interface, "wl_surface_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_shm_interface, "wl_shm_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_shm_pool_interface, "wl_shm_pool_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_buffer_interface, "wl_buffer_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_seat_interface, "wl_seat_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_pointer_interface, "wl_pointer_interface");
+    ok &= u_wl_load_iface(api->lib, &api->wl_keyboard_interface, "wl_keyboard_interface");
+
+    if (!ok) {
+        dlclose(api->lib);
+        memset(api, 0, sizeof(*api));
+        return 0;
+    }
+
+    u_wl_init_xdg_interfaces(api);
+    return 1;
+}
+
+static int u_wl_create_shm_file(size_t size) {
+    char path_buf[256];
+    const char* runtime_dir = getenv("XDG_RUNTIME_DIR");
+    int fd = -1;
+
+    if (runtime_dir && runtime_dir[0] != '\0') {
+        int n = snprintf(path_buf, sizeof(path_buf), "%s/u_gui_wl_XXXXXX", runtime_dir);
+        if (n > 0 && (size_t)n < sizeof(path_buf)) {
+            fd = mkstemp(path_buf);
+            if (fd >= 0) {
+                unlink(path_buf);
+            }
+        }
+    }
+
+    if (fd < 0) {
+        int n = snprintf(path_buf, sizeof(path_buf), "/tmp/u_gui_wl_XXXXXX");
+        if (n <= 0 || (size_t)n >= sizeof(path_buf)) {
+            return -1;
+        }
+        fd = mkstemp(path_buf);
+        if (fd < 0) {
+            return -1;
+        }
+        unlink(path_buf);
+    }
+
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+
+    int rc = 0;
+    do {
+        rc = ftruncate(fd, (off_t)size);
+    } while (rc < 0 && errno == EINTR);
+
+    if (rc < 0) {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+static char u_wl_keycode_to_ascii(uint32_t key, int shift, int caps_lock) {
+    int upper = (shift != 0) ^ (caps_lock != 0);
+    switch (key) {
+        case 2u:  return shift ? '!' : '1';
+        case 3u:  return shift ? '@' : '2';
+        case 4u:  return shift ? '#' : '3';
+        case 5u:  return shift ? '$' : '4';
+        case 6u:  return shift ? '%' : '5';
+        case 7u:  return shift ? '^' : '6';
+        case 8u:  return shift ? '&' : '7';
+        case 9u:  return shift ? '*' : '8';
+        case 10u: return shift ? '(' : '9';
+        case 11u: return shift ? ')' : '0';
+        case 12u: return shift ? '_' : '-';
+        case 13u: return shift ? '+' : '=';
+
+        case 16u: return upper ? 'Q' : 'q';
+        case 17u: return upper ? 'W' : 'w';
+        case 18u: return upper ? 'E' : 'e';
+        case 19u: return upper ? 'R' : 'r';
+        case 20u: return upper ? 'T' : 't';
+        case 21u: return upper ? 'Y' : 'y';
+        case 22u: return upper ? 'U' : 'u';
+        case 23u: return upper ? 'I' : 'i';
+        case 24u: return upper ? 'O' : 'o';
+        case 25u: return upper ? 'P' : 'p';
+        case 26u: return shift ? '{' : '[';
+        case 27u: return shift ? '}' : ']';
+
+        case 30u: return upper ? 'A' : 'a';
+        case 31u: return upper ? 'S' : 's';
+        case 32u: return upper ? 'D' : 'd';
+        case 33u: return upper ? 'F' : 'f';
+        case 34u: return upper ? 'G' : 'g';
+        case 35u: return upper ? 'H' : 'h';
+        case 36u: return upper ? 'J' : 'j';
+        case 37u: return upper ? 'K' : 'k';
+        case 38u: return upper ? 'L' : 'l';
+        case 39u: return shift ? ':' : ';';
+        case 40u: return shift ? '"' : '\'';
+        case 41u: return shift ? '~' : '`';
+        case 43u: return shift ? '|' : '\\';
+
+        case 44u: return upper ? 'Z' : 'z';
+        case 45u: return upper ? 'X' : 'x';
+        case 46u: return upper ? 'C' : 'c';
+        case 47u: return upper ? 'V' : 'v';
+        case 48u: return upper ? 'B' : 'b';
+        case 49u: return upper ? 'N' : 'n';
+        case 50u: return upper ? 'M' : 'm';
+        case 51u: return shift ? '<' : ',';
+        case 52u: return shift ? '>' : '.';
+        case 53u: return shift ? '?' : '/';
+        case 55u: return '*';
+        case 57u: return ' ';
+
+        case 71u: return '7';
+        case 72u: return '8';
+        case 73u: return '9';
+        case 74u: return '-';
+        case 75u: return '4';
+        case 76u: return '5';
+        case 77u: return '6';
+        case 78u: return '+';
+        case 79u: return '1';
+        case 80u: return '2';
+        case 81u: return '3';
+        case 82u: return '0';
+        case 83u: return '.';
+        case 98u: return '/';
+        default:  return '\0';
+    }
+}
+
+static void u_wl_buffer_release(void* data, void* buffer) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    if (!st) {
+        return;
+    }
+    if (buffer == st->buffers[0]) {
+        st->buffer_busy[0] = 0;
+    } else if (buffer == st->buffers[1]) {
+        st->buffer_busy[1] = 0;
+    }
+}
+
+static u_wl_buffer_listener_t u_wl_buffer_listener = {
+    u_wl_buffer_release
+};
+
+static void u_wl_pointer_enter(void* data,
+                               void* pointer,
+                               uint32_t serial,
+                               void* surface,
+                               u_wl_fixed_t sx,
+                               u_wl_fixed_t sy) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)pointer;
+    (void)serial;
+    (void)surface;
+    if (!st) {
+        return;
+    }
+    st->pointer_x = sx / 256;
+    st->pointer_y = sy / 256;
+}
+
+static void u_wl_pointer_leave(void* data, void* pointer, uint32_t serial, void* surface) {
+    (void)data;
+    (void)pointer;
+    (void)serial;
+    (void)surface;
+}
+
+static void u_wl_pointer_motion(void* data,
+                                void* pointer,
+                                uint32_t time,
+                                u_wl_fixed_t sx,
+                                u_wl_fixed_t sy) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)pointer;
+    (void)time;
+    if (!st) {
+        return;
+    }
+    st->pointer_x = sx / 256;
+    st->pointer_y = sy / 256;
+}
+
+static void u_wl_pointer_button(void* data,
+                                void* pointer,
+                                uint32_t serial,
+                                uint32_t time,
+                                uint32_t button,
+                                uint32_t btn_state) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)pointer;
+    (void)serial;
+    (void)time;
+    if (!st || !st->ctx) {
+        return;
+    }
+    if (button == (uint32_t)U_WL_BTN_LEFT &&
+        btn_state == (uint32_t)U_WL_POINTER_BUTTON_STATE_PRESSED) {
+        int repaint = u_gui_handle_mouse_down(st->ctx, st->pointer_x, st->pointer_y);
+        if (repaint || st->ctx->needs_redraw) {
+            st->dirty = 1;
+        }
+    }
+}
+
+static void u_wl_pointer_axis(void* data,
+                              void* pointer,
+                              uint32_t time,
+                              uint32_t axis,
+                              u_wl_fixed_t value) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)pointer;
+    (void)time;
+    if (!st || !st->ctx) {
+        return;
+    }
+    if (axis == (uint32_t)U_WL_POINTER_AXIS_VERTICAL_SCROLL && value != 0) {
+        int32_t step = (value * 4) / 256;
+        if (step == 0) {
+            step = (value > 0) ? 1 : -1;
+        }
+        int32_t old_y = st->ctx->scroll_y;
+        u_gui_scroll_by(st->ctx, step);
+        if (st->ctx->scroll_y != old_y) {
+            st->dirty = 1;
+        }
+    }
+}
+
+static void u_wl_pointer_frame(void* data, void* pointer) {
+    (void)data;
+    (void)pointer;
+}
+
+static void u_wl_pointer_axis_source(void* data, void* pointer, uint32_t axis_source) {
+    (void)data;
+    (void)pointer;
+    (void)axis_source;
+}
+
+static void u_wl_pointer_axis_stop(void* data, void* pointer, uint32_t time, uint32_t axis) {
+    (void)data;
+    (void)pointer;
+    (void)time;
+    (void)axis;
+}
+
+static void u_wl_pointer_axis_discrete(void* data, void* pointer, uint32_t axis, int32_t discrete) {
+    (void)data;
+    (void)pointer;
+    (void)axis;
+    (void)discrete;
+}
+
+static void u_wl_pointer_axis_value120(void* data, void* pointer, uint32_t axis, int32_t value120) {
+    (void)data;
+    (void)pointer;
+    (void)axis;
+    (void)value120;
+}
+
+static void u_wl_pointer_axis_rel_dir(void* data, void* pointer, uint32_t axis, uint32_t direction) {
+    (void)data;
+    (void)pointer;
+    (void)axis;
+    (void)direction;
+}
+
+static u_wl_pointer_listener_t u_wl_pointer_listener = {
+    u_wl_pointer_enter,
+    u_wl_pointer_leave,
+    u_wl_pointer_motion,
+    u_wl_pointer_button,
+    u_wl_pointer_axis,
+    u_wl_pointer_frame,
+    u_wl_pointer_axis_source,
+    u_wl_pointer_axis_stop,
+    u_wl_pointer_axis_discrete,
+    u_wl_pointer_axis_value120,
+    u_wl_pointer_axis_rel_dir
+};
+
+static void u_wl_keyboard_keymap(void* data,
+                                 void* keyboard,
+                                 uint32_t format,
+                                 int32_t fd,
+                                 uint32_t size) {
+    (void)data;
+    (void)keyboard;
+    (void)format;
+    (void)size;
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static void u_wl_keyboard_enter(void* data,
+                                void* keyboard,
+                                uint32_t serial,
+                                void* surface,
+                                u_wl_array_t* keys) {
+    (void)data;
+    (void)keyboard;
+    (void)serial;
+    (void)surface;
+    (void)keys;
+}
+
+static void u_wl_keyboard_leave(void* data, void* keyboard, uint32_t serial, void* surface) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)keyboard;
+    (void)serial;
+    (void)surface;
+    if (!st) {
+        return;
+    }
+    st->key_shift_l = 0;
+    st->key_shift_r = 0;
+    st->key_ctrl_l = 0;
+    st->key_ctrl_r = 0;
+    st->key_alt_l = 0;
+    st->key_alt_r = 0;
+}
+
+static void u_wl_keyboard_modifiers(void* data,
+                                    void* keyboard,
+                                    uint32_t serial,
+                                    uint32_t mods_depressed,
+                                    uint32_t mods_latched,
+                                    uint32_t mods_locked,
+                                    uint32_t group) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)keyboard;
+    (void)serial;
+    (void)mods_latched;
+    (void)group;
+    if (!st) {
+        return;
+    }
+    st->has_mods_event = 1;
+    st->mods_depressed = mods_depressed;
+    st->mods_locked = mods_locked;
+}
+
+static void u_wl_keyboard_repeat_info(void* data, void* keyboard, int32_t rate, int32_t delay) {
+    (void)data;
+    (void)keyboard;
+    (void)rate;
+    (void)delay;
+}
+
+static void u_wl_keyboard_key(void* data,
+                              void* keyboard,
+                              uint32_t serial,
+                              uint32_t time,
+                              uint32_t key,
+                              uint32_t key_state) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)keyboard;
+    (void)serial;
+    (void)time;
+    if (!st || !st->ctx) {
+        return;
+    }
+
+    int pressed = (key_state == (uint32_t)U_WL_KEYBOARD_KEY_STATE_PRESSED);
+    if (key == (uint32_t)U_WL_KEY_LEFTSHIFT) {
+        st->key_shift_l = pressed;
+        return;
+    }
+    if (key == (uint32_t)U_WL_KEY_RIGHTSHIFT) {
+        st->key_shift_r = pressed;
+        return;
+    }
+    if (key == (uint32_t)U_WL_KEY_LEFTCTRL) {
+        st->key_ctrl_l = pressed;
+        return;
+    }
+    if (key == (uint32_t)U_WL_KEY_RIGHTCTRL) {
+        st->key_ctrl_r = pressed;
+        return;
+    }
+    if (key == (uint32_t)U_WL_KEY_LEFTALT) {
+        st->key_alt_l = pressed;
+        return;
+    }
+    if (key == (uint32_t)U_WL_KEY_RIGHTALT) {
+        st->key_alt_r = pressed;
+        return;
+    }
+    if (key == (uint32_t)U_WL_KEY_CAPSLOCK) {
+        if (pressed) {
+            st->key_caps_lock = !st->key_caps_lock;
+        }
+        return;
+    }
+
+    if (!pressed) {
+        return;
+    }
+
+    if (key == (uint32_t)U_WL_KEY_ESC) {
+        if (st->ctx->focused_textfield_id >= 0) {
+            u_gui_focus_textfield(st->ctx, -1);
+            st->dirty = 1;
+        } else {
+            st->running = 0;
+        }
+        return;
+    }
+
+    if (key == (uint32_t)U_WL_KEY_BACKSPACE || key == (uint32_t)U_WL_KEY_DELETE) {
+        if (st->ctx->focused_textfield_id >= 0) {
+            u_gui_inject_char(st->ctx, '\b');
+            st->dirty = 1;
+        }
+        return;
+    }
+
+    if (key == (uint32_t)U_WL_KEY_ENTER || key == (uint32_t)U_WL_KEY_KPENTER) {
+        if (st->ctx->focused_textfield_id >= 0) {
+            u_gui_inject_char(st->ctx, '\r');
+            st->dirty = 1;
+        }
+        return;
+    }
+
+    if (st->ctx->focused_textfield_id < 0) {
+        int32_t scroll_delta = 0;
+        if (key == (uint32_t)U_WL_KEY_UP) {
+            scroll_delta = -40;
+        } else if (key == (uint32_t)U_WL_KEY_DOWN) {
+            scroll_delta = 40;
+        } else if (key == (uint32_t)U_WL_KEY_PAGEUP) {
+            scroll_delta = -160;
+        } else if (key == (uint32_t)U_WL_KEY_PAGEDOWN) {
+            scroll_delta = 160;
+        }
+        if (scroll_delta != 0) {
+            int32_t old_y = st->ctx->scroll_y;
+            u_gui_scroll_by(st->ctx, scroll_delta);
+            if (st->ctx->scroll_y != old_y) {
+                st->dirty = 1;
+            }
+        }
+        return;
+    }
+
+    int shift = st->has_mods_event
+                    ? (((st->mods_depressed & 1u) != 0u) || st->key_shift_l || st->key_shift_r)
+                    : (st->key_shift_l || st->key_shift_r);
+    int caps = st->has_mods_event ? ((st->mods_locked & 2u) != 0u) : st->key_caps_lock;
+    int ctrl = st->has_mods_event
+                   ? (((st->mods_depressed & 4u) != 0u) || st->key_ctrl_l || st->key_ctrl_r)
+                   : (st->key_ctrl_l || st->key_ctrl_r);
+    int alt = st->has_mods_event
+                  ? (((st->mods_depressed & 8u) != 0u) || st->key_alt_l || st->key_alt_r)
+                  : (st->key_alt_l || st->key_alt_r);
+
+    if (ctrl || alt) {
+        return;
+    }
+
+    char ch = u_wl_keycode_to_ascii(key, shift, caps);
+    if (ch != '\0') {
+        u_gui_inject_char(st->ctx, ch);
+        st->dirty = 1;
+    }
+}
+
+static u_wl_keyboard_listener_t u_wl_keyboard_listener = {
+    u_wl_keyboard_keymap,
+    u_wl_keyboard_enter,
+    u_wl_keyboard_leave,
+    u_wl_keyboard_key,
+    u_wl_keyboard_modifiers,
+    u_wl_keyboard_repeat_info
+};
+
+static void u_wl_seat_capabilities(void* data, void* seat, uint32_t capabilities) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    if (!st) {
+        return;
+    }
+
+    if ((capabilities & (uint32_t)U_WL_SEAT_CAP_POINTER) != 0u && !st->pointer) {
+        st->pointer = st->api.wl_proxy_marshal_constructor(
+            seat, (uint32_t)U_WL_SEAT_GET_POINTER, st->api.wl_pointer_interface, (void*)NULL);
+        if (st->pointer) {
+            st->api.wl_proxy_add_listener(
+                st->pointer, (void (**)(void))(void*)&u_wl_pointer_listener, st);
+        }
+    } else if ((capabilities & (uint32_t)U_WL_SEAT_CAP_POINTER) == 0u && st->pointer) {
+        st->api.wl_proxy_destroy(st->pointer);
+        st->pointer = NULL;
+    }
+
+    if ((capabilities & (uint32_t)U_WL_SEAT_CAP_KEYBOARD) != 0u && !st->keyboard) {
+        st->keyboard = st->api.wl_proxy_marshal_constructor(
+            seat, (uint32_t)U_WL_SEAT_GET_KEYBOARD, st->api.wl_keyboard_interface, (void*)NULL);
+        if (st->keyboard) {
+            st->api.wl_proxy_add_listener(
+                st->keyboard, (void (**)(void))(void*)&u_wl_keyboard_listener, st);
+        }
+    } else if ((capabilities & (uint32_t)U_WL_SEAT_CAP_KEYBOARD) == 0u && st->keyboard) {
+        st->api.wl_proxy_destroy(st->keyboard);
+        st->keyboard = NULL;
+    }
+}
+
+static void u_wl_seat_name(void* data, void* seat, const char* name) {
+    (void)data;
+    (void)seat;
+    (void)name;
+}
+
+static u_wl_seat_listener_t u_wl_seat_listener = {
+    u_wl_seat_capabilities,
+    u_wl_seat_name
+};
+
+static void u_xdg_wm_base_ping(void* data, void* xdg_wm_base, uint32_t serial) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    if (!st) {
+        return;
+    }
+    st->api.wl_proxy_marshal(xdg_wm_base, (uint32_t)U_XDG_WM_BASE_PONG, serial);
+    if (st->display) {
+        st->api.wl_display_flush(st->display);
+    }
+}
+
+static u_xdg_wm_base_listener_t u_xdg_wm_base_listener = {
+    u_xdg_wm_base_ping
+};
+
+static void u_xdg_surface_configure(void* data, void* xdg_surface, uint32_t serial) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    if (!st) {
+        return;
+    }
+    st->api.wl_proxy_marshal(xdg_surface, (uint32_t)U_XDG_SURFACE_ACK_CONFIGURE, serial);
+    st->configured = 1;
+    st->dirty = 1;
+}
+
+static u_xdg_surface_listener_t u_xdg_surface_listener = {
+    u_xdg_surface_configure
+};
+
+static void u_xdg_toplevel_configure(void* data,
+                                     void* xdg_toplevel,
+                                     int32_t width,
+                                     int32_t height,
+                                     u_wl_array_t* states) {
+    (void)data;
+    (void)xdg_toplevel;
+    (void)width;
+    (void)height;
+    (void)states;
+}
+
+static void u_xdg_toplevel_close(void* data, void* xdg_toplevel) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)xdg_toplevel;
+    if (!st) {
+        return;
+    }
+    st->running = 0;
+}
+
+static u_xdg_toplevel_listener_t u_xdg_toplevel_listener = {
+    u_xdg_toplevel_configure,
+    u_xdg_toplevel_close
+};
+
+static void u_wl_registry_global(void* data,
+                                 void* registry,
+                                 uint32_t name,
+                                 const char* interface,
+                                 uint32_t version) {
+    u_wl_state_t* st = (u_wl_state_t*)data;
+    (void)version;
+    if (!st || !interface) {
+        return;
+    }
+
+    if (strcmp(interface, "wl_compositor") == 0 && !st->compositor) {
+        st->compositor = st->api.wl_proxy_marshal_constructor_versioned(
+            registry,
+            (uint32_t)U_WL_REGISTRY_BIND,
+            st->api.wl_compositor_interface,
+            1u,
+            name,
+            st->api.wl_compositor_interface->name,
+            1u,
+            (void*)NULL);
+    } else if (strcmp(interface, "wl_shm") == 0 && !st->shm) {
+        st->shm = st->api.wl_proxy_marshal_constructor_versioned(
+            registry,
+            (uint32_t)U_WL_REGISTRY_BIND,
+            st->api.wl_shm_interface,
+            1u,
+            name,
+            st->api.wl_shm_interface->name,
+            1u,
+            (void*)NULL);
+    } else if (strcmp(interface, "xdg_wm_base") == 0 && !st->xdg_wm_base) {
+        st->xdg_wm_base = st->api.wl_proxy_marshal_constructor_versioned(
+            registry,
+            (uint32_t)U_WL_REGISTRY_BIND,
+            &st->api.xdg_wm_base_interface,
+            1u,
+            name,
+            st->api.xdg_wm_base_interface.name,
+            1u,
+            (void*)NULL);
+    } else if (strcmp(interface, "wl_seat") == 0 && !st->seat) {
+        st->seat = st->api.wl_proxy_marshal_constructor_versioned(
+            registry,
+            (uint32_t)U_WL_REGISTRY_BIND,
+            st->api.wl_seat_interface,
+            1u,
+            name,
+            st->api.wl_seat_interface->name,
+            1u,
+            (void*)NULL);
+    }
+}
+
+static void u_wl_registry_global_remove(void* data, void* registry, uint32_t name) {
+    (void)data;
+    (void)registry;
+    (void)name;
+}
+
+static u_wl_registry_listener_t u_wl_registry_listener = {
+    u_wl_registry_global,
+    u_wl_registry_global_remove
+};
+
+static void u_wl_render_and_commit(u_wl_state_t* st) {
+    if (!st || !st->ctx || !st->shm_data || !st->surface) {
+        return;
+    }
+    u_gui_ctx_t* ctx = st->ctx;
+
+    u_gui_reset_frame_lists(ctx);
+    ctx->use_gdi_text = 0;
+    ctx->needs_redraw = false;
+    st->dirty = 0;
+    if (ctx->render_fn) {
+        ctx->render_fn(ctx);
+    }
+
+    int slot = (!st->buffer_busy[0]) ? 0 : ((!st->buffer_busy[1]) ? 1 : 0);
+    if (!st->buffers[slot]) {
+        return;
+    }
+
+    uint32_t* dst = (uint32_t*)(void*)(st->shm_data + (size_t)slot * st->frame_bytes);
+    size_t pixel_count = (size_t)ctx->width * (size_t)ctx->height;
+    for (size_t i = 0u; i < pixel_count; ++i) {
+        const uint8_t* src = ctx->pixels + i * 3u;
+        dst[i] = 0xFF000000u |
+                 ((uint32_t)src[0] << 16) |
+                 ((uint32_t)src[1] << 8) |
+                 (uint32_t)src[2];
+    }
+
+    st->buffer_busy[slot] = 1;
+    st->api.wl_proxy_marshal(
+        st->surface, (uint32_t)U_WL_SURFACE_ATTACH, st->buffers[slot], (int32_t)0, (int32_t)0);
+    st->api.wl_proxy_marshal(
+        st->surface, (uint32_t)U_WL_SURFACE_DAMAGE, (int32_t)0, (int32_t)0, ctx->width, ctx->height);
+    st->api.wl_proxy_marshal(st->surface, (uint32_t)U_WL_SURFACE_COMMIT);
+    st->api.wl_display_flush(st->display);
+}
+
+static void u_wl_cleanup(u_wl_state_t* st) {
+    if (!st) {
+        return;
+    }
+
+    if (st->pointer) {
+        st->api.wl_proxy_destroy(st->pointer);
+        st->pointer = NULL;
+    }
+    if (st->keyboard) {
+        st->api.wl_proxy_destroy(st->keyboard);
+        st->keyboard = NULL;
+    }
+    if (st->seat) {
+        st->api.wl_proxy_destroy(st->seat);
+        st->seat = NULL;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (st->buffers[i]) {
+            st->api.wl_proxy_marshal(st->buffers[i], (uint32_t)U_WL_BUFFER_DESTROY);
+            st->api.wl_proxy_destroy(st->buffers[i]);
+            st->buffers[i] = NULL;
+        }
+    }
+    if (st->shm_pool) {
+        st->api.wl_proxy_marshal(st->shm_pool, (uint32_t)U_WL_SHM_POOL_DESTROY);
+        st->api.wl_proxy_destroy(st->shm_pool);
+        st->shm_pool = NULL;
+    }
+    if (st->shm_data && st->shm_data != (uint8_t*)MAP_FAILED) {
+        munmap(st->shm_data, st->shm_size);
+        st->shm_data = NULL;
+    }
+    if (st->shm_fd >= 0) {
+        close(st->shm_fd);
+        st->shm_fd = -1;
+    }
+    if (st->xdg_toplevel) {
+        st->api.wl_proxy_marshal(st->xdg_toplevel, (uint32_t)U_XDG_TOPLEVEL_DESTROY);
+        st->api.wl_proxy_destroy(st->xdg_toplevel);
+        st->xdg_toplevel = NULL;
+    }
+    if (st->xdg_surface) {
+        st->api.wl_proxy_marshal(st->xdg_surface, (uint32_t)U_XDG_SURFACE_DESTROY);
+        st->api.wl_proxy_destroy(st->xdg_surface);
+        st->xdg_surface = NULL;
+    }
+    if (st->surface) {
+        st->api.wl_proxy_marshal(st->surface, (uint32_t)U_WL_SURFACE_DESTROY);
+        st->api.wl_proxy_destroy(st->surface);
+        st->surface = NULL;
+    }
+    if (st->xdg_wm_base) {
+        st->api.wl_proxy_marshal(st->xdg_wm_base, (uint32_t)U_XDG_WM_BASE_DESTROY);
+        st->api.wl_proxy_destroy(st->xdg_wm_base);
+        st->xdg_wm_base = NULL;
+    }
+    if (st->shm) {
+        st->api.wl_proxy_destroy(st->shm);
+        st->shm = NULL;
+    }
+    if (st->compositor) {
+        st->api.wl_proxy_destroy(st->compositor);
+        st->compositor = NULL;
+    }
+    if (st->registry) {
+        st->api.wl_proxy_destroy(st->registry);
+        st->registry = NULL;
+    }
+    if (st->display) {
+        st->api.wl_display_flush(st->display);
+        st->api.wl_display_disconnect(st->display);
+        st->display = NULL;
+    }
+    if (st->api.lib) {
+        dlclose(st->api.lib);
+        st->api.lib = NULL;
+    }
+}
+
+/* Returns 0 when Wayland ran and closed cleanly, or 1 if Wayland is unavailable (fallback to X11/headless). */
+static int32_t u_gui_run_wayland(u_gui_ctx_t* ctx) {
+    const char* wayland_env = getenv("WAYLAND_DISPLAY");
+    if (!wayland_env || wayland_env[0] == '\0') {
+        return 1;
+    }
+
+    int64_t stride64 = (int64_t)ctx->width * 4;
+    int64_t frame_bytes64 = stride64 * (int64_t)ctx->height;
+    int64_t pool_size64 = frame_bytes64 * 2;
+    if (stride64 <= 0 || frame_bytes64 <= 0 || pool_size64 > 0x7FFFFFFFLL) {
+        return 1;
+    }
+
+    u_wl_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.ctx = ctx;
+    st.shm_fd = -1;
+    st.running = 1;
+    st.frame_bytes = (size_t)frame_bytes64;
+    st.shm_size = (size_t)pool_size64;
+
+    if (!u_wl_load_api(&st.api)) {
+        return 1;
+    }
+
+    st.display = st.api.wl_display_connect(NULL);
+    if (!st.display || st.api.wl_display_get_fd(st.display) < 0) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    st.registry = st.api.wl_proxy_marshal_constructor(
+        st.display, (uint32_t)U_WL_DISPLAY_GET_REGISTRY, st.api.wl_registry_interface, (void*)NULL);
+    if (!st.registry) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    st.api.wl_proxy_add_listener(
+        st.registry, (void (**)(void))(void*)&u_wl_registry_listener, &st);
+    if (st.api.wl_display_roundtrip(st.display) < 0) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    if (!st.compositor || !st.shm || !st.xdg_wm_base) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    st.api.wl_proxy_add_listener(
+        st.xdg_wm_base, (void (**)(void))(void*)&u_xdg_wm_base_listener, &st);
+    if (st.seat) {
+        st.api.wl_proxy_add_listener(
+            st.seat, (void (**)(void))(void*)&u_wl_seat_listener, &st);
+        if (st.api.wl_display_roundtrip(st.display) < 0) {
+            u_wl_cleanup(&st);
+            return 1;
+        }
+    }
+
+    st.shm_fd = u_wl_create_shm_file(st.shm_size);
+    if (st.shm_fd < 0) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    void* mapped = mmap(NULL, st.shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, st.shm_fd, 0);
+    if (mapped == MAP_FAILED) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+    st.shm_data = (uint8_t*)mapped;
+
+    st.shm_pool = st.api.wl_proxy_marshal_constructor(
+        st.shm,
+        (uint32_t)U_WL_SHM_CREATE_POOL,
+        st.api.wl_shm_pool_interface,
+        (void*)NULL,
+        (int32_t)st.shm_fd,
+        (int32_t)pool_size64);
+    if (!st.shm_pool) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        int32_t offset = (int32_t)((int64_t)i * frame_bytes64);
+        st.buffers[i] = st.api.wl_proxy_marshal_constructor(
+            st.shm_pool,
+            (uint32_t)U_WL_SHM_POOL_CREATE_BUFFER,
+            st.api.wl_buffer_interface,
+            (void*)NULL,
+            offset,
+            ctx->width,
+            ctx->height,
+            (int32_t)stride64,
+            (uint32_t)U_WL_SHM_FORMAT_XRGB8888);
+        if (!st.buffers[i]) {
+            u_wl_cleanup(&st);
+            return 1;
+        }
+        st.api.wl_proxy_add_listener(
+            st.buffers[i], (void (**)(void))(void*)&u_wl_buffer_listener, &st);
+    }
+
+    st.surface = st.api.wl_proxy_marshal_constructor(
+        st.compositor,
+        (uint32_t)U_WL_COMPOSITOR_CREATE_SURFACE,
+        st.api.wl_surface_interface,
+        (void*)NULL);
+    if (!st.surface) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    st.xdg_surface = st.api.wl_proxy_marshal_constructor(
+        st.xdg_wm_base,
+        (uint32_t)U_XDG_WM_BASE_GET_XDG_SURFACE,
+        &st.api.xdg_surface_interface,
+        (void*)NULL,
+        st.surface);
+    if (!st.xdg_surface) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+    st.api.wl_proxy_add_listener(
+        st.xdg_surface, (void (**)(void))(void*)&u_xdg_surface_listener, &st);
+
+    st.xdg_toplevel = st.api.wl_proxy_marshal_constructor(
+        st.xdg_surface,
+        (uint32_t)U_XDG_SURFACE_GET_TOPLEVEL,
+        &st.api.xdg_toplevel_interface,
+        (void*)NULL);
+    if (!st.xdg_toplevel) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+    st.api.wl_proxy_add_listener(
+        st.xdg_toplevel, (void (**)(void))(void*)&u_xdg_toplevel_listener, &st);
+
+    st.api.wl_proxy_marshal(
+        st.xdg_toplevel, (uint32_t)U_XDG_TOPLEVEL_SET_TITLE, ctx->title ? ctx->title : "U-Lang App");
+    st.api.wl_proxy_marshal(st.xdg_toplevel, (uint32_t)U_XDG_TOPLEVEL_SET_APP_ID, "u-lang");
+
+    /* Initial empty commit required by xdg-shell before attaching any buffer */
+    st.api.wl_proxy_marshal(st.surface, (uint32_t)U_WL_SURFACE_COMMIT);
+    st.api.wl_display_flush(st.display);
+
+    while (st.running && !st.configured) {
+        if (st.api.wl_display_dispatch(st.display) < 0) {
+            st.running = 0;
+            break;
+        }
+    }
+
+    if (!st.configured) {
+        u_wl_cleanup(&st);
+        return 1;
+    }
+
+    u_wl_render_and_commit(&st);
+
+    while (st.running) {
+        if (st.api.wl_display_dispatch(st.display) < 0) {
+            break;
+        }
+        if (st.api.wl_display_dispatch_pending(st.display) < 0) {
+            break;
+        }
+        if (st.running && (st.dirty || ctx->needs_redraw)) {
+            u_wl_render_and_commit(&st);
+        }
+    }
+
+    u_wl_cleanup(&st);
+    return 0;
+}
+
 /* ==================== Dynamic Linux X11 Window Backend ==================== */
 
 typedef unsigned long u_x11_id_t;
@@ -2328,6 +3755,9 @@ int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*)) {
 #ifdef _WIN32
     return u_gui_run_win32(ctx);
 #elif defined(__linux__)
+    if (u_gui_run_wayland(ctx) == 0) {
+        return 0;
+    }
     return u_gui_run_x11(ctx);
 #elif defined(__APPLE__)
     return u_gui_run_cocoa(ctx);

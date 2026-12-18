@@ -72,7 +72,7 @@ fn compile_and_run(source: &str) -> (i32, String) {
         "-DU_CHECK_LEAKS",
     ])
     .arg(&c_path);
-    if compiled.uses_async && !cfg!(windows) {
+    if (compiled.uses_async || compiled.uses_actors) && !cfg!(windows) {
         cmd.arg("-pthread");
     }
     if compiled.uses_net && cfg!(windows) {
@@ -1253,9 +1253,11 @@ fn e2e_builtin_test_harness_runs_test_functions_without_leaks() {
         cmd.arg(a);
     }
     cmd.args(["-std=c99", "-O1", "-Wall", "-Wextra", "-Werror", "-DU_CHECK_LEAKS"])
-        .arg(&c_path)
-        .arg("-o")
-        .arg(&bin_path);
+        .arg(&c_path);
+    if (compiled.uses_async || compiled.uses_actors) && !cfg!(windows) {
+        cmd.arg("-pthread");
+    }
+    cmd.arg("-o").arg(&bin_path);
     let cc_out = cmd.output().expect("cc failed");
     assert!(
         cc_out.status.success(),
@@ -2303,6 +2305,310 @@ WebAssembly.instantiate(bytes, {{
     } else {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+}
+
+#[test]
+fn e2e_concurrent_actors_fifo_mailbox_zero_races_and_zero_leaks() {
+    let src = r#"
+        actor Counter {
+            var count: i32 = 0;
+            var label: String = string_from("counter-state");
+
+            fn inc(self, delta: i32) {
+                self.count = self.count + delta;
+            }
+
+            fn set_label(self, next: String) {
+                self.label = next;
+            }
+
+            fn get(self) -> i32 {
+                return self.count;
+            }
+
+            fn get_label_len(self) -> i64 {
+                return string_len(&self.label);
+            }
+        }
+
+        async fn hammer_counter(send_inc: fn(i32), reps: i32) -> i32 {
+            for i in 0..reps {
+                let _step = i;
+                send_inc(1);
+            }
+            return reps;
+        }
+
+        fn main() {
+            let c1 = spawn Counter;
+            let c2 = spawn Counter;
+
+            let send_c1 = |d: i32| c1.inc(d);
+
+            // Spawn 8 concurrent async workers each sending 25 fire-and-forget increments (200 total)
+            var workers = vec_new<Future<i32>>();
+            for w in 0..8 {
+                let _wid = w;
+                workers.push(hammer_counter(send_c1, 25));
+            }
+
+            // Concurrent fire-and-forget to isolated second actor + owned String state update
+            c2.inc(42);
+            c2.set_label(string_from("isolated-ok"));
+
+            var dispatched: i32 = 0;
+            while workers.len() > 0 {
+                let f = workers.pop();
+                dispatched += await f;
+            }
+
+            // Request-reply `get()` strictly orders after all prior FIFO fire-and-forget messages!
+            print(dispatched);
+            print(c1.get());
+            print(c2.get());
+            print(c2.get_label_len());
+
+            // Final fire-and-forget messages before exit must drain cleanly during shutdown with 0 leaks
+            c1.inc(5);
+            c2.set_label(string_from("drained-before-exit"));
+        }
+    "#;
+    let compiled = u_compiler::compile_to_c(src, true).expect("concurrent actor compile failed");
+    assert!(compiled.uses_actors, "expected compiled.uses_actors == true");
+    assert!(compiled.uses_async, "expected compiled.uses_async == true");
+    assert!(compiled.c_code.contains("u_actor_post"));
+    assert!(compiled.c_code.contains("u_actor_call"));
+    assert!(compiled.c_code.contains("u_actor_drain_and_shutdown"));
+
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "200\n200\n42\n11\n");
+}
+
+#[test]
+fn e2e_stackless_async_state_machine_high_fanout_zero_leaks() {
+    let src = r#"
+        async fn leaf_tag(prefix: String, n: i32) -> String {
+            let num = int_to_string(n as i64);
+            let out = string_concat(&prefix, &num);
+            return out;
+        }
+
+        async fn leaf_calc(x: i32) -> i32 {
+            return x * 3 + 1;
+        }
+
+        async fn sm_stage(id: i32) -> String {
+            let f_calc = leaf_calc(id);
+            let v1 = await f_calc;
+            let f_left = leaf_tag(string_from("L"), id);
+            let f_right = leaf_tag(string_from("R"), v1);
+            let left = await f_left;
+            let right = await f_right;
+            let dash = string_from("-");
+            let tmp = string_concat(&left, &dash);
+            let combined = string_concat(&tmp, &right);
+            return combined;
+        }
+
+        async fn sm_chain(id: i32) -> String {
+            let s1 = await sm_stage(id);
+            let s2 = await leaf_tag(string_from(":"), id * 2);
+            let full = string_concat(&s1, &s2);
+            return full;
+        }
+
+        fn main() {
+            // Fan out 36 chained stackless state-machine tasks (> 140 total futures) on 4 workers
+            var futs = vec_new<Future<String>>();
+            for i in 0..36 {
+                futs.push(sm_chain(i as i32));
+            }
+
+            var total_len: i64 = 0;
+            var first = string_from("");
+            var last = string_from("");
+            var idx: i32 = 35;
+            while futs.len() > 0 {
+                let f = futs.pop();
+                let res = await f;
+                total_len += string_len(&res);
+                if idx == 35 {
+                    last = res.clone();
+                }
+                if idx == 0 {
+                    first = res.clone();
+                }
+                idx -= 1;
+            }
+
+            print(&first);
+            print(&last);
+            print(total_len > 250);
+        }
+    "#;
+    let compiled = u_compiler::compile_to_c(src, true).expect("stackless SM compile failed");
+    assert!(
+        compiled.c_code.contains("/* stackless async state machine: 4 states */"),
+        "expected sm_stage to lower to 4-state stackless SM"
+    );
+    assert!(
+        compiled.c_code.contains("/* stackless async state machine: 3 states */"),
+        "expected sm_chain to lower to 3-state stackless SM"
+    );
+    assert!(compiled.c_code.contains("u_sm_poll_sm_stage"));
+    assert!(compiled.c_code.contains("u_sm_poll_sm_chain"));
+    assert!(compiled.c_code.contains("u_async_try_suspend"));
+    assert!(compiled.c_code.contains("switch (__sm->__state)"));
+
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    // id=0: L0-R1:0 ; id=35: 35*3+1=106, 35*2=70 => L35-R106:70
+    assert_eq!(out, "L0-R1:0\nL35-R106:70\ntrue\n");
+}
+
+#[test]
+fn e2e_c99_actor_runtime_library_stress_test() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let rt_dir = repo_root.join("runtime");
+    let rt_c = rt_dir.join("actor_runtime.c");
+
+    let harness_c = r#"
+#include "actor_runtime.h"
+#include <stdio.h>
+#include <stdint.h>
+
+typedef struct { int64_t total; } counter_state_t;
+
+static void counter_send(u_actor_t* actor, u_message_t msg) {
+    counter_state_t* st = (counter_state_t*)actor->user_data;
+    if (msg.type == U_MSG_INTEGER) {
+        st->total += msg.data.integer;
+    }
+}
+
+static void* counter_call(void* state, int32_t msg_type, void* payload) {
+    counter_state_t* st = (counter_state_t*)state;
+    (void)payload;
+    if (msg_type == 1) {
+        return (void*)(intptr_t)st->total;
+    }
+    return NULL;
+}
+
+typedef struct { u_actor_id_t target; int count; } prod_arg_t;
+
+static void* producer_task(void* raw) {
+    prod_arg_t* arg = (prod_arg_t*)raw;
+    for (int i = 0; i < arg->count; i++) {
+        u_message_t m = u_msg_integer(1);
+        while (!u_actor_send_by_id(arg->target, m)) {
+            /* backpressure retry */
+        }
+    }
+    return (void*)(intptr_t)arg->count;
+}
+
+static void* nested_fut(void* raw) {
+    intptr_t depth = (intptr_t)raw;
+    if (depth <= 0) return (void*)(intptr_t)1;
+    u_future_t* child = u_async_spawn(nested_fut, (void*)(depth - 1));
+    intptr_t v = (intptr_t)u_future_await(child);
+    return (void*)(v + 1);
+}
+
+int main(void) {
+    u_runtime_init_threads(4);
+    counter_state_t st = { 0 };
+    u_actor_id_t cid = u_actor_spawn_with_reply(&st, counter_send, counter_call);
+
+    prod_arg_t args[8];
+    u_future_t* futs[8];
+    for (int i = 0; i < 8; i++) {
+        args[i].target = cid;
+        args[i].count = 100;
+        futs[i] = u_async_spawn(producer_task, &args[i]);
+    }
+    intptr_t produced = 0;
+    for (int i = 0; i < 8; i++) {
+        produced += (intptr_t)u_future_await(futs[i]);
+    }
+
+    /* Deep nested async future on 4-worker pool (tests help-while-waiting) */
+    u_future_t* deep = u_async_spawn(nested_fut, (void*)(intptr_t)12);
+    intptr_t deep_val = (intptr_t)u_future_await(deep);
+
+    /* Strict FIFO synchronous request-reply behind all 800 sends */
+    void* reply = NULL;
+    bool ok = u_actor_call_sync(cid, 1, NULL, &reply);
+    int64_t total = (int64_t)(intptr_t)reply;
+
+    u_runtime_stats_t stats;
+    u_runtime_get_stats(&stats);
+
+    printf("OK=%d PRODUCED=%lld TOTAL=%lld DEEP=%lld MSGS=%llu\n",
+           ok ? 1 : 0,
+           (long long)produced,
+           (long long)total,
+           (long long)deep_val,
+           (unsigned long long)stats.messages_processed);
+
+    u_runtime_shutdown();
+    return (ok && produced == 800 && total == 800 && deep_val == 13 && stats.messages_processed >= 801) ? 0 : 1;
+}
+"#;
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir = std::env::temp_dir().join(format!("u-e2e-rt-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let harness_path = tmp_dir.join("harness.c");
+    let bin_path = tmp_dir.join(if cfg!(windows) { "rt_stress.exe" } else { "rt_stress" });
+    std::fs::write(&harness_path, harness_c).unwrap();
+
+    let (cc, prefix_args) = find_cc();
+    let mut cmd = Command::new(&cc);
+    for a in prefix_args {
+        cmd.arg(a);
+    }
+    cmd.args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", rt_dir.display()))
+        .arg(&harness_path)
+        .arg(&rt_c)
+        .arg("-o")
+        .arg(&bin_path);
+    if !cfg!(windows) {
+        cmd.arg("-pthread");
+    }
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler for actor_runtime stress test");
+    if !cc_out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "actor_runtime.c stress test C compile failed:\n{}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+    }
+
+    let run_out = Command::new(&bin_path)
+        .output()
+        .expect("failed to run actor_runtime stress test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "actor_runtime stress test failed:\nstdout: {}\nstderr: {}",
+        stdout,
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(
+        stdout.contains("OK=1 PRODUCED=800 TOTAL=800 DEEP=13"),
+        "unexpected stress test output: {}",
+        stdout
+    );
 }
 
 

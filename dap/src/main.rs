@@ -414,7 +414,7 @@ fn compile_ul_for_debug(program: &Path) -> Result<DebugBuildArtifact, String> {
         .arg("-o")
         .arg(&binary_path);
 
-    if compiled.uses_async && !cfg!(windows) {
+    if (compiled.uses_async || compiled.uses_actors) && !cfg!(windows) {
         cmd.arg("-pthread");
     }
     if compiled.uses_net && cfg!(windows) {

@@ -3,12 +3,14 @@
 //
 // Portable C99 multi-threaded actor & async/await runtime (zero external deps):
 // - Portable synchronization layer: Win32 (CRITICAL_SECTION / CONDITION_VARIABLE /
-//   CreateThread / Interlocked*) and POSIX (pthread_mutex_t / pthread_cond_t / pthread_t)
+//   CreateThread / TLS) and POSIX (pthread_mutex_t / pthread_cond_t / pthread_t / pthread_key_t)
 // - Thread-safe bounded MPSC ring-buffer mailboxes (NULL-safe, zero div-by-zero)
 // - Slot recycling for terminated actors
 // - Multi-threaded worker pool with strict per-actor single-message-at-a-time isolation
+// - Synchronous FIFO request-reply (u_actor_call_sync) with help-while-waiting & cycle guard
+// - Worker-pooled u_async_spawn & cooperative help-while-waiting in u_future_await
 // - Condition-variable-based u_runtime_drain() (zero busy-spinning)
-// - Reference-counted u_future_t & u_async_spawn() primitives for async/await
+// - Thread-safe runtime telemetry via u_runtime_get_stats()
 
 #ifndef _WIN32
 #ifndef _POSIX_C_SOURCE
@@ -125,14 +127,6 @@ static void u_cond_init(u_cond_t* cv) {
 #endif
 }
 
-static void u_cond_deinit(u_cond_t* cv) {
-#ifdef _WIN32
-    (void)cv;
-#else
-    pthread_cond_destroy(&cv->cv);
-#endif
-}
-
 static void u_cond_wait(u_cond_t* cv, u_mutex_t* m) {
 #ifdef _WIN32
     SleepConditionVariableCS(&cv->cv, &m->cs, INFINITE);
@@ -211,19 +205,6 @@ static void u_thread_join(u_thread_t t) {
 #endif
 }
 
-static bool u_thread_spawn_detached(void (*fn)(void*), void* arg) {
-    u_thread_t t;
-    if (!u_thread_create(&t, fn, arg)) {
-        return false;
-    }
-#ifdef _WIN32
-    CloseHandle(t.handle);
-#else
-    pthread_detach(t.handle);
-#endif
-    return true;
-}
-
 static void u_thread_yield(void) {
 #ifdef _WIN32
     SwitchToThread();
@@ -254,17 +235,42 @@ static size_t u_default_worker_count(void) {
     return count;
 }
 
-#ifdef _WIN32
-typedef volatile LONG u_atomic_long_t;
+// ============================================================================
+// Internal Future, Async Task & Synchronous Call Structures
+// ============================================================================
 
-static long u_atomic_inc(u_atomic_long_t* v) {
-    return (long)InterlockedIncrement(v);
-}
+struct u_future {
+    void* value;
+    bool resolved;
+    size_t refcount;
+};
 
-static long u_atomic_dec(u_atomic_long_t* v) {
-    return (long)InterlockedDecrement(v);
-}
-#endif
+typedef struct u_async_task {
+    void* (*fn)(void*);
+    void* arg;
+    u_future_t* fut;
+    struct u_async_task* next;
+} u_async_task_t;
+
+typedef struct u_sync_call {
+    int32_t msg_type;
+    void* payload;
+    void* reply;
+    bool ok;
+    bool done;
+    size_t refcount;
+} u_sync_call_t;
+
+typedef struct u_actor_frame {
+    const u_actor_t* actor;
+    struct u_actor_frame* prev;
+} u_actor_frame_t;
+
+typedef enum {
+    U_WORK_NONE = 0,
+    U_WORK_ACTOR = 1,
+    U_WORK_ASYNC = 2,
+} u_work_kind_t;
 
 // ============================================================================
 // Global Runtime State
@@ -277,6 +283,14 @@ typedef struct {
     u_mutex_t lock;
     u_cond_t work_cv;
     u_cond_t drain_cv;
+    u_cond_t help_cv;
+
+#ifdef _WIN32
+    DWORD tls_actor_stack_key;
+#else
+    pthread_key_t tls_actor_stack_key;
+#endif
+    bool tls_key_valid;
 
     u_thread_t* workers;
     size_t configured_workers;
@@ -286,6 +300,18 @@ typedef struct {
 
     size_t pending_messages;
     size_t active_handlers;
+
+    u_async_task_t* async_queue_head;
+    u_async_task_t* async_queue_tail;
+    size_t pending_async_tasks;
+    size_t active_async_tasks;
+
+    size_t help_waiters;
+    size_t full_mailbox_waiters;
+    bool prefer_async;
+
+    uint64_t messages_processed;
+    uint64_t futures_completed;
 } u_runtime_internal_t;
 
 static u_runtime_internal_t rt_state;
@@ -300,6 +326,9 @@ static BOOL CALLBACK u_runtime_init_sync_cb(PINIT_ONCE init_once, PVOID param, P
     u_mutex_init(&rt_state.lock);
     u_cond_init(&rt_state.work_cv);
     u_cond_init(&rt_state.drain_cv);
+    u_cond_init(&rt_state.help_cv);
+    rt_state.tls_actor_stack_key = TlsAlloc();
+    rt_state.tls_key_valid = (rt_state.tls_actor_stack_key != TLS_OUT_OF_INDEXES);
     rt_state.sync_initialized = true;
     return TRUE;
 }
@@ -314,6 +343,8 @@ static void u_runtime_init_sync_cb(void) {
     u_mutex_init(&rt_state.lock);
     u_cond_init(&rt_state.work_cv);
     u_cond_init(&rt_state.drain_cv);
+    u_cond_init(&rt_state.help_cv);
+    rt_state.tls_key_valid = (pthread_key_create(&rt_state.tls_actor_stack_key, NULL) == 0);
     rt_state.sync_initialized = true;
 }
 
@@ -322,8 +353,103 @@ static void u_runtime_ensure_sync(void) {
 }
 #endif
 
+static u_actor_frame_t* u_tls_get_actor_stack(void) {
+    if (!rt_state.tls_key_valid) {
+        return NULL;
+    }
+#ifdef _WIN32
+    return (u_actor_frame_t*)TlsGetValue(rt_state.tls_actor_stack_key);
+#else
+    return (u_actor_frame_t*)pthread_getspecific(rt_state.tls_actor_stack_key);
+#endif
+}
+
+static void u_tls_set_actor_stack(u_actor_frame_t* frame) {
+    if (!rt_state.tls_key_valid) {
+        return;
+    }
+#ifdef _WIN32
+    TlsSetValue(rt_state.tls_actor_stack_key, frame);
+#else
+    pthread_setspecific(rt_state.tls_actor_stack_key, frame);
+#endif
+}
+
+static bool u_is_actor_on_current_thread(const u_actor_t* target) {
+    u_actor_frame_t* cur = u_tls_get_actor_stack();
+    while (cur) {
+        if (cur->actor == target) {
+            return true;
+        }
+        cur = cur->prev;
+    }
+    return false;
+}
+
 // ============================================================================
-// Internal Ready Queue Helpers (caller MUST hold rt_state.lock)
+// Internal Refcount & Synchronization Helpers (caller MUST hold rt_state.lock)
+// ============================================================================
+
+static void u_future_retain_locked(u_future_t* fut) {
+    if (fut) {
+        fut->refcount++;
+    }
+}
+
+static void u_future_release_locked(u_future_t* fut) {
+    if (!fut) {
+        return;
+    }
+    if (fut->refcount > 0) {
+        fut->refcount--;
+    }
+    if (fut->refcount == 0) {
+        free(fut);
+    }
+}
+
+static void u_future_resolve_locked(u_future_t* fut, void* value) {
+    if (!fut || fut->resolved) {
+        return;
+    }
+    fut->value = value;
+    fut->resolved = true;
+    rt_state.futures_completed++;
+    if (rt_state.help_waiters > 0) {
+        u_cond_broadcast(&rt_state.help_cv);
+    }
+}
+
+static void u_sync_call_release_locked(u_sync_call_t* req) {
+    if (!req) {
+        return;
+    }
+    if (req->refcount > 0) {
+        req->refcount--;
+    }
+    if (req->refcount == 0) {
+        free(req);
+    }
+}
+
+static bool u_runtime_is_idle_locked(void) {
+    return rt_state.pending_messages == 0 &&
+           rt_state.active_handlers == 0 &&
+           rt_state.pending_async_tasks == 0 &&
+           rt_state.active_async_tasks == 0;
+}
+
+static void u_runtime_notify_work_locked(void) {
+    if (rt_state.workers_running) {
+        u_cond_signal(&rt_state.work_cv);
+    }
+    if (rt_state.help_waiters > 0) {
+        u_cond_signal(&rt_state.help_cv);
+    }
+}
+
+// ============================================================================
+// Internal Ready Queue & Async Task Queue Helpers (caller MUST hold rt_state.lock)
 // ============================================================================
 
 static void u_ready_queue_push_locked(u_actor_t* actor) {
@@ -382,8 +508,66 @@ static void u_ready_queue_remove_locked(u_actor_t* target) {
     target->in_queue = false;
 }
 
+static void u_async_queue_push_locked(u_async_task_t* task) {
+    task->next = NULL;
+    if (rt_state.async_queue_tail) {
+        rt_state.async_queue_tail->next = task;
+        rt_state.async_queue_tail = task;
+    } else {
+        rt_state.async_queue_head = task;
+        rt_state.async_queue_tail = task;
+    }
+    rt_state.pending_async_tasks++;
+}
+
+static bool u_runtime_claim_async_locked(u_async_task_t** out_task) {
+    u_async_task_t* task = rt_state.async_queue_head;
+    if (!task) {
+        return false;
+    }
+    rt_state.async_queue_head = task->next;
+    if (!rt_state.async_queue_head) {
+        rt_state.async_queue_tail = NULL;
+    }
+    task->next = NULL;
+    rt_state.active_async_tasks++;
+    *out_task = task;
+    return true;
+}
+
+static void u_runtime_finish_async_locked(void) {
+    if (rt_state.active_async_tasks > 0) {
+        rt_state.active_async_tasks--;
+    }
+    if (rt_state.pending_async_tasks > 0) {
+        rt_state.pending_async_tasks--;
+    }
+    if (u_runtime_is_idle_locked()) {
+        u_cond_broadcast(&rt_state.drain_cv);
+    }
+}
+
+static size_t u_mailbox_drain_and_fail_sync_calls_locked(u_mailbox_t* mb) {
+    size_t dropped = 0;
+    u_message_t msg;
+    while (u_mailbox_recv(mb, &msg)) {
+        dropped++;
+        if (msg.type == U_MSG_CALL_SYNC && msg.data.pointer != NULL) {
+            u_sync_call_t* req = (u_sync_call_t*)msg.data.pointer;
+            req->reply = NULL;
+            req->ok = false;
+            req->done = true;
+            if (rt_state.help_waiters > 0) {
+                u_cond_broadcast(&rt_state.help_cv);
+            }
+            u_sync_call_release_locked(req);
+        }
+    }
+    return dropped;
+}
+
 static void u_actor_finalize_slot_locked(u_actor_t* actor) {
-    size_t dropped = u_mailbox_len(&actor->mailbox);
+    size_t dropped = u_mailbox_drain_and_fail_sync_calls_locked(&actor->mailbox);
     if (dropped > 0) {
         if (rt_state.pending_messages >= dropped) {
             rt_state.pending_messages -= dropped;
@@ -395,6 +579,7 @@ static void u_actor_finalize_slot_locked(u_actor_t* actor) {
     actor->id = 0;
     actor->name = NULL;
     actor->handler = NULL;
+    actor->call_handler = NULL;
     actor->user_data = NULL;
     actor->next = NULL;
     actor->state = U_ACTOR_TERMINATED;
@@ -404,6 +589,9 @@ static void u_actor_finalize_slot_locked(u_actor_t* actor) {
     actor->terminate_pending = false;
     if (u_runtime.actor_count > 0) {
         u_runtime.actor_count--;
+    }
+    if (rt_state.full_mailbox_waiters > 0) {
+        u_cond_broadcast(&rt_state.help_cv);
     }
 }
 
@@ -417,6 +605,9 @@ static bool u_runtime_claim_work_locked(u_actor_t** out_actor, u_message_t* out_
         if (u_mailbox_recv(&actor->mailbox, out_msg)) {
             actor->running = true;
             rt_state.active_handlers++;
+            if (rt_state.full_mailbox_waiters > 0) {
+                u_cond_broadcast(&rt_state.help_cv);
+            }
             *out_actor = actor;
             return true;
         }
@@ -431,40 +622,138 @@ static void u_runtime_finish_work_locked(u_actor_t* actor) {
     if (rt_state.pending_messages > 0) {
         rt_state.pending_messages--;
     }
+    rt_state.messages_processed++;
     actor->running = false;
 
     if (actor->terminate_pending || actor->state == U_ACTOR_TERMINATED) {
         u_actor_finalize_slot_locked(actor);
     } else if (actor->occupied && !u_mailbox_is_empty(&actor->mailbox)) {
         u_ready_queue_push_locked(actor);
-        if (rt_state.workers_running) {
-            u_cond_signal(&rt_state.work_cv);
+        u_runtime_notify_work_locked();
+    }
+
+    if (rt_state.full_mailbox_waiters > 0) {
+        u_cond_broadcast(&rt_state.help_cv);
+    }
+
+    if (u_runtime_is_idle_locked()) {
+        u_cond_broadcast(&rt_state.drain_cv);
+    }
+}
+
+static u_work_kind_t u_runtime_claim_any_locked(
+    u_actor_t** out_actor,
+    u_message_t* out_msg,
+    u_async_task_t** out_task
+) {
+    bool try_async_first = rt_state.prefer_async;
+    rt_state.prefer_async = !rt_state.prefer_async;
+
+    if (try_async_first) {
+        if (u_runtime_claim_async_locked(out_task)) {
+            return U_WORK_ASYNC;
+        }
+        if (u_runtime_claim_work_locked(out_actor, out_msg)) {
+            return U_WORK_ACTOR;
+        }
+    } else {
+        if (u_runtime_claim_work_locked(out_actor, out_msg)) {
+            return U_WORK_ACTOR;
+        }
+        if (u_runtime_claim_async_locked(out_task)) {
+            return U_WORK_ASYNC;
         }
     }
 
-    if (rt_state.pending_messages == 0 && rt_state.active_handlers == 0) {
-        u_cond_broadcast(&rt_state.drain_cv);
+    return U_WORK_NONE;
+}
+
+// Execute a single claimed actor message or async task.
+// Caller MUST hold rt_state.lock; returns with rt_state.lock held.
+static bool u_runtime_execute_one_locked(void) {
+    u_actor_t* actor = NULL;
+    u_message_t msg;
+    memset(&msg, 0, sizeof(msg));
+    u_async_task_t* task = NULL;
+
+    u_work_kind_t kind = u_runtime_claim_any_locked(&actor, &msg, &task);
+    if (kind == U_WORK_NONE) {
+        return false;
     }
+
+    if (kind == U_WORK_ACTOR) {
+        u_actor_handler_t send_handler = actor->handler;
+        u_actor_call_handler_t call_handler = actor->call_handler;
+        void* user_data = actor->user_data;
+        bool cooperative = !rt_state.workers_running;
+        u_actor_t* prev_current = u_runtime.current_actor;
+        if (cooperative) {
+            u_runtime.current_actor = actor;
+        }
+        u_mutex_unlock(&rt_state.lock);
+
+        u_actor_frame_t frame;
+        frame.actor = actor;
+        frame.prev = u_tls_get_actor_stack();
+        u_tls_set_actor_stack(&frame);
+
+        if (msg.type == U_MSG_CALL_SYNC) {
+            u_sync_call_t* req = (u_sync_call_t*)msg.data.pointer;
+            void* reply = NULL;
+            bool ok = false;
+            if (req && call_handler) {
+                reply = call_handler(user_data, req->msg_type, req->payload);
+                ok = true;
+            }
+            u_tls_set_actor_stack(frame.prev);
+
+            u_mutex_lock(&rt_state.lock);
+            if (req) {
+                req->reply = reply;
+                req->ok = ok;
+                req->done = true;
+                if (rt_state.help_waiters > 0) {
+                    u_cond_broadcast(&rt_state.help_cv);
+                }
+                u_sync_call_release_locked(req);
+            }
+        } else {
+            if (send_handler) {
+                send_handler(actor, msg);
+            }
+            u_tls_set_actor_stack(frame.prev);
+
+            u_mutex_lock(&rt_state.lock);
+        }
+
+        if (cooperative) {
+            u_runtime.current_actor = prev_current;
+        }
+        u_runtime_finish_work_locked(actor);
+        return true;
+    }
+
+    // U_WORK_ASYNC
+    void* (*fn)(void*) = task->fn;
+    void* arg = task->arg;
+    u_future_t* fut = task->fut;
+    free(task);
+    u_mutex_unlock(&rt_state.lock);
+
+    void* result = fn(arg);
+
+    u_mutex_lock(&rt_state.lock);
+    u_future_resolve_locked(fut, result);
+    u_future_release_locked(fut);
+    u_runtime_finish_async_locked();
+    return true;
 }
 
 static void u_worker_loop(void* unused) {
     (void)unused;
     u_mutex_lock(&rt_state.lock);
     for (;;) {
-        u_actor_t* actor = NULL;
-        u_message_t msg;
-        memset(&msg, 0, sizeof(msg));
-
-        if (u_runtime_claim_work_locked(&actor, &msg)) {
-            void (*handler)(u_actor_t*, u_message_t) = actor->handler;
-            u_mutex_unlock(&rt_state.lock);
-
-            if (handler) {
-                handler(actor, msg);
-            }
-
-            u_mutex_lock(&rt_state.lock);
-            u_runtime_finish_work_locked(actor);
+        if (u_runtime_execute_one_locked()) {
             continue;
         }
 
@@ -641,8 +930,44 @@ size_t u_mailbox_len(u_mailbox_t* mb) {
 }
 
 // ============================================================================
-// Runtime Lifecycle & Worker Pool
+// Runtime Lifecycle, Worker Pool & Telemetry
 // ============================================================================
+
+static void u_runtime_start_workers_locked(void) {
+    if (rt_state.workers_running) {
+        return;
+    }
+
+    size_t n = rt_state.configured_workers;
+    if (n == 0) {
+        n = u_default_worker_count();
+        rt_state.configured_workers = n;
+    }
+
+    u_thread_t* workers = (u_thread_t*)calloc(n, sizeof(u_thread_t));
+    if (!workers) {
+        return;
+    }
+
+    rt_state.shutdown_requested = false;
+    rt_state.workers = workers;
+    rt_state.worker_count = 0;
+    rt_state.workers_running = true;
+
+    for (size_t i = 0; i < n; i++) {
+        if (u_thread_create(&workers[rt_state.worker_count], u_worker_loop, NULL)) {
+            rt_state.worker_count++;
+        }
+    }
+
+    if (rt_state.worker_count == 0) {
+        free(workers);
+        rt_state.workers = NULL;
+        rt_state.workers_running = false;
+    } else if (u_runtime.ready_queue_head != NULL || rt_state.async_queue_head != NULL) {
+        u_cond_broadcast(&rt_state.work_cv);
+    }
+}
 
 void u_runtime_shutdown(void) {
     u_runtime_ensure_sync();
@@ -654,6 +979,7 @@ void u_runtime_shutdown(void) {
     if (rt_state.workers_running) {
         rt_state.shutdown_requested = true;
         u_cond_broadcast(&rt_state.work_cv);
+        u_cond_broadcast(&rt_state.help_cv);
         workers_to_join = rt_state.workers;
         count_to_join = rt_state.worker_count;
         rt_state.workers = NULL;
@@ -673,19 +999,33 @@ void u_runtime_shutdown(void) {
     for (size_t i = 0; i < U_ACTOR_MAX_ACTORS; i++) {
         u_actor_t* slot = &u_runtime.actors[i];
         if (slot->occupied || slot->mailbox.messages || slot->mailbox.lock) {
+            (void)u_mailbox_drain_and_fail_sync_calls_locked(&slot->mailbox);
             u_mailbox_deinit(&slot->mailbox);
         }
         memset(slot, 0, sizeof(*slot));
         slot->state = U_ACTOR_TERMINATED;
     }
+
+    while (rt_state.async_queue_head != NULL) {
+        u_async_task_t* task = rt_state.async_queue_head;
+        rt_state.async_queue_head = task->next;
+        u_future_resolve_locked(task->fut, NULL);
+        u_future_release_locked(task->fut);
+        free(task);
+    }
+    rt_state.async_queue_tail = NULL;
+
     u_runtime.actor_count = 0;
     u_runtime.ready_queue_head = NULL;
     u_runtime.ready_queue_tail = NULL;
     u_runtime.current_actor = NULL;
     rt_state.pending_messages = 0;
     rt_state.active_handlers = 0;
+    rt_state.pending_async_tasks = 0;
+    rt_state.active_async_tasks = 0;
     rt_state.shutdown_requested = false;
     u_cond_broadcast(&rt_state.drain_cv);
+    u_cond_broadcast(&rt_state.help_cv);
     u_mutex_unlock(&rt_state.lock);
 }
 
@@ -703,6 +1043,10 @@ void u_runtime_init(void) {
     rt_state.configured_workers = 0;
     rt_state.pending_messages = 0;
     rt_state.active_handlers = 0;
+    rt_state.pending_async_tasks = 0;
+    rt_state.active_async_tasks = 0;
+    rt_state.messages_processed = 0;
+    rt_state.futures_completed = 0;
     rt_state.shutdown_requested = false;
     u_mutex_unlock(&rt_state.lock);
 }
@@ -710,43 +1054,7 @@ void u_runtime_init(void) {
 void u_runtime_start_workers(void) {
     u_runtime_ensure_sync();
     u_mutex_lock(&rt_state.lock);
-
-    if (rt_state.workers_running) {
-        u_mutex_unlock(&rt_state.lock);
-        return;
-    }
-
-    size_t n = rt_state.configured_workers;
-    if (n == 0) {
-        n = u_default_worker_count();
-        rt_state.configured_workers = n;
-    }
-
-    u_thread_t* workers = (u_thread_t*)calloc(n, sizeof(u_thread_t));
-    if (!workers) {
-        u_mutex_unlock(&rt_state.lock);
-        return;
-    }
-
-    rt_state.shutdown_requested = false;
-    rt_state.workers = workers;
-    rt_state.worker_count = 0;
-    rt_state.workers_running = true;
-
-    for (size_t i = 0; i < n; i++) {
-        if (u_thread_create(&workers[rt_state.worker_count], u_worker_loop, NULL)) {
-            rt_state.worker_count++;
-        }
-    }
-
-    if (rt_state.worker_count == 0) {
-        free(workers);
-        rt_state.workers = NULL;
-        rt_state.workers_running = false;
-    } else if (u_runtime.ready_queue_head != NULL) {
-        u_cond_broadcast(&rt_state.work_cv);
-    }
-
+    u_runtime_start_workers_locked();
     u_mutex_unlock(&rt_state.lock);
 }
 
@@ -755,9 +1063,8 @@ void u_runtime_init_threads(size_t num_workers) {
 
     u_mutex_lock(&rt_state.lock);
     rt_state.configured_workers = (num_workers > 0) ? num_workers : u_default_worker_count();
+    u_runtime_start_workers_locked();
     u_mutex_unlock(&rt_state.lock);
-
-    u_runtime_start_workers();
 }
 
 void u_runtime_drain(void) {
@@ -770,11 +1077,23 @@ void u_runtime_drain(void) {
         return;
     }
 
-    while ((rt_state.pending_messages > 0 || rt_state.active_handlers > 0) &&
-           !rt_state.shutdown_requested) {
+    while (!u_runtime_is_idle_locked() && !rt_state.shutdown_requested) {
         u_cond_wait(&rt_state.drain_cv, &rt_state.lock);
     }
 
+    u_mutex_unlock(&rt_state.lock);
+}
+
+void u_runtime_get_stats(u_runtime_stats_t* out_stats) {
+    if (!out_stats) {
+        return;
+    }
+    u_runtime_ensure_sync();
+    u_mutex_lock(&rt_state.lock);
+    out_stats->active_actors = u_runtime.actor_count;
+    out_stats->messages_processed = rt_state.messages_processed;
+    out_stats->futures_completed = rt_state.futures_completed;
+    out_stats->worker_threads = (uint32_t)rt_state.worker_count;
     u_mutex_unlock(&rt_state.lock);
 }
 
@@ -782,7 +1101,12 @@ void u_runtime_drain(void) {
 // Actor Management (with Slot Recycling)
 // ============================================================================
 
-u_actor_t* u_actor_spawn(const char* name, void (*handler)(u_actor_t*, u_message_t), void* user_data) {
+static u_actor_t* u_actor_spawn_internal(
+    const char* name,
+    u_actor_handler_t send_handler,
+    u_actor_call_handler_t call_handler,
+    void* user_data
+) {
     u_runtime_ensure_sync();
     u_mutex_lock(&rt_state.lock);
 
@@ -806,7 +1130,7 @@ u_actor_t* u_actor_spawn(const char* name, void (*handler)(u_actor_t*, u_message
         return NULL;
     }
 
-    uint32_t id = u_runtime.next_actor_id++;
+    u_actor_id_t id = u_runtime.next_actor_id++;
     if (id == 0) {
         id = u_runtime.next_actor_id++;
     }
@@ -814,7 +1138,8 @@ u_actor_t* u_actor_spawn(const char* name, void (*handler)(u_actor_t*, u_message
     actor->id = id;
     actor->name = name ? name : "anonymous";
     actor->state = U_ACTOR_RUNNING;
-    actor->handler = handler;
+    actor->handler = send_handler;
+    actor->call_handler = call_handler;
     actor->user_data = user_data;
     actor->next = NULL;
     actor->occupied = true;
@@ -826,6 +1151,19 @@ u_actor_t* u_actor_spawn(const char* name, void (*handler)(u_actor_t*, u_message
 
     u_mutex_unlock(&rt_state.lock);
     return actor;
+}
+
+u_actor_t* u_actor_spawn(const char* name, void (*handler)(u_actor_t*, u_message_t), void* user_data) {
+    return u_actor_spawn_internal(name, handler, NULL, user_data);
+}
+
+u_actor_id_t u_actor_spawn_with_reply(
+    void* initial_state,
+    u_actor_handler_t send_handler,
+    u_actor_call_handler_t call_handler
+) {
+    u_actor_t* actor = u_actor_spawn_internal("reply_actor", send_handler, call_handler, initial_state);
+    return actor ? actor->id : 0;
 }
 
 void u_actor_terminate(u_actor_t* actor) {
@@ -848,7 +1186,7 @@ void u_actor_terminate(u_actor_t* actor) {
         actor->terminate_pending = true;
     } else {
         u_actor_finalize_slot_locked(actor);
-        if (rt_state.pending_messages == 0 && rt_state.active_handlers == 0) {
+        if (u_runtime_is_idle_locked()) {
             u_cond_broadcast(&rt_state.drain_cv);
         }
     }
@@ -856,7 +1194,7 @@ void u_actor_terminate(u_actor_t* actor) {
     u_mutex_unlock(&rt_state.lock);
 }
 
-static u_actor_t* u_actor_find_locked(uint32_t id) {
+static u_actor_t* u_actor_find_locked(u_actor_id_t id) {
     if (id == 0) {
         return NULL;
     }
@@ -869,7 +1207,7 @@ static u_actor_t* u_actor_find_locked(uint32_t id) {
     return NULL;
 }
 
-u_actor_t* u_actor_find(uint32_t id) {
+u_actor_t* u_actor_find(u_actor_id_t id) {
     u_runtime_ensure_sync();
     u_mutex_lock(&rt_state.lock);
     u_actor_t* found = u_actor_find_locked(id);
@@ -878,7 +1216,7 @@ u_actor_t* u_actor_find(uint32_t id) {
 }
 
 // ============================================================================
-// Message Passing
+// Message Passing & Synchronous Request-Reply
 // ============================================================================
 
 static bool u_actor_send_locked(u_actor_t* actor, u_message_t msg) {
@@ -898,9 +1236,7 @@ static bool u_actor_send_locked(u_actor_t* actor, u_message_t msg) {
 
     if (!actor->in_queue && !actor->running) {
         u_ready_queue_push_locked(actor);
-        if (rt_state.workers_running) {
-            u_cond_signal(&rt_state.work_cv);
-        }
+        u_runtime_notify_work_locked();
     }
 
     return true;
@@ -917,12 +1253,105 @@ bool u_actor_send(u_actor_t* actor, u_message_t msg) {
     return ok;
 }
 
-bool u_actor_send_by_id(uint32_t actor_id, u_message_t msg) {
+bool u_actor_send_by_id(u_actor_id_t actor_id, u_message_t msg) {
     u_runtime_ensure_sync();
     u_mutex_lock(&rt_state.lock);
     u_actor_t* actor = u_actor_find_locked(actor_id);
     bool ok = actor ? u_actor_send_locked(actor, msg) : false;
     u_mutex_unlock(&rt_state.lock);
+    return ok;
+}
+
+bool u_actor_call_sync(u_actor_id_t target, int32_t msg_type, void* payload, void** out_reply) {
+    if (target == 0) {
+        return false;
+    }
+
+    u_runtime_ensure_sync();
+
+    u_sync_call_t* req = (u_sync_call_t*)calloc(1, sizeof(u_sync_call_t));
+    if (!req) {
+        return false;
+    }
+    req->msg_type = msg_type;
+    req->payload = payload;
+    req->reply = NULL;
+    req->ok = false;
+    req->done = false;
+    req->refcount = 2; // Caller + enqueued mailbox message
+
+    u_message_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = U_MSG_CALL_SYNC;
+    msg.data.pointer = req;
+
+    u_mutex_lock(&rt_state.lock);
+
+    // Enqueue onto target actor's FIFO mailbox (helping drain if momentarily full)
+    bool enqueued = false;
+    for (;;) {
+        u_actor_t* actor = u_actor_find_locked(target);
+        if (!actor || actor->call_handler == NULL) {
+            break;
+        }
+        if (u_is_actor_on_current_thread(actor)) {
+            // Re-entrant self/cycle synchronous call on the same thread would deadlock
+            break;
+        }
+        if (u_actor_send_locked(actor, msg)) {
+            enqueued = true;
+            break;
+        }
+
+        // Mailbox is momentarily full: help execute pending work before waiting
+        if (u_runtime_execute_one_locked()) {
+            continue;
+        }
+
+        if (!rt_state.workers_running && rt_state.active_handlers == 0 &&
+            rt_state.active_async_tasks == 0) {
+            break;
+        }
+
+        rt_state.help_waiters++;
+        rt_state.full_mailbox_waiters++;
+        u_cond_wait(&rt_state.help_cv, &rt_state.lock);
+        rt_state.full_mailbox_waiters--;
+        rt_state.help_waiters--;
+    }
+
+    if (!enqueued) {
+        free(req);
+        u_mutex_unlock(&rt_state.lock);
+        return false;
+    }
+
+    // Cooperatively help execute queued work while waiting for the synchronous reply
+    while (!req->done) {
+        if (u_runtime_execute_one_locked()) {
+            continue;
+        }
+        if (req->done) {
+            break;
+        }
+        if (!rt_state.workers_running && rt_state.active_handlers == 0 &&
+            rt_state.active_async_tasks == 0 && u_runtime.ready_queue_head == NULL &&
+            rt_state.async_queue_head == NULL) {
+            break;
+        }
+        rt_state.help_waiters++;
+        u_cond_wait(&rt_state.help_cv, &rt_state.lock);
+        rt_state.help_waiters--;
+    }
+
+    bool ok = req->done && req->ok;
+    void* reply = req->reply;
+    u_sync_call_release_locked(req);
+    u_mutex_unlock(&rt_state.lock);
+
+    if (ok && out_reply != NULL) {
+        *out_reply = reply;
+    }
     return ok;
 }
 
@@ -940,7 +1369,11 @@ u_message_t u_actor_receive(u_actor_t* actor) {
             if (rt_state.pending_messages > 0) {
                 rt_state.pending_messages--;
             }
-            if (rt_state.pending_messages == 0 && rt_state.active_handlers == 0) {
+            rt_state.messages_processed++;
+            if (rt_state.full_mailbox_waiters > 0) {
+                u_cond_broadcast(&rt_state.help_cv);
+            }
+            if (u_runtime_is_idle_locked()) {
                 u_cond_broadcast(&rt_state.drain_cv);
             }
         }
@@ -988,25 +1421,7 @@ u_actor_t* u_runtime_next_actor(void) {
 void u_runtime_step(void) {
     u_runtime_ensure_sync();
     u_mutex_lock(&rt_state.lock);
-
-    u_actor_t* actor = NULL;
-    u_message_t msg;
-    memset(&msg, 0, sizeof(msg));
-
-    if (u_runtime_claim_work_locked(&actor, &msg)) {
-        void (*handler)(u_actor_t*, u_message_t) = actor->handler;
-        u_runtime.current_actor = actor;
-        u_mutex_unlock(&rt_state.lock);
-
-        if (handler) {
-            handler(actor, msg);
-        }
-
-        u_mutex_lock(&rt_state.lock);
-        u_runtime.current_actor = NULL;
-        u_runtime_finish_work_locked(actor);
-    }
-
+    (void)u_runtime_execute_one_locked();
     u_mutex_unlock(&rt_state.lock);
 }
 
@@ -1020,26 +1435,8 @@ void u_runtime_run(void) {
         return;
     }
 
-    for (;;) {
-        u_actor_t* actor = NULL;
-        u_message_t msg;
-        memset(&msg, 0, sizeof(msg));
-
-        if (!u_runtime_claim_work_locked(&actor, &msg)) {
-            break;
-        }
-
-        void (*handler)(u_actor_t*, u_message_t) = actor->handler;
-        u_runtime.current_actor = actor;
-        u_mutex_unlock(&rt_state.lock);
-
-        if (handler) {
-            handler(actor, msg);
-        }
-
-        u_mutex_lock(&rt_state.lock);
-        u_runtime.current_actor = NULL;
-        u_runtime_finish_work_locked(actor);
+    while (u_runtime_execute_one_locked()) {
+        // Drain all queued actor messages and async tasks cooperatively
     }
 
     u_mutex_unlock(&rt_state.lock);
@@ -1065,69 +1462,14 @@ void u_runtime_yield(void) {
 }
 
 // ============================================================================
-// Futures & Async/Await Primitives
+// Futures & Async/Await Primitives (Worker-Pooled + Help-While-Waiting)
 // ============================================================================
-
-struct u_future {
-    u_mutex_t lock;
-    u_cond_t cv;
-    void* value;
-    bool resolved;
-#ifdef _WIN32
-    u_atomic_long_t refcount;
-#else
-    long refcount;
-#endif
-};
-
-typedef struct {
-    void* (*fn)(void*);
-    void* arg;
-    u_future_t* fut;
-} u_async_task_t;
-
-static void u_future_retain(u_future_t* fut) {
-    if (!fut) {
-        return;
-    }
-#ifdef _WIN32
-    u_atomic_inc(&fut->refcount);
-#else
-    u_mutex_lock(&fut->lock);
-    fut->refcount++;
-    u_mutex_unlock(&fut->lock);
-#endif
-}
-
-static void u_future_release(u_future_t* fut) {
-    if (!fut) {
-        return;
-    }
-#ifdef _WIN32
-    if (u_atomic_dec(&fut->refcount) == 0) {
-        u_cond_deinit(&fut->cv);
-        u_mutex_deinit(&fut->lock);
-        free(fut);
-    }
-#else
-    u_mutex_lock(&fut->lock);
-    long remaining = --fut->refcount;
-    u_mutex_unlock(&fut->lock);
-    if (remaining == 0) {
-        u_cond_deinit(&fut->cv);
-        u_mutex_deinit(&fut->lock);
-        free(fut);
-    }
-#endif
-}
 
 u_future_t* u_future_create(void) {
     u_future_t* fut = (u_future_t*)calloc(1, sizeof(u_future_t));
     if (!fut) {
         return NULL;
     }
-    u_mutex_init(&fut->lock);
-    u_cond_init(&fut->cv);
     fut->value = NULL;
     fut->resolved = false;
     fut->refcount = 1;
@@ -1138,25 +1480,35 @@ void u_future_resolve(u_future_t* fut, void* value) {
     if (!fut) {
         return;
     }
-    u_mutex_lock(&fut->lock);
-    if (!fut->resolved) {
-        fut->value = value;
-        fut->resolved = true;
-        u_cond_broadcast(&fut->cv);
-    }
-    u_mutex_unlock(&fut->lock);
+    u_runtime_ensure_sync();
+    u_mutex_lock(&rt_state.lock);
+    u_future_resolve_locked(fut, value);
+    u_mutex_unlock(&rt_state.lock);
 }
 
 void* u_future_await(u_future_t* fut) {
     if (!fut) {
         return NULL;
     }
-    u_mutex_lock(&fut->lock);
+    u_runtime_ensure_sync();
+    u_mutex_lock(&rt_state.lock);
+    u_future_retain_locked(fut);
+
     while (!fut->resolved) {
-        u_cond_wait(&fut->cv, &fut->lock);
+        if (u_runtime_execute_one_locked()) {
+            continue;
+        }
+        if (fut->resolved) {
+            break;
+        }
+        rt_state.help_waiters++;
+        u_cond_wait(&rt_state.help_cv, &rt_state.lock);
+        rt_state.help_waiters--;
     }
+
     void* result = fut->value;
-    u_mutex_unlock(&fut->lock);
+    u_future_release_locked(fut);
+    u_mutex_unlock(&rt_state.lock);
     return result;
 }
 
@@ -1164,32 +1516,29 @@ bool u_future_is_ready(u_future_t* fut) {
     if (!fut) {
         return false;
     }
-    u_mutex_lock(&fut->lock);
+    u_runtime_ensure_sync();
+    u_mutex_lock(&rt_state.lock);
     bool ready = fut->resolved;
-    u_mutex_unlock(&fut->lock);
+    u_mutex_unlock(&rt_state.lock);
     return ready;
 }
 
 void u_future_destroy(u_future_t* fut) {
-    u_future_release(fut);
-}
-
-static void u_async_task_runner(void* raw) {
-    u_async_task_t* task = (u_async_task_t*)raw;
-    void* (*fn)(void*) = task->fn;
-    void* arg = task->arg;
-    u_future_t* fut = task->fut;
-    free(task);
-
-    void* result = fn(arg);
-    u_future_resolve(fut, result);
-    u_future_release(fut);
+    if (!fut) {
+        return;
+    }
+    u_runtime_ensure_sync();
+    u_mutex_lock(&rt_state.lock);
+    u_future_release_locked(fut);
+    u_mutex_unlock(&rt_state.lock);
 }
 
 u_future_t* u_async_spawn(void* (*fn)(void*), void* arg) {
     if (!fn) {
         return NULL;
     }
+
+    u_runtime_ensure_sync();
 
     u_future_t* fut = u_future_create();
     if (!fut) {
@@ -1202,17 +1551,22 @@ u_future_t* u_async_spawn(void* (*fn)(void*), void* arg) {
         return NULL;
     }
 
-    u_future_retain(fut);
     task->fn = fn;
     task->arg = arg;
     task->fut = fut;
+    task->next = NULL;
 
-    if (!u_thread_spawn_detached(u_async_task_runner, task)) {
-        free(task);
-        u_future_release(fut);
-        u_future_destroy(fut);
-        return NULL;
+    u_mutex_lock(&rt_state.lock);
+    u_future_retain_locked(fut);
+    u_async_queue_push_locked(task);
+
+    // Auto-initialize the worker pool on first async task if not running
+    if (!rt_state.workers_running && !rt_state.shutdown_requested) {
+        u_runtime_start_workers_locked();
     }
+
+    u_runtime_notify_work_locked();
+    u_mutex_unlock(&rt_state.lock);
 
     return fut;
 }

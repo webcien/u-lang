@@ -356,6 +356,7 @@ fn cmd_build(
         check_leaks,
         compiled.has_gui,
         compiled.uses_async,
+        compiled.uses_actors,
         compiled.uses_net,
         is_wasm_target,
         is_windows_target,
@@ -442,6 +443,7 @@ fn cmd_test(file: &Path, filter: Option<&str>, check_leaks: bool) -> Result<Exit
         check_leaks,
         compiled.has_gui,
         compiled.uses_async,
+        compiled.uses_actors,
         compiled.uses_net,
         false,
         cfg!(windows),
@@ -638,6 +640,7 @@ fn invoke_c_compiler(
     check_leaks: bool,
     has_gui: bool,
     uses_async: bool,
+    uses_actors: bool,
     uses_net: bool,
     is_wasm_target: bool,
     is_windows_target: bool,
@@ -697,7 +700,7 @@ fn invoke_c_compiler(
                 cmd.arg("-ldl");
             }
         }
-        if uses_async && !is_windows_target {
+        if (uses_async || uses_actors) && !is_windows_target {
             cmd.arg("-pthread");
         }
         if uses_net && is_windows_target {

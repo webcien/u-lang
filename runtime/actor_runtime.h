@@ -5,8 +5,10 @@
 // - Thread-safe bounded MPSC ring-buffer mailboxes
 // - Slot recycling for terminated actors
 // - Multi-threaded worker pool with strict per-actor isolation + cooperative mode
+// - Synchronous FIFO request-reply (u_actor_call_sync) with help-while-waiting
 // - Condition-variable-based drain (zero busy-spinning)
-// - Thread-safe u_future_t & u_async_spawn primitives for async/await
+// - Worker-pooled u_future_t & u_async_spawn with cooperative help-while-waiting
+// - Thread-safe runtime telemetry (u_runtime_get_stats)
 
 #ifndef U_ACTOR_RUNTIME_H
 #define U_ACTOR_RUNTIME_H
@@ -21,12 +23,15 @@ extern "C" {
 
 // Configuration constants
 #define U_ACTOR_MAX_ACTORS 256
-#define U_ACTOR_MAX_MAILBOX_SIZE 1024
-#define U_ACTOR_DEFAULT_MAILBOX_SIZE 512
+#define U_ACTOR_MAX_MAILBOX_SIZE 4096
+#define U_ACTOR_DEFAULT_MAILBOX_SIZE 1024
 #define U_ACTOR_MAX_MESSAGE_SIZE 256
 
 // Opaque internal synchronization primitive
 typedef struct u_mutex u_mutex_t;
+
+// Actor identifier type (0 denotes invalid/no actor)
+typedef uint32_t u_actor_id_t;
 
 // Message types
 typedef enum {
@@ -34,6 +39,7 @@ typedef enum {
     U_MSG_STRING = 1,
     U_MSG_POINTER = 2,
     U_MSG_CUSTOM = 3,
+    U_MSG_CALL_SYNC = 4,
 } u_msg_type_t;
 
 // Message structure (fixed size for zero-copy)
@@ -64,13 +70,21 @@ typedef enum {
     U_ACTOR_TERMINATED = 2,
 } u_actor_state_t;
 
+// Forward declaration for actor handler typedefs
+struct u_actor;
+
+// Actor message and synchronous request-reply handler types
+typedef void (*u_actor_handler_t)(struct u_actor* actor, u_message_t msg);
+typedef void* (*u_actor_call_handler_t)(void* state, int32_t msg_type, void* payload);
+
 // Actor structure
 typedef struct u_actor {
-    uint32_t id;
+    u_actor_id_t id;
     const char* name;
     u_mailbox_t mailbox;
     u_actor_state_t state;
-    void (*handler)(struct u_actor*, u_message_t);
+    u_actor_handler_t handler;
+    u_actor_call_handler_t call_handler;
     void* user_data;
     struct u_actor* next; // For ready queue
     bool occupied;        // Slot is in use (false when free/recyclable)
@@ -89,27 +103,38 @@ typedef struct {
     u_actor_t* current_actor;
 } u_runtime_t;
 
+// Runtime telemetry snapshot
+typedef struct {
+    uint32_t active_actors;
+    uint64_t messages_processed;
+    uint64_t futures_completed;
+    uint32_t worker_threads;
+} u_runtime_stats_t;
+
 // Opaque future type for async/await
 typedef struct u_future u_future_t;
 
 // Global runtime instance
 extern u_runtime_t u_runtime;
 
-// Runtime lifecycle & worker pool
+// Runtime lifecycle, worker pool & telemetry
 void u_runtime_init(void);
 void u_runtime_init_threads(size_t num_workers);
 void u_runtime_start_workers(void);
 void u_runtime_drain(void);
 void u_runtime_shutdown(void);
+void u_runtime_get_stats(u_runtime_stats_t* out_stats);
 
 // Actor management
 u_actor_t* u_actor_spawn(const char* name, void (*handler)(u_actor_t*, u_message_t), void* user_data);
+u_actor_id_t u_actor_spawn_with_reply(void* initial_state, u_actor_handler_t send_handler, u_actor_call_handler_t call_handler);
 void u_actor_terminate(u_actor_t* actor);
-u_actor_t* u_actor_find(uint32_t id);
+u_actor_t* u_actor_find(u_actor_id_t id);
 
-// Message passing
+// Message passing & synchronous request-reply
 bool u_actor_send(u_actor_t* actor, u_message_t msg);
-bool u_actor_send_by_id(uint32_t actor_id, u_message_t msg);
+bool u_actor_send_by_id(u_actor_id_t actor_id, u_message_t msg);
+bool u_actor_call_sync(u_actor_id_t target, int32_t msg_type, void* payload, void** out_reply);
 u_message_t u_actor_receive(u_actor_t* actor);
 bool u_actor_has_messages(u_actor_t* actor);
 
