@@ -66,7 +66,12 @@ pub enum TokenKind {
     GtEq,       // >=
     Amp,        // &
     AmpAmp,     // &&
+    Pipe,       // |
     PipePipe,   // ||
+    Caret,      // ^
+    Tilde,      // ~
+    Shl,        // <<
+    Shr,        // >>
     Arrow,      // ->
     FatArrow,   // =>
     ColonColon, // ::
@@ -298,6 +303,8 @@ impl<'a> Lexer<'a> {
             '<' => {
                 if self.match_char('=') {
                     TokenKind::LtEq
+                } else if self.match_char('<') {
+                    TokenKind::Shl
                 } else {
                     TokenKind::Lt
                 }
@@ -305,6 +312,8 @@ impl<'a> Lexer<'a> {
             '>' => {
                 if self.match_char('=') {
                     TokenKind::GtEq
+                } else if self.match_char('>') {
+                    TokenKind::Shr
                 } else {
                     TokenKind::Gt
                 }
@@ -320,13 +329,11 @@ impl<'a> Lexer<'a> {
                 if self.match_char('|') {
                     TokenKind::PipePipe
                 } else {
-                    return Err(Diagnostic::error(
-                        "E0001",
-                        "unexpected character '|' (did you mean '||'?)",
-                        Some(Span::new(start_pos, self.pos, start_line, start_col)),
-                    ));
+                    TokenKind::Pipe
                 }
             }
+            '^' => TokenKind::Caret,
+            '~' => TokenKind::Tilde,
             '.' => {
                 if self.match_char('.') {
                     if self.match_char('.') {

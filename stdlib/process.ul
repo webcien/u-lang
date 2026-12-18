@@ -1,18 +1,18 @@
 // U-Lang Standard Library: Process utilities
 
-fn args() -> Vec<String> {
+pub fn args() -> Vec<String> {
     return env_args();
 }
 
-fn arg_count() -> i64 {
+pub fn arg_count() -> i64 {
     let a = env_args();
     return a.len();
 }
 
-fn run_command(cmd: &String) -> i32 {
+pub fn run_command(cmd: &String) -> i32 {
     return proc_exec(cmd);
 }
 
-fn exit_process(code: i32) {
+pub fn exit_process(code: i32) {
     proc_exit(code);
 }

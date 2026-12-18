@@ -19,9 +19,17 @@
           "match": "//.*$"
         },
         {
-          "name": "comment.block.u",
-          "begin": "/\\*",
-          "end": "\\*/"
+          "include": "#block-comment"
+        }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.u",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        {
+          "include": "#block-comment"
         }
       ]
     },
@@ -37,15 +45,15 @@
       "patterns": [
         {
           "name": "keyword.control.u",
-          "match": "\\b(if|else|while|for|in|return|break|continue|await)\\b"
+          "match": "\\b(if|else|match|while|for|in|return|break|continue|await)\\b"
         },
         {
           "name": "keyword.other.u",
-          "match": "\\b(fn|actor|let|var|extern|unsafe|ui|import|struct|enum)\\b"
+          "match": "\\b(fn|actor|let|var|const|type|struct|enum|trait|impl|extern|unsafe|ui|import|spawn)\\b"
         },
         {
           "name": "keyword.other.modifier.u",
-          "match": "\\b(async|as|pub|priv|mut|const|impl|trait|type|match|spawn|send)\\b"
+          "match": "\\b(async|as|pub|priv|mut|send)\\b"
         },
         {
           "name": "constant.language.u",
@@ -122,8 +130,44 @@
     "operators": {
       "patterns": [
         {
+          "name": "keyword.operator.assignment.compound.u",
+          "match": "\\+=|-=|\\*=|/=|%="
+        },
+        {
+          "name": "keyword.operator.range.u",
+          "match": "\\.\\.\\.|\\.\\."
+        },
+        {
+          "name": "keyword.operator.comparison.u",
+          "match": "==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.logical.u",
+          "match": "&&|\\|\\|"
+        },
+        {
+          "name": "keyword.operator.bitwise.u",
+          "match": "<<|>>"
+        },
+        {
+          "name": "keyword.operator.misc.u",
+          "match": "::|->|=>|\\?"
+        },
+        {
+          "name": "keyword.operator.arithmetic.u",
+          "match": "[+\\-*/%]"
+        },
+        {
+          "name": "keyword.operator.bitwise.u",
+          "match": "[&|^~]"
+        },
+        {
+          "name": "keyword.operator.logical.u",
+          "match": "!"
+        },
+        {
           "name": "keyword.operator.u",
-          "match": "::|->|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%<>=!&|^~]"
+          "match": "[<>=]"
         }
       ]
     }

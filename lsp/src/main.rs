@@ -1234,7 +1234,7 @@ mod tests {
         let helper_path = tmp_dir.join("helper.ul");
         let main_path = tmp_dir.join("main.ul");
 
-        let helper_src = "fn helper_add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n";
+        let helper_src = "pub fn helper_add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n";
         let main_src =
             "import \"helper.ul\";\n\nfn main() -> i32 {\n    return helper_add(1, 2);\n}\n";
 

@@ -1,27 +1,27 @@
 // U-Lang Standard Library: Math utilities
 
-fn abs_i32(x: i32) -> i32 {
+pub fn abs_i32(x: i32) -> i32 {
     if x < 0 {
         return -x;
     }
     return x;
 }
 
-fn min_i32(a: i32, b: i32) -> i32 {
+pub fn min_i32(a: i32, b: i32) -> i32 {
     if a < b {
         return a;
     }
     return b;
 }
 
-fn max_i32(a: i32, b: i32) -> i32 {
+pub fn max_i32(a: i32, b: i32) -> i32 {
     if a > b {
         return a;
     }
     return b;
 }
 
-fn clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
+pub fn clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
     if val < lo {
         return lo;
     }
@@ -31,7 +31,7 @@ fn clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
     return val;
 }
 
-fn pow_i32(base: i32, exp: i32) -> i32 {
+pub fn pow_i32(base: i32, exp: i32) -> i32 {
     var result = 1;
     var i = 0;
     while i < exp {
@@ -41,7 +41,7 @@ fn pow_i32(base: i32, exp: i32) -> i32 {
     return result;
 }
 
-fn gcd_i32(a: i32, b: i32) -> i32 {
+pub fn gcd_i32(a: i32, b: i32) -> i32 {
     var x = abs_i32(a);
     var y = abs_i32(b);
     while y != 0 {
@@ -52,6 +52,6 @@ fn gcd_i32(a: i32, b: i32) -> i32 {
     return x;
 }
 
-fn is_even(n: i32) -> bool {
+pub fn is_even(n: i32) -> bool {
     return (n % 2) == 0;
 }

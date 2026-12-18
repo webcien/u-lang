@@ -147,6 +147,8 @@ pub struct ConstDecl {
     pub name: String,
     pub ty: Type,
     pub value: Expression,
+    pub is_pub: bool,
+    pub module_id: usize,
     pub span: Span,
 }
 
@@ -157,7 +159,7 @@ pub struct TypeParam {
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: String,
     pub ty: Type,
@@ -170,6 +172,8 @@ pub struct FunctionDecl {
     pub id: NodeId,
     pub name: String,
     pub is_async: bool,
+    pub is_pub: bool,
+    pub module_id: usize,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub return_type: Type,
@@ -187,6 +191,8 @@ pub struct StructField {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: String,
+    pub is_pub: bool,
+    pub module_id: usize,
     pub type_params: Vec<TypeParam>,
     pub fields: Vec<StructField>,
     pub span: Span,
@@ -202,6 +208,8 @@ pub struct EnumVariant {
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub name: String,
+    pub is_pub: bool,
+    pub module_id: usize,
     pub type_params: Vec<TypeParam>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
@@ -218,6 +226,8 @@ pub struct TraitMethodSig {
 #[derive(Debug, Clone)]
 pub struct TraitDecl {
     pub name: String,
+    pub is_pub: bool,
+    pub module_id: usize,
     pub methods: Vec<TraitMethodSig>,
     pub span: Span,
 }
@@ -230,6 +240,7 @@ pub struct ImplDecl {
     pub target_type: String,
     pub target_type_args: Vec<Type>,
     pub methods: Vec<FunctionDecl>,
+    pub module_id: usize,
     pub span: Span,
 }
 
@@ -246,6 +257,8 @@ pub struct ActorStateVar {
 #[derive(Debug, Clone)]
 pub struct ActorDecl {
     pub name: String,
+    pub is_pub: bool,
+    pub module_id: usize,
     pub state_vars: Vec<ActorStateVar>,
     pub methods: Vec<FunctionDecl>,
     pub span: Span,
@@ -293,14 +306,14 @@ pub enum WidgetValue {
     List(Vec<WidgetValue>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
     pub id: NodeId,
     pub kind: StmtKind,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StmtKind {
     Let {
         name: String,
@@ -343,7 +356,7 @@ pub enum StmtKind {
     Expr(Expression),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub id: NodeId,
     pub pattern: MatchPattern,
@@ -359,6 +372,8 @@ pub enum MatchPattern {
         variant_name: String,
         binding: Option<String>,
     },
+    /// Literal pattern (`0`, `-1`, `true`, `false`, `"GET"`)
+    Literal(Literal),
     /// `_` wildcard arm
     Wildcard,
 }
@@ -412,6 +427,15 @@ pub enum ExprKind {
         type_args: Vec<Type>,
         args: Vec<Expression>,
     },
+    CallExpr {
+        callee: Box<Expression>,
+        args: Vec<Expression>,
+    },
+    Closure {
+        params: Vec<Param>,
+        return_type: Option<Type>,
+        body: Box<Expression>,
+    },
     MethodCall {
         receiver: Box<Expression>,
         method: String,
@@ -443,6 +467,10 @@ pub enum ExprKind {
         then_expr: Box<Expression>,
         else_expr: Box<Expression>,
     },
+    Block {
+        stmts: Vec<Statement>,
+        tail: Box<Expression>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -461,6 +489,11 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -479,6 +512,11 @@ impl fmt::Display for BinaryOp {
             BinaryOp::Mul => "*",
             BinaryOp::Div => "/",
             BinaryOp::Mod => "%",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
             BinaryOp::Eq => "==",
             BinaryOp::Ne => "!=",
             BinaryOp::Lt => "<",
@@ -496,5 +534,6 @@ impl fmt::Display for BinaryOp {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
     Deref,
 }

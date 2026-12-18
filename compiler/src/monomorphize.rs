@@ -66,6 +66,7 @@ pub struct Monomorphizer {
 
     /// Concrete type metadata for call-site expression type inference.
     fn_returns: HashMap<String, Type>,
+    fn_sigs: HashMap<String, (Vec<Type>, Type)>,
     consts: HashMap<String, Type>,
     struct_fields: HashMap<String, HashMap<String, Type>>,
     enum_variants: HashMap<String, HashMap<String, Option<Type>>>,
@@ -94,6 +95,7 @@ impl Monomorphizer {
             trait_impls: HashSet::new(),
             mangled_to_generic: HashMap::new(),
             fn_returns: HashMap::new(),
+            fn_sigs: HashMap::new(),
             consts: HashMap::new(),
             struct_fields: HashMap::new(),
             enum_variants: HashMap::new(),
@@ -215,7 +217,13 @@ impl Monomorphizer {
                 } else {
                     f.return_type.clone()
                 };
-                self.fn_returns.insert(f.name.clone(), ret);
+                self.fn_returns.insert(f.name.clone(), ret.clone());
+                if !f.is_async {
+                    self.fn_sigs.insert(
+                        f.name.clone(),
+                        (f.params.iter().map(|p| p.ty.clone()).collect(), ret),
+                    );
+                }
             }
             Declaration::ExternBlock(eb) => {
                 for ef in &eb.functions {
@@ -384,6 +392,8 @@ impl Monomorphizer {
                 .collect();
             let decl = Declaration::Struct(StructDecl {
                 name: mangled.clone(),
+                is_pub: tpl.is_pub,
+                module_id: tpl.module_id,
                 type_params: Vec::new(),
                 fields,
                 span: tpl.span,
@@ -420,6 +430,8 @@ impl Monomorphizer {
                 .collect();
             let decl = Declaration::Enum(EnumDecl {
                 name: mangled.clone(),
+                is_pub: tpl.is_pub,
+                module_id: tpl.module_id,
                 type_params: Vec::new(),
                 variants,
                 span: tpl.span,
@@ -472,6 +484,7 @@ impl Monomorphizer {
                 target_type: mangled_name.to_string(),
                 target_type_args: Vec::new(),
                 methods,
+                module_id: imp.module_id,
                 span: imp.span,
             });
             self.index_concrete_decl_header(&decl);
@@ -648,6 +661,21 @@ impl Monomorphizer {
                 }
                 Ok(())
             }
+            (
+                Type::Function {
+                    params: p_params,
+                    ret: p_ret,
+                },
+                Type::Function {
+                    params: c_params,
+                    ret: c_ret,
+                },
+            ) if p_params.len() == c_params.len() => {
+                for (pp, cp) in p_params.iter().zip(c_params.iter()) {
+                    self.unify_type(pp, cp, param_names, bindings)?;
+                }
+                self.unify_type(p_ret, c_ret, param_names, bindings)
+            }
             _ => Ok(()),
         }
     }
@@ -667,7 +695,16 @@ impl Monomorphizer {
                 Literal::Str(_) => Type::Str,
                 Literal::Null => Type::Ptr,
             }),
-            ExprKind::Ident(n) => env.lookup(n).cloned().or_else(|| self.consts.get(n).cloned()),
+            ExprKind::Ident(n) => env
+                .lookup(n)
+                .cloned()
+                .or_else(|| self.consts.get(n).cloned())
+                .or_else(|| {
+                    self.fn_sigs.get(n).map(|(params, ret)| Type::Function {
+                        params: params.clone(),
+                        ret: Box::new(ret.clone()),
+                    })
+                }),
             ExprKind::SelfValue => env.lookup("self").cloned(),
             ExprKind::StructInit { name, .. } => Some(Type::Named(name.clone())),
             ExprKind::EnumInit { enum_name, .. } => Some(Type::Named(enum_name.clone())),
@@ -715,6 +752,26 @@ impl Monomorphizer {
             } => self
                 .infer_expr_type(then_expr, env)
                 .or_else(|| self.infer_expr_type(else_expr, env)),
+            ExprKind::Block { stmts, tail } => {
+                let mut block_env = InferEnv {
+                    scopes: env.scopes.clone(),
+                };
+                block_env.enter();
+                for stmt in stmts {
+                    if let StmtKind::Let {
+                        name, ty, value, ..
+                    } = &stmt.kind
+                    {
+                        let bound = ty
+                            .clone()
+                            .or_else(|| self.infer_expr_type(value, &block_env));
+                        if let Some(t) = bound {
+                            block_env.bind(name.clone(), t);
+                        }
+                    }
+                }
+                self.infer_expr_type(tail, &block_env)
+            }
             ExprKind::Try(operand) => {
                 let inner = self.infer_expr_type(operand, env)?;
                 if let Type::Named(ename) = inner {
@@ -730,13 +787,13 @@ impl Monomorphizer {
             }
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::Not => Some(Type::Bool),
-                UnaryOp::Neg => self.infer_expr_type(operand, env),
+                UnaryOp::Neg | UnaryOp::BitNot => self.infer_expr_type(operand, env),
                 UnaryOp::Deref => match self.infer_expr_type(operand, env)? {
                     Type::Ref { inner, .. } | Type::Box(inner) => Some(*inner),
                     _ => None,
                 },
             },
-            ExprKind::Binary { left, op, .. } => match op {
+            ExprKind::Binary { left, op, right } => match op {
                 BinaryOp::Eq
                 | BinaryOp::Ne
                 | BinaryOp::Lt
@@ -745,6 +802,19 @@ impl Monomorphizer {
                 | BinaryOp::Ge
                 | BinaryOp::And
                 | BinaryOp::Or => Some(Type::Bool),
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr => {
+                    let lt = self.infer_expr_type(left, env);
+                    let rt = self.infer_expr_type(right, env);
+                    if lt == Some(Type::I64) || rt == Some(Type::I64) {
+                        Some(Type::I64)
+                    } else {
+                        lt.or(rt)
+                    }
+                }
                 _ => self.infer_expr_type(left, env),
             },
             ExprKind::FieldAccess { receiver, field } => {
@@ -815,8 +885,41 @@ impl Monomorphizer {
                     Box::new(type_args.get(1)?.clone()),
                 )),
                 "print" | "print_int" | "print_str" | "drop" => Some(Type::Void),
-                other => self.fn_returns.get(other).cloned(),
+                other => {
+                    if let Some(Type::Function { ret, .. }) = env.lookup(other) {
+                        Some((**ret).clone())
+                    } else {
+                        self.fn_returns.get(other).cloned()
+                    }
+                }
             },
+            ExprKind::CallExpr { callee, .. } => match self.infer_expr_type(callee, env)? {
+                Type::Function { ret, .. } => Some(*ret),
+                _ => None,
+            },
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => {
+                let param_tys: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
+                let ret_ty = if let Some(rt) = return_type {
+                    rt.clone()
+                } else {
+                    let mut cl_env = InferEnv {
+                        scopes: env.scopes.clone(),
+                    };
+                    cl_env.enter();
+                    for p in params {
+                        cl_env.bind(p.name.clone(), p.ty.clone());
+                    }
+                    self.infer_expr_type(body, &cl_env)?
+                };
+                Some(Type::Function {
+                    params: param_tys,
+                    ret: Box::new(ret_ty),
+                })
+            }
             ExprKind::MethodCall {
                 receiver, method, ..
             } => {
@@ -1301,7 +1404,7 @@ impl Monomorphizer {
                             args,
                         }
                     }
-                } else if self.generic_fns.contains_key(&callee) {
+                } else if env.lookup(&callee).is_none() && self.generic_fns.contains_key(&callee) {
                     // Call-site generic type argument inference!
                     if let Some(inferred) = self.infer_generic_call_args(&callee, &args, env, span)
                     {
@@ -1324,6 +1427,38 @@ impl Monomorphizer {
                         type_args: Vec::new(),
                         args,
                     }
+                }
+            }
+            ExprKind::CallExpr { callee, args } => ExprKind::CallExpr {
+                callee: Box::new(self.rewrite_expr(*callee, subst, env, reallocate_ids)),
+                args: args
+                    .into_iter()
+                    .map(|a| self.rewrite_expr(a, subst, env, reallocate_ids))
+                    .collect(),
+            },
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => {
+                let mut cl_env = InferEnv {
+                    scopes: env.scopes.clone(),
+                };
+                cl_env.enter();
+                let new_params: Vec<Param> = params
+                    .into_iter()
+                    .map(|mut p| {
+                        p.ty = self.rewrite_type(p.ty, subst, p.span);
+                        cl_env.bind(p.name.clone(), p.ty.clone());
+                        p
+                    })
+                    .collect();
+                let new_ret = return_type.map(|rt| self.rewrite_type(rt, subst, span));
+                let new_body = self.rewrite_expr(*body, subst, &cl_env, reallocate_ids);
+                ExprKind::Closure {
+                    params: new_params,
+                    return_type: new_ret,
+                    body: Box::new(new_body),
                 }
             }
             ExprKind::Binary { left, op, right } => ExprKind::Binary {
@@ -1400,6 +1535,21 @@ impl Monomorphizer {
                 then_expr: Box::new(self.rewrite_expr(*then_expr, subst, env, reallocate_ids)),
                 else_expr: Box::new(self.rewrite_expr(*else_expr, subst, env, reallocate_ids)),
             },
+            ExprKind::Block { stmts, tail } => {
+                let mut block_env = InferEnv {
+                    scopes: env.scopes.clone(),
+                };
+                block_env.enter();
+                let new_stmts = stmts
+                    .into_iter()
+                    .map(|s| self.rewrite_stmt(s, subst, &mut block_env, reallocate_ids))
+                    .collect();
+                let new_tail = self.rewrite_expr(*tail, subst, &block_env, reallocate_ids);
+                ExprKind::Block {
+                    stmts: new_stmts,
+                    tail: Box::new(new_tail),
+                }
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -1503,6 +1653,13 @@ fn mangle_arg(ty: &Type) -> String {
         Type::Named(n) => n.clone(),
         Type::Generic { name, args } => mangle_instance(name, args),
         Type::ActorRef(n) => format!("Actor_{}", n),
-        Type::Function { .. } => "Fn".to_string(),
+        Type::Function { params, ret } => {
+            let ps: Vec<String> = if params.is_empty() {
+                vec!["void".to_string()]
+            } else {
+                params.iter().map(mangle_arg).collect()
+            };
+            format!("Fn{}_{}_to_{}", params.len(), ps.join("_"), mangle_arg(ret))
+        }
     }
 }

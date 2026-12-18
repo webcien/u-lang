@@ -16,6 +16,7 @@ pub struct ModuleLoader {
     visited: HashSet<PathBuf>,
     visiting: HashSet<PathBuf>,
     next_id: NodeId,
+    next_module_id: usize,
 }
 
 impl ModuleLoader {
@@ -37,6 +38,7 @@ impl ModuleLoader {
             visited: HashSet::new(),
             visiting: HashSet::new(),
             next_id: 1,
+            next_module_id: 1,
         }
     }
 
@@ -183,6 +185,9 @@ impl ModuleLoader {
         let prog = parser.parse().map_err(|d| vec![d])?;
         self.next_id = parser.next_node_id();
 
+        let this_module_id = self.next_module_id;
+        self.next_module_id += 1;
+
         let dir = canonical.parent();
         for decl in prog.declarations {
             match decl {
@@ -190,7 +195,10 @@ impl ModuleLoader {
                     let nested_path = self.resolve_import_path(&nested_imp, dir)?;
                     self.load_file_into(&nested_path, &nested_imp, out)?;
                 }
-                other => out.push(other),
+                mut other => {
+                    stamp_decl_module(&mut other, this_module_id);
+                    out.push(other);
+                }
             }
         }
 
@@ -297,6 +305,29 @@ impl ModuleLoader {
     }
 }
 
+fn stamp_decl_module(decl: &mut Declaration, module_id: usize) {
+    match decl {
+        Declaration::Const(c) => c.module_id = module_id,
+        Declaration::Function(f) => f.module_id = module_id,
+        Declaration::Struct(s) => s.module_id = module_id,
+        Declaration::Enum(e) => e.module_id = module_id,
+        Declaration::Trait(t) => t.module_id = module_id,
+        Declaration::Impl(imp) => {
+            imp.module_id = module_id;
+            for m in &mut imp.methods {
+                m.module_id = module_id;
+            }
+        }
+        Declaration::Actor(a) => {
+            a.module_id = module_id;
+            for m in &mut a.methods {
+                m.module_id = module_id;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Locate the `stdlib/` directory (env `UL_STDLIB_DIR`, relative to cargo manifest, or exe).
 pub fn discover_stdlib_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("UL_STDLIB_DIR") {
@@ -377,13 +408,13 @@ my-dep = { path = "../my-dep" }
 
         fs::write(
             dep_src.join("lib.ul"),
-            "fn dep_root() -> i32 {\n    return 41;\n}\n",
+            "pub fn dep_root() -> i32 {\n    return 41;\n}\n",
         )
         .unwrap();
 
         fs::write(
             dep_src.join("util.ul"),
-            "fn dep_add_one(x: i32) -> i32 {\n    return x + 1;\n}\n",
+            "pub fn dep_add_one(x: i32) -> i32 {\n    return x + 1;\n}\n",
         )
         .unwrap();
 
@@ -437,12 +468,12 @@ fn main() -> i32 {
 
         fs::write(
             pkg_src.join("lib.ul"),
-            "fn base_val() -> i32 {\n    return 10;\n}\n",
+            "pub fn base_val() -> i32 {\n    return 10;\n}\n",
         )
         .unwrap();
         fs::write(
             pkg_src.join("extra.ul"),
-            "fn extra_val() -> i32 {\n    return 20;\n}\n",
+            "pub fn extra_val() -> i32 {\n    return 20;\n}\n",
         )
         .unwrap();
 

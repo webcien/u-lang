@@ -181,6 +181,9 @@ impl Optimizer {
                     (UnaryOp::Not, ExprKind::Literal(Literal::Bool(b))) => {
                         ExprKind::Literal(Literal::Bool(!b))
                     }
+                    (UnaryOp::BitNot, ExprKind::Literal(Literal::Int(n))) => {
+                        ExprKind::Literal(Literal::Int(!n))
+                    }
                     _ => ExprKind::Unary {
                         op,
                         operand: Box::new(o),
@@ -218,6 +221,10 @@ impl Optimizer {
                 then_expr: Box::new(self.optimize_expr(*then_expr)),
                 else_expr: Box::new(self.optimize_expr(*else_expr)),
             },
+            ExprKind::Block { stmts, tail } => ExprKind::Block {
+                stmts: self.optimize_stmts(stmts),
+                tail: Box::new(self.optimize_expr(*tail)),
+            },
             ExprKind::Call {
                 callee,
                 type_args,
@@ -226,6 +233,19 @@ impl Optimizer {
                 callee,
                 type_args,
                 args: args.into_iter().map(|a| self.optimize_expr(a)).collect(),
+            },
+            ExprKind::CallExpr { callee, args } => ExprKind::CallExpr {
+                callee: Box::new(self.optimize_expr(*callee)),
+                args: args.into_iter().map(|a| self.optimize_expr(a)).collect(),
+            },
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => ExprKind::Closure {
+                params,
+                return_type,
+                body: Box::new(self.optimize_expr(*body)),
             },
             ExprKind::MethodCall {
                 receiver,
@@ -288,6 +308,11 @@ fn fold_binary(left: &ExprKind, op: BinaryOp, right: &ExprKind) -> Option<Litera
                 BinaryOp::Mul => l.checked_mul(r).map(Literal::Int),
                 BinaryOp::Div if r != 0 => l.checked_div(r).map(Literal::Int),
                 BinaryOp::Mod if r != 0 => l.checked_rem(r).map(Literal::Int),
+                BinaryOp::BitAnd => Some(Literal::Int(l & r)),
+                BinaryOp::BitOr => Some(Literal::Int(l | r)),
+                BinaryOp::BitXor => Some(Literal::Int(l ^ r)),
+                BinaryOp::Shl if (0..64).contains(&r) => l.checked_shl(r as u32).map(Literal::Int),
+                BinaryOp::Shr if (0..64).contains(&r) => l.checked_shr(r as u32).map(Literal::Int),
                 BinaryOp::Eq => Some(Literal::Bool(l == r)),
                 BinaryOp::Ne => Some(Literal::Bool(l != r)),
                 BinaryOp::Lt => Some(Literal::Bool(l < r)),

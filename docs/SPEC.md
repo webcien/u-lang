@@ -1,84 +1,232 @@
-# U Language Specification (v0.6)
+# U-Lang Specification (`0.2.0-alpha`)
 
-## 1. MVP Objectives
-
-- Readable and minimalist syntax (inspired by Python).
-- Static typing with local type inference.
-- Memory safety by default (no null, no UB).
-- Safe concurrency through actors (no shared memory).
-- Compilation to static binaries via C + Zig.
-- Initial support: **Linux, Windows, macOS, WebAssembly (WASI)**.
+This document specifies the implemented syntax, type system, ownership and borrow-checking rules, module/package system, concurrency model, and compilation targets of **U-Lang `0.2.0-alpha`**.
 
 ---
 
-## 2. Basic Grammar (EBNF)
+## 1. Overview & Design Goals
 
-```ebnf
-program        = { declaration } ;
-declaration    = function_decl | actor_decl ;
-function_decl  = "fn", identifier, "(", [params], ")", [return_type], block ;
-actor_decl     = "actor", identifier, block ;
-params         = param, { ",", param } ;
-param          = identifier, ":", type ;
-return_type    = "->", type ;
-type           = "i32" | "str" | "bool"
-               | "Option<", type, ">"
-               | "Result<", type, ",", type, ">" ;
-block          = "{", { statement }, "}" ;
-statement      = let_stmt
-               | var_stmt
-               | expr_stmt
-               | return_stmt ;
-let_stmt       = "let", identifier, "=", expression, ";" ;
-var_stmt       = "var", identifier, "=", expression, ";" ;
-expr_stmt      = expression, ";" ;
-return_stmt    = "return", expression, ";" ;
-expression     = string_literal
-               | integer_literal
-               | identifier
-               | function_call
-               | method_call ;
-function_call  = identifier, "(", [arguments], ")" ;
-method_call    = identifier, ".", identifier, "(", [arguments], ")" ;
-arguments      = expression, { ",", expression } ;
-string_literal = '"', { ? any char except unescaped " ? }, '"' ;
-integer_literal = digit+ ;
-identifier     = letter, { letter | digit | "_" } ;
-letter         = "a" | ... | "z" | "A" | ... | "Z" ;
-digit          = "0" | ... | "9" ;
+- **Memory safety without garbage collection:** Static `Copy` vs `Move` ownership, aliasing-XOR-mutability borrowing (`&T` / `&mut T`), and deterministic LIFO `drop`/`free` elaboration.
+- **Static typing with local inference:** Strong nominal types, algebraic `enum`s with exhaustive `match`, monomorphized generics with trait bounds, and explicit `as` casts.
+- **Safe concurrency:** Cooperative thread-pool `async`/`await` (`Future<T>`) and isolated message-passing `actor`s, plus explicit `unsafe` boundaries for C FFI.
+- **Portable ISO C99 & WebAssembly backends:** Compiles to strict `-std=c99 -Wall -Wextra -Werror` native binaries, zero-libc `wasm32-freestanding`, and native desktop GUI apps via the built-in `ui` DSL.
 
+---
+
+## 2. Lexical Structure & Syntax
+
+### 2.1 Source Encoding & Comments
+
+- Source files use UTF-8 encoding and the `.ul` extension.
+- Single-line comments start with `//` and extend to end of line.
+- Block comments use `/* ... */` and support arbitrary nesting.
+
+### 2.2 Literals & Identifiers
+
+- **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`.
+- **Integer literals (`i32` / `i64`):** Decimal (`42`, `1_000_000`), hexadecimal (`0xFF_00`), and binary (`0b1010_0101`) with optional `_` separators.
+- **Floating-point literals (`f64`):** Decimal digits with fractional part (`3.14`, `1_000.5`).
+- **String literals (`str`):** Double-quoted UTF-8 strings (`"hello\n"`) supporting escapes `\n`, `\r`, `\t`, `\0`, `\\`, and `\"`.
+- **Boolean & null literals:** `true`, `false`, `null` (alias `nil`).
+
+### 2.3 Keywords
+
+| Category | Keywords |
+|---|---|
+| **Control flow** | `if`, `else`, `match`, `while`, `for`, `in`, `return`, `break`, `continue`, `await` |
+| **Declarations** | `fn`, `let`, `var`, `const`, `type`, `struct`, `enum`, `trait`, `impl`, `actor`, `extern`, `ui`, `import` |
+| **Modifiers & ops** | `pub`, `mut`, `as`, `async`, `spawn`, `unsafe` |
+| **Values & receiver** | `true`, `false`, `null` (`nil`), `self` |
+
+### 2.4 Operators
+
+| Category | Operators | Notes |
+|---|---|---|
+| **Arithmetic** | `+`, `-`, `*`, `/`, `%` | Numeric types (`i32`, `i64`, `f64`; `%` integers) |
+| **Bitwise** | `&`, `\|`, `^`, `~`, `<<`, `>>` | Integer types (`i32`, `i64`); unary `~` is bitwise NOT |
+| **Comparison** | `==`, `!=`, `<`, `<=`, `>`, `>=` | Produce `bool` |
+| **Logical** | `&&`, `\|\|`, `!` | Short-circuiting `&&` / `\|\|` on `bool` |
+| **Assignment** | `=`, `+=`, `-=`, `*=`, `/=`, `%=` | Requires mutable binding (`var` / `let mut`) or mutable field/deref |
+| **Borrow & deref** | `&expr`, `&mut expr`, `*expr` | Immutable/mutable borrows and dereference |
+| **Cast & try** | `expr as Type`, `expr?` | Explicit scalar/pointer cast; `?` propagates `Option::None` / `Result::Err` |
+| **Paths & ranges** | `::`, `..`, `...`, `->`, `=>` | Enum/type path, exclusive range `a..b`, `extern "C"` variadics, return/match arrows |
+
+### 2.5 Core Statements & Expressions
+
+- **Constants:** `pub const MAX_CONN: i32 = 128;` (compile-time constant expressions).
+- **Bindings:** Immutable `let x = 10;` or mutable `var count: i32 = 0;` / `let mut count = 0;`.
+- **Value-producing `if`, `match`, and block expressions:** Both statements and expressions, supporting multi-statement blocks `{ let t = ...; t }` in branches/arms and literal patterns (`i32`, `i64`, `bool`, `str`, `String`/`&String`) in addition to enum variants:
+  ```u
+  let label = if score >= 50 {
+      let tag = "pass";
+      tag
+  } else {
+      "fail"
+  };
+  let code = match status {
+      Status::Ok(v) => v,
+      Status::Err(_) => -1,
+  };
+  let http_msg = match code {
+      200 => "ok",
+      404 => "not found",
+      _ => "other",
+  };
+  ```
+- **First-class functions & closures:** Function types `fn(A, B) -> R` accept top-level functions or inline closures (`|| 42`, `|x: i32| x + 1`, `|x: i32| -> i32 { ... }`). Closures capture outer `Copy` bindings by value in a zero-heap inline environment (`E0410` on non-`Copy` capture) and can be returned, curried, stored in structs/`Vec<fn(...)>`, and invoked directly (`make_adder(10)(5)`).
+- **Pattern matching & `if let`:** Matches enum variants (`Enum::Variant(binding)`), literal values (`i32`, `i64`, `bool`, `str`), and `_` wildcards (`E0320` on non-exhaustive `match`).
+- **Loops:** `while cond { ... }`, `for i in start..end { ... }` (exclusive upper bound), and `for item in vec { ... }` (collection iteration), with `break` and `continue`.
+- **Error propagation (`?`):** Suffix `?` on `Option<T>` or `Result<T, E>` unwraps `Some`/`Ok` or returns `None`/`Err` from the enclosing function.
+- **Cross-module visibility (`pub`):** `pub` exports functions, constants, structs/types, enums, traits, and actors across modules; accessing a non-`pub` item from another module is a compile-time error (`E0325`).
+
+---
+
+## 3. Type System
+
+### 3.1 `Copy` vs `Move` Classification
+
+| Semantics | Built-in & Composite Types | Behavior |
+|---|---|---|
+| **`Copy`** | `i32`, `i64`, `f64`, `bool`, `void`, `str`, `ptr`, `&T`, `Actor<A>`, `fn(...) -> R` | Trivially bitwise-copied on assignment and argument passing; source remains usable. |
+| **`Move`** | `String`, `Box<T>`, `Vec<T>`, `HashMap<K, V>`, `Future<T>`, `&mut T`, user `struct`/`type`, user `enum` | Ownership transfers on assignment, call, or return; source becomes moved unless explicitly cloned via `.clone()`. |
+
+- `str` is a borrowed/static string slice (`const char*`), whereas `String` is a heap-allocated owned UTF-8 string automatically freed on drop.
+- `ptr` is a raw C pointer (`void*`); FFI interop using `extern "C"` or raw pointer operations requires an `unsafe` block.
+- `Box<T>`, `Vec<T>`, and `HashMap<K, V>` provide owned heap allocation and dynamic collections (supporting `v[i]` indexing, `.len()`, `.push()`, `.get()`, `.insert()`, etc.).
+- `Future<T>` is a single-consumption owned handle returned by `async fn` (cannot be `.clone()`d).
+
+### 3.2 User-Defined Types, Traits & Generics
+
+- **Structs:** Declared with `type Point { x: f64, y: f64 }` or `struct Point { x: f64, y: f64 }`.
+- **Enums (Tagged Unions):** Declared with unit or single-payload variants:
+  ```u
+  pub enum Result<T, E> {
+      Ok(T),
+      Err(E),
+  }
+  ```
+- **Traits & Implementations:**
+  - `trait Display { fn format(&self) -> String; }`
+  - Inherent blocks: `impl Point { pub fn norm(&self) -> f64 { ... } }`
+  - Trait implementations: `impl Display for Point { ... }`
+- **Generics & Trait Bounds:**
+  - Functions, structs, enums, and `impl` blocks accept type parameters with optional bounds: `fn show<T: Display + Clone>(x: &T)`.
+  - Built-in marker bounds `Copy` and `Clone` are enforced by the compiler (`E0221` / `E0222`).
+  - Generic definitions are lowered via worklist-based **monomorphization** with call-site type-argument unification (e.g., `identity(42)` infers `T = i32`).
+
+---
+
+## 4. Ownership, Borrowing & Deterministic Drop
+
+The compiler performs a control-flow-graph (CFG) ownership and borrow-checking pass after type checking:
+
+1. **Single Owner & Move Tracking:** Moving a non-`Copy` value invalidates the source binding. Using a moved variable is a compile-time error (`E0401`).
+2. **Aliasing XOR Mutability:**
+   - Any number of immutable borrows (`&T`) may coexist while the owner is not mutated.
+   - An exclusive mutable borrow (`&mut T`) forbids any other active `&T` or `&mut T` borrow, as well as direct reads/writes to the owner.
+   - Conflicting borrows within the same call expression (e.g., `f(&mut x, &x)`) are rejected.
+3. **Lexical Lifetimes:** Borrows are scoped to their lexical block; returning a reference to a local variable (`return &local`) is rejected at compile time.
+4. **Branch Joins & Loops:**
+   - If a variable is moved on only one branch of an `if`/`else`, its post-branch state becomes `MaybeMoved`, tracked via a runtime drop flag (`__drop_<var>`) so it is neither double-freed nor leaked.
+   - Loop bodies are checked to a fixed point, preventing a value owned outside a loop from being moved repeatedly across iterations.
+5. **Re-initialization & Overwrite Drop:** Assigning a new value to a mutable `var` drops its previous owned value (if initialized) before overwriting.
+6. **Deterministic LIFO Drop Elaboration:** Owned values (`String`, `Box<T>`, `Vec<T>`, `HashMap<K, V>`, `Future<T>`, and structs/enums containing owned fields) are dropped in strict reverse declaration order (LIFO) at block exit and before `return`, `break`, or `continue`. Leak-freedom can be asserted at runtime with `--check-leaks` (`-DU_CHECK_LEAKS`).
+
+---
+
+## 5. Modules, Packages & Standard Library
+
+### 5.1 Module Imports & `ul.toml` Resolution
+
+```u
+import "utils.ul";        // Relative file import
+import std.http;          // Standard library module
+import my_pkg.client;     // Dependency declared in ul.toml
 ```
-### 3. Ownership Rules (Formal)
-All values have a single owner.
-let: creates an immutable variable.
-var: creates a mutable variable (single mutable owner).
-Deep copies only with explicit .clone() method.
-No pointers or mutable references.
-Ownership transfer occurs in:
-Assignment (let x = y; → y is no longer usable).
-Function call (f(y) → y is moved).
-No explicit lifetimes; the compiler infers validity by lexical scope.
-⚠️ Violating these rules → compilation error.
 
-### 4. Concurrency Model
-Only actors are allowed (defined with actor Name { ... }).
-Communication exclusively by message passing.
-No shared memory access → data races impossible by design.
-Micro-runtime static (≤5 KB) manages:
-Message queues (mailboxes).
-Cooperative scheduling (no system threads).
-Actor lifecycle.
-Example:
-```
-actor Counter {
-    var count: i32 = 0
-    fn inc() { self.count += 1 }
-    fn get() -> i32 { return self.count }
+- Imports are loaded transitively with cycle detection and deduplication.
+- Project manifests (`ul.toml`) resolve `path`, `git`, registry, and target-specific (`[target.<triple>.dependencies]`) dependencies using SemVer 2.0.0 ranges (`^`, `~`, `>=`, `*`) and deterministic `ul.lock` SHA-256 verification (`ul build --locked`).
+
+### 5.2 Standard Library Inventory (`stdlib/`)
+
+| Module | Summary |
+|---|---|
+| `std.core` | Core runtime assertions (`assert_true`, etc.) |
+| `std.math` | Integer and floating-point math helpers (`abs_i32`, `min_i32`, `max_i32`, etc.) |
+| `std.str` | Owned `String` manipulation (`str_is_empty`, `str_join_with`, `str_repeat`, splitting/searching) |
+| `std.collections` | Generic/typed `Vec` and `HashMap` helper routines |
+| `std.option` | Generic `Option<T>` (`Some(T)` / `None`) with `is_some`, `is_none`, `unwrap_or` |
+| `std.result` | Generic `Result<T, E>` (`Ok(T)` / `Err(E)`) with `is_ok`, `is_err`, `unwrap_or` |
+| `std.fs` | File-system I/O returning `Result` (`read_to_string`, `write_string`, existence/removal) |
+| `std.io` | Standard input/output helpers (`read_line`, `eprintln`) |
+| `std.env` | Environment variable access (`env_var`, `env_var_or`) |
+| `std.time` | Monotonic millisecond timestamps and sleep (`now_ms`, `elapsed_ms`, `sleep_ms`) |
+| `std.process` | CLI argument inspection and subprocess execution (`args`, `arg_count`, `run_command`) |
+| `std.json` | JSON encoding and field-extraction helpers (`json_string`, `json_int`, etc.) |
+| `std.net` | Portable TCP networking (`TcpListener`, `TcpStream`) over Winsock2 / POSIX sockets |
+| `std.http` | Pure-U HTTP/1.1 request/response parsing, status constants, and client/server helpers |
+
+---
+
+## 6. Concurrency & FFI
+
+### 6.1 Structured `async` / `await`
+
+- Functions declared `async fn f(...) -> T` return a `Future<T>`.
+- Calling `await fut` consumes `fut` (move semantics; double-awaiting triggers `E0401`) and yields `T`. Unawaited futures are automatically dropped at scope exit with zero leaks.
+- `Vec<Future<T>>` supports spawning and awaiting batches of concurrent tasks.
+- **Runtime:** Backed by a bounded cooperative OS thread-pool executor (Win32 `CRITICAL_SECTION`/`CONDITION_VARIABLE` on Windows, `pthread` on Unix) featuring help-while-waiting task execution to prevent thread-pool starvation on nested `await`s.
+
+### 6.2 Actors
+
+- Declared with `actor Name { var state = ...; fn method(&self, ...) { ... } }` and instantiated via `let a = spawn Name;`.
+- **Static Isolation Checks:**
+  - `E0501`: Actor state variables must own their data (cannot store `&T`, `&mut T`, or raw `ptr`).
+  - `E0502`: Actor methods cannot return references to internal actor state.
+  - `E0503`: Actor methods cannot accept `&mut T` parameters.
+- **Runtime (`runtime/actor_runtime.{h,c}`):** Thread-safe MPSC mailboxes, slot recycling, and multi-threaded worker pool.
+
+### 6.3 Foreign Function Interface (`extern "C"` & `unsafe`)
+
+```u
+extern "C" {
+    fn puts(s: str) -> i32;
+    fn printf(fmt: str, ...) -> i32;
 }
 
-let c = Counter.spawn()
-c.inc()
-print(c.get().await)
+fn main() -> i32 {
+    unsafe {
+        puts("Hello from C FFI");
+    }
+    return 0;
+}
 ```
 
-### 5. Basic Types
+Calling any `extern "C"` function or performing unchecked raw pointer (`ptr`) operations is restricted to `unsafe { ... }` blocks.
+
+---
+
+## 7. Compilation Targets & Tooling
+
+### 7.1 ISO C99 Native (`codegen/c.rs`)
+
+- Translates the monomorphized, borrow-checked AST into self-contained ISO C99 that builds cleanly under `-std=c99 -Wall -Wextra -Werror`.
+- Supports `--release` (`-O3`), `--debug` (`-g` DWARF symbols), `--check-leaks` (`-DU_CHECK_LEAKS`), `--emit-c`, and `--no-link`.
+- Honors `[profile.dev]` and `[profile.release]` sections in `ul.toml`.
+
+### 7.2 WebAssembly (`wasm32-freestanding`, `codegen/wasm.rs`)
+
+- Selected via `ul build --target wasm32-freestanding`.
+- Emits 100% libc-free C99 using only `<stdint.h>`, `<stdbool.h>`, and `<stddef.h>`, an embedded linear bump+reset allocator, and the `env.u_host_log(ptr, len)` host import.
+
+### 7.3 Native GUI DSL (`ui` Blocks, `codegen/gui.rs`, `runtime/gui/`)
+
+- Declarative `ui App { Window { ... } }` blocks lower directly into C99 render/launch functions targeting `runtime/gui/u_gui.h`.
+- Built-in widgets: `Window`, `Container`, `Column`, `Row`, `ScrollView`, `Text` (including reactive `stateSlot`), `Button` (wired to zero-arg U functions), and interactive `TextField` (focus, keyboard input, caret, `syncSlot`).
+- Backends: Win32 HWND/GDI, dynamic Linux X11 (`libX11.so.6`), dynamic macOS Cocoa (`AppKit`/`CoreGraphics`), and headless software RGB24/PPM framebuffer rendering (`U_GUI_HEADLESS=1`).
+
+### 7.4 Ecosystem Tools
+
+- **`ul` CLI:** `build`, `run`, `test` (discovers `fn test_*()` with `-DU_CHECK_LEAKS`), `check`, `fmt`, `lint`, and `pkg` (`init`, `install`, `add`, `search`, `publish`, `update`).
+- **`u-lsp`:** Import-aware Language Server (diagnostics, hover, go-to-definition, completion, rename, formatting).
+- **`u-dap`:** Debug Adapter Protocol server (DWARF + GDB/MI2 & LLDB-MI) integrated with the VS Code extension (`editors/vscode/`).

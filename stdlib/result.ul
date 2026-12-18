@@ -1,24 +1,24 @@
 // U-Lang Standard Library: Generic Result<T, E>
 
-enum Result<T, E> {
+pub enum Result<T, E> {
     Ok(T),
     Err(E),
 }
 
 impl<T, E> Result<T, E> {
-    fn is_ok(&self) -> bool {
+    pub fn is_ok(&self) -> bool {
         match self {
             Result::Ok(_) => { return true; }
             Result::Err(_) => { return false; }
         }
     }
 
-    fn is_err(&self) -> bool {
+    pub fn is_err(&self) -> bool {
         return !self.is_ok();
     }
 }
 
-fn result_unwrap_or<T, E>(res: Result<T, E>, default: T) -> T {
+pub fn result_unwrap_or<T, E>(res: Result<T, E>, default: T) -> T {
     match res {
         Result::Ok(v) => { return v; }
         Result::Err(_) => { return default; }

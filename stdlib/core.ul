@@ -4,7 +4,7 @@ extern "C" {
     fn abort();
 }
 
-fn assert_true(cond: bool, msg: str) {
+pub fn assert_true(cond: bool, msg: str) {
     if !cond {
         print("ASSERTION FAILED:");
         print(msg);
@@ -14,7 +14,7 @@ fn assert_true(cond: bool, msg: str) {
     }
 }
 
-fn assert_eq_i32(actual: i32, expected: i32, msg: str) {
+pub fn assert_eq_i32(actual: i32, expected: i32, msg: str) {
     if actual != expected {
         print("ASSERT_EQ FAILED:");
         print(msg);

@@ -19,6 +19,8 @@ pub struct CGenerator<'a> {
     map_types_seen: HashSet<String>,
     future_types: Vec<Type>,
     future_types_seen: HashSet<String>,
+    fn_types: Vec<(Vec<Type>, Type)>,
+    fn_types_seen: HashSet<String>,
     uses_async: bool,
     uses_sys_time: bool,
     uses_net: bool,
@@ -44,6 +46,8 @@ impl<'a> CGenerator<'a> {
             map_types_seen: HashSet::new(),
             future_types: Vec::new(),
             future_types_seen: HashSet::new(),
+            fn_types: Vec::new(),
+            fn_types_seen: HashSet::new(),
             uses_async: false,
             uses_sys_time: false,
             uses_net: false,
@@ -77,6 +81,7 @@ impl<'a> CGenerator<'a> {
         self.emit_future_helpers();
         self.emit_actor_defs(program);
         self.emit_prototypes(program);
+        self.emit_closure_trampolines_and_defs(program);
         self.emit_implementations(program);
         if let Some(gui_code) = crate::codegen::gui::emit_ui_blocks(program) {
             self.out.push('\n');
@@ -125,6 +130,21 @@ impl<'a> CGenerator<'a> {
             all_types.extend(f.params.iter().cloned());
             all_types.push(f.return_type.clone());
         }
+        for m in self.type_info.methods.values() {
+            for p in &m.params {
+                all_types.push(p.ty.clone());
+            }
+            all_types.push(m.return_type.clone());
+        }
+        for cl in self.type_info.closure_info.values() {
+            for p in &cl.params {
+                all_types.push(p.ty.clone());
+            }
+            all_types.push(cl.return_type.clone());
+            for (_, cty) in &cl.captures {
+                all_types.push(cty.clone());
+            }
+        }
         for ty in all_types {
             self.register_generic_recursive(&ty);
         }
@@ -162,6 +182,16 @@ impl<'a> CGenerator<'a> {
                 }
             }
             Type::Ref { inner, .. } => self.register_generic_recursive(inner),
+            Type::Function { params, ret } => {
+                for p in params {
+                    self.register_generic_recursive(p);
+                }
+                self.register_generic_recursive(ret);
+                let key = mangle_type(ty);
+                if self.fn_types_seen.insert(key) {
+                    self.fn_types.push((params.clone(), (**ret).clone()));
+                }
+            }
             _ => {}
         }
     }
@@ -986,38 +1016,78 @@ static inline void u_async_await_flag(volatile bool* done_flag) {
     }
 
     fn emit_collection_typedefs(&mut self) {
+        // Forward-declare all collection and function-value structs so mutually referencing
+        // signatures like `Vec<fn(i32) -> i32>` and `fn(Vec<i32>) -> i32` always compile in C99.
         let future_types = self.future_types.clone();
-        for inner in future_types {
-            let m = mangle_type(&inner);
+        for inner in &future_types {
+            let m = mangle_type(inner);
             self.emit_line(&format!("typedef struct u_future_{0} u_future_{0};", m));
         }
         let vec_types = self.vec_types.clone();
-        for elem in vec_types {
-            let m = mangle_type(&elem);
-            let cty = self.type_to_c(&elem);
-            self.emit_line(&format!(
-                "typedef struct {{ {}* data; size_t len; size_t cap; }} u_vec_{};",
-                cty, m
-            ));
+        for elem in &vec_types {
+            let m = mangle_type(elem);
+            self.emit_line(&format!("typedef struct u_vec_{0} u_vec_{0};", m));
         }
         let map_types = self.map_types.clone();
-        for (k, v) in map_types {
-            let mk = mangle_type(&k);
-            let mv = mangle_type(&v);
-            let ck = self.type_to_c(&k);
-            let cv = self.type_to_c(&v);
+        for (k, v) in &map_types {
+            let mk = mangle_type(k);
+            let mv = mangle_type(v);
+            self.emit_line(&format!("typedef struct u_hm_{0}_{1} u_hm_{0}_{1};", mk, mv));
+        }
+        let fn_types = self.fn_types.clone();
+        for (params, ret) in &fn_types {
+            let fty = Type::Function {
+                params: params.clone(),
+                ret: Box::new(ret.clone()),
+            };
+            let m = mangle_type(&fty);
+            self.emit_line(&format!("typedef struct u_fn_{0} u_fn_{0};", m));
+        }
+        // Complete fat-closure struct definitions before Vec/HashMap/user structs
+        for (params, ret) in &fn_types {
+            let fty = Type::Function {
+                params: params.clone(),
+                ret: Box::new(ret.clone()),
+            };
+            let m = mangle_type(&fty);
+            let ret_c = self.type_to_c(ret);
+            let mut c_params = vec!["const void* __env".to_string()];
+            for p in params {
+                c_params.push(self.type_to_c(p));
+            }
+            self.emit_line(&format!(
+                "struct u_fn_{} {{ {} (*call)({}); uint64_t env[8]; }};",
+                m,
+                ret_c,
+                c_params.join(", ")
+            ));
+        }
+        for elem in &vec_types {
+            let m = mangle_type(elem);
+            let cty = self.type_to_c(elem);
+            self.emit_line(&format!(
+                "struct u_vec_{} {{ {}* data; size_t len; size_t cap; }};",
+                m, cty
+            ));
+        }
+        for (k, v) in &map_types {
+            let mk = mangle_type(k);
+            let mv = mangle_type(v);
+            let ck = self.type_to_c(k);
+            let cv = self.type_to_c(v);
             self.emit_line(&format!(
                 "typedef struct {{ {} key; {} val; uint8_t state; }} u_hm_slot_{}_{};",
                 ck, cv, mk, mv
             ));
             self.emit_line(&format!(
-                "typedef struct {{ u_hm_slot_{0}_{1}* slots; size_t len; size_t cap; }} u_hm_{0}_{1};",
+                "struct u_hm_{0}_{1} {{ u_hm_slot_{0}_{1}* slots; size_t len; size_t cap; }};",
                 mk, mv
             ));
         }
         if !self.vec_types.is_empty()
             || !self.map_types.is_empty()
             || !self.future_types.is_empty()
+            || !self.fn_types.is_empty()
         {
             self.out.push('\n');
         }
@@ -1872,6 +1942,172 @@ static inline u_vec_String u_env_args(void) {
         self.out.push('\n');
     }
 
+    fn emit_closure_trampolines_and_defs(&mut self, program: &Program) {
+        // 1. Collect all closure expressions in deterministic traversal order
+        let mut closures: Vec<&Expression> = Vec::new();
+        collect_closures_in_program(program, &mut closures);
+
+        // 2. Emit closure env structs and forward-declare all lifted closure functions
+        //    (so outer closures can construct inner/curried closures cleanly!)
+        for cl_expr in &closures {
+            if let Some(cinfo) = self.type_info.closure_info.get(&cl_expr.id).cloned() {
+                if !cinfo.captures.is_empty() {
+                    self.emit_line("typedef struct {");
+                    self.indent += 1;
+                    for (cap_name, cap_ty) in &cinfo.captures {
+                        self.emit_line(&format!(
+                            "{};",
+                            self.param_to_c(&c_ident(cap_name), cap_ty)
+                        ));
+                    }
+                    self.indent -= 1;
+                    self.emit_line(&format!("}} u_env_{};", cl_expr.id));
+                }
+                let ret_c = self.type_to_c(&cinfo.return_type);
+                let mut c_params = vec!["const void* __raw_env".to_string()];
+                for p in &cinfo.params {
+                    c_params.push(self.param_to_c(&c_ident(&p.name), &p.ty));
+                }
+                self.emit_line(&format!(
+                    "static U_MAYBE_UNUSED {} u_closure_{}({});",
+                    ret_c,
+                    cl_expr.id,
+                    c_params.join(", ")
+                ));
+            }
+        }
+
+        // 3. Emit static trampolines for top-level functions used as first-class values
+        let mut fn_names: Vec<String> = self
+            .type_info
+            .fn_value_idents
+            .values()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        fn_names.sort();
+        for fn_name in &fn_names {
+            if let Some(sig) = self.type_info.functions.get(fn_name).cloned() {
+                let ret_c = self.type_to_c(&sig.return_type);
+                let mut c_params = vec!["const void* __env".to_string()];
+                let mut call_args = Vec::new();
+                for (i, pty) in sig.params.iter().enumerate() {
+                    let pname = format!("__a{}", i);
+                    c_params.push(self.param_to_c(&pname, pty));
+                    call_args.push(pname);
+                }
+                self.emit_line(&format!(
+                    "static U_MAYBE_UNUSED {} u_tramp_{}({}) {{",
+                    ret_c,
+                    fn_name,
+                    c_params.join(", ")
+                ));
+                self.indent += 1;
+                self.emit_line("(void)__env;");
+                if sig.return_type == Type::Void {
+                    self.emit_line(&format!("u_fn_{}({});", fn_name, call_args.join(", ")));
+                } else {
+                    self.emit_line(&format!(
+                        "return u_fn_{}({});",
+                        fn_name,
+                        call_args.join(", ")
+                    ));
+                }
+                self.indent -= 1;
+                self.emit_line("}");
+            }
+        }
+
+        // 4. Emit lifted closure bodies
+        for cl_expr in &closures {
+            let ExprKind::Closure { body, .. } = &cl_expr.kind else {
+                continue;
+            };
+            let Some(cinfo) = self.type_info.closure_info.get(&cl_expr.id).cloned() else {
+                continue;
+            };
+
+            let ret_c = self.type_to_c(&cinfo.return_type);
+            let mut c_params = vec!["const void* __raw_env".to_string()];
+            for p in &cinfo.params {
+                c_params.push(self.param_to_c(&c_ident(&p.name), &p.ty));
+            }
+            self.emit_line(&format!(
+                "static U_MAYBE_UNUSED {} u_closure_{}({}) {{",
+                ret_c,
+                cl_expr.id,
+                c_params.join(", ")
+            ));
+            self.indent += 1;
+            if !cinfo.captures.is_empty() {
+                self.emit_line(&format!("u_env_{} __env;", cl_expr.id));
+                self.emit_line(&format!(
+                    "memcpy(&__env, __raw_env, sizeof(u_env_{}));",
+                    cl_expr.id
+                ));
+                for (cap_name, cap_ty) in &cinfo.captures {
+                    let cname = c_ident(cap_name);
+                    self.emit_line(&format!(
+                        "{} = __env.{};",
+                        self.param_to_c(&cname, cap_ty),
+                        cname
+                    ));
+                    self.emit_line(&format!("(void){};", cname));
+                }
+            } else {
+                self.emit_line("(void)__raw_env;");
+            }
+            for p in &cinfo.params {
+                let cname = c_ident(&p.name);
+                self.emit_line(&format!("(void){};", cname));
+                if self.type_info.type_needs_drop(&p.ty) {
+                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+                }
+            }
+
+            let saved_is_main = self.current_is_main;
+            let saved_fn_return = self.current_fn_return.clone();
+            let saved_actor_state = std::mem::take(&mut self.current_actor_state);
+            self.current_is_main = false;
+            self.current_fn_return = cinfo.return_type.clone();
+
+            let val = self.emit_expr(body);
+            self.flush_pre_stmts();
+            let drops = self
+                .drop_plan
+                .block_exit_drops
+                .get(&(cl_expr.id, 0))
+                .cloned()
+                .unwrap_or_default();
+            if cinfo.return_type == Type::Void {
+                self.emit_line(&format!("{};", val));
+                self.emit_drops(&drops);
+            } else if drops.is_empty() {
+                self.emit_line(&format!("return {};", val));
+            } else {
+                let rtmp = self.next_tmp("clret");
+                self.emit_line(&format!(
+                    "{} = {};",
+                    self.param_to_c(&rtmp, &cinfo.return_type),
+                    val
+                ));
+                self.emit_drops(&drops);
+                self.emit_line(&format!("return {};", rtmp));
+            }
+
+            self.current_is_main = saved_is_main;
+            self.current_fn_return = saved_fn_return;
+            self.current_actor_state = saved_actor_state;
+
+            self.indent -= 1;
+            self.emit_line("}\n");
+        }
+        if !fn_names.is_empty() || !closures.is_empty() {
+            self.out.push('\n');
+        }
+    }
+
     fn emit_implementations(&mut self, program: &Program) {
         for decl in &program.declarations {
             match decl {
@@ -2222,6 +2458,88 @@ static inline u_vec_String u_env_args(void) {
                     .get(&scrutinee.id)
                     .cloned()
                     .unwrap_or(Type::I32);
+                if crate::type_checker::is_literal_match_type(&scr_ty) {
+                    let scr_val = self.emit_expr(scrutinee);
+                    self.flush_pre_stmts();
+                    let mtmp = self.next_tmp("match");
+                    let drop_owned_scr = scr_ty == Type::OwnedStr;
+                    self.emit_line("{");
+                    self.indent += 1;
+                    self.emit_line(&format!(
+                        "{} = {};",
+                        self.param_to_c(&mtmp, &scr_ty),
+                        scr_val
+                    ));
+                    let mut emitted_if = false;
+                    let mut emitted_else = false;
+                    for arm in arms {
+                        if emitted_else {
+                            break;
+                        }
+                        match &arm.pattern {
+                            MatchPattern::Wildcard => {
+                                if emitted_if {
+                                    self.emit_line("} else {");
+                                } else {
+                                    self.emit_line("{");
+                                }
+                                self.indent += 1;
+                                if drop_owned_scr {
+                                    self.emit_line(&format!("u_string_drop(&{});", mtmp));
+                                }
+                                for s in &arm.body {
+                                    self.emit_stmt(s);
+                                }
+                                if let Some(drops) =
+                                    self.drop_plan.block_exit_drops.get(&(arm.id, 0)).cloned()
+                                {
+                                    self.emit_drops(&drops);
+                                }
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                emitted_else = true;
+                            }
+                            MatchPattern::Literal(lit) => {
+                                let cond = emit_literal_match_cond_c(&mtmp, &scr_ty, lit);
+                                if !emitted_if {
+                                    self.emit_line(&format!("if ({}) {{", cond));
+                                    emitted_if = true;
+                                } else {
+                                    self.emit_line(&format!("}} else if ({}) {{", cond));
+                                }
+                                self.indent += 1;
+                                if drop_owned_scr {
+                                    self.emit_line(&format!("u_string_drop(&{});", mtmp));
+                                }
+                                for s in &arm.body {
+                                    self.emit_stmt(s);
+                                }
+                                if let Some(drops) =
+                                    self.drop_plan.block_exit_drops.get(&(arm.id, 0)).cloned()
+                                {
+                                    self.emit_drops(&drops);
+                                }
+                                self.indent -= 1;
+                            }
+                            MatchPattern::Variant { .. } => {}
+                        }
+                    }
+                    if emitted_if && !emitted_else {
+                        if drop_owned_scr {
+                            self.emit_line("} else {");
+                            self.indent += 1;
+                            self.emit_line(&format!("u_string_drop(&{});", mtmp));
+                            self.indent -= 1;
+                            self.emit_line("}");
+                        } else {
+                            self.emit_line("}");
+                        }
+                    }
+                    self.indent -= 1;
+                    self.emit_line("}");
+                    return;
+                }
+
                 let (is_ref, enum_name) = match &scr_ty {
                     Type::Ref { inner, .. } => match inner.as_ref() {
                         Type::Named(n) => (true, n.clone()),
@@ -2305,6 +2623,7 @@ static inline u_vec_String u_env_args(void) {
                                 self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
                             }
                         }
+                        MatchPattern::Literal(_) => {}
                     }
 
                     for s in &arm.body {
@@ -2328,8 +2647,15 @@ static inline u_vec_String u_env_args(void) {
             }
             StmtKind::While { condition, body } => {
                 let cond = self.emit_expr(condition);
-                self.emit_line(&format!("while ({}) {{", cond));
-                self.indent += 1;
+                if self.pre_stmts.is_empty() {
+                    self.emit_line(&format!("while ({}) {{", cond));
+                    self.indent += 1;
+                } else {
+                    self.emit_line("while (true) {");
+                    self.indent += 1;
+                    self.flush_pre_stmts();
+                    self.emit_line(&format!("if (!({})) break;", cond));
+                }
                 for s in body {
                     self.emit_stmt(s);
                 }
@@ -2354,6 +2680,7 @@ static inline u_vec_String u_env_args(void) {
                 let cty = self.type_to_c(&iter_ty);
                 let s_expr = self.emit_expr(start);
                 let e_expr = self.emit_expr(end);
+                self.flush_pre_stmts();
                 let end_tmp = self.next_tmp("end");
                 self.emit_line("{");
                 self.indent += 1;
@@ -2596,6 +2923,7 @@ static inline u_vec_String u_env_args(void) {
                             .cloned()
                             .unwrap_or(Type::I32);
                         let val = self.emit_expr(&args[0]);
+                        self.flush_pre_stmts();
                         if self.type_info.type_needs_drop(&arg_ty) {
                             let tmp = self.next_tmp("drop");
                             let dcall = self.emit_drop_call(&format!("&{}", tmp), &arg_ty);
@@ -2625,6 +2953,7 @@ static inline u_vec_String u_env_args(void) {
                             // Owned temporary rvalue String passed to print(): bind, print, and immediately drop!
                             let tmp = self.next_tmp("pstr");
                             let val = self.emit_expr(&args[0]);
+                            self.flush_pre_stmts();
                             self.emit_line("{");
                             self.indent += 1;
                             self.emit_line(&format!("u_string_t {} = {};", tmp, val));
@@ -2754,6 +3083,22 @@ static inline u_vec_String u_env_args(void) {
             },
             ExprKind::SelfValue => "self".to_string(),
             ExprKind::Ident(name) => {
+                if let Some(fn_name) = self.type_info.fn_value_idents.get(&expr.id) {
+                    let expr_ty = self
+                        .type_info
+                        .expr_types
+                        .get(&expr.id)
+                        .cloned()
+                        .unwrap_or(Type::Function {
+                            params: Vec::new(),
+                            ret: Box::new(Type::Void),
+                        });
+                    return format!(
+                        "((u_fn_{}){{ .call = u_tramp_{}, .env = {{0}} }})",
+                        mangle_type(&expr_ty),
+                        fn_name
+                    );
+                }
                 if self.current_actor_state.contains(name) {
                     return format!("self->{}", name);
                 }
@@ -2802,6 +3147,7 @@ static inline u_vec_String u_env_args(void) {
                 match op {
                     UnaryOp::Neg => format!("(-({}))", o),
                     UnaryOp::Not => format!("(!({}))", o),
+                    UnaryOp::BitNot => format!("(~({}))", o),
                     UnaryOp::Deref => format!("(*({}))", o),
                 }
             }
@@ -2914,6 +3260,133 @@ static inline u_vec_String u_env_args(void) {
                     .get(&scrutinee.id)
                     .cloned()
                     .unwrap_or(Type::I32);
+                if crate::type_checker::is_literal_match_type(&scr_ty) {
+                    let scr_val = self.emit_expr(scrutinee);
+                    let mtmp = self.next_tmp("mscr");
+                    let res_var = self.next_tmp("mres");
+                    let is_void = res_ty == Type::Void;
+                    let drop_owned_scr = scr_ty == Type::OwnedStr;
+                    if !is_void {
+                        self.pre_stmts
+                            .push(format!("{};", self.param_to_c(&res_var, &res_ty)));
+                    }
+                    self.pre_stmts.push("{".to_string());
+                    self.pre_stmts.push(format!(
+                        "    {} = {};",
+                        self.param_to_c(&mtmp, &scr_ty),
+                        scr_val
+                    ));
+                    let mut emitted_if = false;
+                    let mut emitted_else = false;
+                    for arm in arms {
+                        if emitted_else {
+                            break;
+                        }
+                        match &arm.pattern {
+                            MatchPattern::Wildcard => {
+                                if emitted_if {
+                                    self.pre_stmts.push("    } else {".to_string());
+                                } else {
+                                    self.pre_stmts.push("    {".to_string());
+                                }
+                                if drop_owned_scr {
+                                    self.pre_stmts
+                                        .push(format!("        u_string_drop(&{});", mtmp));
+                                }
+                                let saved = std::mem::take(&mut self.pre_stmts);
+                                let arm_val = self.emit_expr(&arm.value);
+                                let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                                for line in inner_pre {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                if is_void {
+                                    self.pre_stmts.push(format!("        {};", arm_val));
+                                } else {
+                                    self.pre_stmts
+                                        .push(format!("        {} = {};", res_var, arm_val));
+                                }
+                                if let Some(drops) =
+                                    self.drop_plan.block_exit_drops.get(&(arm.id, 0)).cloned()
+                                {
+                                    for (var_name, ty) in &drops {
+                                        if self.type_info.type_needs_drop(ty)
+                                            && !self.current_actor_state.contains(var_name)
+                                        {
+                                            let cname = c_ident(var_name);
+                                            let dcall =
+                                                self.emit_drop_call(&format!("&{}", cname), ty);
+                                            self.pre_stmts.push(format!(
+                                                "        if (__drop_{}) {{ {} }}",
+                                                cname, dcall
+                                            ));
+                                        }
+                                    }
+                                }
+                                self.pre_stmts.push("    }".to_string());
+                                emitted_else = true;
+                            }
+                            MatchPattern::Literal(lit) => {
+                                let cond = emit_literal_match_cond_c(&mtmp, &scr_ty, lit);
+                                if !emitted_if {
+                                    self.pre_stmts.push(format!("    if ({}) {{", cond));
+                                    emitted_if = true;
+                                } else {
+                                    self.pre_stmts.push(format!("    }} else if ({}) {{", cond));
+                                }
+                                if drop_owned_scr {
+                                    self.pre_stmts
+                                        .push(format!("        u_string_drop(&{});", mtmp));
+                                }
+                                let saved = std::mem::take(&mut self.pre_stmts);
+                                let arm_val = self.emit_expr(&arm.value);
+                                let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                                for line in inner_pre {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                if is_void {
+                                    self.pre_stmts.push(format!("        {};", arm_val));
+                                } else {
+                                    self.pre_stmts
+                                        .push(format!("        {} = {};", res_var, arm_val));
+                                }
+                                if let Some(drops) =
+                                    self.drop_plan.block_exit_drops.get(&(arm.id, 0)).cloned()
+                                {
+                                    for (var_name, ty) in &drops {
+                                        if self.type_info.type_needs_drop(ty)
+                                            && !self.current_actor_state.contains(var_name)
+                                        {
+                                            let cname = c_ident(var_name);
+                                            let dcall =
+                                                self.emit_drop_call(&format!("&{}", cname), ty);
+                                            self.pre_stmts.push(format!(
+                                                "        if (__drop_{}) {{ {} }}",
+                                                cname, dcall
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            MatchPattern::Variant { .. } => {}
+                        }
+                    }
+                    if emitted_if && !emitted_else {
+                        self.pre_stmts.push("    } else {".to_string());
+                        if drop_owned_scr {
+                            self.pre_stmts
+                                .push(format!("        u_string_drop(&{});", mtmp));
+                        }
+                        self.pre_stmts.push("        abort();".to_string());
+                        self.pre_stmts.push("    }".to_string());
+                    }
+                    self.pre_stmts.push("}".to_string());
+                    return if is_void {
+                        "((void)0)".to_string()
+                    } else {
+                        res_var
+                    };
+                }
+
                 let (is_ref, enum_name) = match &scr_ty {
                     Type::Ref { inner, .. } => match inner.as_ref() {
                         Type::Named(n) => (true, n.clone()),
@@ -3003,6 +3476,7 @@ static inline u_vec_String u_env_args(void) {
                                     .push(format!("            u_drop_{}(&{});", enum_name, mtmp));
                             }
                         }
+                        MatchPattern::Literal(_) => {}
                     }
 
                     // Isolate nested pre_stmts emitted inside this arm expression!
@@ -3095,6 +3569,52 @@ static inline u_vec_String u_env_args(void) {
                     res_var
                 }
             }
+            ExprKind::Block { stmts, tail } => {
+                let res_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or(Type::Void);
+                let is_void = res_ty == Type::Void;
+                let res_var = self.next_tmp("blk");
+                if !is_void {
+                    self.pre_stmts
+                        .push(format!("{};", self.param_to_c(&res_var, &res_ty)));
+                }
+                let saved_out = std::mem::take(&mut self.out);
+                let saved_indent = self.indent;
+                let saved_pre = std::mem::take(&mut self.pre_stmts);
+                self.indent = 1;
+                for s in stmts {
+                    self.emit_stmt(s);
+                }
+                let tail_val = self.emit_expr(tail);
+                self.flush_pre_stmts();
+                if is_void {
+                    self.emit_line(&format!("{};", tail_val));
+                } else {
+                    self.emit_line(&format!("{} = {};", res_var, tail_val));
+                }
+                if let Some(drops) = self.drop_plan.block_exit_drops.get(&(expr.id, 0)).cloned() {
+                    self.emit_drops(&drops);
+                }
+                let block_body = std::mem::replace(&mut self.out, saved_out);
+                self.indent = saved_indent;
+                self.pre_stmts = saved_pre;
+
+                self.pre_stmts.push("{".to_string());
+                for line in block_body.lines() {
+                    self.pre_stmts.push(line.to_string());
+                }
+                self.pre_stmts.push("}".to_string());
+
+                if is_void {
+                    "((void)0)".to_string()
+                } else {
+                    res_var
+                }
+            }
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
                 let recv_ty = self.type_info.expr_types.get(&receiver.id);
@@ -3121,6 +3641,70 @@ static inline u_vec_String u_env_args(void) {
                 format!("(*u_vec_at_{}({}, {}))", m, vptr, idx)
             }
             ExprKind::Call { callee, args, .. } => self.emit_call(expr.id, callee, args),
+            ExprKind::CallExpr { callee, args } => {
+                let callee_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&callee.id)
+                    .cloned()
+                    .unwrap_or(Type::Function {
+                        params: Vec::new(),
+                        ret: Box::new(Type::Void),
+                    });
+                let fn_val = self.emit_expr(callee);
+                let fn_tmp = self.next_tmp("fn");
+                self.pre_stmts.push(format!(
+                    "{} = {};",
+                    self.param_to_c(&fn_tmp, &callee_ty),
+                    fn_val
+                ));
+                let mut call_args = vec![format!("(const void*){}.env", fn_tmp)];
+                for a in args {
+                    call_args.push(self.emit_expr(a));
+                }
+                format!("{}.call({})", fn_tmp, call_args.join(", "))
+            }
+            ExprKind::Closure { .. } => {
+                let expr_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or(Type::Function {
+                        params: Vec::new(),
+                        ret: Box::new(Type::Void),
+                    });
+                let m = mangle_type(&expr_ty);
+                let cl_tmp = self.next_tmp("cl");
+                self.pre_stmts.push(format!(
+                    "u_fn_{} {} = {{ .call = u_closure_{}, .env = {{0}} }};",
+                    m, cl_tmp, expr.id
+                ));
+                if let Some(cinfo) = self.type_info.closure_info.get(&expr.id).cloned() {
+                    if !cinfo.captures.is_empty() {
+                        let inits: Vec<String> = cinfo
+                            .captures
+                            .iter()
+                            .map(|(cap_name, _)| {
+                                let cname = c_ident(cap_name);
+                                let val = if self.current_actor_state.contains(cap_name) {
+                                    format!("self->{}", cap_name)
+                                } else {
+                                    cname.clone()
+                                };
+                                format!(".{} = {}", cname, val)
+                            })
+                            .collect();
+                        self.pre_stmts.push(format!(
+                            "{{ u_env_{0} __e = {{ {1} }}; memcpy({2}.env, &__e, sizeof(u_env_{0})); }}",
+                            expr.id,
+                            inits.join(", "),
+                            cl_tmp
+                        ));
+                    }
+                }
+                cl_tmp
+            }
             ExprKind::MethodCall {
                 receiver,
                 method: _,
@@ -3130,6 +3714,18 @@ static inline u_vec_String u_env_args(void) {
     }
 
     fn emit_call(&mut self, call_id: NodeId, callee: &str, args: &[Expression]) -> String {
+        if self.type_info.indirect_calls.contains(&call_id) {
+            let fn_var = if self.current_actor_state.contains(callee) {
+                format!("self->{}", callee)
+            } else {
+                c_ident(callee)
+            };
+            let mut call_args = vec![format!("(const void*){}.env", fn_var)];
+            for a in args {
+                call_args.push(self.emit_expr(a));
+            }
+            return format!("{}.call({})", fn_var, call_args.join(", "));
+        }
         match callee {
             "print" => {
                 let arg = &args[0];
@@ -3427,6 +4023,33 @@ static inline u_vec_String u_env_args(void) {
                 }
                 format!("u_actor_{}__{}({})", actor_name, method_name, call_args.join(", "))
             }
+            Some(ResolvedMethod::FieldCall {
+                field_name,
+                fn_type,
+            }) => {
+                let recv_ty = self.type_info.expr_types.get(&receiver.id).cloned();
+                let r = self.emit_expr(receiver);
+                let is_ptr = matches!(
+                    recv_ty,
+                    Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
+                ) || matches!(receiver.kind, ExprKind::SelfValue);
+                let field_expr = if is_ptr {
+                    format!("({})->{}", r, c_ident(&field_name))
+                } else {
+                    format!("({}).{}", r, c_ident(&field_name))
+                };
+                let fn_tmp = self.next_tmp("fn");
+                self.pre_stmts.push(format!(
+                    "{} = {};",
+                    self.param_to_c(&fn_tmp, &fn_type),
+                    field_expr
+                ));
+                let mut call_args = vec![format!("(const void*){}.env", fn_tmp)];
+                for a in args {
+                    call_args.push(self.emit_expr(a));
+                }
+                format!("{}.call({})", fn_tmp, call_args.join(", "))
+            }
             None => "0".to_string(),
         }
     }
@@ -3517,30 +4140,12 @@ static inline u_vec_String u_env_args(void) {
             Type::Named(name) => format!("u_type_{}", name),
             Type::Generic { name, .. } => format!("u_type_{}", name),
             Type::ActorRef(name) => format!("u_actor_{}*", name),
-            Type::Function { params, ret } => {
-                let ps: Vec<String> = params.iter().map(|p| self.type_to_c(p)).collect();
-                let pstr = if ps.is_empty() {
-                    "void".to_string()
-                } else {
-                    ps.join(", ")
-                };
-                format!("{}(*)({})", self.type_to_c(ret), pstr)
-            }
+            Type::Function { .. } => format!("u_fn_{}", mangle_type(ty)),
         }
     }
 
     fn param_to_c(&self, name: &str, ty: &Type) -> String {
-        if let Type::Function { params, ret } = ty {
-            let ps: Vec<String> = params.iter().map(|p| self.type_to_c(p)).collect();
-            let pstr = if ps.is_empty() {
-                "void".to_string()
-            } else {
-                ps.join(", ")
-            };
-            format!("{} (*{})({})", self.type_to_c(ret), name, pstr)
-        } else {
-            format!("{} {}", self.type_to_c(ty), name)
-        }
+        format!("{} {}", self.type_to_c(ty), name)
     }
 
     fn emit_line(&mut self, line: &str) {
@@ -3582,6 +4187,11 @@ fn program_uses_time(program: &Program) -> bool {
                 then_expr,
                 else_expr,
             } => expr_uses_time(condition) || expr_uses_time(then_expr) || expr_uses_time(else_expr),
+            ExprKind::Block { stmts, tail } => stmts_use_time(stmts) || expr_uses_time(tail),
+            ExprKind::CallExpr { callee, args } => {
+                expr_uses_time(callee) || args.iter().any(expr_uses_time)
+            }
+            ExprKind::Closure { body, .. } => expr_uses_time(body),
             _ => false,
         }
     }
@@ -3674,6 +4284,11 @@ pub fn program_uses_net(program: &Program) -> bool {
                 then_expr,
                 else_expr,
             } => expr_uses_net(condition) || expr_uses_net(then_expr) || expr_uses_net(else_expr),
+            ExprKind::Block { stmts, tail } => stmts_use_net(stmts) || expr_uses_net(tail),
+            ExprKind::CallExpr { callee, args } => {
+                expr_uses_net(callee) || args.iter().any(expr_uses_net)
+            }
+            ExprKind::Closure { body, .. } => expr_uses_net(body),
             _ => false,
         }
     }
@@ -3795,7 +4410,162 @@ fn mangle_type(ty: &Type) -> String {
         Type::Named(n) => format!("t_{}", n),
         Type::Generic { name, .. } => format!("t_{}", name),
         Type::ActorRef(n) => format!("a_{}", n),
-        Type::Function { .. } => "fn".to_string(),
+        Type::Function { params, ret } => {
+            let ps: Vec<String> = if params.is_empty() {
+                vec!["void".to_string()]
+            } else {
+                params.iter().map(mangle_type).collect()
+            };
+            format!("fn{}_{}__to__{}", params.len(), ps.join("_"), mangle_type(ret))
+        }
+    }
+}
+
+pub(crate) fn collect_closures_in_program<'a>(program: &'a Program, out: &mut Vec<&'a Expression>) {
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Const(c) => collect_closures_in_expr(&c.value, out),
+            Declaration::Function(f) => collect_closures_in_stmts(&f.body, out),
+            Declaration::Impl(imp) => {
+                for m in &imp.methods {
+                    collect_closures_in_stmts(&m.body, out);
+                }
+            }
+            Declaration::Actor(a) => {
+                for sv in &a.state_vars {
+                    collect_closures_in_expr(&sv.initializer, out);
+                }
+                for m in &a.methods {
+                    collect_closures_in_stmts(&m.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_closures_in_stmts<'a>(stmts: &'a [Statement], out: &mut Vec<&'a Expression>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Let { value, .. } => collect_closures_in_expr(value, out),
+            StmtKind::Assign { target, value } => {
+                collect_closures_in_expr(target, out);
+                collect_closures_in_expr(value, out);
+            }
+            StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                collect_closures_in_expr(condition, out);
+                collect_closures_in_stmts(then_branch, out);
+                if let Some(eb) = else_branch {
+                    collect_closures_in_stmts(eb, out);
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                collect_closures_in_expr(scrutinee, out);
+                for arm in arms {
+                    collect_closures_in_stmts(&arm.body, out);
+                }
+            }
+            StmtKind::While { condition, body } => {
+                collect_closures_in_expr(condition, out);
+                collect_closures_in_stmts(body, out);
+            }
+            StmtKind::ForRange {
+                start, end, body, ..
+            } => {
+                collect_closures_in_expr(start, out);
+                collect_closures_in_expr(end, out);
+                collect_closures_in_stmts(body, out);
+            }
+            StmtKind::ForEach { iterable, body, .. } => {
+                collect_closures_in_expr(iterable, out);
+                collect_closures_in_stmts(body, out);
+            }
+            StmtKind::Return(opt) => {
+                if let Some(e) = opt {
+                    collect_closures_in_expr(e, out);
+                }
+            }
+            StmtKind::Unsafe(body) => collect_closures_in_stmts(body, out),
+            StmtKind::Expr(e) => collect_closures_in_expr(e, out),
+            StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+}
+
+fn collect_closures_in_expr<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
+    match &expr.kind {
+        ExprKind::Closure { body, .. } => {
+            out.push(expr);
+            collect_closures_in_expr(body, out);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                collect_closures_in_expr(a, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_closures_in_expr(callee, out);
+            for a in args {
+                collect_closures_in_expr(a, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_closures_in_expr(receiver, out);
+            for a in args {
+                collect_closures_in_expr(a, out);
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_closures_in_expr(left, out);
+            collect_closures_in_expr(right, out);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Borrow { operand, .. }
+        | ExprKind::Await(operand)
+        | ExprKind::Try(operand)
+        | ExprKind::Cast { expr: operand, .. } => collect_closures_in_expr(operand, out),
+        ExprKind::FieldAccess { receiver, .. } => collect_closures_in_expr(receiver, out),
+        ExprKind::Index { target, index } => {
+            collect_closures_in_expr(target, out);
+            collect_closures_in_expr(index, out);
+        }
+        ExprKind::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                collect_closures_in_expr(v, out);
+            }
+        }
+        ExprKind::EnumInit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_closures_in_expr(p, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_closures_in_expr(scrutinee, out);
+            for arm in arms {
+                collect_closures_in_expr(&arm.value, out);
+            }
+        }
+        ExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_closures_in_expr(condition, out);
+            collect_closures_in_expr(then_expr, out);
+            collect_closures_in_expr(else_expr, out);
+        }
+        ExprKind::Block { stmts, tail } => {
+            collect_closures_in_stmts(stmts, out);
+            collect_closures_in_expr(tail, out);
+        }
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::SelfValue
+        | ExprKind::Spawn { .. } => {}
     }
 }
 
@@ -3844,6 +4614,7 @@ pub(crate) fn eval_const_expr(expr: &Expression, env: &HashMap<String, ConstVal>
             (UnaryOp::Neg, ConstVal::Int(n)) => n.checked_neg().map(ConstVal::Int),
             (UnaryOp::Neg, ConstVal::Float(f)) => Some(ConstVal::Float(-f)),
             (UnaryOp::Not, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
+            (UnaryOp::BitNot, ConstVal::Int(n)) => Some(ConstVal::Int(!n)),
             _ => None,
         },
         ExprKind::Cast { expr: inner, ty } => match (eval_const_expr(inner, env)?, ty) {
@@ -3863,6 +4634,15 @@ pub(crate) fn eval_const_expr(expr: &Expression, env: &HashMap<String, ConstVal>
                 (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Mul) => a.checked_mul(b).map(ConstVal::Int),
                 (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Div) if b != 0 => a.checked_div(b).map(ConstVal::Int),
                 (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Mod) if b != 0 => a.checked_rem(b).map(ConstVal::Int),
+                (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::BitAnd) => Some(ConstVal::Int(a & b)),
+                (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::BitOr) => Some(ConstVal::Int(a | b)),
+                (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::BitXor) => Some(ConstVal::Int(a ^ b)),
+                (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Shl) if (0..64).contains(&b) => {
+                    a.checked_shl(b as u32).map(ConstVal::Int)
+                }
+                (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Shr) if (0..64).contains(&b) => {
+                    a.checked_shr(b as u32).map(ConstVal::Int)
+                }
                 (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Eq) => Some(ConstVal::Bool(a == b)),
                 (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Ne) => Some(ConstVal::Bool(a != b)),
                 (ConstVal::Int(a), ConstVal::Int(b), BinaryOp::Lt) => Some(ConstVal::Bool(a < b)),
@@ -3881,6 +4661,52 @@ pub(crate) fn eval_const_expr(expr: &Expression, env: &HashMap<String, ConstVal>
             }
         }
         _ => None,
+    }
+}
+
+fn emit_literal_match_cond_c(mtmp: &str, scr_ty: &Type, lit: &Literal) -> String {
+    match (scr_ty, lit) {
+        (Type::I32, Literal::Int(n)) => {
+            if *n == i32::MIN as i64 {
+                format!("({} == (-2147483647 - 1))", mtmp)
+            } else {
+                format!("({} == {})", mtmp, n)
+            }
+        }
+        (Type::I64, Literal::Int(n)) => {
+            if *n == i64::MIN {
+                format!("({} == (-9223372036854775807LL - 1LL))", mtmp)
+            } else {
+                format!("({} == {}LL)", mtmp, n)
+            }
+        }
+        (Type::Bool, Literal::Bool(b)) => {
+            format!("({} == {})", mtmp, if *b { "true" } else { "false" })
+        }
+        (Type::Str, Literal::Str(s)) => {
+            format!(
+                "({0} != NULL && strcmp({0}, \"{1}\") == 0)",
+                mtmp,
+                escape_c_string(s)
+            )
+        }
+        (Type::OwnedStr, Literal::Str(s)) => {
+            format!(
+                "u_string_eq(&{}, &(const u_string_t){{ (char*)\"{}\", {}u }})",
+                mtmp,
+                escape_c_string(s),
+                s.len()
+            )
+        }
+        (Type::Ref { inner, .. }, Literal::Str(s)) if **inner == Type::OwnedStr => {
+            format!(
+                "u_string_eq({}, &(const u_string_t){{ (char*)\"{}\", {}u }})",
+                mtmp,
+                escape_c_string(s),
+                s.len()
+            )
+        }
+        _ => "false".to_string(),
     }
 }
 

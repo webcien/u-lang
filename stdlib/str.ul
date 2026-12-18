@@ -2,16 +2,16 @@
 
 import std.result;
 
-fn str_is_empty(s: &String) -> bool {
+pub fn str_is_empty(s: &String) -> bool {
     return string_len(s) == 0;
 }
 
-fn str_join_with(a: &String, sep: &String, b: &String) -> String {
+pub fn str_join_with(a: &String, sep: &String, b: &String) -> String {
     let first = string_concat(a, sep);
     return string_concat(&first, b);
 }
 
-fn str_repeat(s: &String, count: i32) -> String {
+pub fn str_repeat(s: &String, count: i32) -> String {
     var out = string_from("");
     var i = 0;
     while i < count {
@@ -21,7 +21,7 @@ fn str_repeat(s: &String, count: i32) -> String {
     return out;
 }
 
-fn str_has_substring(haystack: &String, needle: &String) -> bool {
+pub fn str_has_substring(haystack: &String, needle: &String) -> bool {
     return str_contains(haystack, needle);
 }
 
@@ -29,31 +29,31 @@ pub fn str_index_of(haystack: &String, needle: &String) -> i64 {
     return str_find(haystack, needle);
 }
 
-fn str_has_prefix(s: &String, prefix: &String) -> bool {
+pub fn str_has_prefix(s: &String, prefix: &String) -> bool {
     return str_starts_with(s, prefix);
 }
 
-fn str_has_suffix(s: &String, suffix: &String) -> bool {
+pub fn str_has_suffix(s: &String, suffix: &String) -> bool {
     return str_ends_with(s, suffix);
 }
 
-fn str_substr(s: &String, start: i64, end: i64) -> String {
+pub fn str_substr(s: &String, start: i64, end: i64) -> String {
     return str_slice(s, start, end);
 }
 
-fn i64_to_string(n: i64) -> String {
+pub fn i64_to_string(n: i64) -> String {
     return int_to_string(n);
 }
 
-fn str_trim_ws(s: &String) -> String {
+pub fn str_trim_ws(s: &String) -> String {
     return str_trim(s);
 }
 
-fn str_split_by(s: &String, sep: &String) -> Vec<String> {
+pub fn str_split_by(s: &String, sep: &String) -> Vec<String> {
     return str_split(s, sep);
 }
 
-fn str_parse_int(s: &String) -> Result<i64, String> {
+pub fn str_parse_int(s: &String) -> Result<i64, String> {
     let v = str_parse_i64(s);
     if io_last_ok() {
         return Result<i64, String>::Ok(v);

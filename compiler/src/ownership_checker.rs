@@ -989,6 +989,18 @@ impl<'a> OwnershipChecker<'a> {
                 then_state.join_from(&else_state);
                 *state = then_state;
             }
+            ExprKind::Block { stmts, tail } => {
+                state.enter_scope();
+                let diverged = self.check_stmts(stmts, state, record_plan);
+                if !diverged {
+                    self.check_expr(tail, true, state, record_plan);
+                    state.release_temp_borrows();
+                }
+                let drops = state.exit_scope(self.type_info);
+                if record_plan {
+                    self.plan.block_exit_drops.insert((expr.id, 0), drops);
+                }
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.check_expr(left, false, state, record_plan);
                 self.check_expr(right, false, state, record_plan);
@@ -1059,10 +1071,84 @@ impl<'a> OwnershipChecker<'a> {
                 self.check_expr(index, false, state, record_plan);
             }
             ExprKind::Call { callee, args, .. } => {
-                // `print` / `print_str` / `print_int` borrow their argument (do not consume owned Strings)
-                let consumes_args = !matches!(callee.as_str(), "print" | "print_str" | "print_int");
+                if self.type_info.indirect_calls.contains(&expr.id) {
+                    if let Some(vs) = state.lookup(callee).cloned() {
+                        if self.ensure_owned(callee, &vs, expr.span)
+                            && vs.borrows.iter().any(|b| b.mutable)
+                        {
+                            self.error(
+                                "E0403",
+                                format!(
+                                    "cannot call '{}' while it is mutably borrowed",
+                                    callee
+                                ),
+                                expr.span,
+                            );
+                        }
+                    }
+                    for arg in args {
+                        self.check_expr(arg, true, state, record_plan);
+                    }
+                } else {
+                    // `print` / `print_str` / `print_int` borrow their argument (do not consume owned Strings)
+                    let consumes_args =
+                        !matches!(callee.as_str(), "print" | "print_str" | "print_int");
+                    for arg in args {
+                        self.check_expr(arg, consumes_args, state, record_plan);
+                    }
+                }
+            }
+            ExprKind::CallExpr { callee, args } => {
+                self.check_expr(callee, false, state, record_plan);
+                state.release_temp_borrows();
                 for arg in args {
-                    self.check_expr(arg, consumes_args, state, record_plan);
+                    self.check_expr(arg, true, state, record_plan);
+                }
+            }
+            ExprKind::Closure { params, body, .. } => {
+                let captures = self
+                    .type_info
+                    .closure_info
+                    .get(&expr.id)
+                    .map(|c| c.captures.clone())
+                    .unwrap_or_default();
+
+                // Verify every captured outer variable is alive and not mutably borrowed
+                for (cap_name, _) in &captures {
+                    if let Some(vs) = state.lookup(cap_name).cloned() {
+                        if self.ensure_owned(cap_name, &vs, expr.span)
+                            && vs.borrows.iter().any(|b| b.mutable)
+                        {
+                            self.error(
+                                "E0403",
+                                format!(
+                                    "cannot capture '{}' while it is mutably borrowed",
+                                    cap_name
+                                ),
+                                expr.span,
+                            );
+                        }
+                    }
+                }
+
+                // Check closure body in an isolated FlowState seeded with captures + parameters
+                let mut cl_state = FlowState::new();
+                cl_state.enter_scope(); // scope 0: captures + parameters
+                for (cap_name, cap_ty) in &captures {
+                    cl_state.bind(cap_name.clone(), cap_ty.clone(), false, true, None);
+                }
+                for p in params {
+                    let p_mut = matches!(p.ty, Type::Ref { mutable: true, .. });
+                    cl_state.bind(p.name.clone(), p.ty.clone(), p_mut, true, None);
+                }
+                cl_state.enter_scope(); // scope 1: body
+                self.check_expr(body, true, &mut cl_state, record_plan);
+                cl_state.release_temp_borrows();
+                let mut drops = cl_state.exit_scope(self.type_info);
+                let param_drops = cl_state.exit_scope(self.type_info);
+                drops.extend(param_drops);
+                if record_plan {
+                    self.plan.block_exit_drops.insert((expr.id, 0), drops);
                 }
             }
             ExprKind::MethodCall {

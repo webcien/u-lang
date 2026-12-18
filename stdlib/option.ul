@@ -1,24 +1,24 @@
 // U-Lang Standard Library: Generic Option<T>
 
-enum Option<T> {
+pub enum Option<T> {
     Some(T),
     None,
 }
 
 impl<T> Option<T> {
-    fn is_some(&self) -> bool {
+    pub fn is_some(&self) -> bool {
         match self {
             Option::Some(_) => { return true; }
             Option::None => { return false; }
         }
     }
 
-    fn is_none(&self) -> bool {
+    pub fn is_none(&self) -> bool {
         return !self.is_some();
     }
 }
 
-fn option_unwrap_or<T>(opt: Option<T>, default: T) -> T {
+pub fn option_unwrap_or<T>(opt: Option<T>, default: T) -> T {
     match opt {
         Option::Some(v) => { return v; }
         Option::None => { return default; }

@@ -1654,6 +1654,657 @@ fn e2e_const_compound_assign_if_expr_if_let_async_pool_and_http_json() {
     );
 }
 
+#[test]
+fn e2e_bitwise_ops_and_nested_generics() {
+    let src = r#"
+        import std.option;
+        import std.result;
+
+        const FLAG_A: i32 = 1 << 0;
+        const FLAG_B: i32 = 1 << 2;
+        const MASK: i32 = FLAG_A | FLAG_B;
+        const INV_ZERO: i32 = ~0;
+        const SHIFT64: i64 = (1 as i64) << 40;
+
+        fn main() {
+            // Bitwise operators & precedence
+            let a: i32 = 0b1100;
+            let b: i32 = 0b1010;
+            print(a & b);           // 8
+            print(a | b);           // 14
+            print(a ^ b);           // 6
+            print(1 << 4);          // 16
+            print(64 >> 2);         // 16
+            print(~0);              // -1
+            print(MASK);            // 5
+            print(INV_ZERO);        // -1
+            print(SHIFT64 >> 32);   // 256
+            // Precedence: `+` binds tighter than `<<`, `&` tighter than `^` tighter than `|`
+            print(1 + 1 << 3);      // (1 + 1) << 3 = 16
+            print(4 | 2 & 3);       // 4 | (2 & 3) = 6
+            print(0xFF & ~0x0F);    // 240
+
+            // Nested generic types ending in `>>` and `>>>`
+            var boxes: Vec<Box<i32>> = vec_new<Box<i32>>();
+            boxes.push(box_new(77));
+            print(*boxes[0]);
+
+            var opts: Vec<Option<i32>> = vec_new<Option<i32>>();
+            opts.push(Option<i32>::Some(88));
+            let nested: Option<Option<i32>> = Option<Option<i32>>::Some(Option<i32>::Some(99));
+            match nested {
+                Option::Some(inner) => {
+                    match inner {
+                        Option::Some(v) => { print(v); }
+                        Option::None => { print(0); }
+                    }
+                }
+                Option::None => { print(0); }
+            }
+
+            var deep: Vec<Box<Option<i32>>> = vec_new<Box<Option<i32>>>();
+            deep.push(box_new(Option<i32>::Some(123)));
+            print(deep.len());
+
+            let res: Result<Option<i32>, String> = Result<Option<i32>, String>::Ok(Option<i32>::Some(42));
+            match res {
+                Result::Ok(o) => { print(option_unwrap_or(o, 0)); }
+                Result::Err(_) => { print(-1); }
+            }
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "8\n14\n6\n16\n16\n-1\n5\n-1\n256\n16\n6\n240\n77\n99\n1\n42\n"
+    );
+
+    // Non-integer bitwise operands must be rejected with E0301
+    expect_error_code(
+        r#"
+            fn main() {
+                let x = 1.5 & 2.5;
+                print(x);
+            }
+        "#,
+        "E0301",
+    );
+    expect_error_code(
+        r#"
+            fn main() {
+                let x = ~true;
+                print(x);
+            }
+        "#,
+        "E0301",
+    );
+}
+
+#[test]
+fn e2e_literal_match_and_block_expressions_zero_leaks() {
+    let src = r#"
+        fn classify_owned(cmd: String) -> i32 {
+            // Early return inside owned String match must drop temp scrutinee with 0 leaks!
+            match cmd {
+                "start" => { return 10; }
+                "stop" => { return 20; }
+                _ => { return -1; }
+            }
+        }
+
+        fn main() {
+            // 1. Integer literal match expression (including negative literals & multi-stmt block)
+            let code: i32 = -1;
+            let label = match code {
+                -1 => {
+                    let prefix = string_from("err:");
+                    let suffix = string_from("neg");
+                    string_concat(&prefix, &suffix)
+                }
+                0 => string_from("zero"),
+                200 => string_from("ok"),
+                _ => string_from("other"),
+            };
+            print(&label);
+
+            // 2. i64 literal match statement
+            let big: i64 = 10000000000;
+            match big {
+                10000000000 => { print("ten-billion"); }
+                _ => { print("other-i64"); }
+            }
+
+            // 3. Exhaustive bool match expression (without wildcard)
+            let flag = true;
+            let btxt = match flag {
+                true => "yes",
+                false => "no",
+            };
+            print(btxt);
+
+            // 4. `str` literal match expression
+            let method: str = "POST";
+            let mcode = match method {
+                "GET" => 1,
+                "POST" => {
+                    var acc = 10;
+                    acc += 5;
+                    acc
+                }
+                _ => 0,
+            };
+            print(mcode);
+
+            // 5. Borrowed `&String` literal match (variable remains usable afterwards!)
+            let route = string_from("/health");
+            let status = match &route {
+                "/health" => 200,
+                "/missing" => 404,
+                _ => 500,
+            };
+            print(status);
+            print(&route);
+
+            // 6. Owned `String` literal match expression & statement (0 leaks!)
+            print(classify_owned(string_from("start")));
+            let owned_res = match string_from("beta") {
+                "alpha" => 1,
+                "beta" => 2,
+                _ => 3,
+            };
+            print(owned_res);
+
+            // 7. Multi-statement block expressions inside `if` expression branches (with owned locals)
+            let n = 7;
+            let msg = if n > 5 {
+                let head = string_from("val=");
+                var doubled = n * 2;
+                if doubled > 10 {
+                    doubled += 1;
+                }
+                let num_s = int_to_string(doubled as i64);
+                string_concat(&head, &num_s)
+            } else {
+                let low = string_from("low");
+                low
+            };
+            print(&msg);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "err:neg\nten-billion\nyes\n15\n200\n/health\n10\n2\nval=15\n"
+    );
+
+    // Exhaustiveness errors (E0320)
+    expect_error_code(
+        r#"
+            fn main() {
+                let x: i32 = 1;
+                let y = match x {
+                    1 => 10,
+                    2 => 20,
+                };
+                print(y);
+            }
+        "#,
+        "E0320",
+    );
+    expect_error_code(
+        r#"
+            fn main() {
+                let b = true;
+                match b {
+                    true => { print(1); }
+                }
+            }
+        "#,
+        "E0320",
+    );
+    // Literal type mismatch (E0301)
+    expect_error_code(
+        r#"
+            fn main() {
+                let x: i32 = 1;
+                match x {
+                    "wrong" => { print(1); }
+                    _ => { print(0); }
+                }
+            }
+        "#,
+        "E0301",
+    );
+}
+
+#[test]
+fn e2e_cross_module_pub_visibility_enforcement() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "u_lang_vis_test_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let lib_src = r#"
+        pub const PUB_VAL: i32 = 40;
+        const PRIV_VAL: i32 = 99;
+
+        pub type PubBox { x: i32 }
+        type PrivBox { x: i32 }
+
+        pub enum PubKind { A, B }
+        enum PrivKind { X, Y }
+
+        pub trait PubTrait { fn id(&self) -> i32; }
+        trait PrivTrait { fn secret(&self) -> i32; }
+
+        fn internal_helper(v: i32) -> i32 {
+            return v + 2;
+        }
+
+        pub fn public_api() -> i32 {
+            let p = PrivBox { x: PRIV_VAL };
+            return internal_helper(PUB_VAL) + (p.x - PRIV_VAL);
+        }
+
+        fn priv_generic<T>(x: T) -> T {
+            return x;
+        }
+    "#;
+    std::fs::write(tmp_dir.join("mod_a.ul"), lib_src).unwrap();
+
+    // 1. Calling public items (which internally use private items) must succeed!
+    let ok_main = r#"
+        import "mod_a.ul";
+        impl PubTrait for PubBox {
+            fn id(&self) -> i32 { return self.x; }
+        }
+        fn main() {
+            let b = PubBox { x: public_api() };
+            let k = PubKind::A;
+            match k {
+                PubKind::A => { print(b.id()); }
+                PubKind::B => { print(0); }
+            }
+        }
+    "#;
+    u_compiler::check_source_with_dir(ok_main, Some(&tmp_dir))
+        .expect("using pub items from imported module must succeed");
+
+    // 2. Accessing private function, const, struct, enum, trait, generic fn -> E0325
+    let bad_cases = [
+        r#"import "mod_a.ul"; fn main() { print(internal_helper(1)); }"#,
+        r#"import "mod_a.ul"; fn main() { print(PRIV_VAL); }"#,
+        r#"import "mod_a.ul"; fn main() { let p = PrivBox { x: 1 }; print(p.x); }"#,
+        r#"import "mod_a.ul"; fn main() { let k = PrivKind::X; match k { PrivKind::X => {} PrivKind::Y => {} } }"#,
+        r#"import "mod_a.ul"; type Local { a: i32 } impl PrivTrait for Local { fn secret(&self) -> i32 { return self.a; } } fn main() {}"#,
+        r#"import "mod_a.ul"; fn main() { print(priv_generic(7)); }"#,
+    ];
+    for (idx, bad) in bad_cases.iter().enumerate() {
+        let err = u_compiler::check_source_with_dir(bad, Some(&tmp_dir))
+            .expect_err(&format!("case {} should fail with E0325", idx));
+        assert!(
+            err.iter().any(|d| d.code == "E0325"),
+            "case {} expected E0325, got: {:?}",
+            idx,
+            err
+        );
+    }
+
+    // 3. Stdlib internal helpers (json_find_value_tail, http_read_all) must be private (E0325)!
+    expect_error_code(
+        r#"
+            import std.json;
+            fn main() {
+                let d = string_from("{}");
+                let k = string_from("a");
+                let _r = json_find_value_tail(&d, &k);
+            }
+        "#,
+        "E0325",
+    );
+    expect_error_code(
+        r#"
+            import std.http;
+            import std.net;
+            fn f(s: &TcpStream) {
+                let _r = http_read_all(s);
+            }
+            fn main() {}
+        "#,
+        "E0325",
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_first_class_functions_and_closures_zero_leaks() {
+    let src = r#"
+        fn double(x: i32) -> i32 {
+            return x * 2;
+        }
+
+        fn square(x: i32) -> i32 {
+            return x * x;
+        }
+
+        fn apply_i32(x: i32, f: fn(i32) -> i32) -> i32 {
+            return f(x);
+        }
+
+        fn apply<T, U>(x: T, f: fn(T) -> U) -> U {
+            return f(x);
+        }
+
+        fn make_linear(m: i32, b: i32) -> fn(i32) -> i32 {
+            return |x: i32| m * x + b;
+        }
+
+        fn make_curried(a: i32) -> fn(i32) -> fn(i32) -> i32 {
+            return |b: i32| |c: i32| a + b + c;
+        }
+
+        type OpBox {
+            op: fn(i32) -> i32,
+        }
+
+        fn main() {
+            // 1. Passing top-level functions as first-class fn(i32) -> i32 values
+            print(apply_i32(6, double));
+            print(apply_i32(6, square));
+
+            // 2. Non-capturing closures (1-arg and 0-arg)
+            let add10 = |x: i32| x + 10;
+            let answer = || 42;
+            print(add10(5));
+            print(answer());
+            print((|x: i32| x * 3)(7));
+
+            // 3. Capturing closures (snapshot Copy capture)
+            let offset = 7;
+            let add_off = |x: i32| x + offset;
+            print(add_off(10));
+
+            // 4. Returning a capturing closure & direct call expression
+            let lin = make_linear(3, 5);
+            print(lin(10));
+            print(make_linear(3, 5)(10));
+
+            // 5. Curried nested capturing closures
+            print(make_curried(1)(2)(3));
+
+            // 6. Storing closures & function values in Vec<fn(i32) -> i32>
+            var funcs = vec_new<fn(i32) -> i32>();
+            funcs.push(double);
+            funcs.push(add_off);
+            funcs.push(make_linear(2, 1));
+            var sum = 0;
+            for f in funcs {
+                sum += f(4);
+            }
+            print(sum);
+            print(funcs[2](10));
+
+            // 7. Struct field holding a closure
+            let ob = OpBox { op: |x: i32| x + offset * 2 };
+            print(ob.op(6));
+
+            // 8. Closure body allocating owned Strings & taking/returning owned String (0 leaks!)
+            let tag_len = |x: i32| -> i32 {
+                let prefix = string_from("item:");
+                let num = int_to_string(x as i64);
+                let full = string_concat(&prefix, &num);
+                string_len(&full) as i32
+            };
+            print(tag_len(123));
+
+            let shout = |s: String| -> String {
+                let bang = string_from("!");
+                string_concat(&s, &bang)
+            };
+            let shouted = shout(string_from("hi"));
+            print(&shouted);
+
+            // 9. Generic higher-order function `apply<T, U>` with top-level fn & closures
+            print(apply(21, double));
+            print(apply(5, |x: i32| x + offset));
+            let s_val = apply(99, |n: i32| int_to_string(n as i64));
+            print(&s_val);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "12\n36\n15\n42\n21\n17\n35\n35\n6\n28\n21\n20\n8\nhi!\n42\n12\n99\n"
+    );
+
+    // Capturing a non-Copy variable (`String`) must be rejected with E0410
+    expect_error_code(
+        r#"
+            fn main() {
+                let s = string_from("nope");
+                let f = |x: i32| (string_len(&s) as i32) + x;
+                print(f(1));
+            }
+        "#,
+        "E0410",
+    );
+
+    // Capturing > 64 bytes (9 i64 variables = 72 bytes) must be rejected with E0410
+    expect_error_code(
+        r#"
+            fn main() {
+                let a: i64 = 1;
+                let b: i64 = 2;
+                let c: i64 = 3;
+                let d: i64 = 4;
+                let e: i64 = 5;
+                let f: i64 = 6;
+                let g: i64 = 7;
+                let h: i64 = 8;
+                let i: i64 = 9;
+                let cl = || a + b + c + d + e + f + g + h + i;
+                print(cl());
+            }
+        "#,
+        "E0410",
+    );
+
+    // Extern function cannot be used as a first-class function value (E0301)
+    expect_error_code(
+        r#"
+            extern "C" { fn puts(s: ptr) -> i32; }
+            fn main() {
+                let f = puts;
+                print(f);
+            }
+        "#,
+        "E0301",
+    );
+}
+
+#[test]
+fn e2e_wasm32_closures_try_match_and_foreach_execute() {
+    let src = r#"
+        enum Res {
+            Ok(i32),
+            Err(i32),
+        }
+
+        fn double(x: i32) -> i32 {
+            return x * 2;
+        }
+
+        fn make_linear(m: i32, b: i32) -> fn(i32) -> i32 {
+            return |x: i32| m * x + b;
+        }
+
+        fn checked_step(x: i32) -> Res {
+            if x < 0 {
+                return Res::Err(-1);
+            }
+            return Res::Ok(x + 1);
+        }
+
+        fn pipeline(x: i32, f: fn(i32) -> i32) -> Res {
+            let a = checked_step(x)?;
+            return Res::Ok(f(a));
+        }
+
+        fn main() {
+            let offset = 7;
+            let add_off = |x: i32| x + offset;
+
+            var ops = vec_new<fn(i32) -> i32>();
+            ops.push(double);
+            ops.push(add_off);
+            ops.push(make_linear(3, 5));
+
+            var total = 0;
+            for op in ops {
+                total += op(4);
+            }
+            print(total);
+
+            let r = pipeline(9, make_linear(2, 1));
+            let r_val = match r {
+                Res::Ok(v) => v,
+                Res::Err(e) => e,
+            };
+            print(r_val);
+
+            let cmd = "go";
+            let code = match cmd {
+                "go" => make_linear(4, 2)(5),
+                _ => 0,
+            };
+            print(code);
+        }
+    "#;
+
+    let compiled = u_compiler::compile_to_wasm_c(src, true).expect("WASM C codegen failed");
+    assert!(!compiled.c_code.contains("#include <stdio.h>"));
+    assert!(!compiled.c_code.contains("#include <stdlib.h>"));
+    assert!(!compiled.c_code.contains("#include <string.h>"));
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let zig_exe = if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        Some(PathBuf::from("zig"))
+    } else {
+        let exe_name = if cfg!(windows) { "zig.exe" } else { "zig" };
+        std::fs::read_dir(repo_root.join("zig"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path().join(exe_name))
+                    .find(|p| p.is_file())
+            })
+    };
+
+    let Some(zig) = zig_exe else {
+        return;
+    };
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("u-e2e-wasm-cl-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("closures.c");
+    let wasm_path = tmp_dir.join("closures.wasm");
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let out = Command::new(&zig)
+        .args([
+            "cc",
+            "-target",
+            "wasm32-freestanding",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-nostdlib",
+            "-shared",
+            "-Wl,--export-dynamic",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to run zig cc");
+
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "zig cc wasm32-freestanding failed:\n{}\n--- C ---\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            compiled.c_code
+        );
+    }
+
+    if Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        let runner = format!(
+            r#"const fs = require('fs');
+const bytes = fs.readFileSync({});
+const logs = [];
+let mem;
+WebAssembly.instantiate(bytes, {{
+  env: {{
+    u_host_log(ptr, len) {{
+      logs.push(new TextDecoder('utf-8').decode(new Uint8Array(mem.buffer, ptr, len)));
+    }}
+  }}
+}}).then(({{ instance }}) => {{
+  mem = instance.exports.memory;
+  const rc = instance.exports.u_main();
+  console.log('RC=' + rc);
+  console.log(logs.join('\n'));
+}});"#,
+            serde_json::to_string(&wasm_path.display().to_string()).unwrap()
+        );
+        let node_out = Command::new("node")
+            .args(["-e", &runner])
+            .output()
+            .expect("failed to execute node");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            node_out.status.success(),
+            "Node WASM execution failed: {}",
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&node_out.stdout);
+        // total = double(4)=8 + add_off(4)=11 + linear(4)=17 => 36
+        // pipeline(9, linear(2,1)) => checked_step(9)=10 => 2*10+1=21
+        // match "go" => linear(4,2)(5)=22
+        assert_eq!(stdout.trim().replace("\r\n", "\n"), "RC=0\n36\n21\n22");
+    } else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
 
 
 

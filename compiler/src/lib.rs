@@ -231,6 +231,8 @@ pub fn compile_tests_to_c_with_dir(
         id: alloc_id(),
         name: "main".to_string(),
         is_async: false,
+        is_pub: false,
+        module_id: 0,
         type_params: Vec::new(),
         params: Vec::new(),
         return_type: ast::Type::Void,

@@ -15,6 +15,8 @@ pub struct StructInfo {
     pub name: String,
     pub fields: Vec<(String, Type)>,
     pub needs_drop: bool,
+    pub is_pub: bool,
+    pub module_id: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -29,12 +31,16 @@ pub struct EnumInfo {
     pub name: String,
     pub variants: Vec<EnumVariantInfo>,
     pub needs_drop: bool,
+    pub is_pub: bool,
+    pub module_id: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct TraitInfo {
     pub name: String,
     pub methods: HashMap<String, TraitMethodSig>,
+    pub is_pub: bool,
+    pub module_id: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -75,12 +81,17 @@ pub struct FunctionSig {
     pub return_type: Type,
     pub is_extern: bool,
     pub is_variadic: bool,
+    pub is_async: bool,
+    pub is_pub: bool,
+    pub module_id: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActorInfo {
     pub name: String,
     pub state_vars: Vec<(String, Type, bool)>,
+    pub is_pub: bool,
+    pub module_id: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +120,17 @@ pub enum ResolvedMethod {
         actor_name: String,
         method_name: String,
     },
+    FieldCall {
+        field_name: String,
+        fn_type: Type,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosureInfo {
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub captures: Vec<(String, Type)>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +167,12 @@ pub struct TypeInfo {
     pub match_arm_info: HashMap<NodeId, (String, Option<usize>, Option<Type>)>,
     /// `?` try expression `NodeId` -> resolved propagation metadata for C codegen.
     pub try_info: HashMap<NodeId, TryKind>,
+    /// Closure expression `NodeId` -> resolved params, return type, and captured outer variables.
+    pub closure_info: HashMap<NodeId, ClosureInfo>,
+    /// `ExprKind::Ident` `NodeId` -> top-level function name when used as a first-class function value.
+    pub fn_value_idents: HashMap<NodeId, String>,
+    /// `ExprKind::Call` `NodeId`s that invoke a local/parameter variable of `Type::Function`.
+    pub indirect_calls: HashSet<NodeId>,
 }
 
 impl TypeInfo {
@@ -176,13 +204,22 @@ struct FnContext {
     is_main_void: bool,
     current_self_type: Option<Type>,
     current_actor: Option<String>,
+    current_module_id: usize,
     loop_depth: usize,
     unsafe_depth: usize,
 }
 
+struct CaptureFrame {
+    scope_floor: usize,
+    captures: Vec<(String, Type, Span)>,
+    seen: HashSet<String>,
+}
+
 pub struct TypeChecker {
     info: TypeInfo,
+    const_vis: HashMap<String, (bool, usize)>,
     scopes: Vec<HashMap<String, LocalBinding>>,
+    capture_frames: Vec<CaptureFrame>,
     diagnostics: DiagnosticBag,
 }
 
@@ -190,7 +227,9 @@ impl TypeChecker {
     pub fn new() -> Self {
         Self {
             info: TypeInfo::default(),
+            const_vis: HashMap::new(),
             scopes: Vec::new(),
+            capture_frames: Vec::new(),
             diagnostics: DiagnosticBag::new(),
         }
     }
@@ -242,6 +281,8 @@ impl TypeChecker {
                             name: s.name.clone(),
                             fields,
                             needs_drop: false,
+                            is_pub: s.is_pub,
+                            module_id: s.module_id,
                         },
                     );
                 }
@@ -278,6 +319,8 @@ impl TypeChecker {
                             name: e.name.clone(),
                             variants,
                             needs_drop: false,
+                            is_pub: e.is_pub,
+                            module_id: e.module_id,
                         },
                     );
                 }
@@ -306,6 +349,8 @@ impl TypeChecker {
                         TraitInfo {
                             name: t.name.clone(),
                             methods,
+                            is_pub: t.is_pub,
+                            module_id: t.module_id,
                         },
                     );
                 }
@@ -323,6 +368,8 @@ impl TypeChecker {
                         ActorInfo {
                             name: a.name.clone(),
                             state_vars: Vec::new(),
+                            is_pub: a.is_pub,
+                            module_id: a.module_id,
                         },
                     );
                     for m in &a.methods {
@@ -375,6 +422,9 @@ impl TypeChecker {
                             return_type: ext_ret,
                             is_extern: false,
                             is_variadic: false,
+                            is_async: f.is_async,
+                            is_pub: f.is_pub,
+                            module_id: f.module_id,
                         },
                     );
                 }
@@ -396,6 +446,9 @@ impl TypeChecker {
                                 return_type: ef.return_type.clone(),
                                 is_extern: true,
                                 is_variadic: ef.is_variadic,
+                                is_async: false,
+                                is_pub: true,
+                                module_id: 0,
                             },
                         );
                     }
@@ -423,6 +476,7 @@ impl TypeChecker {
                         );
                     }
                     self.info.consts.insert(c.name.clone(), c.ty.clone());
+                    self.const_vis.insert(c.name.clone(), (c.is_pub, c.module_id));
                 }
                 Declaration::Import(_) | Declaration::Impl(_) | Declaration::UiBlock(_) => {}
             }
@@ -433,13 +487,13 @@ impl TypeChecker {
             match decl {
                 Declaration::Struct(s) => {
                     for f in &s.fields {
-                        self.validate_type(&f.ty, f.span);
+                        self.validate_type(&f.ty, s.module_id, f.span);
                     }
                 }
                 Declaration::Enum(e) => {
                     for v in &e.variants {
                         if let Some(pty) = &v.payload {
-                            self.validate_type(pty, v.span);
+                            self.validate_type(pty, e.module_id, v.span);
                         }
                     }
                 }
@@ -453,16 +507,16 @@ impl TypeChecker {
                                 p.span,
                             );
                         }
-                        self.validate_type(&p.ty, p.span);
+                        self.validate_type(&p.ty, f.module_id, p.span);
                     }
-                    self.validate_type(&f.return_type, f.span);
+                    self.validate_type(&f.return_type, f.module_id, f.span);
                 }
                 Declaration::ExternBlock(eb) => {
                     for ef in &eb.functions {
                         for p in &ef.params {
-                            self.validate_type(&p.ty, p.span);
+                            self.validate_type(&p.ty, 0, p.span);
                         }
-                        self.validate_type(&ef.return_type, ef.span);
+                        self.validate_type(&ef.return_type, 0, ef.span);
                     }
                 }
                 _ => {}
@@ -472,9 +526,11 @@ impl TypeChecker {
         // 1c. Collect and validate impl blocks & trait conformance
         for decl in &program.declarations {
             if let Declaration::Impl(imp) = decl {
-                if !self.info.structs.contains_key(&imp.target_type)
-                    && !self.info.enums.contains_key(&imp.target_type)
-                {
+                if let Some(s) = self.info.structs.get(&imp.target_type).cloned() {
+                    self.check_visibility(&imp.target_type, s.is_pub, s.module_id, imp.module_id, imp.span);
+                } else if let Some(e) = self.info.enums.get(&imp.target_type).cloned() {
+                    self.check_visibility(&imp.target_type, e.is_pub, e.module_id, imp.module_id, imp.span);
+                } else {
                     self.error(
                         "E0209",
                         format!("impl target type '{}' is not defined", imp.target_type),
@@ -486,9 +542,9 @@ impl TypeChecker {
                 let mut impl_methods = HashMap::new();
                 for m in &imp.methods {
                     for p in &m.params {
-                        self.validate_type(&p.ty, p.span);
+                        self.validate_type(&p.ty, imp.module_id, p.span);
                     }
-                    self.validate_type(&m.return_type, m.span);
+                    self.validate_type(&m.return_type, imp.module_id, m.span);
 
                     let key = (imp.target_type.clone(), m.name.clone());
                     if self.info.methods.contains_key(&key) {
@@ -524,6 +580,13 @@ impl TypeChecker {
                             continue;
                         }
                     };
+                    self.check_visibility(
+                        trait_name,
+                        trait_info.is_pub,
+                        trait_info.module_id,
+                        imp.module_id,
+                        imp.span,
+                    );
                     for (req_name, req_sig) in &trait_info.methods {
                         match impl_methods.get(req_name) {
                             None => {
@@ -616,7 +679,8 @@ impl TypeChecker {
             ExprKind::Literal(_) => true,
             ExprKind::Ident(name) => self.info.consts.contains_key(name),
             ExprKind::Unary { op, operand } => {
-                matches!(op, UnaryOp::Neg | UnaryOp::Not) && self.is_const_expr(operand)
+                matches!(op, UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot)
+                    && self.is_const_expr(operand)
             }
             ExprKind::Binary { left, right, .. } => {
                 self.is_const_expr(left) && self.is_const_expr(right)
@@ -626,29 +690,52 @@ impl TypeChecker {
         }
     }
 
-    fn validate_type(&mut self, ty: &Type, span: Span) {
+    fn check_visibility(
+        &mut self,
+        item_name: &str,
+        is_pub: bool,
+        item_module_id: usize,
+        current_module_id: usize,
+        span: Span,
+    ) {
+        if !is_pub && item_module_id != current_module_id {
+            self.error(
+                "E0325",
+                format!(
+                    "item '{}' is private to its module; mark it 'pub' to export it",
+                    item_name
+                ),
+                span,
+            );
+        }
+    }
+
+    fn validate_type(&mut self, ty: &Type, current_module_id: usize, span: Span) {
         match ty {
             Type::Named(name) if name != "Self" => {
-                if !self.info.structs.contains_key(name)
-                    && !self.info.enums.contains_key(name)
-                    && !self.info.actors.contains_key(name)
-                {
+                if let Some(s) = self.info.structs.get(name).cloned() {
+                    self.check_visibility(name, s.is_pub, s.module_id, current_module_id, span);
+                } else if let Some(e) = self.info.enums.get(name).cloned() {
+                    self.check_visibility(name, e.is_pub, e.module_id, current_module_id, span);
+                } else if let Some(a) = self.info.actors.get(name).cloned() {
+                    self.check_visibility(name, a.is_pub, a.module_id, current_module_id, span);
+                } else {
                     self.error("E0215", format!("unknown type '{}'", name), span);
                 }
             }
             Type::Box(inner) | Type::Vec(inner) | Type::Future(inner) => {
-                self.validate_type(inner, span)
+                self.validate_type(inner, current_module_id, span)
             }
             Type::HashMap(k, v) => {
-                self.validate_type(k, span);
-                self.validate_type(v, span);
+                self.validate_type(k, current_module_id, span);
+                self.validate_type(v, current_module_id, span);
             }
-            Type::Ref { inner, .. } => self.validate_type(inner, span),
+            Type::Ref { inner, .. } => self.validate_type(inner, current_module_id, span),
             Type::Function { params, ret } => {
                 for p in params {
-                    self.validate_type(p, span);
+                    self.validate_type(p, current_module_id, span);
                 }
-                self.validate_type(ret, span);
+                self.validate_type(ret, current_module_id, span);
             }
             _ => {}
         }
@@ -666,6 +753,7 @@ impl TypeChecker {
                     is_main_void: false,
                     current_self_type: None,
                     current_actor: None,
+                    current_module_id: c.module_id,
                     loop_depth: 0,
                     unsafe_depth: 0,
                 };
@@ -703,6 +791,7 @@ impl TypeChecker {
                     is_main_void: false,
                     current_self_type: None,
                     current_actor: None,
+                    current_module_id: a.module_id,
                     loop_depth: 0,
                     unsafe_depth: 0,
                 };
@@ -745,16 +834,16 @@ impl TypeChecker {
         for decl in &program.declarations {
             match decl {
                 Declaration::Function(f) => {
-                    self.check_function(f, None, None);
+                    self.check_function(f, None, None, f.module_id);
                 }
                 Declaration::Impl(imp) => {
                     for m in &imp.methods {
-                        self.check_function(m, Some(&imp.target_type), None);
+                        self.check_function(m, Some(&imp.target_type), None, imp.module_id);
                     }
                 }
                 Declaration::Actor(a) => {
                     for m in &a.methods {
-                        self.check_function(m, Some(&a.name), Some(&a.name));
+                        self.check_function(m, Some(&a.name), Some(&a.name), a.module_id);
                     }
                 }
                 _ => {}
@@ -767,6 +856,7 @@ impl TypeChecker {
         func: &FunctionDecl,
         self_type_name: Option<&str>,
         actor_name: Option<&str>,
+        module_id: usize,
     ) {
         let is_main_void =
             func.name == "main" && self_type_name.is_none() && func.return_type == Type::Void;
@@ -776,6 +866,7 @@ impl TypeChecker {
             is_main_void,
             current_self_type: self_type_name.map(|n| Type::Named(n.to_string())),
             current_actor: actor_name.map(|n| n.to_string()),
+            current_module_id: module_id,
             loop_depth: 0,
             unsafe_depth: 0,
         };
@@ -832,7 +923,7 @@ impl TypeChecker {
                 value,
             } => {
                 if let Some(ann) = ty {
-                    self.validate_type(ann, stmt.span);
+                    self.validate_type(ann, ctx.current_module_id, stmt.span);
                 }
                 let val_ty = self.check_expr(value, ty.as_ref(), ctx);
                 let final_ty = if let Some(ann) = ty {
@@ -905,6 +996,66 @@ impl TypeChecker {
             }
             StmtKind::Match { scrutinee, arms } => {
                 let scr_ty = self.check_expr(scrutinee, None, ctx);
+                if is_literal_match_type(&scr_ty) {
+                    let mut has_wildcard = false;
+                    let mut seen_true = false;
+                    let mut seen_false = false;
+                    let mut all_arms_return = !arms.is_empty();
+
+                    for arm in arms {
+                        self.enter_scope();
+                        match &arm.pattern {
+                            MatchPattern::Wildcard => {
+                                has_wildcard = true;
+                            }
+                            MatchPattern::Literal(lit) => {
+                                self.check_literal_pattern(
+                                    lit,
+                                    &scr_ty,
+                                    arm.span,
+                                    &mut seen_true,
+                                    &mut seen_false,
+                                );
+                            }
+                            MatchPattern::Variant { .. } => {
+                                self.error(
+                                    "E0319",
+                                    format!(
+                                        "cannot use enum variant pattern when matching on '{}'",
+                                        scr_ty
+                                    ),
+                                    arm.span,
+                                );
+                            }
+                        }
+                        let arm_ret = self.check_block_statements(&arm.body, ctx);
+                        if !arm_ret {
+                            all_arms_return = false;
+                        }
+                        self.exit_scope();
+                    }
+
+                    if scr_ty == Type::Bool {
+                        if !has_wildcard && !(seen_true && seen_false) {
+                            self.error(
+                                "E0320",
+                                "non-exhaustive match on 'bool': cover both 'true' and 'false' or add a '_' wildcard arm",
+                                stmt.span,
+                            );
+                        }
+                    } else if !has_wildcard {
+                        self.error(
+                            "E0320",
+                            format!(
+                                "non-exhaustive match on '{}': add a '_' wildcard arm",
+                                scr_ty
+                            ),
+                            stmt.span,
+                        );
+                    }
+                    return all_arms_return;
+                }
+
                 let (is_ref, ref_mut, enum_name) = match &scr_ty {
                     Type::Named(n) => (false, false, n.clone()),
                     Type::Ref { mutable, inner } => match inner.as_ref() {
@@ -952,6 +1103,16 @@ impl TypeChecker {
                             self.info
                                 .match_arm_info
                                 .insert(arm.id, (enum_name.clone(), None, None));
+                        }
+                        MatchPattern::Literal(_) => {
+                            self.error(
+                                "E0319",
+                                format!(
+                                    "cannot use literal pattern when matching on enum '{}'",
+                                    enum_name
+                                ),
+                                arm.span,
+                            );
                         }
                         MatchPattern::Variant {
                             enum_name: pat_enum,
@@ -1206,7 +1367,19 @@ impl TypeChecker {
     fn check_lvalue(&mut self, target: &Expression, ctx: &mut FnContext) -> Type {
         match &target.kind {
             ExprKind::Ident(name) => {
-                if let Some(binding) = self.lookup_local(name).cloned() {
+                if let Some((scope_idx, binding)) = self.lookup_local_with_depth(name) {
+                    if let Some(frame) = self.capture_frames.last() {
+                        if scope_idx < frame.scope_floor {
+                            self.error(
+                                "E0410",
+                                format!(
+                                    "cannot assign to captured outer variable '{}' inside closure",
+                                    name
+                                ),
+                                target.span,
+                            );
+                        }
+                    }
                     if !binding.mutable {
                         self.error(
                             "E0308",
@@ -1347,10 +1520,46 @@ impl TypeChecker {
                 Literal::Null => Type::Ptr,
             },
             ExprKind::Ident(name) => {
-                if let Some(binding) = self.lookup_local(name) {
-                    binding.ty.clone()
+                if let Some(binding) = self.resolve_local_with_capture(name, expr.span) {
+                    binding.ty
                 } else if let Some(cty) = self.info.consts.get(name).cloned() {
+                    if let Some(&(is_pub, mod_id)) = self.const_vis.get(name) {
+                        self.check_visibility(name, is_pub, mod_id, ctx.current_module_id, expr.span);
+                    }
                     cty
+                } else if let Some(sig) = self.info.functions.get(name).cloned() {
+                    self.check_visibility(name, sig.is_pub, sig.module_id, ctx.current_module_id, expr.span);
+                    if sig.is_extern || sig.is_variadic {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "cannot use extern or variadic function '{}' as a first-class function value",
+                                name
+                            ),
+                            expr.span,
+                        );
+                    } else if sig.is_async {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "cannot use async function '{}' as a first-class function value",
+                                name
+                            ),
+                            expr.span,
+                        );
+                    } else if name == "main" {
+                        self.error(
+                            "E0301",
+                            "cannot use 'main' as a first-class function value",
+                            expr.span,
+                        );
+                    } else {
+                        self.info.fn_value_idents.insert(expr.id, name.clone());
+                    }
+                    Type::Function {
+                        params: sig.params,
+                        ret: Box::new(sig.return_type),
+                    }
                 } else {
                     self.error("E0309", format!("undefined variable '{}'", name), expr.span);
                     Type::I32
@@ -1377,6 +1586,7 @@ impl TypeChecker {
                         return Type::Named(name.clone());
                     }
                 };
+                self.check_visibility(name, sinfo.is_pub, sinfo.module_id, ctx.current_module_id, expr.span);
                 let mut provided = HashSet::new();
                 for (fname, fexpr) in fields {
                     if !provided.insert(fname.clone()) {
@@ -1437,6 +1647,13 @@ impl TypeChecker {
                         return Type::Named(enum_name.clone());
                     }
                 };
+                self.check_visibility(
+                    enum_name,
+                    einfo.is_pub,
+                    einfo.module_id,
+                    ctx.current_module_id,
+                    expr.span,
+                );
                 match einfo.variants.iter().find(|v| &v.name == variant_name) {
                     None => {
                         self.error(
@@ -1489,7 +1706,19 @@ impl TypeChecker {
                 Type::Named(enum_name.clone())
             }
             ExprKind::Binary { left, op, right } => {
-                let l_ty = self.check_expr(left, None, ctx);
+                let left_exp = if matches!(
+                    op,
+                    BinaryOp::BitAnd
+                        | BinaryOp::BitOr
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr
+                ) {
+                    expected.filter(|t| t.is_integer())
+                } else {
+                    None
+                };
+                let l_ty = self.check_expr(left, left_exp, ctx);
                 let r_ty = self.check_expr(right, Some(&l_ty), ctx);
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
@@ -1522,6 +1751,27 @@ impl TypeChecker {
                             l_ty
                         } else {
                             l_ty
+                        }
+                    }
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => {
+                        if !l_ty.is_integer() || !r_ty.is_integer() {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "bitwise operator '{}' requires integer operands (i32 or i64), found '{}' and '{}'",
+                                    op, l_ty, r_ty
+                                ),
+                                expr.span,
+                            );
+                            Type::I32
+                        } else if l_ty == Type::I64 || r_ty == Type::I64 {
+                            Type::I64
+                        } else {
+                            Type::I32
                         }
                     }
                     BinaryOp::Eq | BinaryOp::Ne => {
@@ -1588,6 +1838,22 @@ impl TypeChecker {
                     }
                     Type::Bool
                 }
+                UnaryOp::BitNot => {
+                    let t = self.check_expr(operand, expected.filter(|e| e.is_integer()), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "unary '~' requires an integer type (i32 or i64), found '{}'",
+                                t
+                            ),
+                            expr.span,
+                        );
+                        Type::I32
+                    } else {
+                        t
+                    }
+                }
                 UnaryOp::Deref => {
                     let t = self.check_expr(operand, None, ctx);
                     match t {
@@ -1633,7 +1899,7 @@ impl TypeChecker {
                 }
             }
             ExprKind::Cast { expr: inner, ty } => {
-                self.validate_type(ty, expr.span);
+                self.validate_type(ty, ctx.current_module_id, expr.span);
                 let src_ty = self.check_expr(inner, None, ctx);
                 let valid = (src_ty.is_numeric() && ty.is_numeric())
                     || (src_ty == Type::Bool && ty.is_integer())
@@ -1650,6 +1916,13 @@ impl TypeChecker {
             ExprKind::Try(operand) => self.check_try_expr(expr.id, operand, expr.span, ctx),
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match_expr(scrutinee, arms, expected, expr.span, ctx)
+            }
+            ExprKind::Block { stmts, tail } => {
+                self.enter_scope();
+                self.check_block_statements(stmts, ctx);
+                let tail_ty = self.check_expr(tail, expected, ctx);
+                self.exit_scope();
+                tail_ty
             }
             ExprKind::If {
                 condition,
@@ -1688,7 +1961,60 @@ impl TypeChecker {
                 callee,
                 type_args,
                 args,
-            } => self.check_call(callee, type_args, args, expr.span, ctx),
+            } => self.check_call(expr.id, callee, type_args, args, expr.span, ctx),
+            ExprKind::CallExpr { callee, args } => {
+                let callee_ty = self.check_expr(callee, None, ctx);
+                match callee_ty {
+                    Type::Function { params, ret } => {
+                        if args.len() != params.len() {
+                            self.error(
+                                "E0315",
+                                format!(
+                                    "function value expects {} argument(s), found {}",
+                                    params.len(),
+                                    args.len()
+                                ),
+                                expr.span,
+                            );
+                        }
+                        for (i, arg) in args.iter().enumerate() {
+                            let exp = params.get(i);
+                            let actual = self.check_expr(arg, exp, ctx);
+                            if let Some(expected_ty) = exp {
+                                if !self.types_compatible(expected_ty, &actual) {
+                                    self.error(
+                                        "E0301",
+                                        format!(
+                                            "argument {} to function value has type {}, expected {}",
+                                            i + 1,
+                                            actual,
+                                            expected_ty
+                                        ),
+                                        arg.span,
+                                    );
+                                }
+                            }
+                        }
+                        *ret
+                    }
+                    other => {
+                        self.error(
+                            "E0301",
+                            format!("cannot call expression of non-function type '{}'", other),
+                            callee.span,
+                        );
+                        for a in args {
+                            self.check_expr(a, None, ctx);
+                        }
+                        Type::I32
+                    }
+                }
+            }
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => self.check_closure(expr.id, params, return_type.as_ref(), body, expected, expr.span, ctx),
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -1792,7 +2118,15 @@ impl TypeChecker {
                 }
             }
             ExprKind::Spawn { actor_name } => {
-                if !self.info.actors.contains_key(actor_name) {
+                if let Some(ainfo) = self.info.actors.get(actor_name).cloned() {
+                    self.check_visibility(
+                        actor_name,
+                        ainfo.is_pub,
+                        ainfo.module_id,
+                        ctx.current_module_id,
+                        expr.span,
+                    );
+                } else {
                     self.error(
                         "E0215",
                         format!("cannot spawn unknown actor '{}'", actor_name),
@@ -1807,6 +2141,37 @@ impl TypeChecker {
         ty
     }
 
+    fn check_literal_pattern(
+        &mut self,
+        lit: &Literal,
+        scr_ty: &Type,
+        span: Span,
+        seen_true: &mut bool,
+        seen_false: &mut bool,
+    ) {
+        let ok = match (lit, scr_ty) {
+            (Literal::Int(_), Type::I32 | Type::I64) => true,
+            (Literal::Bool(b), Type::Bool) => {
+                if *b {
+                    *seen_true = true;
+                } else {
+                    *seen_false = true;
+                }
+                true
+            }
+            (Literal::Str(_), Type::Str | Type::OwnedStr) => true,
+            (Literal::Str(_), Type::Ref { inner, .. }) if **inner == Type::OwnedStr => true,
+            _ => false,
+        };
+        if !ok {
+            self.error(
+                "E0301",
+                format!("match pattern literal does not match scrutinee type '{}'", scr_ty),
+                span,
+            );
+        }
+    }
+
     fn check_match_expr(
         &mut self,
         scrutinee: &Expression,
@@ -1816,6 +2181,80 @@ impl TypeChecker {
         ctx: &mut FnContext,
     ) -> Type {
         let scr_ty = self.check_expr(scrutinee, None, ctx);
+        if is_literal_match_type(&scr_ty) {
+            let mut has_wildcard = false;
+            let mut seen_true = false;
+            let mut seen_false = false;
+            let mut unified_ty: Option<Type> = expected.cloned();
+
+            for arm in arms {
+                self.enter_scope();
+                match &arm.pattern {
+                    MatchPattern::Wildcard => {
+                        has_wildcard = true;
+                    }
+                    MatchPattern::Literal(lit) => {
+                        self.check_literal_pattern(
+                            lit,
+                            &scr_ty,
+                            arm.span,
+                            &mut seen_true,
+                            &mut seen_false,
+                        );
+                    }
+                    MatchPattern::Variant { .. } => {
+                        self.error(
+                            "E0319",
+                            format!(
+                                "cannot use enum variant pattern when matching on '{}'",
+                                scr_ty
+                            ),
+                            arm.span,
+                        );
+                    }
+                }
+                let arm_ty = self.check_expr(&arm.value, unified_ty.as_ref(), ctx);
+                self.exit_scope();
+
+                match &unified_ty {
+                    None => unified_ty = Some(arm_ty),
+                    Some(exp_ty) => {
+                        if !self.types_compatible(exp_ty, &arm_ty) {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "match arms have incompatible types: expected '{}', found '{}'",
+                                    exp_ty, arm_ty
+                                ),
+                                arm.value.span,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if scr_ty == Type::Bool {
+                if !has_wildcard && !(seen_true && seen_false) {
+                    self.error(
+                        "E0320",
+                        "non-exhaustive match on 'bool': cover both 'true' and 'false' or add a '_' wildcard arm",
+                        span,
+                    );
+                }
+            } else if !has_wildcard {
+                self.error(
+                    "E0320",
+                    format!(
+                        "non-exhaustive match on '{}': add a '_' wildcard arm",
+                        scr_ty
+                    ),
+                    span,
+                );
+            }
+
+            return unified_ty.unwrap_or(Type::Void);
+        }
+
         let (is_ref, ref_mut, enum_name) = match &scr_ty {
             Type::Named(n) => (false, false, n.clone()),
             Type::Ref { mutable, inner } => match inner.as_ref() {
@@ -1863,6 +2302,16 @@ impl TypeChecker {
                     self.info
                         .match_arm_info
                         .insert(arm.id, (enum_name.clone(), None, None));
+                }
+                MatchPattern::Literal(_) => {
+                    self.error(
+                        "E0319",
+                        format!(
+                            "cannot use literal pattern when matching on enum '{}'",
+                            enum_name
+                        ),
+                        arm.span,
+                    );
                 }
                 MatchPattern::Variant {
                     enum_name: pat_enum,
@@ -2111,14 +2560,180 @@ impl TypeChecker {
         Type::Void
     }
 
+    fn check_closure(
+        &mut self,
+        node_id: NodeId,
+        params: &[Param],
+        return_type: Option<&Type>,
+        body: &Expression,
+        expected: Option<&Type>,
+        span: Span,
+        ctx: &mut FnContext,
+    ) -> Type {
+        let mut seen_params = HashSet::new();
+        for p in params {
+            if !seen_params.insert(p.name.clone()) {
+                self.error(
+                    "E0208",
+                    format!("duplicate parameter '{}' in closure", p.name),
+                    p.span,
+                );
+            }
+            self.validate_type(&p.ty, ctx.current_module_id, p.span);
+        }
+        if let Some(rt) = return_type {
+            self.validate_type(rt, ctx.current_module_id, span);
+        }
+
+        let expected_ret: Option<Type> = return_type.cloned().or_else(|| {
+            if let Some(Type::Function { ret, .. }) = expected {
+                Some((**ret).clone())
+            } else {
+                None
+            }
+        });
+
+        let scope_floor = self.scopes.len();
+        self.capture_frames.push(CaptureFrame {
+            scope_floor,
+            captures: Vec::new(),
+            seen: HashSet::new(),
+        });
+        self.enter_scope();
+        for p in params {
+            let p_mut = matches!(p.ty, Type::Ref { mutable: true, .. });
+            self.bind_local(p.name.clone(), p.ty.clone(), p_mut);
+        }
+
+        let mut closure_ctx = FnContext {
+            name: format!("<closure@{}>", span.line),
+            return_type: expected_ret.clone().unwrap_or(Type::Void),
+            is_main_void: false,
+            current_self_type: None,
+            current_actor: None,
+            current_module_id: ctx.current_module_id,
+            loop_depth: 0,
+            unsafe_depth: ctx.unsafe_depth,
+        };
+        let body_ty = self.check_expr(body, expected_ret.as_ref(), &mut closure_ctx);
+
+        self.exit_scope();
+        let frame = self.capture_frames.pop().unwrap();
+
+        let final_ret = if let Some(ann) = return_type {
+            if !self.types_compatible(ann, &body_ty) {
+                self.error(
+                    "E0301",
+                    format!(
+                        "closure body type mismatch: expected '{}', found '{}'",
+                        ann, body_ty
+                    ),
+                    body.span,
+                );
+            }
+            ann.clone()
+        } else {
+            body_ty
+        };
+
+        let mut final_captures = Vec::new();
+        let mut total_bytes: usize = 0;
+        for (cap_name, cap_ty, cap_span) in frame.captures {
+            if !cap_ty.is_copy() {
+                self.error(
+                    "E0410",
+                    format!(
+                        "closure cannot capture non-Copy variable '{}' of type '{}' by value",
+                        cap_name, cap_ty
+                    ),
+                    cap_span,
+                );
+                continue;
+            }
+            total_bytes += capture_slot_bytes(&cap_ty);
+            final_captures.push((cap_name, cap_ty));
+        }
+        if total_bytes > 64 {
+            self.error(
+                "E0410",
+                format!(
+                    "closure captures exceed maximum inline environment size of 64 bytes (estimated {} bytes)",
+                    total_bytes
+                ),
+                span,
+            );
+        }
+
+        self.info.closure_info.insert(
+            node_id,
+            ClosureInfo {
+                params: params.to_vec(),
+                return_type: final_ret.clone(),
+                captures: final_captures,
+            },
+        );
+
+        Type::Function {
+            params: params.iter().map(|p| p.ty.clone()).collect(),
+            ret: Box::new(final_ret),
+        }
+    }
+
     fn check_call(
         &mut self,
+        call_id: NodeId,
         callee: &str,
         type_args: &[Type],
         args: &[Expression],
         span: Span,
         ctx: &mut FnContext,
     ) -> Type {
+        // Indirect call on a local variable or parameter holding a `fn(...) -> ...` value
+        if type_args.is_empty()
+            && self
+                .lookup_local(callee)
+                .map(|b| matches!(b.ty, Type::Function { .. }))
+                .unwrap_or(false)
+        {
+            if let Some(binding) = self.resolve_local_with_capture(callee, span) {
+                if let Type::Function { params, ret } = binding.ty {
+                    if args.len() != params.len() {
+                        self.error(
+                            "E0315",
+                            format!(
+                                "function value '{}' expects {} argument(s), found {}",
+                                callee,
+                                params.len(),
+                                args.len()
+                            ),
+                            span,
+                        );
+                    }
+                    for (i, arg) in args.iter().enumerate() {
+                        let exp = params.get(i);
+                        let actual = self.check_expr(arg, exp, ctx);
+                        if let Some(expected_ty) = exp {
+                            if !self.types_compatible(expected_ty, &actual) {
+                                self.error(
+                                    "E0301",
+                                    format!(
+                                        "argument {} to '{}' has type {}, expected {}",
+                                        i + 1,
+                                        callee,
+                                        actual,
+                                        expected_ty
+                                    ),
+                                    arg.span,
+                                );
+                            }
+                        }
+                    }
+                    self.info.indirect_calls.insert(call_id);
+                    return *ret;
+                }
+            }
+        }
+
         // Core built-ins
         match callee {
             "vec_new" => {
@@ -2133,7 +2748,7 @@ impl TypeChecker {
                 if !args.is_empty() {
                     self.error("E0315", "vec_new<T>() expects 0 value arguments", span);
                 }
-                self.validate_type(&type_args[0], span);
+                self.validate_type(&type_args[0], ctx.current_module_id, span);
                 return Type::Vec(Box::new(type_args[0].clone()));
             }
             "hashmap_new" => {
@@ -2148,8 +2763,8 @@ impl TypeChecker {
                 if !args.is_empty() {
                     self.error("E0315", "hashmap_new<K, V>() expects 0 value arguments", span);
                 }
-                self.validate_type(&type_args[0], span);
-                self.validate_type(&type_args[1], span);
+                self.validate_type(&type_args[0], ctx.current_module_id, span);
+                self.validate_type(&type_args[1], ctx.current_module_id, span);
                 if !matches!(type_args[0], Type::OwnedStr | Type::I32 | Type::I64) {
                     self.error(
                         "E0301",
@@ -2645,13 +3260,26 @@ impl TypeChecker {
         let sig = match self.info.functions.get(callee).cloned() {
             Some(s) => s,
             None => {
-                self.error("E0316", format!("undefined function '{}'", callee), span);
+                if let Some(binding) = self.lookup_local(callee).cloned() {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "cannot call local variable '{}' of non-function type '{}'",
+                            callee, binding.ty
+                        ),
+                        span,
+                    );
+                } else {
+                    self.error("E0316", format!("undefined function '{}'", callee), span);
+                }
                 for a in args {
                     self.check_expr(a, None, ctx);
                 }
                 return Type::I32;
             }
         };
+
+        self.check_visibility(callee, sig.is_pub, sig.module_id, ctx.current_module_id, span);
 
         if sig.is_extern && ctx.unsafe_depth == 0 {
             self.error(
@@ -2980,6 +3608,56 @@ impl TypeChecker {
         {
             Some(m) => m,
             None => {
+                // Allow calling a struct field of function type (`obj.cb(args...)`)
+                if !is_actor {
+                    if let Some(sinfo) = self.info.structs.get(&owner_name).cloned() {
+                        if let Some((_, fty)) = sinfo.fields.iter().find(|(n, _)| n == method) {
+                            if let Type::Function { params, ret } = fty {
+                                if args.len() != params.len() {
+                                    self.error(
+                                        "E0315",
+                                        format!(
+                                            "field '{}.{}' expects {} argument(s), found {}",
+                                            owner_name,
+                                            method,
+                                            params.len(),
+                                            args.len()
+                                        ),
+                                        span,
+                                    );
+                                }
+                                for (i, arg) in args.iter().enumerate() {
+                                    let exp = params.get(i);
+                                    let actual = self.check_expr(arg, exp, ctx);
+                                    if let Some(expected_ty) = exp {
+                                        if !self.types_compatible(expected_ty, &actual) {
+                                            self.error(
+                                                "E0301",
+                                                format!(
+                                                    "argument {} to '{}.{}' has type {}, expected {}",
+                                                    i + 1,
+                                                    owner_name,
+                                                    method,
+                                                    actual,
+                                                    expected_ty
+                                                ),
+                                                arg.span,
+                                            );
+                                        }
+                                    }
+                                }
+                                self.info.method_resolutions.insert(
+                                    node_id,
+                                    ResolvedMethod::FieldCall {
+                                        field_name: method.to_string(),
+                                        fn_type: fty.clone(),
+                                    },
+                                );
+                                return (**ret).clone();
+                            }
+                        }
+                    }
+                }
                 self.error(
                     "E0317",
                     format!("no method named '{}' found for type '{}'", method, owner_name),
@@ -3103,9 +3781,45 @@ impl TypeChecker {
         None
     }
 
+    fn lookup_local_with_depth(&self, name: &str) -> Option<(usize, LocalBinding)> {
+        for (idx, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(b) = scope.get(name) {
+                return Some((idx, b.clone()));
+            }
+        }
+        None
+    }
+
+    fn resolve_local_with_capture(&mut self, name: &str, span: Span) -> Option<LocalBinding> {
+        let (scope_idx, binding) = self.lookup_local_with_depth(name)?;
+        for frame in &mut self.capture_frames {
+            if scope_idx < frame.scope_floor && frame.seen.insert(name.to_string()) {
+                frame
+                    .captures
+                    .push((name.to_string(), binding.ty.clone(), span));
+            }
+        }
+        Some(binding)
+    }
+
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic::error(code, msg, Some(span)));
     }
+}
+
+fn capture_slot_bytes(ty: &Type) -> usize {
+    match ty {
+        Type::Function { .. } => 72,
+        Type::Void => 0,
+        _ => 8,
+    }
+}
+
+pub(crate) fn is_literal_match_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::OwnedStr
+    ) || matches!(ty, Type::Ref { inner, .. } if **inner == Type::OwnedStr)
 }
 
 #[cfg(test)]
