@@ -1,0 +1,42 @@
+/* u_gui.h — U-Lang Portable Native GUI Runtime (ISO C99)
+ *
+ * Provides a zero-dependency C99 immediate-mode rendering API backed by:
+ *   - Software RGB24 framebuffer + P6 PPM export (all platforms & headless CI)
+ *   - Native Win32 HWND/GDI desktop window + event loop on Windows (_WIN32)
+ */
+
+#ifndef U_GUI_H
+#define U_GUI_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct u_gui_color {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+} u_gui_color_t;
+
+typedef void (*u_gui_callback_t)(void);
+
+typedef struct u_gui_ctx u_gui_ctx_t;
+
+u_gui_ctx_t* u_gui_create(const char* title, int32_t width, int32_t height);
+void u_gui_clear(u_gui_ctx_t* ctx, u_gui_color_t bg);
+void u_gui_draw_rect(u_gui_ctx_t* ctx, int32_t x, int32_t y, int32_t w, int32_t h, u_gui_color_t color);
+void u_gui_draw_text(u_gui_ctx_t* ctx, int32_t x, int32_t y, const char* text, int32_t font_size, u_gui_color_t color);
+void u_gui_draw_button(u_gui_ctx_t* ctx, int32_t x, int32_t y, int32_t w, int32_t h, const char* label, u_gui_color_t bg, u_gui_callback_t on_click);
+void u_gui_draw_textfield(u_gui_ctx_t* ctx, int32_t x, int32_t y, int32_t w, int32_t h, const char* placeholder);
+int32_t u_gui_save_ppm(const u_gui_ctx_t* ctx, const char* path);
+int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*));
+void u_gui_destroy(u_gui_ctx_t* ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* U_GUI_H */

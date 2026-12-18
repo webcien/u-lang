@@ -187,7 +187,13 @@ fn cmd_build(
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
 
-    let compiled = match u_compiler::compile_to_c_with_dir(&source, file.parent(), optimize) {
+    let is_wasm_target = target.map(|t| t.contains("wasm")).unwrap_or(false);
+    let compiled = if is_wasm_target {
+        u_compiler::compile_to_wasm_c_with_dir(&source, file.parent(), optimize)
+    } else {
+        u_compiler::compile_to_c_with_dir(&source, file.parent(), optimize)
+    };
+    let compiled = match compiled {
         Ok(c) => c,
         Err(diags) => {
             for d in &diags {
@@ -220,7 +226,9 @@ fn cmd_build(
     let bin_out = match output {
         Some(p) => p.to_path_buf(),
         None => {
-            if is_windows_target {
+            if is_wasm_target {
+                PathBuf::from(format!("{}.wasm", stem))
+            } else if is_windows_target {
                 PathBuf::from(format!("{}.exe", stem))
             } else {
                 PathBuf::from(stem)
@@ -239,7 +247,15 @@ fn cmd_build(
         let _ = std::fs::write(&c_copy, &compiled.c_code);
     }
 
-    let compile_res = invoke_c_compiler(&tmp_c, &bin_out, target, check_leaks);
+    let compile_res = invoke_c_compiler(
+        &tmp_c,
+        &bin_out,
+        target,
+        check_leaks,
+        compiled.has_gui,
+        is_wasm_target,
+        is_windows_target,
+    );
     let _ = std::fs::remove_dir_all(&tmp_dir);
     compile_res?;
 
@@ -366,6 +382,12 @@ fn find_c_toolchain(cross_target: Option<&str>) -> Result<CToolchain, String> {
 }
 
 fn find_zig_executable() -> Option<PathBuf> {
+    if let Ok(env_zig) = std::env::var("ZIG_EXE") {
+        let p = PathBuf::from(env_zig);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     if Command::new("zig")
         .arg("version")
         .output()
@@ -373,6 +395,39 @@ fn find_zig_executable() -> Option<PathBuf> {
         .unwrap_or(false)
     {
         return Some(PathBuf::from("zig"));
+    }
+    // Check bundled repo-local `zig/zig-*/zig(.exe)` relative to executable ancestors
+    let exe_name = if cfg!(windows) { "zig.exe" } else { "zig" };
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            let zig_dir = ancestor.join("zig");
+            if let Ok(entries) = std::fs::read_dir(&zig_dir) {
+                for entry in entries.flatten() {
+                    let cand = entry.path().join(exe_name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_gui_runtime_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("UL_RUNTIME_DIR") {
+        let cand = PathBuf::from(dir).join("gui");
+        if cand.join("u_gui.h").is_file() && cand.join("u_gui_native.c").is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            let cand = ancestor.join("runtime").join("gui");
+            if cand.join("u_gui.h").is_file() && cand.join("u_gui_native.c").is_file() {
+                return Some(cand);
+            }
+        }
     }
     None
 }
@@ -382,13 +437,21 @@ fn invoke_c_compiler(
     bin_out: &Path,
     target: Option<&str>,
     check_leaks: bool,
+    has_gui: bool,
+    is_wasm_target: bool,
+    is_windows_target: bool,
 ) -> Result<(), String> {
-    let toolchain = find_c_toolchain(target)?;
+    let effective_target = if is_wasm_target {
+        Some("wasm32-freestanding")
+    } else {
+        target
+    };
+    let toolchain = find_c_toolchain(effective_target)?;
     let mut cmd = match &toolchain {
         CToolchain::Zig(zig) => {
             let mut c = Command::new(zig);
             c.arg("cc");
-            if let Some(t) = target {
+            if let Some(t) = effective_target {
                 if t.starts_with('-') {
                     return Err(format!("invalid target triple '{}'", t));
                 }
@@ -404,11 +467,31 @@ fn invoke_c_compiler(
         .arg("-Wall")
         .arg("-Wextra");
 
-    if check_leaks {
-        cmd.arg("-DU_CHECK_LEAKS");
+    if is_wasm_target {
+        cmd.arg("-nostdlib")
+            .arg("-shared")
+            .arg("-Wl,--export-dynamic")
+            .arg(c_file)
+            .arg("-o")
+            .arg(bin_out);
+    } else {
+        if check_leaks {
+            cmd.arg("-DU_CHECK_LEAKS");
+        }
+        cmd.arg(c_file);
+        if has_gui {
+            let gui_dir = find_gui_runtime_dir().ok_or_else(|| {
+                "GUI runtime not found (expected runtime/gui/u_gui.h & u_gui_native.c; set UL_RUNTIME_DIR)"
+                    .to_string()
+            })?;
+            cmd.arg(format!("-I{}", gui_dir.display()));
+            cmd.arg(gui_dir.join("u_gui_native.c"));
+            if is_windows_target {
+                cmd.arg("-lgdi32").arg("-luser32");
+            }
+        }
+        cmd.arg("-o").arg(bin_out);
     }
-
-    cmd.arg(c_file).arg("-o").arg(bin_out);
 
     let output = cmd
         .output()

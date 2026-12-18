@@ -1,0 +1,16 @@
+[package]
+name = "u-dap"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Debug Adapter Protocol (DAP) server for U Language"
+license.workspace = true
+
+[[bin]]
+name = "u-dap"
+path = "src/main.rs"
+
+[dependencies]
+u = { path = "../compiler" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

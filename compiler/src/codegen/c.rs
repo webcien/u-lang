@@ -57,6 +57,25 @@ impl<'a> CGenerator<'a> {
         self.emit_actor_defs(program);
         self.emit_prototypes(program);
         self.emit_implementations(program);
+        if let Some(gui_code) = crate::codegen::gui::emit_ui_blocks(program) {
+            self.out.push('\n');
+            self.out.push_str(&gui_code);
+            let has_main = program
+                .declarations
+                .iter()
+                .any(|d| matches!(d, Declaration::Function(f) if f.name == "main"));
+            if !has_main {
+                if let Some(first_ui) = program.declarations.iter().find_map(|d| match d {
+                    Declaration::UiBlock(u) => Some(u.name.as_str()),
+                    _ => None,
+                }) {
+                    self.emit_line(&format!(
+                        "\nint main(void) {{\n    return u_launch_ui_{}();\n}}",
+                        first_ui
+                    ));
+                }
+            }
+        }
         self.out
     }
 

@@ -1,0 +1,34 @@
+// U-Lang WebAssembly Browser Example
+// Demonstrates functions, loops, owned String + string_concat, and freestanding host logging.
+
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn build_greeting(target: &String) -> String {
+    let prefix = string_from("Hello from U-Lang on ");
+    let suffix = string_from("!");
+    let joined = string_concat(&prefix, target);
+    return string_concat(&joined, &suffix);
+}
+
+fn main() {
+    let platform = string_from("WebAssembly");
+    let greeting = build_greeting(&platform);
+    print(&greeting);
+
+    print("Computing Fibonacci numbers in freestanding WASM:");
+    var total = 0;
+    for i in 1..8 {
+        let val = fib(i);
+        print(val);
+        total = total + val;
+    }
+
+    let label = string_from("Sum of fib(1..8):");
+    print(&label);
+    print(total);
+}

@@ -19,7 +19,9 @@ Reset workspace versioning to an honest `0.2.0-alpha` across `u` (`u_compiler` +
 - **Rust-Style CFG Ownership, Borrow & Drop Checker:** Enforces `Copy` vs `Move`, `&T`/`&mut T` aliasing-XOR-mutability, call-argument borrow conflicts, dangling-reference prevention, branch-sensitive `if`/`else` joins (`MaybeMoved`), loop fixed-point checking, re-initialization, and LIFO drop elaboration for scope exits, overwrites, and `return`/`break`/`continue`.
 - **Owned Heap Types & Generic Collections:** `String`, `Box<T>`, `Vec<T>`, `HashMap<K, V>`, bounds-checked indexing `v[i]`, deep `.clone()`, and automatic recursive C99 `drop`/`free` emission verified leak-free via `-DU_CHECK_LEAKS`.
 - **Native End-to-End Test Suite (`compiler/tests/e2e.rs`):** Compiles `.ul` programs to ISO C99, builds native executables with `-std=c99 -Wall -Wextra -Werror -DU_CHECK_LEAKS`, runs them, and asserts stdout, exit codes, and zero memory leaks.
-- **CLI `ul run` & `ul.toml` Auto-Discovery:** Added `ul run`, isolated temporary-directory builds, host-native C compiler auto-detection (`UL_CC` / `zig cc` / `gcc` / `clang` / `cc`), and `ul.toml` entry resolution.
+- **CLI `ul run`, WASM32 & Native GUI Auto-Linking:** Added `ul run`, isolated temporary-directory builds, `ul.toml` auto-discovery, `--target wasm32-freestanding` (`codegen/wasm.rs` + `examples/wasm-browser/`), and native GUI runtime (`runtime/gui/{u_gui.h, u_gui_native.c}` + `codegen/gui.rs`).
+- **Debug Adapter Protocol (`dap/` -> `u-dap`):** Added real stdio DAP server with `Content-Length` framing, `-g -O0` DWARF compilation, breakpoint verification, GDB/MI support, and protocol test suite.
+- **Mobile Templates (`mobile/`):** Complete Android AGP 8/Gradle/CMake/JNI (off-UI-thread) and iOS SwiftPM/`XCFramework` templates with fixed `runtime/mobile_entry.c` (`TARGET_OS_IPHONE` + idempotent re-entry guard).
 
 ### Fixed
 - **Lexer & Parser:** Replaced O(N²) UTF-8 char-vs-byte slicing with an O(N) byte-safe scanner with spans; fixed `trait`, `type`/`struct`, `impl Trait for Type`, booleans (`true`/`false`), `else if`, `self`/`&self`/`&mut self`, typed `let`/`var`, and chained method/field expressions.

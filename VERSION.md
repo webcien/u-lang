@@ -1,8 +1,8 @@
 # U-Lang Version & Real Status
 
-**Current Version:** `0.2.0-alpha` (unified Cargo workspace: `u` / `u_compiler`, `u-lsp`, `u-registry`)
+**Current Version:** `0.2.0-alpha` (unified Cargo workspace: `u` / `u_compiler`, `u-lsp`, `u-registry`, `u-dap`)
 
-## Implemented & Verified (Phases 0–4)
+## Implemented & Verified (All Core & Ecosystem Milestones)
 
 - **Workspace & Library (`u_compiler` + `ul` CLI):** Unified Cargo workspace with zero compiler warnings across all targets (`RUSTFLAGS="-D warnings"`).
 - **Lexer & Parser (`lexer.rs`, `parser.rs`, `ast.rs`):** O(N) UTF-8 byte-safe lexer + spanned AST supporting `import` modules, generic functions/structs/enums/impls (`<T, U>`), `enum` + `match` + `::`, traits, `impl Trait for Type`, inherent `impl`, actors, `extern "C"`, `unsafe`, `&T`/`&mut T`/`*`, `Vec<T>`, `HashMap<K, V>`, `Box<T>`, `v[i]` indexing, `else if`, `for i in a..b`, chained method calls, and field mutation.
@@ -15,11 +15,14 @@
 - **Language Server (`u-lsp`):** Built directly on `u_compiler` (single `initialize()` handshake, UTF-8 <-> UTF-16 safe offsets, real in-memory diagnostics, AST symbols, hover, go-to-definition, completion, safe formatting, unit tests).
 - **VS Code Extension (`editors/vscode/`):** Clean packaging (`.vscodeignore` includes runtime dependencies), PowerShell-safe `ul run`, save-before-run, fixed TextMate hex/binary number grammar, synced to `0.2.0`.
 - **Hardened Package Manager & Registry (`package_manager.rs`, `u-registry`):** Path-traversal protection (`safe_join_relative`), git option-injection fix (`--`), CRLF/HTTP smuggling blocks, FIPS 180-4 SHA-256 checksums, Bearer token auth (constant-time compare), immutable versions (`409`), body size caps (`413`), and socket timeouts.
-- **Runtime & CI:** Fixed `runtime/actor_runtime.c` scheduler busy-loop and double-pop; Linux + Windows CI matrix running `-D warnings` and native E2E leak-checked tests across the entire workspace.
+- **Freestanding WASM32 Backend (`codegen/wasm.rs`, `examples/wasm-browser/`):** Zero-libc C99 WASM codegen with linear heap allocator, `env.u_host_log`, `u_main` export, and working JS glue (`--target wasm32-freestanding`), verified via `zig cc` + Node.js `WebAssembly.instantiate`.
+- **Native GUI Runtime & UI Codegen (`runtime/gui/`, `codegen/gui.rs`):** Real Win32 HWND/GDI windowing + software RGB24 framebuffer + P6 PPM headless renderer (`U_GUI_HEADLESS=1`), Container/Column/Row layout, Text/Button/TextField rendering, and callback wiring.
+- **Debug Adapter Protocol (`dap/` -> `u-dap`):** Real stdio DAP server with `Content-Length` framing, `-g -O0` DWARF builds, source breakpoint verification, GDB/MI integration + direct launch fallback, and 9 unit tests.
+- **Mobile Templates (`mobile/`, `runtime/mobile_entry.c`):** Complete Android AGP 8/Gradle/CMake/JNI (off-UI-thread) and iOS SwiftPM/`XCFramework` templates with fixed `TARGET_OS_IPHONE` guard and re-entry idempotency.
+- **Runtime & CI:** Fixed `runtime/actor_runtime.c` scheduler busy-loop and double-pop; Linux + Windows CI matrix running `-D warnings` and 68 automated tests across all 4 workspace crates.
 
-## Remaining Future Work (Separate Milestones)
+## Remaining Future Work
 
-- Real native GUI / Skia runtime (`runtime/skia_*.c` does not yet exist)
-- WASM browser freestanding runtime & glue
-- Standalone Android (`gradlew`) & iOS (`.xcodeproj`) project templates
-- Debug Adapter Protocol (`u-dap`)
+- Multi-threaded actor scheduler & `async`/`await`
+- SemVer range solver & lockfile (`ul.lock`) + native TLS in `ul pkg`
+- Linux X11/Wayland interactive window backend for `runtime/gui/`

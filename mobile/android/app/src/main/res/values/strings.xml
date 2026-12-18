@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">U-Lang App</string>
+    <string name="status_running">Running U-Lang program…</string>
+    <string name="status_finished">U-Lang exited with status %1$d</string>
+    <string name="status_error">U-Lang error: %1$s</string>
+</resources>

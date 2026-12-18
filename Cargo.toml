@@ -4,6 +4,7 @@ members = [
     "compiler",
     "lsp",
     "registry",
+    "dap",
 ]
 
 [workspace.package]

@@ -843,3 +843,215 @@ fn e2e_imports_and_real_stdlib() {
     assert_eq!(out, "U-Lang\nUUU\n4\n1\n");
 }
 
+#[test]
+fn e2e_native_gui_headless_renders_real_ppm() {
+    let src = r##"
+        fn on_click_action() {
+            print("clicked");
+        }
+
+        ui demo_app {
+            Container {
+                width: 320,
+                height: 200,
+                background: "#1E293B",
+                padding: 16,
+                child: Column {
+                    spacing: 12,
+                    children: [
+                        Text { content: "U-Lang Native GUI", fontSize: 18, color: "#FFFFFF" },
+                        Button { label: "Click Me", width: 140, height: 36, color: "#FF5500", onClick: on_click_action },
+                        TextField { placeholder: "Type here...", width: 220, height: 32 }
+                    ]
+                }
+            }
+        }
+    "##;
+
+    let compiled = u_compiler::compile_to_c(src, true).expect("GUI U compile failed");
+    assert!(compiled.has_gui, "expected compiled.has_gui == true");
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let gui_dir = repo_root.join("runtime").join("gui");
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir = std::env::temp_dir().join(format!("u-e2e-gui-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("gui_app.c");
+    let bin_path = tmp_dir.join(if cfg!(windows) { "gui_app.exe" } else { "gui_app" });
+    let ppm_path = tmp_dir.join("rendered.ppm");
+
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let (cc, prefix_args) = find_cc();
+    let mut cmd = Command::new(&cc);
+    for a in prefix_args {
+        cmd.arg(a);
+    }
+    cmd.args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", gui_dir.display()))
+        .arg(&c_path)
+        .arg(gui_dir.join("u_gui_native.c"));
+    if cfg!(windows) {
+        cmd.args(["-lgdi32", "-luser32"]);
+    }
+    cmd.arg("-o").arg(&bin_path);
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler for GUI");
+    if !cc_out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "GUI C compile failed under -Werror:\n{}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+    }
+
+    let run_out = Command::new(&bin_path)
+        .env("U_GUI_HEADLESS", "1")
+        .env("U_GUI_OUTPUT_PPM", &ppm_path)
+        .output()
+        .expect("failed to run headless GUI binary");
+
+    let ppm_bytes = std::fs::read(&ppm_path).expect("expected rendered PPM file");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert_eq!(run_out.status.code(), Some(0));
+    assert!(
+        ppm_bytes.starts_with(b"P6\n320 200\n255\n"),
+        "expected valid P6 PPM header"
+    );
+    assert_eq!(ppm_bytes.len(), 15 + 320 * 200 * 3);
+}
+
+#[test]
+fn e2e_wasm32_freestanding_compiles_and_executes() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let hello_path = repo_root.join("examples").join("wasm-browser").join("hello.ul");
+    let src = std::fs::read_to_string(&hello_path).expect("failed to read wasm hello.ul");
+
+    let compiled = u_compiler::compile_to_wasm_c_with_dir(&src, hello_path.parent(), true)
+        .expect("WASM C codegen failed");
+    assert!(!compiled.c_code.contains("#include <stdio.h>"));
+    assert!(!compiled.c_code.contains("#include <stdlib.h>"));
+    assert!(compiled.c_code.contains("u_host_log"));
+    assert!(compiled.c_code.contains("u_main"));
+
+    // Locate zig (PATH or repo-local zig/)
+    let zig_exe = if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        Some(PathBuf::from("zig"))
+    } else {
+        let exe_name = if cfg!(windows) { "zig.exe" } else { "zig" };
+        std::fs::read_dir(repo_root.join("zig"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path().join(exe_name))
+                    .find(|p| p.is_file())
+            })
+    };
+
+    let Some(zig) = zig_exe else {
+        return; // Zig not installed in this environment; freestanding C99 emission already verified
+    };
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir = std::env::temp_dir().join(format!("u-e2e-wasm-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("hello.c");
+    let wasm_path = tmp_dir.join("hello.wasm");
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let out = Command::new(&zig)
+        .args([
+            "cc",
+            "-target",
+            "wasm32-freestanding",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-nostdlib",
+            "-shared",
+            "-Wl,--export-dynamic",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to run zig cc");
+
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "zig cc wasm32-freestanding failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let wasm_bytes = std::fs::read(&wasm_path).expect("missing .wasm output");
+    assert!(
+        wasm_bytes.len() > 100 && &wasm_bytes[..4] == b"\0asm",
+        "invalid WebAssembly binary header"
+    );
+
+    // If Node.js is available, actually instantiate and execute the compiled .wasm binary!
+    if Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        let runner = format!(
+            r#"const fs = require('fs');
+const bytes = fs.readFileSync({});
+const logs = [];
+let mem;
+WebAssembly.instantiate(bytes, {{
+  env: {{
+    u_host_log(ptr, len) {{
+      logs.push(new TextDecoder('utf-8').decode(new Uint8Array(mem.buffer, ptr, len)));
+    }}
+  }}
+}}).then(({{ instance }}) => {{
+  mem = instance.exports.memory;
+  const rc = instance.exports.u_main();
+  console.log('RC=' + rc);
+  console.log(logs.join('\n'));
+}});"#,
+            serde_json::to_string(&wasm_path.display().to_string()).unwrap()
+        );
+        let node_out = Command::new("node")
+            .args(["-e", &runner])
+            .output()
+            .expect("failed to execute node");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            node_out.status.success(),
+            "Node WASM execution failed: {}",
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&node_out.stdout);
+        assert!(stdout.contains("RC=0"), "unexpected WASM exit: {}", stdout);
+        assert!(
+            stdout.contains("Hello from U-Lang on WebAssembly!"),
+            "missing expected WASM log output: {}",
+            stdout
+        );
+    } else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+

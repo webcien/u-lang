@@ -6,7 +6,7 @@
 
 **U** is a lightweight, statically typed systems programming language that compiles to portable ISO C99, with a Rust-style CFG borrow/ownership checker and automatic deterministic `drop`/`free` memory management.
 
-> **Status (`0.2.0-alpha`):** The core compiler (`u_compiler` + `ul`), standard library (`stdlib/`), language server (`u-lsp`), VS Code extension, and hardened local registry (`u-registry`) are implemented, warning-free (`RUSTFLAGS="-D warnings"`), and verified by native end-to-end tests compiled with `-std=c99 -Wall -Wextra -Werror -DU_CHECK_LEAKS`.
+> **Status (`0.2.0-alpha`):** The core compiler (`u_compiler` + `ul`), standard library (`stdlib/`), freestanding WASM32 backend, native GUI runtime (`runtime/gui/`), language server (`u-lsp`), debug adapter (`u-dap`), VS Code extension, hardened registry (`u-registry`), and Android/iOS mobile templates are implemented, warning-free (`RUSTFLAGS="-D warnings"`), and verified by 68 automated tests (including native C99 `-Werror -DU_CHECK_LEAKS`, headless GUI PPM rendering, and real WebAssembly execution in Node.js).
 
 ---
 
@@ -21,9 +21,13 @@
 - **Owned Collections & Bounds-Checked Indexing:** `Vec<T>` (`v[i]`, `.push()`, `.pop()`, `.len()`, `.clear()`, `.clone()`) and `HashMap<K, V>` (`.insert()`, `.contains_key()`, `.get_or()`, `.remove()`, `.len()`, `.clone()`).
 - **Module System & Standard Library (`stdlib/`):** `import "file.ul";` and `import std.{math, str, collections, core, option, result};`.
 - **Actors & C FFI:** Isolated `actor` declarations with per-instance state and `extern "C"` blocks gated behind `unsafe { ... }`.
+- **Freestanding WebAssembly (`--target wasm32-freestanding`):** Zero-libc C99 WASM backend (`compiler/src/codegen/wasm.rs`) with built-in linear heap allocator, `env.u_host_log` import, `u_main` export, and browser JS glue (`examples/wasm-browser/`).
+- **Native GUI Runtime & UI DSL (`runtime/gui/`, `codegen/gui.rs`):** Portable C99 GUI runtime with Win32 HWND/GDI desktop windows (rendering + `WM_LBUTTONDOWN` button callbacks) and software RGB24 framebuffer + P6 PPM headless renderer (`U_GUI_HEADLESS=1`) for CI/testing.
+- **Mobile Templates (`mobile/`):** Complete Android AGP 8 / Gradle / CMake / JNI (background thread) and iOS SwiftPM / `XCFramework` build templates backed by idempotent `runtime/mobile_entry.c`.
 - **Tooling:**
-  - `ul` CLI: `ul build` (supports `ul.toml`), `ul run`, `ul check`, `ul fmt`, `ul lint`, `ul pkg`.
+  - `ul` CLI: `ul build` (supports `ul.toml`, native GUI auto-linking, and `--target wasm32-freestanding`), `ul run`, `ul check`, `ul fmt`, `ul lint`, `ul pkg`.
   - `u-lsp`: Language Server built directly on `u_compiler` (in-memory diagnostics, UTF-16 safe positions, AST symbols, hover, go-to-definition, completion, formatting).
+  - `u-dap`: Debug Adapter Protocol server over stdio (`Content-Length` framing, `-g -O0` DWARF builds, source breakpoint verification, GDB/MI integration + direct launch fallback).
   - `editors/vscode/`: VS Code extension with TextMate grammar, snippets, and `ul`/`u-lsp` integration.
   - `u-registry`: Hardened local package registry with Bearer token auth, immutable versions, path-traversal protection, and FIPS 180-4 SHA-256 verification.
 
@@ -113,18 +117,20 @@ cargo run -p u --bin ul -- lint examples/hello.ul
 
 ```text
 u-lang/
-├── Cargo.toml           # Unified Rust workspace (compiler, lsp, registry)
-├── compiler/            # `u_compiler` library + `ul` CLI + native E2E tests
+├── Cargo.toml           # Unified Rust workspace (compiler, lsp, registry, dap)
+├── compiler/            # `u_compiler` library + `ul` CLI + native/GUI/WASM E2E tests
 │   ├── src/             # lexer, ast, parser, module_loader, monomorphize,
 │   │                    # type_checker, ownership_checker, concurrency_checker,
-│   │                    # optimizer, codegen/c.rs, formatter, linter, package_manager
-│   └── tests/e2e.rs     # Native execution & leak-check test suite
+│   │                    # optimizer, codegen/{c,gui,wasm}.rs, formatter, linter, package_manager
+│   └── tests/e2e.rs     # Native execution, leak-check, GUI PPM & WASM test suite
 ├── stdlib/              # Real U standard library (math, str, collections, core, option, result)
 ├── lsp/                 # `u-lsp` Language Server built directly on `u_compiler`
+├── dap/                 # `u-dap` Debug Adapter Protocol server (DWARF + GDB/MI)
 ├── registry/            # `u-registry` hardened HTTP package registry
-├── runtime/             # Standalone C runtime sources (actor_runtime, stdlib_runtime)
+├── runtime/             # C99 runtimes (gui/, actor_runtime, mobile_entry, stdlib_runtime)
+├── mobile/              # Android (AGP 8/Gradle/CMake/JNI) & iOS (SwiftPM/XCFramework) templates
 ├── editors/vscode/      # VS Code extension (`u-language`)
-├── examples/            # Example U programs
+├── examples/            # Example U programs (CLI, FFI, traits, actors, wasm-browser)
 └── docs/                # Specifications and archived historical notes
 ```
 
@@ -132,10 +138,10 @@ u-lang/
 
 ## Roadmap (Next Milestones)
 
-- Native GUI / Skia C runtime implementation
-- Freestanding WASM browser runtime & JS bindings
-- Complete Android / iOS build templates
-- Debug Adapter Protocol (`u-dap`)
+- Multi-threaded work-stealing actor scheduler + `async`/`await`
+- Full interactive Win32/Linux X11/Wayland text input & scrolling widgets in `runtime/gui/`
+- SemVer range solver (`^`, `~`, `>=`) and lockfile (`ul.lock`) in `package_manager`
+- TLS-native HTTPS client in `ul pkg`
 
 ## License
 
