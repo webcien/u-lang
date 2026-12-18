@@ -122,6 +122,7 @@ pub struct Program {
 #[derive(Debug, Clone)]
 pub enum Declaration {
     Import(ImportDecl),
+    Const(ConstDecl),
     Function(FunctionDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -137,6 +138,15 @@ pub struct ImportDecl {
     /// Either a relative file path (`"utils.ul"`) or a dotted stdlib path (`"std.math"`).
     pub path: String,
     pub is_std: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub id: NodeId,
+    pub name: String,
+    pub ty: Type,
+    pub value: Expression,
     pub span: Span,
 }
 
@@ -427,6 +437,11 @@ pub enum ExprKind {
     Match {
         scrutinee: Box<Expression>,
         arms: Vec<MatchExprArm>,
+    },
+    If {
+        condition: Box<Expression>,
+        then_expr: Box<Expression>,
+        else_expr: Box<Expression>,
     },
 }
 

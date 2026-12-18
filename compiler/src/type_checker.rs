@@ -138,6 +138,7 @@ pub struct TypeInfo {
     pub traits: HashMap<String, TraitInfo>,
     pub methods: HashMap<(String, String), MethodInfo>,
     pub functions: HashMap<String, FunctionSig>,
+    pub consts: HashMap<String, Type>,
     pub actors: HashMap<String, ActorInfo>,
     pub method_resolutions: HashMap<NodeId, ResolvedMethod>,
     /// Match arm `NodeId` -> resolved `(enum_name, variant_tag, binding_type)` (None tag = wildcard).
@@ -399,6 +400,30 @@ impl TypeChecker {
                         );
                     }
                 }
+                Declaration::Const(c) => {
+                    if self.info.consts.contains_key(&c.name) {
+                        self.error(
+                            "E0207",
+                            format!("duplicate constant '{}'", c.name),
+                            c.span,
+                        );
+                        continue;
+                    }
+                    if !matches!(
+                        c.ty,
+                        Type::I32 | Type::I64 | Type::F64 | Type::Bool | Type::Str
+                    ) {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "constant '{}' must have type i32, i64, f64, bool, or str (found '{}')",
+                                c.name, c.ty
+                            ),
+                            c.span,
+                        );
+                    }
+                    self.info.consts.insert(c.name.clone(), c.ty.clone());
+                }
                 Declaration::Import(_) | Declaration::Impl(_) | Declaration::UiBlock(_) => {}
             }
         }
@@ -586,6 +611,21 @@ impl TypeChecker {
         }
     }
 
+    fn is_const_expr(&self, expr: &Expression) -> bool {
+        match &expr.kind {
+            ExprKind::Literal(_) => true,
+            ExprKind::Ident(name) => self.info.consts.contains_key(name),
+            ExprKind::Unary { op, operand } => {
+                matches!(op, UnaryOp::Neg | UnaryOp::Not) && self.is_const_expr(operand)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.is_const_expr(left) && self.is_const_expr(right)
+            }
+            ExprKind::Cast { expr, .. } => self.is_const_expr(expr),
+            _ => false,
+        }
+    }
+
     fn validate_type(&mut self, ty: &Type, span: Span) {
         match ty {
             Type::Named(name) if name != "Self" => {
@@ -617,6 +657,41 @@ impl TypeChecker {
     // ==================== Pass 2: Body Checking ====================
 
     fn pass2_check(&mut self, program: &Program) {
+        // Validate top-level constant initializers
+        for decl in &program.declarations {
+            if let Declaration::Const(c) = decl {
+                let mut const_ctx = FnContext {
+                    name: format!("const {}", c.name),
+                    return_type: c.ty.clone(),
+                    is_main_void: false,
+                    current_self_type: None,
+                    current_actor: None,
+                    loop_depth: 0,
+                    unsafe_depth: 0,
+                };
+                self.enter_scope();
+                let val_ty = self.check_expr(&c.value, Some(&c.ty), &mut const_ctx);
+                self.exit_scope();
+                if !self.types_compatible(&c.ty, &val_ty) {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "type mismatch in const '{}': expected {}, found {}",
+                            c.name, c.ty, val_ty
+                        ),
+                        c.span,
+                    );
+                }
+                if !self.is_const_expr(&c.value) {
+                    self.error(
+                        "E0301",
+                        format!("initializer for const '{}' must be a compile-time constant expression", c.name),
+                        c.value.span,
+                    );
+                }
+            }
+        }
+
         // First infer/check all actor state variable initializers so methods know their types
         for decl in &program.declarations {
             if let Declaration::Actor(a) = decl {
@@ -1141,6 +1216,14 @@ impl TypeChecker {
                     }
                     self.info.expr_types.insert(target.id, binding.ty.clone());
                     binding.ty
+                } else if let Some(cty) = self.info.consts.get(name).cloned() {
+                    self.error(
+                        "E0308",
+                        format!("cannot assign to immutable constant '{}'", name),
+                        target.span,
+                    );
+                    self.info.expr_types.insert(target.id, cty.clone());
+                    cty
                 } else {
                     self.error("E0309", format!("undefined variable '{}'", name), target.span);
                     Type::I32
@@ -1266,6 +1349,8 @@ impl TypeChecker {
             ExprKind::Ident(name) => {
                 if let Some(binding) = self.lookup_local(name) {
                     binding.ty.clone()
+                } else if let Some(cty) = self.info.consts.get(name).cloned() {
+                    cty
                 } else {
                     self.error("E0309", format!("undefined variable '{}'", name), expr.span);
                     Type::I32
@@ -1565,6 +1650,39 @@ impl TypeChecker {
             ExprKind::Try(operand) => self.check_try_expr(expr.id, operand, expr.span, ctx),
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match_expr(scrutinee, arms, expected, expr.span, ctx)
+            }
+            ExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                let cond_ty = self.check_expr(condition, Some(&Type::Bool), ctx);
+                if cond_ty != Type::Bool {
+                    self.error(
+                        "E0301",
+                        format!("if expression condition must be bool, found '{}'", cond_ty),
+                        condition.span,
+                    );
+                }
+                let then_ty = self.check_expr(then_expr, expected, ctx);
+                let else_ty = self.check_expr(else_expr, expected.or(Some(&then_ty)), ctx);
+                if !self.types_compatible(&then_ty, &else_ty) {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "if expression branches have incompatible types: then is '{}', else is '{}'",
+                            then_ty, else_ty
+                        ),
+                        else_expr.span,
+                    );
+                    then_ty
+                } else if (then_ty == Type::I32 && else_ty == Type::I64)
+                    || (then_ty == Type::I64 && else_ty == Type::I32)
+                {
+                    Type::I64
+                } else {
+                    then_ty
+                }
             }
             ExprKind::Call {
                 callee,
@@ -2237,6 +2355,27 @@ impl TypeChecker {
                     }
                 }
                 return Type::Bool;
+            }
+            "str_find" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 2 {
+                    self.error("E0315", "str_find() expects 2 '&String' arguments", span);
+                } else {
+                    for a in args {
+                        let t = self.check_expr(a, Some(&ref_str), ctx);
+                        if !self.types_compatible(&ref_str, &t) {
+                            self.error(
+                                "E0301",
+                                format!("str_find() expects '&String', found '{}'", t),
+                                a.span,
+                            );
+                        }
+                    }
+                }
+                return Type::I64;
             }
             "fs_write_raw" | "str_contains" | "str_starts_with" | "str_ends_with" => {
                 let ref_str = Type::Ref {

@@ -1,0 +1,201 @@
+// std.http — Pure-U HTTP/1.1 client & server utilities built on std.net
+
+import std.net;
+import std.result;
+import std.str;
+
+pub const HTTP_OK: i32 = 200;
+pub const HTTP_CREATED: i32 = 201;
+pub const HTTP_BAD_REQUEST: i32 = 400;
+pub const HTTP_NOT_FOUND: i32 = 404;
+
+pub type HttpRequest {
+    method: String,
+    path: String,
+    body: String,
+}
+
+pub type HttpResponse {
+    status: i32,
+    status_text: String,
+    body: String,
+}
+
+pub fn http_status_reason(status: i32) -> String {
+    return if status == HTTP_OK {
+        string_from("OK")
+    } else if status == HTTP_CREATED {
+        string_from("Created")
+    } else if status == HTTP_BAD_REQUEST {
+        string_from("Bad Request")
+    } else if status == HTTP_NOT_FOUND {
+        string_from("Not Found")
+    } else {
+        string_from("OK")
+    };
+}
+
+pub fn http_format_response(status: i32, content_type: &String, body: &String) -> String {
+    let reason = http_status_reason(status);
+    let status_num = int_to_string(status as i64);
+    let body_len = int_to_string(string_len(body));
+    let crlf = string_from("\r\n");
+
+    var out = string_from("HTTP/1.1 ");
+    out = string_concat(&out, &status_num);
+    let sp = string_from(" ");
+    out = string_concat(&out, &sp);
+    out = string_concat(&out, &reason);
+    out = string_concat(&out, &crlf);
+
+    let ct_hdr = string_from("Content-Type: ");
+    out = string_concat(&out, &ct_hdr);
+    out = string_concat(&out, content_type);
+    out = string_concat(&out, &crlf);
+
+    let cl_hdr = string_from("Content-Length: ");
+    out = string_concat(&out, &cl_hdr);
+    out = string_concat(&out, &body_len);
+    out = string_concat(&out, &crlf);
+
+    let close_hdr = string_from("Connection: close\r\n\r\n");
+    out = string_concat(&out, &close_hdr);
+    out = string_concat(&out, body);
+    return out;
+}
+
+pub fn http_parse_request(raw: &String) -> Result<HttpRequest, String> {
+    let sep = string_from("\r\n\r\n");
+    let sep_pos = str_find(raw, &sep);
+    let body = if sep_pos >= 0 {
+        str_slice(raw, sep_pos + 4, string_len(raw))
+    } else {
+        string_from("")
+    };
+    let head = if sep_pos >= 0 {
+        str_slice(raw, 0, sep_pos)
+    } else {
+        raw.clone()
+    };
+
+    let crlf = string_from("\r\n");
+    let nl_pos = str_find(&head, &crlf);
+    let req_line = if nl_pos >= 0 {
+        str_slice(&head, 0, nl_pos)
+    } else {
+        head.clone()
+    };
+
+    let sp = string_from(" ");
+    let parts = str_split(&req_line, &sp);
+    if parts.len() < 2 {
+        return Result<HttpRequest, String>::Err(string_from("malformed HTTP request line"));
+    }
+    let method = parts[0].clone();
+    let path = parts[1].clone();
+    return Result<HttpRequest, String>::Ok(HttpRequest {
+        method: method,
+        path: path,
+        body: body,
+    });
+}
+
+pub fn http_parse_response(raw: &String) -> Result<HttpResponse, String> {
+    let sep = string_from("\r\n\r\n");
+    let sep_pos = str_find(raw, &sep);
+    let body = if sep_pos >= 0 {
+        str_slice(raw, sep_pos + 4, string_len(raw))
+    } else {
+        string_from("")
+    };
+    let head = if sep_pos >= 0 {
+        str_slice(raw, 0, sep_pos)
+    } else {
+        raw.clone()
+    };
+
+    let crlf = string_from("\r\n");
+    let nl_pos = str_find(&head, &crlf);
+    let status_line = if nl_pos >= 0 {
+        str_slice(&head, 0, nl_pos)
+    } else {
+        head.clone()
+    };
+
+    let sp = string_from(" ");
+    let parts = str_split(&status_line, &sp);
+    if parts.len() < 2 {
+        return Result<HttpResponse, String>::Err(string_from("malformed HTTP status line"));
+    }
+    let code_i64 = str_parse_int(&parts[1])?;
+    let status_text = if parts.len() >= 3 {
+        parts[2].clone()
+    } else {
+        string_from("")
+    };
+    return Result<HttpResponse, String>::Ok(HttpResponse {
+        status: code_i64 as i32,
+        status_text: status_text,
+        body: body,
+    });
+}
+
+fn http_read_all(stream: &TcpStream) -> Result<String, String> {
+    var acc = string_from("");
+    var reads = 0;
+    while reads < 256 {
+        let chunk = stream.read_str(4096)?;
+        if string_len(&chunk) == 0 {
+            break;
+        }
+        acc = string_concat(&acc, &chunk);
+        reads += 1;
+    }
+    return Result<String, String>::Ok(acc);
+}
+
+pub fn http_get(host: &String, port: i32, path: &String) -> Result<HttpResponse, String> {
+    let stream = tcp_connect(host, port)?;
+    var req = string_from("GET ");
+    req = string_concat(&req, path);
+    let hdr1 = string_from(" HTTP/1.1\r\nHost: ");
+    req = string_concat(&req, &hdr1);
+    req = string_concat(&req, host);
+    let hdr2 = string_from("\r\nConnection: close\r\n\r\n");
+    req = string_concat(&req, &hdr2);
+
+    let _w = stream.write_str(&req)?;
+    let raw = http_read_all(&stream)?;
+    stream.close();
+    return http_parse_response(&raw);
+}
+
+pub fn http_post(
+    host: &String,
+    port: i32,
+    path: &String,
+    content_type: &String,
+    body: &String,
+) -> Result<HttpResponse, String> {
+    let stream = tcp_connect(host, port)?;
+    let blen = int_to_string(string_len(body));
+    var req = string_from("POST ");
+    req = string_concat(&req, path);
+    let hdr1 = string_from(" HTTP/1.1\r\nHost: ");
+    req = string_concat(&req, &hdr1);
+    req = string_concat(&req, host);
+    let hdr2 = string_from("\r\nContent-Type: ");
+    req = string_concat(&req, &hdr2);
+    req = string_concat(&req, content_type);
+    let hdr3 = string_from("\r\nContent-Length: ");
+    req = string_concat(&req, &hdr3);
+    req = string_concat(&req, &blen);
+    let hdr4 = string_from("\r\nConnection: close\r\n\r\n");
+    req = string_concat(&req, &hdr4);
+    req = string_concat(&req, body);
+
+    let _w = stream.write_str(&req)?;
+    let raw = http_read_all(&stream)?;
+    stream.close();
+    return http_parse_response(&raw);
+}

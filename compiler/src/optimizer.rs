@@ -20,6 +20,10 @@ impl Optimizer {
 
     fn optimize_decl(&mut self, decl: Declaration) -> Declaration {
         match decl {
+            Declaration::Const(mut c) => {
+                c.value = self.optimize_expr(c.value);
+                Declaration::Const(c)
+            }
             Declaration::Function(mut f) => {
                 f.body = self.optimize_stmts(f.body);
                 Declaration::Function(f)
@@ -204,6 +208,15 @@ impl Optimizer {
                         arm
                     })
                     .collect(),
+            },
+            ExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => ExprKind::If {
+                condition: Box::new(self.optimize_expr(*condition)),
+                then_expr: Box::new(self.optimize_expr(*then_expr)),
+                else_expr: Box::new(self.optimize_expr(*else_expr)),
             },
             ExprKind::Call {
                 callee,

@@ -25,6 +25,10 @@ fn str_has_substring(haystack: &String, needle: &String) -> bool {
     return str_contains(haystack, needle);
 }
 
+pub fn str_index_of(haystack: &String, needle: &String) -> i64 {
+    return str_find(haystack, needle);
+}
+
 fn str_has_prefix(s: &String, prefix: &String) -> bool {
     return str_starts_with(s, prefix);
 }

@@ -1,307 +1,179 @@
-# ul.toml Specification
+# `ul.toml` & `ul.lock` Manifest Specification
 
-**Version:** 1.0  
-**Date:** December 17, 2025  
-**Authors:** Manus AI, Webcien
+**Version:** `0.2.0-alpha`  
+**Status:** Implemented in `compiler/src/package_manager.rs`, `semver.rs`, `lockfile.rs`, and `module_loader.rs`
 
 ---
 
 ## Overview
 
-`ul.toml` is the manifest file format for U Language packages. It defines package metadata, dependencies, and build configuration in a TOML format similar to Rust's `Cargo.toml`.
+`ul.toml` is the package manifest format for U-Lang projects (inspired by Rust's `Cargo.toml`). Alongside `ul.toml`, U-Lang generates a deterministic `ul.lock` lockfile recording exact resolved SemVer versions and SHA-256 integrity checksums.
 
 ---
 
-## File Structure
+## Complete Example (`ul.toml`)
 
 ```toml
 [package]
-name = "my-package"
-version = "1.0.0"
-authors = ["Your Name <you@example.com>"]
+name = "my-app"
+version = "0.2.0"
+authors = ["Alice <alice@example.com>"]
 edition = "2025"
-description = "A brief description of the package"
+description = "Example U-Lang application"
 license = "MIT"
-repository = "https://github.com/username/my-package"
-homepage = "https://my-package.com"
-documentation = "https://docs.my-package.com"
-keywords = ["keyword1", "keyword2", "keyword3"]
-categories = ["category1", "category2"]
+repository = "https://github.com/example/my-app"
 
 [dependencies]
-some-package = "1.0.0"
-another-package = { version = "2.0.0", features = ["feature1"] }
-local-package = { path = "../local-package" }
-git-package = { git = "https://github.com/user/repo", tag = "v1.0.0" }
+# Registry SemVer requirement (default caret `^` semantics)
+http-utils = "^1.2.0"
+# Detailed registry dependency
+metrics = { version = ">=1.0.0, <2.0.0", optional = false }
+# Local path dependency
+shared = { path = "../shared" }
+# Git dependency (tag, branch, or rev)
+net-kit = { git = "https://github.com/example/net-kit", tag = "v0.4.0" }
 
 [dev-dependencies]
-test-framework = "1.0.0"
-
-[build-dependencies]
-build-tool = "1.0.0"
-
-[features]
-default = ["feature1"]
-feature1 = []
-feature2 = ["dependency/feature"]
-
-[profile.release]
-opt-level = 3
-debug = false
+test-helpers = { path = "../test-helpers" }
 
 [profile.dev]
 opt-level = 0
 debug = true
 
+[profile.release]
+opt-level = 3
+debug = false
+
 [lib]
-name = "my_lib"
+name = "my_app"
 path = "src/lib.ul"
 
 [[bin]]
 name = "my-app"
 path = "src/main.ul"
 
-[target.'x86_64-linux'.dependencies]
-linux-only-dep = "1.0.0"
+[target.'x86_64-pc-windows-gnu'.dependencies]
+win-extra = { path = "../win-extra" }
 
-[target.'wasm32-wasi'.dependencies]
-wasm-only-dep = "1.0.0"
+[target.'x86_64-unknown-linux-gnu'.dependencies]
+linux-extra = { path = "../linux-extra" }
 ```
 
 ---
 
-## Sections
+## Implemented Sections (`0.2.0-alpha`)
 
 ### `[package]`
 
-Defines package metadata.
-
 | Field | Type | Required | Description |
 |:---|:---|:---:|:---|
-| `name` | String | ✅ | Package name (lowercase, hyphens allowed) |
-| `version` | String | ✅ | Semantic version (e.g., "1.0.0") |
-| `authors` | Array<String> | ❌ | List of authors |
-| `edition` | String | ❌ | U Language edition (e.g., "2025") |
-| `description` | String | ❌ | Brief description |
-| `license` | String | ❌ | SPDX license identifier |
-| `repository` | String | ❌ | Source repository URL |
-| `homepage` | String | ❌ | Homepage URL |
-| `documentation` | String | ❌ | Documentation URL |
-| `keywords` | Array<String> | ❌ | Search keywords (max 5) |
-| `categories` | Array<String> | ❌ | Package categories |
+| `name` | String | Yes | Package identifier (ASCII alphanumeric, `-`, `_`; validated against path traversal) |
+| `version` | String | Yes | Strict SemVer 2.0.0 version (e.g. `"0.2.0"`, `"1.0.0-alpha.1"`) |
+| `authors` | `Array<String>` | No | Package authors |
+| `edition` | String | No | U-Lang edition (e.g. `"2025"`) |
+| `description` | String | No | Short package summary |
+| `license` | String | No | SPDX license identifier |
+| `repository` | String | No | Source repository URL |
+| `homepage` | String | No | Project homepage URL |
+| `documentation` | String | No | Documentation URL |
+| `keywords` | `Array<String>` | No | Registry search keywords |
+| `categories` | `Array<String>` | No | Package categories |
 
-### `[dependencies]`
+### `[dependencies]` & `[dev-dependencies]`
 
-Defines runtime dependencies.
+Supported dependency forms:
+- **Simple registry requirement:** `foo = "1.2.0"` or `foo = "^1.2.0"`
+- **Table registry requirement:** `foo = { version = ">=1.0.0, <2.0.0", features = [...], optional = false }`
+- **Local path dependency:** `local_lib = { path = "../local_lib" }`
+- **Git dependency:** `git_lib = { git = "https://...", tag = "v1.0.0" }` (supports `tag`, `branch`, or `rev`; uses safe `--` argument separation to prevent git option injection)
 
-**Simple version:**
-```toml
-package-name = "1.0.0"
-```
+Dependencies declared in `[dependencies]` and matching `[target.<triple>.dependencies]` are automatically resolved by `compiler/src/module_loader.rs` when compiling `import dep_name;` or `import dep_name.submod;`.
 
-**Detailed version:**
-```toml
-package-name = { version = "1.0.0", features = ["feature1"], optional = false }
-```
+### `[profile.dev]` & `[profile.release]`
 
-**Path dependency:**
-```toml
-local-package = { path = "../local-package" }
-```
+Honored directly by `ul build` / `ul build --debug` / `ul build --release`:
 
-**Git dependency:**
-```toml
-git-package = { git = "https://github.com/user/repo", tag = "v1.0.0" }
-git-package = { git = "https://github.com/user/repo", branch = "main" }
-git-package = { git = "https://github.com/user/repo", rev = "abc123" }
-```
-
-### `[dev-dependencies]`
-
-Dependencies only needed for development and testing.
-
-### `[build-dependencies]`
-
-Dependencies needed for build scripts.
-
-### `[features]`
-
-Defines optional features.
-
-```toml
-[features]
-default = ["feature1"]  # Enabled by default
-feature1 = []           # No dependencies
-feature2 = ["dep/feature"]  # Enables feature in dependency
-```
-
-### `[profile.release]` and `[profile.dev]`
-
-Build profiles for optimization.
-
-| Field | Type | Default (release) | Default (dev) | Description |
+| Field | Type | `dev` Default | `release` Default | Effect on C99 Backend |
 |:---|:---|:---:|:---:|:---|
-| `opt-level` | Integer (0-3) | 3 | 0 | Optimization level |
-| `debug` | Boolean | false | true | Include debug symbols |
+| `opt-level` | Integer (`0`–`3`) | `0` | `3` | Maps to `-O0`, `-O1`, `-O2`, `-O3` |
+| `debug` | Boolean | `true` | `false` | Emits `-g` DWARF debug info when `true` |
 
-### `[lib]`
+### `[target.<triple>.dependencies]`
 
-Defines a library target.
+Target-specific dependencies merged automatically when compiling for a matching host/target triple (e.g., `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`, `aarch64-apple-darwin`, `wasm32-freestanding`).
 
-| Field | Type | Required | Description |
-|:---|:---|:---:|:---|
-| `name` | String | ❌ | Library name (defaults to package name) |
-| `path` | String | ❌ | Path to library root (defaults to "src/lib.ul") |
+### `[lib]` & `[[bin]]`
 
-### `[[bin]]`
+Defines library root (`src/lib.ul` default) and binary targets (`src/main.ul` default) discovered automatically when running `ul build` or `ul run` inside a package directory.
 
-Defines a binary target. Can have multiple `[[bin]]` sections.
+### Planned / Future Sections
 
-| Field | Type | Required | Description |
-|:---|:---|:---:|:---|
-| `name` | String | ✅ | Binary name |
-| `path` | String | ❌ | Path to binary root (defaults to "src/main.ul") |
-
-### `[target.'<triple>'.dependencies]`
-
-Platform-specific dependencies.
-
-```toml
-[target.'x86_64-linux'.dependencies]
-linux-only = "1.0.0"
-
-[target.'wasm32-wasi'.dependencies]
-wasm-only = "1.0.0"
-```
+The following sections are parsed for forward compatibility and planned for future compiler releases:
+- `[build-dependencies]` and build scripts
+- Conditional compilation driven by `[features]` flags
 
 ---
 
-## Version Requirements
+## SemVer Version Requirements (`compiler/src/semver.rs`)
 
-U Language uses semantic versioning with the following operators:
+Supported by the backtracking `DependencySolver` (with cycle and diamond-conflict detection):
 
 | Operator | Example | Meaning |
 |:---|:---|:---|
-| `=` | `= 1.0.0` | Exact version |
-| `^` | `^1.0.0` | Compatible with 1.0.0 (>=1.0.0, <2.0.0) |
-| `~` | `~1.0.0` | Approximately 1.0.0 (>=1.0.0, <1.1.0) |
-| `>` | `> 1.0.0` | Greater than 1.0.0 |
-| `>=` | `>= 1.0.0` | Greater than or equal to 1.0.0 |
-| `<` | `< 2.0.0` | Less than 2.0.0 |
-| `<=` | `<= 2.0.0` | Less than or equal to 2.0.0 |
-| `*` | `1.*` | Any version starting with 1 |
-
-**Default:** If no operator is specified, `^` is assumed.
+| `^` (default) | `^1.2.3` | Compatible (`>=1.2.3, <2.0.0`; handles `0.x.y` and `0.0.z` per Cargo/SemVer rules) |
+| `~` | `~1.2.3` | Patch-compatible (`>=1.2.3, <1.3.0`) |
+| `=` | `=1.2.3` | Exact version |
+| `>`, `>=`, `<`, `<=` | `>=1.0.0, <2.0.0` | Compound range bounds |
+| `*` | `*`, `1.*`, `1.2.*` | Wildcard matching |
 
 ---
 
-## Example: Complete `ul.toml`
+## Lockfile (`ul.lock`)
 
-```toml
-[package]
-name = "awesome-app"
-version = "1.0.0"
-authors = ["Alice <alice@example.com>", "Bob <bob@example.com>"]
-edition = "2025"
-description = "An awesome U Language application"
-license = "MIT"
-repository = "https://github.com/alice/awesome-app"
-homepage = "https://awesome-app.com"
-keywords = ["app", "awesome", "gui"]
-categories = ["applications", "gui"]
+Generated and verified by `compiler/src/lockfile.rs`:
+- Deterministic sorted entries by `(name, version)`.
+- Stores `source` (`registry+...`, `path+...`, `git+...`) and FIPS 180-4 SHA-256 `checksum`.
+- Enforced strictly when building with `ul build --locked`.
 
-[dependencies]
-u-std = "1.0.0"
-u-gui = { version = "1.2.0", features = ["skia", "sdl2"] }
-u-actor = "1.1.0"
+---
 
-[dev-dependencies]
-u-test = "1.0.0"
+## CLI Commands (`ul`)
 
-[features]
-default = ["gui"]
-gui = ["u-gui"]
-cli = []
+```bash
+# Package management
+ul pkg init my-package                # Create a new package with ul.toml
+ul pkg search <query>                 # Search registry (/api/v1/search?q=...)
+ul pkg add <name>[@<ver>]             # Add dependency to ul.toml and update ul.lock
+ul pkg install [name[@ver]]           # Install & verify dependencies
+ul pkg update                         # Refresh dependencies & regenerate ul.lock
+ul pkg publish                        # Package tarball + SHA-256 and publish via Bearer token
 
-[profile.release]
-opt-level = 3
-debug = false
-
-[profile.dev]
-opt-level = 0
-debug = true
-
-[[bin]]
-name = "awesome-app"
-path = "src/main.ul"
-
-[lib]
-name = "awesome_lib"
-path = "src/lib.ul"
+# Build, run, and test
+ul build [--debug | --release] [--locked] [--target wasm32-freestanding]
+ul run [--check-leaks] [file.ul]
+ul test [file.ul] [--filter <pattern>]
+ul check <file.ul>
+ul fmt <file.ul>
+ul lint <file.ul>
 ```
 
 ---
 
-## Commands
+## Registry Protocol (`u-registry`)
 
-### `ul init`
+Implemented in `registry/src/main.rs` and consumed via pure-Rust TLS (`ureq` + `rustls`):
 
-Create a new package with a default `ul.toml`.
+- `GET /health` — liveness & package count check
+- `GET /api/v1/packages` — list published packages (SemVer-sorted `latest`)
+- `GET /api/v1/search?q=<query>` — case-insensitive search over names, descriptions, and keywords
+- `GET /api/v1/packages/{name}` — package metadata and available versions
+- `GET /api/v1/packages/{name}/{version}` — download package tarball + SHA-256 verification
+- `PUT /api/v1/packages/{name}/{version}` — publish immutable version (Bearer token auth, `409 Conflict` on overwrite, `413 Payload Too Large` cap)
 
-```bash
-ul init my-package
-```
-
-### `ul build`
-
-Build the package using `ul.toml` configuration.
-
-```bash
-ul build
-ul build --release
-```
-
-### `ul install`
-
-Install a package from a registry or Git.
-
-```bash
-ul install some-package
-ul install some-package@1.0.0
-ul install git+https://github.com/user/repo
-```
-
-### `ul publish`
-
-Publish the package to the U Language registry.
-
-```bash
-ul publish
-```
-
-### `ul update`
-
-Update dependencies to the latest compatible versions.
-
-```bash
-ul update
-```
-
----
-
-## Registry
-
-The default registry is **https://packages.u-lang.dev** (to be implemented).
-
-Packages are organized by name and version:
-```
-https://packages.u-lang.dev/api/v1/packages/{name}/{version}
-```
+Override the registry base URL with `UL_REGISTRY_URL` (for local or private registries).
 
 ---
 
 ## License
 
-This specification is licensed under the MIT License.
-
-**Copyright © 2025 Webcien and U contributors**
+MIT License — see [LICENSE.txt](../LICENSE.txt).

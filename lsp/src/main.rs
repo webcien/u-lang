@@ -716,6 +716,7 @@ fn resolve_import_for_lsp(
 fn find_decl_span(prog: &Program, word: &str) -> Option<Span> {
     for decl in &prog.declarations {
         let matched_span = match decl {
+            Declaration::Const(c) if c.name == word => Some(c.span),
             Declaration::Function(f) if f.name == word => Some(f.span),
             Declaration::Struct(s) if s.name == word => Some(s.span),
             Declaration::Enum(e) if e.name == word => Some(e.span),
@@ -738,6 +739,20 @@ fn push_program_completions(
 ) {
     for decl in &prog.declarations {
         match decl {
+            Declaration::Const(c) => {
+                if seen.insert(c.name.clone()) {
+                    let detail = match source_label {
+                        Some(src) => format!("const {}: {} (from {})", c.name, c.ty, src),
+                        None => format!("const {}: {}", c.name, c.ty),
+                    };
+                    items.push(CompletionItem {
+                        label: c.name.clone(),
+                        kind: Some(CompletionItemKind::CONSTANT),
+                        detail: Some(detail),
+                        ..Default::default()
+                    });
+                }
+            }
             Declaration::Function(f) => {
                 if seen.insert(f.name.clone()) {
                     let sig = format_fn_sig(f);
@@ -816,6 +831,9 @@ fn format_fn_sig(f: &u_compiler::ast::FunctionDecl) -> String {
 fn hover_in_program(prog: &Program, word: &str) -> Option<String> {
     for decl in &prog.declarations {
         match decl {
+            Declaration::Const(c) if c.name == word => {
+                return Some(format!("```u\nconst {}: {}\n```", c.name, c.ty));
+            }
             Declaration::Function(f) if f.name == word => {
                 return Some(format!("```u\n{}\n```", format_fn_sig(f)));
             }
@@ -887,6 +905,19 @@ fn collect_document_symbols(text: &str, prog: &Program) -> Vec<DocumentSymbol> {
     let mut syms = Vec::new();
     for decl in &prog.declarations {
         match decl {
+            Declaration::Const(c) => {
+                let range = span_to_lsp_range(text, c.span);
+                syms.push(DocumentSymbol {
+                    name: c.name.clone(),
+                    detail: Some(format!("const {}: {}", c.name, c.ty)),
+                    kind: SymbolKind::CONSTANT,
+                    tags: None,
+                    deprecated: None,
+                    range,
+                    selection_range: range,
+                    children: None,
+                });
+            }
             Declaration::Function(f) => {
                 let range = span_to_lsp_range(text, f.span);
                 syms.push(DocumentSymbol {

@@ -124,6 +124,7 @@ impl Parser {
         let _is_pub = self.match_kind(&TokenKind::Pub);
         match &self.peek().kind {
             TokenKind::Import => Ok(Declaration::Import(self.parse_import()?)),
+            TokenKind::Const => Ok(Declaration::Const(self.parse_const()?)),
             TokenKind::Async | TokenKind::Fn => Ok(Declaration::Function(self.parse_function(None)?)),
             TokenKind::Type | TokenKind::Struct => Ok(Declaration::Struct(self.parse_struct()?)),
             TokenKind::Enum => Ok(Declaration::Enum(self.parse_enum()?)),
@@ -174,6 +175,25 @@ impl Parser {
         Ok(ImportDecl {
             path,
             is_std,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_const(&mut self) -> Result<ConstDecl, Diagnostic> {
+        let start = self.expect(&TokenKind::Const, "expected 'const'")?.span;
+        let (name, _) = self.expect_ident("expected constant name after 'const'")?;
+        self.expect(&TokenKind::Colon, "expected ':' and type annotation on 'const'")?;
+        let ty = self.parse_type()?;
+        self.expect(&TokenKind::Eq, "expected '=' in 'const' declaration")?;
+        let value = self.parse_expression()?;
+        let end = self
+            .expect(&TokenKind::Semicolon, "expected ';' after 'const' declaration")?
+            .span;
+        Ok(ConstDecl {
+            id: self.alloc_id(),
+            name,
+            ty,
+            value,
             span: start.merge(end),
         })
     }
@@ -862,6 +882,51 @@ impl Parser {
 
     fn parse_if(&mut self) -> Result<Statement, Diagnostic> {
         let start = self.expect(&TokenKind::If, "expected 'if'")?.span;
+        if self.match_kind(&TokenKind::Let) {
+            let pattern = self.parse_match_pattern()?;
+            self.expect(&TokenKind::Eq, "expected '=' after pattern in 'if let'")?;
+            let prev = self.allow_struct_literal;
+            self.allow_struct_literal = false;
+            let scrutinee = self.parse_expression()?;
+            self.allow_struct_literal = prev;
+
+            let (then_branch, mut end) = self.parse_block()?;
+            let else_branch = if self.match_kind(&TokenKind::Else) {
+                if self.check(&TokenKind::If) {
+                    let nested = self.parse_if()?;
+                    end = nested.span;
+                    vec![nested]
+                } else {
+                    let (else_stmts, else_end) = self.parse_block()?;
+                    end = else_end;
+                    else_stmts
+                }
+            } else {
+                Vec::new()
+            };
+
+            let span = start.merge(end);
+            let arms = vec![
+                MatchArm {
+                    id: self.alloc_id(),
+                    pattern,
+                    body: then_branch,
+                    span,
+                },
+                MatchArm {
+                    id: self.alloc_id(),
+                    pattern: MatchPattern::Wildcard,
+                    body: else_branch,
+                    span,
+                },
+            ];
+            return Ok(Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::Match { scrutinee, arms },
+                span,
+            });
+        }
+
         let prev = self.allow_struct_literal;
         self.allow_struct_literal = false;
         let condition = self.parse_expression()?;
@@ -1090,6 +1155,30 @@ impl Parser {
                 },
                 span,
             })
+        } else if let Some(bin_op) = self.match_compound_assign_op() {
+            let rhs = self.parse_expression()?;
+            let end = self
+                .expect(&TokenKind::Semicolon, "expected ';' after compound assignment")?
+                .span;
+            let span = expr.span.merge(end);
+            let lhs_copy = self.clone_expr_fresh_ids(&expr);
+            let value = Expression {
+                id: self.alloc_id(),
+                kind: ExprKind::Binary {
+                    left: Box::new(lhs_copy),
+                    op: bin_op,
+                    right: Box::new(rhs),
+                },
+                span,
+            };
+            Ok(Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::Assign {
+                    target: expr,
+                    value,
+                },
+                span,
+            })
         } else {
             let end = self
                 .expect(&TokenKind::Semicolon, "expected ';' after expression")?
@@ -1100,6 +1189,48 @@ impl Parser {
                 kind: StmtKind::Expr(expr),
                 span,
             })
+        }
+    }
+
+    fn match_compound_assign_op(&mut self) -> Option<BinaryOp> {
+        if self.match_kind(&TokenKind::PlusEq) {
+            Some(BinaryOp::Add)
+        } else if self.match_kind(&TokenKind::MinusEq) {
+            Some(BinaryOp::Sub)
+        } else if self.match_kind(&TokenKind::StarEq) {
+            Some(BinaryOp::Mul)
+        } else if self.match_kind(&TokenKind::SlashEq) {
+            Some(BinaryOp::Div)
+        } else if self.match_kind(&TokenKind::PercentEq) {
+            Some(BinaryOp::Mod)
+        } else {
+            None
+        }
+    }
+
+    fn clone_expr_fresh_ids(&mut self, expr: &Expression) -> Expression {
+        let kind = match &expr.kind {
+            ExprKind::Literal(l) => ExprKind::Literal(l.clone()),
+            ExprKind::Ident(s) => ExprKind::Ident(s.clone()),
+            ExprKind::SelfValue => ExprKind::SelfValue,
+            ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess {
+                receiver: Box::new(self.clone_expr_fresh_ids(receiver)),
+                field: field.clone(),
+            },
+            ExprKind::Index { target, index } => ExprKind::Index {
+                target: Box::new(self.clone_expr_fresh_ids(target)),
+                index: Box::new(self.clone_expr_fresh_ids(index)),
+            },
+            ExprKind::Unary { op, operand } => ExprKind::Unary {
+                op: *op,
+                operand: Box::new(self.clone_expr_fresh_ids(operand)),
+            },
+            other => other.clone(),
+        };
+        Expression {
+            id: self.alloc_id(),
+            kind,
+            span: expr.span,
         }
     }
 
@@ -1510,6 +1641,7 @@ impl Parser {
                     span: start.merge(end),
                 })
             }
+            TokenKind::If => self.parse_if_expr(),
             TokenKind::LParen => {
                 self.advance();
                 let prev = self.allow_struct_literal;
@@ -1588,6 +1720,47 @@ impl Parser {
                 Some(tok.span),
             )),
         }
+    }
+
+    fn parse_if_expr(&mut self) -> Result<Expression, Diagnostic> {
+        let start = self.expect(&TokenKind::If, "expected 'if'")?.span;
+        let prev = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let condition = self.parse_expression()?;
+        self.allow_struct_literal = prev;
+
+        self.expect(&TokenKind::LBrace, "expected '{' after 'if' expression condition")?;
+        let prev_inner = self.allow_struct_literal;
+        self.allow_struct_literal = true;
+        let then_expr = self.parse_expression()?;
+        self.match_kind(&TokenKind::Semicolon);
+        self.expect(&TokenKind::RBrace, "expected '}' after 'if' expression then-branch")?;
+
+        self.expect(&TokenKind::Else, "expected 'else' in 'if' expression")?;
+        let (else_expr, end) = if self.check(&TokenKind::If) {
+            let nested = self.parse_if_expr()?;
+            let sp = nested.span;
+            (nested, sp)
+        } else {
+            self.expect(&TokenKind::LBrace, "expected '{' after 'else' in 'if' expression")?;
+            let e = self.parse_expression()?;
+            self.match_kind(&TokenKind::Semicolon);
+            let rb = self
+                .expect(&TokenKind::RBrace, "expected '}' after 'if' expression else-branch")?
+                .span;
+            (e, rb)
+        };
+        self.allow_struct_literal = prev_inner;
+
+        Ok(Expression {
+            id: self.alloc_id(),
+            kind: ExprKind::If {
+                condition: Box::new(condition),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            },
+            span: start.merge(end),
+        })
     }
 
     fn parse_enum_init(

@@ -1,34 +1,35 @@
-// U-Lang Standard Library: Lightweight JSON serialization helpers
+// U-Lang Standard Library: JSON serialization & field extraction helpers
 
-fn json_string(val: &String) -> String {
+import std.option;
+import std.result;
+import std.str;
+
+pub fn json_string(val: &String) -> String {
     let quote = string_from("\"");
     let first = string_concat(&quote, val);
     return string_concat(&first, &quote);
 }
 
-fn json_int(val: i64) -> String {
+pub fn json_int(val: i64) -> String {
     return int_to_string(val);
 }
 
-fn json_bool(val: bool) -> String {
-    if val {
-        return string_from("true");
-    }
-    return string_from("false");
+pub fn json_bool(val: bool) -> String {
+    return if val { string_from("true") } else { string_from("false") };
 }
 
-fn json_null() -> String {
+pub fn json_null() -> String {
     return string_from("null");
 }
 
-fn json_field(key: &String, raw_json_val: &String) -> String {
+pub fn json_field(key: &String, raw_json_val: &String) -> String {
     let quoted_key = json_string(key);
     let colon = string_from(":");
     let head = string_concat(&quoted_key, &colon);
     return string_concat(&head, raw_json_val);
 }
 
-fn json_object(fields: &Vec<String>) -> String {
+pub fn json_object(fields: &Vec<String>) -> String {
     var out = string_from("{");
     let comma = string_from(",");
     let close = string_from("}");
@@ -42,7 +43,7 @@ fn json_object(fields: &Vec<String>) -> String {
     return out;
 }
 
-fn json_array(items: &Vec<String>) -> String {
+pub fn json_array(items: &Vec<String>) -> String {
     var out = string_from("[");
     let comma = string_from(",");
     let close = string_from("]");
@@ -54,4 +55,73 @@ fn json_array(items: &Vec<String>) -> String {
     }
     out = string_concat(&out, &close);
     return out;
+}
+
+fn json_find_value_tail(doc: &String, key: &String) -> Option<String> {
+    let needle = json_string(key);
+    let key_pos = str_find(doc, &needle);
+    if key_pos < 0 {
+        return Option<String>::None;
+    }
+    let after_key = str_slice(doc, key_pos + string_len(&needle), string_len(doc));
+    let colon = string_from(":");
+    let colon_pos = str_find(&after_key, &colon);
+    if colon_pos < 0 {
+        return Option<String>::None;
+    }
+    let after_colon = str_slice(&after_key, colon_pos + 1, string_len(&after_key));
+    return Option<String>::Some(str_trim(&after_colon));
+}
+
+pub fn json_get_string(doc: &String, key: &String) -> Option<String> {
+    let raw = json_find_value_tail(doc, key)?;
+    let quote = string_from("\"");
+    if !str_starts_with(&raw, &quote) {
+        return Option<String>::None;
+    }
+    let rest = str_slice(&raw, 1, string_len(&raw));
+    let end_q = str_find(&rest, &quote);
+    if end_q < 0 {
+        return Option<String>::None;
+    }
+    return Option<String>::Some(str_slice(&rest, 0, end_q));
+}
+
+pub fn json_get_int(doc: &String, key: &String) -> Option<i64> {
+    let raw = json_find_value_tail(doc, key)?;
+    var end_idx = string_len(&raw);
+    let comma = string_from(",");
+    let rbrace = string_from("}");
+    let rbracket = string_from("]");
+    let c_pos = str_find(&raw, &comma);
+    if c_pos >= 0 && c_pos < end_idx {
+        end_idx = c_pos;
+    }
+    let b_pos = str_find(&raw, &rbrace);
+    if b_pos >= 0 && b_pos < end_idx {
+        end_idx = b_pos;
+    }
+    let k_pos = str_find(&raw, &rbracket);
+    if k_pos >= 0 && k_pos < end_idx {
+        end_idx = k_pos;
+    }
+    let token_raw = str_slice(&raw, 0, end_idx);
+    let token = str_trim(&token_raw);
+    return match str_parse_int(&token) {
+        Result::Ok(n) => Option<i64>::Some(n),
+        Result::Err(_) => Option<i64>::None,
+    };
+}
+
+pub fn json_get_bool(doc: &String, key: &String) -> Option<bool> {
+    let raw = json_find_value_tail(doc, key)?;
+    let t = string_from("true");
+    if str_starts_with(&raw, &t) {
+        return Option<bool>::Some(true);
+    }
+    let f = string_from("false");
+    if str_starts_with(&raw, &f) {
+        return Option<bool>::Some(false);
+    }
+    return Option<bool>::None;
 }

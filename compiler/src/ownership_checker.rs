@@ -973,6 +973,22 @@ impl<'a> OwnershipChecker<'a> {
                     *state = post;
                 }
             }
+            ExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.check_expr(condition, false, state, record_plan);
+                state.release_temp_borrows();
+                let mut then_state = state.clone();
+                self.check_expr(then_expr, true, &mut then_state, record_plan);
+                then_state.release_temp_borrows();
+                let mut else_state = state.clone();
+                self.check_expr(else_expr, true, &mut else_state, record_plan);
+                else_state.release_temp_borrows();
+                then_state.join_from(&else_state);
+                *state = then_state;
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.check_expr(left, false, state, record_plan);
                 self.check_expr(right, false, state, record_plan);

@@ -1,0 +1,128 @@
+// Showcase: Concurrent HTTP/1.1 JSON Server & Client in Pure U-Lang
+// Demonstrates std.net, std.http, std.json (build + parse), async/await thread pool,
+// const declarations, compound assignments (+=), if expressions, if let, match expressions, and ?
+
+import std.net;
+import std.http;
+import std.json;
+import std.option;
+import std.result;
+
+const EXPECTED_REQUESTS: i32 = 2;
+
+fn build_health_json(port: i32) -> String {
+    var fields = vec_new<String>();
+    let k_ok = string_from("ok");
+    let v_ok = json_bool(true);
+    fields.push(json_field(&k_ok, &v_ok));
+
+    let k_status = string_from("status");
+    let v_status_raw = string_from("ready");
+    let v_status = json_string(&v_status_raw);
+    fields.push(json_field(&k_status, &v_status));
+
+    let k_port = string_from("port");
+    let v_port = json_int(port as i64);
+    fields.push(json_field(&k_port, &v_port));
+    return json_object(&fields);
+}
+
+fn build_echo_json(body: &String) -> String {
+    var fields = vec_new<String>();
+    let k_echo = string_from("echo");
+    let v_echo = json_string(body);
+    fields.push(json_field(&k_echo, &v_echo));
+
+    let k_len = string_from("len");
+    let v_len = json_int(string_len(body));
+    fields.push(json_field(&k_len, &v_len));
+    return json_object(&fields);
+}
+
+fn route_request(req: &HttpRequest, port: i32, json_ct: &String) -> String {
+    let health_path = string_from("/health");
+    let echo_path = string_from("/echo");
+    if string_eq(&req.path, &health_path) {
+        let body = build_health_json(port);
+        return http_format_response(HTTP_OK, json_ct, &body);
+    }
+    if string_eq(&req.path, &echo_path) {
+        let body = build_echo_json(&req.body);
+        return http_format_response(HTTP_CREATED, json_ct, &body);
+    }
+    let not_found = string_from("{\"error\":\"not_found\"}");
+    return http_format_response(HTTP_NOT_FOUND, json_ct, &not_found);
+}
+
+async fn serve_http(listener: TcpListener, port: i32) -> i32 {
+    var handled = 0;
+    let json_ct = string_from("application/json");
+    let bad_body = string_from("{\"error\":\"bad_request\"}");
+
+    while handled < EXPECTED_REQUESTS {
+        let accepted = listener.accept();
+        if let Result::Ok(stream) = accepted {
+            let raw_res = stream.read_str(8192);
+            if let Result::Ok(raw) = raw_res {
+                let parsed = http_parse_request(&raw);
+                let resp_wire = match parsed {
+                    Result::Ok(req) => route_request(&req, port, &json_ct),
+                    Result::Err(_) => http_format_response(HTTP_BAD_REQUEST, &json_ct, &bad_body),
+                };
+                let _w = stream.write_str(&resp_wire);
+            }
+            stream.close();
+            handled += 1;
+        }
+    }
+    listener.close();
+    return handled;
+}
+
+fn run_demo() -> Result<i32, String> {
+    let host = string_from("127.0.0.1");
+    let listener = tcp_listen(&host, 0)?;
+    let port = listener.local_port();
+
+    let server = serve_http(listener, port);
+
+    // 1. GET /health
+    let health_path = string_from("/health");
+    let health_res = http_get(&host, port, &health_path)?;
+    print(health_res.status);
+    let k_status = string_from("status");
+    if let Option::Some(st) = json_get_string(&health_res.body, &k_status) {
+        print(st);
+    }
+    let k_ok = string_from("ok");
+    if let Option::Some(ok_val) = json_get_bool(&health_res.body, &k_ok) {
+        print(ok_val);
+    }
+
+    // 2. POST /echo
+    let echo_path = string_from("/echo");
+    let text_ct = string_from("text/plain");
+    let payload = string_from("hello-http-json");
+    let echo_res = http_post(&host, port, &echo_path, &text_ct, &payload)?;
+    print(echo_res.status);
+    let k_echo = string_from("echo");
+    if let Option::Some(echoed) = json_get_string(&echo_res.body, &k_echo) {
+        print(echoed);
+    }
+    let k_len = string_from("len");
+    if let Option::Some(n) = json_get_int(&echo_res.body, &k_len) {
+        print(n);
+    }
+
+    let served = await server;
+    return Result<i32, String>::Ok(served);
+}
+
+fn main() {
+    let res = run_demo();
+    if let Result::Ok(n) = res {
+        print(n);
+    } else {
+        print(-1);
+    }
+}

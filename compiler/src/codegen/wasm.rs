@@ -51,6 +51,7 @@ impl<'a> WasmCGenerator<'a> {
         self.collect_generic_types();
         self.emit_preamble();
         self.emit_extern_decls(program);
+        self.emit_const_decls(program);
         self.emit_struct_forward_decls(program);
         self.emit_collection_typedefs();
         self.emit_struct_bodies(program);
@@ -432,6 +433,27 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
     }
 
     // ==================== Declarations ====================
+
+    fn emit_const_decls(&mut self, program: &Program) {
+        let mut folded: HashMap<String, crate::codegen::c::ConstVal> = HashMap::new();
+        for decl in &program.declarations {
+            if let Declaration::Const(c) = decl {
+                let init = if let Some(val) = crate::codegen::c::eval_const_expr(&c.value, &folded) {
+                    let lit = val.to_c_literal(&c.ty);
+                    folded.insert(c.name.clone(), val);
+                    lit
+                } else {
+                    self.emit_expr(&c.value)
+                };
+                let cname = c_ident(&c.name);
+                let decl_str = match c.ty {
+                    Type::Str => format!("U_UNUSED static const char* const {} = {};", cname, init),
+                    _ => format!("U_UNUSED static const {} {} = {};", self.type_to_c(&c.ty), cname, init),
+                };
+                self.emit_line(&decl_str);
+            }
+        }
+    }
 
     fn emit_extern_decls(&mut self, program: &Program) {
         for decl in &program.declarations {
@@ -2008,6 +2030,16 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 format!("(({})({}))", self.type_to_c(ty), self.emit_expr(inner))
             }
             ExprKind::Match { .. } => "0".to_string(),
+            ExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => format!(
+                "(({}) ? ({}) : ({}))",
+                self.emit_expr(condition),
+                self.emit_expr(then_expr),
+                self.emit_expr(else_expr)
+            ),
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
                 let recv_ty = self.type_info.expr_types.get(&receiver.id);

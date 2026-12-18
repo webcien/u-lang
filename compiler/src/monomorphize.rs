@@ -66,6 +66,7 @@ pub struct Monomorphizer {
 
     /// Concrete type metadata for call-site expression type inference.
     fn_returns: HashMap<String, Type>,
+    consts: HashMap<String, Type>,
     struct_fields: HashMap<String, HashMap<String, Type>>,
     enum_variants: HashMap<String, HashMap<String, Option<Type>>>,
     method_returns: HashMap<(String, String), Type>,
@@ -93,6 +94,7 @@ impl Monomorphizer {
             trait_impls: HashSet::new(),
             mangled_to_generic: HashMap::new(),
             fn_returns: HashMap::new(),
+            consts: HashMap::new(),
             struct_fields: HashMap::new(),
             enum_variants: HashMap::new(),
             method_returns: HashMap::new(),
@@ -175,6 +177,9 @@ impl Monomorphizer {
 
     fn index_concrete_decl_header(&mut self, decl: &Declaration) {
         match decl {
+            Declaration::Const(c) => {
+                self.consts.insert(c.name.clone(), c.ty.clone());
+            }
             Declaration::Trait(t) => {
                 self.known_traits.insert(t.name.clone());
             }
@@ -662,7 +667,7 @@ impl Monomorphizer {
                 Literal::Str(_) => Type::Str,
                 Literal::Null => Type::Ptr,
             }),
-            ExprKind::Ident(n) => env.lookup(n).cloned(),
+            ExprKind::Ident(n) => env.lookup(n).cloned().or_else(|| self.consts.get(n).cloned()),
             ExprKind::SelfValue => env.lookup("self").cloned(),
             ExprKind::StructInit { name, .. } => Some(Type::Named(name.clone())),
             ExprKind::EnumInit { enum_name, .. } => Some(Type::Named(enum_name.clone())),
@@ -703,6 +708,13 @@ impl Monomorphizer {
                 }
                 None
             }
+            ExprKind::If {
+                then_expr,
+                else_expr,
+                ..
+            } => self
+                .infer_expr_type(then_expr, env)
+                .or_else(|| self.infer_expr_type(else_expr, env)),
             ExprKind::Try(operand) => {
                 let inner = self.infer_expr_type(operand, env)?;
                 if let Type::Named(ename) = inner {
@@ -781,7 +793,8 @@ impl Monomorphizer {
                 | "net_tcp_listen"
                 | "net_tcp_accept"
                 | "net_tcp_connect"
-                | "net_tcp_write" => Some(Type::I64),
+                | "net_tcp_write"
+                | "str_find" => Some(Type::I64),
                 "string_eq"
                 | "fs_write_raw"
                 | "fs_exists"
@@ -846,6 +859,12 @@ impl Monomorphizer {
         reallocate_ids: bool,
     ) -> Declaration {
         match decl {
+            Declaration::Const(mut c) => {
+                let env = InferEnv::new();
+                c.ty = self.rewrite_type(c.ty, subst, c.span);
+                c.value = self.rewrite_expr(c.value, subst, &env, reallocate_ids);
+                Declaration::Const(c)
+            }
             Declaration::Function(f) => {
                 Declaration::Function(self.rewrite_fn(f, subst, reallocate_ids))
             }
@@ -1372,6 +1391,15 @@ impl Monomorphizer {
                     arms: new_arms,
                 }
             }
+            ExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => ExprKind::If {
+                condition: Box::new(self.rewrite_expr(*condition, subst, env, reallocate_ids)),
+                then_expr: Box::new(self.rewrite_expr(*then_expr, subst, env, reallocate_ids)),
+                else_expr: Box::new(self.rewrite_expr(*else_expr, subst, env, reallocate_ids)),
+            },
             ExprKind::MethodCall {
                 receiver,
                 method,

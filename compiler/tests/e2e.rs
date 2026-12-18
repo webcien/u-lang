@@ -1327,6 +1327,7 @@ fn e2e_all_examples_pass_static_check_and_showcase_examples_run() {
         "collections_demo.ul",
         "stdlib_usage.ul",
         "net_tcp_echo.ul",
+        "http_json_server.ul",
     ] {
         let src = std::fs::read_to_string(examples_dir.join(showcase))
             .unwrap_or_else(|e| panic!("failed to read {}: {}", showcase, e));
@@ -1543,6 +1544,113 @@ fn e2e_match_expressions_and_tcp_networking_zero_leaks() {
             }
         "#,
         "E0301",
+    );
+}
+
+#[test]
+fn e2e_const_compound_assign_if_expr_if_let_async_pool_and_http_json() {
+    let src = r#"
+        import std.option;
+        import std.json;
+
+        const BASE: i32 = 10;
+        const DOUBLED: i32 = BASE * 2 + 5;
+        const LABEL: str = "u-pool";
+
+        async fn leaf_task(n: i32) -> i32 {
+            return n * n;
+        }
+
+        // Nested async awaiting child futures: exercises cooperative help-while-waiting
+        // on the 4-worker bounded thread pool without deadlock!
+        async fn nested_task(n: i32) -> i32 {
+            let a = leaf_task(n);
+            let b = leaf_task(n + 1);
+            return (await a) + (await b);
+        }
+
+        fn main() {
+            // 1. Constants & compound assignments
+            var acc: i32 = DOUBLED; // 25
+            acc += 15; // 40
+            acc -= 4;  // 36
+            acc *= 2;  // 72
+            acc /= 3;  // 24
+            acc %= 10; // 4
+            print(acc);
+            print(LABEL);
+
+            // 2. `if` expression returning owned Strings (0 leaks)
+            let tag = if acc > 3 {
+                string_from("big")
+            } else if acc == 3 {
+                string_from("mid")
+            } else {
+                string_from("small")
+            };
+            print(tag);
+
+            // 3. `if let` on owned Option<String>
+            let opt = Option<String>::Some(string_from("if-let-ok"));
+            if let Option::Some(v) = opt {
+                print(v);
+            } else {
+                print("none");
+            }
+
+            // 4. Bounded thread pool stress: 8 nested tasks -> 24 total async tasks on 4 workers
+            var futs = vec_new<Future<i32>>();
+            for i in 1..9 {
+                futs.push(nested_task(i as i32));
+            }
+            var total: i32 = 0;
+            while futs.len() > 0 {
+                let f = futs.pop();
+                total += await f;
+            }
+            // sum_{i=1..8} (i^2 + (i+1)^2) = 204 + 284 = 488
+            print(total);
+
+            // 5. Pure-U JSON field extraction
+            let doc = string_from("{\"name\":\"U-Lang\",\"count\":42,\"active\":true}");
+            let k_name = string_from("name");
+            let k_count = string_from("count");
+            let k_active = string_from("active");
+            if let Option::Some(name) = json_get_string(&doc, &k_name) {
+                print(name);
+            }
+            if let Option::Some(cnt) = json_get_int(&doc, &k_count) {
+                print(cnt);
+            }
+            if let Option::Some(act) = json_get_bool(&doc, &k_active) {
+                print(act);
+            }
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "4\nu-pool\nbig\nif-let-ok\n488\nU-Lang\n42\ntrue\n");
+
+    // Verify http_json_server.ul produces exact HTTP/1.1 + JSON output with 0 leaks
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let http_src = std::fs::read_to_string(repo_root.join("examples").join("http_json_server.ul"))
+        .expect("read http_json_server.ul");
+    let (http_code, http_out) = compile_and_run(&http_src);
+    assert_eq!(http_code, 0);
+    assert_eq!(http_out, "200\nready\ntrue\n201\nhello-http-json\n15\n2\n");
+
+    // Mutating a const must be rejected with E0308
+    expect_error_code(
+        r#"
+            const LIMIT: i32 = 10;
+            fn main() {
+                LIMIT += 1;
+            }
+        "#,
+        "E0308",
     );
 }
 

@@ -35,6 +35,7 @@ pub enum TokenKind {
     Ui,
     Import,
     Pub,
+    Const,
     As,
     SelfValue,
 
@@ -46,10 +47,15 @@ pub enum TokenKind {
 
     // Operators
     Plus,       // +
+    PlusEq,     // +=
     Minus,      // -
+    MinusEq,    // -=
     Star,       // *
+    StarEq,     // *=
     Slash,      // /
+    SlashEq,    // /=
     Percent,    // %
+    PercentEq,  // %=
     Eq,         // =
     EqEq,       // ==
     Bang,       // !
@@ -236,13 +242,39 @@ impl<'a> Lexer<'a> {
             }
             ';' => TokenKind::Semicolon,
             '?' => TokenKind::Question,
-            '+' => TokenKind::Plus,
-            '*' => TokenKind::Star,
-            '/' => TokenKind::Slash,
-            '%' => TokenKind::Percent,
+            '+' => {
+                if self.match_char('=') {
+                    TokenKind::PlusEq
+                } else {
+                    TokenKind::Plus
+                }
+            }
+            '*' => {
+                if self.match_char('=') {
+                    TokenKind::StarEq
+                } else {
+                    TokenKind::Star
+                }
+            }
+            '/' => {
+                if self.match_char('=') {
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            '%' => {
+                if self.match_char('=') {
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
             '-' => {
                 if self.match_char('>') {
                     TokenKind::Arrow
+                } else if self.match_char('=') {
+                    TokenKind::MinusEq
                 } else {
                     TokenKind::Minus
                 }
@@ -521,6 +553,7 @@ impl<'a> Lexer<'a> {
             "ui" => TokenKind::Ui,
             "import" => TokenKind::Import,
             "pub" => TokenKind::Pub,
+            "const" => TokenKind::Const,
             "as" => TokenKind::As,
             "self" => TokenKind::SelfValue,
             _ => TokenKind::Ident(text.to_string()),
