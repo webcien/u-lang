@@ -123,7 +123,7 @@ impl Parser {
     fn parse_declaration(&mut self) -> Result<Declaration, Diagnostic> {
         match &self.peek().kind {
             TokenKind::Import => Ok(Declaration::Import(self.parse_import()?)),
-            TokenKind::Fn => Ok(Declaration::Function(self.parse_function(None)?)),
+            TokenKind::Async | TokenKind::Fn => Ok(Declaration::Function(self.parse_function(None)?)),
             TokenKind::Type | TokenKind::Struct => Ok(Declaration::Struct(self.parse_struct()?)),
             TokenKind::Enum => Ok(Declaration::Enum(self.parse_enum()?)),
             TokenKind::Trait => Ok(Declaration::Trait(self.parse_trait()?)),
@@ -487,7 +487,15 @@ impl Parser {
     }
 
     fn parse_function(&mut self, self_type: Option<&str>) -> Result<FunctionDecl, Diagnostic> {
-        let start = self.expect(&TokenKind::Fn, "expected 'fn'")?.span;
+        let mut is_async = false;
+        let start = if self.match_kind(&TokenKind::Async) {
+            is_async = true;
+            let async_span = self.previous().span;
+            self.expect(&TokenKind::Fn, "expected 'fn' after 'async'")?;
+            async_span
+        } else {
+            self.expect(&TokenKind::Fn, "expected 'fn'")?.span
+        };
         let (name, _) = self.expect_ident("expected function name")?;
         let type_params = self.parse_type_param_list()?;
         self.expect(&TokenKind::LParen, "expected '(' after function name")?;
@@ -503,6 +511,7 @@ impl Parser {
         Ok(FunctionDecl {
             id,
             name,
+            is_async,
             type_params,
             params,
             return_type,
@@ -655,6 +664,12 @@ impl Parser {
                 let val = self.parse_type()?;
                 self.expect(&TokenKind::Gt, "expected '>' after HashMap value type")?;
                 Ok(Type::HashMap(Box::new(key), Box::new(val)))
+            }
+            "Future" => {
+                self.expect(&TokenKind::Lt, "expected '<' after 'Future'")?;
+                let inner = self.parse_type()?;
+                self.expect(&TokenKind::Gt, "expected '>' after Future inner type")?;
+                Ok(Type::Future(Box::new(inner)))
             }
             other => {
                 if other.is_empty() {
@@ -1232,6 +1247,15 @@ impl Parser {
                     op: UnaryOp::Deref,
                     operand: Box::new(operand),
                 },
+                span,
+            });
+        }
+        if self.match_kind(&TokenKind::Await) {
+            let operand = self.parse_unary()?;
+            let span = start.merge(operand.span);
+            return Ok(Expression {
+                id: self.alloc_id(),
+                kind: ExprKind::Await(Box::new(operand)),
                 span,
             });
         }

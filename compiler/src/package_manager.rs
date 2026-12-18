@@ -7,12 +7,14 @@
 // - ul publish: Publish to registry
 // - ul update: Update dependencies
 
+use crate::lockfile::{LockedPackage, Lockfile, LOCKFILE_NAME};
+use crate::semver::{DependencySolver, Version, VersionReq};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -218,15 +220,22 @@ path = "src/main.ul"
     // ========================================================================
 
     pub fn install(&self, package_name: &str, version: Option<&str>) -> Result<(), String> {
+        let _ = self.install_and_record(package_name, version, None)?;
+        Ok(())
+    }
+
+    fn install_and_record(
+        &self,
+        package_name: &str,
+        version: Option<&str>,
+        lockfile: Option<&mut Lockfile>,
+    ) -> Result<LockedPackage, String> {
         validate_package_name(package_name)?;
-        let version_str = version.unwrap_or("latest");
-        if version_str != "latest" && !self.is_valid_semver(version_str) {
-            return Err(format!("Invalid package version '{}'", version_str));
-        }
+        let version_str = version.unwrap_or("latest").trim();
 
         println!("Installing {} {}...", package_name, version_str);
 
-        // Resolve "latest" through the registry index.
+        // Resolve "latest" or a SemVer requirement (e.g. "^1.2.0", ">=1.0, <2.0") through the registry index.
         let version = if version_str == "latest" {
             let resolved = self.resolve_latest(package_name)?;
             if !self.is_valid_semver(&resolved) {
@@ -236,15 +245,31 @@ path = "src/main.ul"
                 ));
             }
             resolved
-        } else {
+        } else if self.is_valid_semver(version_str) {
             version_str.to_string()
+        } else {
+            let req: VersionReq = version_str
+                .parse()
+                .map_err(|e| format!("Invalid package version or requirement '{}': {}", version_str, e))?;
+            self.resolve_matching_version(package_name, &req)?
         };
 
         // Check if package exists in cache
         let cache_path = self.cache_dir.join(package_name).join(&version);
         if cache_path.exists() {
             println!("Package already in cache: {}", cache_path.display());
-            return Ok(());
+            let locked = LockedPackage {
+                name: package_name.to_string(),
+                version: version.clone(),
+                source: format!("registry+{}", self.registry_url),
+                sha256: lockfile
+                    .as_ref()
+                    .and_then(|lf| lf.find_package(package_name, &version))
+                    .map(|p| p.sha256.clone())
+                    .unwrap_or_default(),
+                dependencies: Vec::new(),
+            };
+            return Ok(locked);
         }
 
         // Download bundle from registry
@@ -262,14 +287,22 @@ path = "src/main.ul"
         let bundle: PackageBundle = serde_json::from_str(&body)
             .map_err(|e| format!("Invalid package bundle: {}", e))?;
 
+        let actual_hash = compute_bundle_sha256(&bundle.manifest, &bundle.files);
+
         // Verify SHA-256 integrity checksum if provided by the registry
         if let Some(expected_hash) = &bundle.sha256 {
-            let actual_hash = compute_bundle_sha256(&bundle.manifest, &bundle.files);
             if !expected_hash.eq_ignore_ascii_case(&actual_hash) {
                 return Err(format!(
                     "SHA-256 checksum mismatch for {} {}: expected {}, computed {}",
                     package_name, version, expected_hash, actual_hash
                 ));
+            }
+        }
+
+        // Verify against existing ul.lock entry if present
+        if let Some(lf) = lockfile.as_deref() {
+            if lf.find_package(package_name, &version).is_some() {
+                lf.verify_package(package_name, &version, &actual_hash)?;
             }
         }
 
@@ -293,6 +326,17 @@ path = "src/main.ul"
                 .map_err(|e| format!("Failed to write {}: {}", dest.display(), e))?;
         }
 
+        let locked = LockedPackage {
+            name: package_name.to_string(),
+            version: version.clone(),
+            source: format!("registry+{}", self.registry_url),
+            sha256: actual_hash,
+            dependencies: Vec::new(),
+        };
+        if let Some(lf) = lockfile {
+            lf.upsert_package(locked.clone());
+        }
+
         println!(
             "Installed {} {} ({} files) to {}",
             package_name,
@@ -300,11 +344,49 @@ path = "src/main.ul"
             bundle.files.len(),
             cache_path.display()
         );
-        Ok(())
+        Ok(locked)
     }
 
     /// Query the registry index to find the latest version of a package.
     fn resolve_latest(&self, package_name: &str) -> Result<String, String> {
+        let entry = self.fetch_index_entry(package_name)?;
+        let parsed: Vec<Version> = entry
+            .versions
+            .iter()
+            .filter_map(|v| v.parse::<Version>().ok())
+            .collect();
+        if let Some(best) = parsed.iter().max() {
+            return Ok(best.to_string());
+        }
+        entry
+            .latest
+            .or_else(|| entry.versions.last().cloned())
+            .ok_or_else(|| format!("No versions available for '{}'", package_name))
+    }
+
+    /// Query the registry index and pick the highest SemVer version matching `req`.
+    fn resolve_matching_version(
+        &self,
+        package_name: &str,
+        req: &VersionReq,
+    ) -> Result<String, String> {
+        let entry = self.fetch_index_entry(package_name)?;
+        let parsed: Vec<Version> = entry
+            .versions
+            .iter()
+            .filter_map(|v| v.parse::<Version>().ok())
+            .collect();
+        req.select_best(&parsed)
+            .map(|v| v.to_string())
+            .ok_or_else(|| {
+                format!(
+                    "No published version of '{}' satisfies requirement '{}'",
+                    package_name, req
+                )
+            })
+    }
+
+    fn fetch_index_entry(&self, package_name: &str) -> Result<PackageIndexEntry, String> {
         let url = format!("{}/packages/{}", self.registry_url, package_name);
         let (status, body) = self.http_request("GET", &url, None)?;
         if status != 200 {
@@ -313,12 +395,7 @@ path = "src/main.ul"
                 package_name, status
             ));
         }
-        let entry: PackageIndexEntry = serde_json::from_str(&body)
-            .map_err(|e| format!("Invalid registry response: {}", e))?;
-        entry
-            .latest
-            .or_else(|| entry.versions.last().cloned())
-            .ok_or_else(|| format!("No versions available for '{}'", package_name))
+        serde_json::from_str(&body).map_err(|e| format!("Invalid registry response: {}", e))
     }
 
     pub fn install_from_git(&self, git_url: &str, tag: Option<&str>) -> Result<(), String> {
@@ -433,12 +510,7 @@ path = "src/main.ul"
     }
 
     fn is_valid_semver(&self, version: &str) -> bool {
-        let parts: Vec<&str> = version.split('.').collect();
-        if parts.len() != 3 {
-            return false;
-        }
-
-        parts.iter().all(|part| part.parse::<u32>().is_ok())
+        version.parse::<Version>().is_ok()
     }
 
     /// Recursively collect package source files (text) into a path->contents map.
@@ -492,10 +564,8 @@ path = "src/main.ul"
         }
     }
 
-    /// Perform a minimal HTTP/1.1 request against an `http://` registry.
-    ///
-    /// HTTPS is not supported without a TLS stack; use a local registry or a
-    /// TLS-terminating reverse proxy in front of the registry.
+    /// Perform an HTTP/HTTPS request (native pure-Rust TLS via `ureq` + `rustls`)
+    /// with 15-second timeout, 16 MiB body cap, and optional Bearer token authentication.
     fn http_request(
         &self,
         method: &str,
@@ -503,50 +573,48 @@ path = "src/main.ul"
         body: Option<&[u8]>,
     ) -> Result<(u16, String), String> {
         const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap
-        let (host, port, path) = parse_http_url(url)?;
+        let _ = parse_http_url(url)?;
 
-        let mut stream = TcpStream::connect((host.as_str(), port))
-            .map_err(|e| format!("Failed to connect to {}:{}: {}", host, port, e))?;
-        let timeout = std::time::Duration::from_secs(15);
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(15))
+            .timeout_write(Duration::from_secs(15))
+            .build();
 
-        let payload = body.unwrap_or(&[]);
-        let auth_header = match std::env::var("UL_REGISTRY_TOKEN") {
-            Ok(tok) if !tok.is_empty() && !tok.chars().any(|c| c == '\r' || c == '\n') => {
-                format!("Authorization: Bearer {}\r\n", tok)
+        let mut req = agent
+            .request(method, url)
+            .set("Content-Type", "application/json");
+
+        if let Ok(tok) = std::env::var("UL_REGISTRY_TOKEN") {
+            if !tok.is_empty() && !tok.chars().any(|c| c == '\r' || c == '\n') {
+                req = req.set("Authorization", &format!("Bearer {}", tok));
             }
-            _ => String::new(),
-        };
-        let request = format!(
-            "{} {} HTTP/1.1\r\nHost: {}:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            method,
-            path,
-            host,
-            port,
-            auth_header,
-            payload.len()
-        );
-
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| format!("Failed to send request: {}", e))?;
-        if !payload.is_empty() {
-            stream
-                .write_all(payload)
-                .map_err(|e| format!("Failed to send body: {}", e))?;
         }
 
-        let mut response = Vec::new();
-        stream
+        let response = match body {
+            Some(bytes) => req.send_bytes(bytes),
+            None => req.call(),
+        };
+
+        let resp = match response {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => {
+                return Err(format!("HTTP transport error for {}: {}", url, t));
+            }
+        };
+
+        let status = resp.status();
+        let mut raw = Vec::new();
+        resp.into_reader()
             .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut response)
-            .map_err(|e| format!("Failed to read response: {}", e))?;
-        if response.len() as u64 > MAX_RESPONSE_BYTES {
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Failed to read response from {}: {}", url, e))?;
+        if raw.len() as u64 > MAX_RESPONSE_BYTES {
             return Err("Registry response exceeded 16 MiB safety limit".to_string());
         }
-
-        parse_http_response(&response)
+        let body_str = String::from_utf8_lossy(&raw).to_string();
+        Ok((status, body_str))
     }
 
     // ========================================================================
@@ -568,28 +636,36 @@ path = "src/main.ul"
             return Ok(());
         }
 
-        for (dep_name, _dep_spec) in &package.dependencies {
-            let url = format!("{}/packages/{}", self.registry_url, dep_name);
-            match self.http_request("GET", &url, None) {
-                Ok((200, body)) => {
-                    if let Ok(entry) = serde_json::from_str::<PackageIndexEntry>(&body) {
-                        let latest = entry
-                            .latest
-                            .clone()
-                            .or_else(|| entry.versions.last().cloned())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        println!("  {} -> latest {}", dep_name, latest);
-                        // Refresh the cached copy.
-                        let _ = self.install(dep_name, Some(&latest));
-                    }
-                }
-                Ok((status, _)) => {
-                    println!("  {} -> registry returned HTTP {}", dep_name, status);
+        let lock_path = manifest_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(LOCKFILE_NAME);
+        let mut lockfile = if lock_path.is_file() {
+            Lockfile::read_from(&lock_path).unwrap_or_else(|_| Lockfile::new())
+        } else {
+            Lockfile::new()
+        };
+
+        let mut updated_any = false;
+        for (dep_name, dep_spec) in &package.dependencies {
+            let req_str = match dep_spec {
+                Dependency::Simple(s) => s.as_str(),
+                Dependency::Detailed(d) => d.version.as_deref().unwrap_or("*"),
+            };
+            match self.install_and_record(dep_name, Some(req_str), Some(&mut lockfile)) {
+                Ok(locked) => {
+                    println!("  {} ({}) -> {}", dep_name, req_str, locked.version);
+                    updated_any = true;
                 }
                 Err(e) => {
-                    println!("  {} -> could not check: {}", dep_name, e);
+                    println!("  {} -> could not update: {}", dep_name, e);
                 }
             }
+        }
+
+        if updated_any {
+            lockfile.write_to(&lock_path)?;
+            println!("Wrote lockfile: {}", lock_path.display());
         }
 
         println!("✓ Dependency update check complete.");
@@ -610,70 +686,70 @@ path = "src/main.ul"
 }
 
 // ============================================================================
-// Dependency Resolution
+// Dependency Resolution (backed by SemVer DependencySolver)
 // ============================================================================
 
 pub struct DependencyResolver {
-    packages: HashMap<String, Package>,
+    solver: DependencySolver,
 }
 
 impl DependencyResolver {
     pub fn new() -> Self {
         DependencyResolver {
-            packages: HashMap::new(),
+            solver: DependencySolver::new(),
         }
     }
 
-    pub fn resolve(&mut self, root_package: &Package) -> Result<Vec<String>, String> {
-        let mut resolved = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-
-        self.resolve_recursive(&root_package.package.name, &mut resolved, &mut visited)?;
-
-        Ok(resolved)
-    }
-
-    fn resolve_recursive(
-        &self,
-        package_name: &str,
-        resolved: &mut Vec<String>,
-        visited: &mut std::collections::HashSet<String>,
-    ) -> Result<(), String> {
-        if visited.contains(package_name) {
-            return Ok(());
+    pub fn add_package(&mut self, pkg: &Package) -> Result<(), String> {
+        let ver: Version = pkg
+            .package
+            .version
+            .parse()
+            .map_err(|e| format!("Invalid version for '{}': {}", pkg.package.name, e))?;
+        let mut deps = Vec::new();
+        for (name, spec) in &pkg.dependencies {
+            let raw = match spec {
+                Dependency::Simple(s) => s.as_str(),
+                Dependency::Detailed(d) => d.version.as_deref().unwrap_or("*"),
+            };
+            let req: VersionReq = raw
+                .parse()
+                .map_err(|e| format!("Invalid requirement '{}' for '{}': {}", raw, name, e))?;
+            deps.push((name.clone(), req));
         }
-
-        visited.insert(package_name.to_string());
-
-        // Get package dependencies
-        if let Some(package) = self.packages.get(package_name) {
-            for (dep_name, _dep_spec) in &package.dependencies {
-                self.resolve_recursive(dep_name, resolved, visited)?;
-            }
-        }
-
-        resolved.push(package_name.to_string());
+        self.solver.add_package(pkg.package.name.clone(), ver, deps);
         Ok(())
+    }
+
+    pub fn resolve(&mut self, root_package: &Package) -> Result<Vec<(String, Version)>, String> {
+        let mut root_deps = Vec::new();
+        for (name, spec) in &root_package.dependencies {
+            let raw = match spec {
+                Dependency::Simple(s) => s.as_str(),
+                Dependency::Detailed(d) => d.version.as_deref().unwrap_or("*"),
+            };
+            let req: VersionReq = raw
+                .parse()
+                .map_err(|e| format!("Invalid requirement '{}' for '{}': {}", raw, name, e))?;
+            root_deps.push((name.clone(), req));
+        }
+        self.solver.resolve(&root_deps)
     }
 }
 
 // ============================================================================
-// HTTP Helpers (minimal, std-only)
+// URL Validation Helpers
 // ============================================================================
 
-/// Parse an `http://host[:port]/path` URL into (host, port, path), rejecting CRLF/whitespace injection.
+/// Parse an `http://` or `https://` URL into `(host, port, path)`, rejecting CRLF/whitespace injection.
 fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL contains invalid control or whitespace characters".to_string());
     }
-    let rest = if let Some(r) = url.strip_prefix("http://") {
-        r
-    } else if url.starts_with("https://") {
-        return Err(
-            "HTTPS is not supported by the built-in client; use an http:// registry \
-             or a TLS-terminating proxy"
-                .to_string(),
-        );
+    let (rest, default_port) = if let Some(r) = url.strip_prefix("http://") {
+        (r, 80u16)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        (r, 443u16)
     } else {
         return Err(format!("Unsupported URL scheme: {}", url));
     };
@@ -689,7 +765,7 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
             p.parse::<u16>()
                 .map_err(|_| format!("Invalid port in URL: {}", url))?,
         ),
-        None => (authority.to_string(), 80),
+        None => (authority.to_string(), default_port),
     };
 
     if host.is_empty() {
@@ -697,26 +773,6 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
     }
 
     Ok((host, port, path.to_string()))
-}
-
-/// Parse a raw HTTP/1.1 response into (status_code, body).
-fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Malformed HTTP response (no header terminator)".to_string())?;
-
-    let head = String::from_utf8_lossy(&raw[..split]);
-    let body = String::from_utf8_lossy(&raw[split + 4..]).to_string();
-
-    let status_line = head.lines().next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("Malformed status line: {}", status_line))?;
-
-    Ok((status, body))
 }
 
 // ============================================================================
@@ -967,24 +1023,14 @@ mod tests {
             ("example.com".to_string(), 80, "/".to_string())
         );
         assert_eq!(
+            parse_http_url("https://packages.u-lang.dev/api/v1").unwrap(),
+            ("packages.u-lang.dev".to_string(), 443, "/api/v1".to_string())
+        );
+        assert_eq!(
             parse_http_url("http://host:9000").unwrap(),
             ("host".to_string(), 9000, "/".to_string())
         );
-        assert!(parse_http_url("https://example.com").is_err());
         assert!(parse_http_url("ftp://example.com").is_err());
-    }
-
-    #[test]
-    fn test_parse_http_response() {
-        let raw = b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok";
-        let (status, body) = parse_http_response(raw).unwrap();
-        assert_eq!(status, 201);
-        assert_eq!(body, "ok");
-
-        let notfound = b"HTTP/1.1 404 Not Found\r\n\r\n";
-        let (status, body) = parse_http_response(notfound).unwrap();
-        assert_eq!(status, 404);
-        assert_eq!(body, "");
     }
 
     #[test]

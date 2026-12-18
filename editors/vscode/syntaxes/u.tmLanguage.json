@@ -45,7 +45,7 @@
         },
         {
           "name": "keyword.other.modifier.u",
-          "match": "\\b(pub|priv|mut|const|impl|trait|type|match|spawn|send)\\b"
+          "match": "\\b(async|pub|priv|mut|const|impl|trait|type|match|spawn|send)\\b"
         },
         {
           "name": "constant.language.u",
@@ -111,7 +111,7 @@
         },
         {
           "name": "support.type.u",
-          "match": "\\b(Option|Result|Vec|HashMap|String|Box)\\b"
+          "match": "\\b(Option|Result|Vec|HashMap|String|Box|Future)\\b"
         },
         {
           "name": "entity.name.type.u",

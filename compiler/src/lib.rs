@@ -11,12 +11,14 @@ pub mod diagnostics;
 pub mod formatter;
 pub mod lexer;
 pub mod linter;
+pub mod lockfile;
 pub mod module_loader;
 pub mod monomorphize;
 pub mod optimizer;
 pub mod ownership_checker;
 pub mod package_manager;
 pub mod parser;
+pub mod semver;
 pub mod type_checker;
 
 use diagnostics::Diagnostic;
@@ -26,6 +28,7 @@ use std::path::Path;
 pub struct CompileOutput {
     pub c_code: String,
     pub has_gui: bool,
+    pub uses_async: bool,
 }
 
 /// Check an in-memory U source string (resolving imports relative to `base_dir` if provided).
@@ -76,8 +79,16 @@ pub fn compile_to_c_with_dir(
         .declarations
         .iter()
         .any(|d| matches!(d, ast::Declaration::UiBlock(_)));
+    let uses_async = program
+        .declarations
+        .iter()
+        .any(|d| matches!(d, ast::Declaration::Function(f) if f.is_async));
     let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
-    Ok(CompileOutput { c_code, has_gui })
+    Ok(CompileOutput {
+        c_code,
+        has_gui,
+        uses_async,
+    })
 }
 
 /// Compile an in-memory U source string to ISO C99.
@@ -106,6 +117,7 @@ pub fn compile_to_wasm_c_with_dir(
     Ok(CompileOutput {
         c_code,
         has_gui: false,
+        uses_async: false,
     })
 }
 

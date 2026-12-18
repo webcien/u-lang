@@ -851,6 +851,10 @@ impl<'a> OwnershipChecker<'a> {
                     self.check_expr(operand, false, state, record_plan);
                 }
             }
+            ExprKind::Await(operand) => {
+                // `await fut` consumes ownership of the `Future<T>` so it cannot be awaited twice.
+                self.check_expr(operand, true, state, record_plan);
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.check_expr(left, false, state, record_plan);
                 self.check_expr(right, false, state, record_plan);

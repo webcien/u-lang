@@ -25,6 +25,8 @@ pub enum Type {
     Vec(Box<Type>),
     /// Heap-allocated owned hash map (`HashMap<K, V>`), Move + auto-dropped.
     HashMap(Box<Type>, Box<Type>),
+    /// Asynchronous computation handle (`Future<T>`), Move + auto-dropped.
+    Future(Box<Type>),
     /// Rust-style reference (`&T` immutable or `&mut T` mutable).
     Ref {
         mutable: bool,
@@ -66,6 +68,7 @@ impl Type {
             | Type::Box(_)
             | Type::Vec(_)
             | Type::HashMap(_, _)
+            | Type::Future(_)
             | Type::Named(_)
             | Type::Generic { .. } => false,
         }
@@ -94,6 +97,7 @@ impl fmt::Display for Type {
             Type::Box(inner) => write!(f, "Box<{}>", inner),
             Type::Vec(inner) => write!(f, "Vec<{}>", inner),
             Type::HashMap(k, v) => write!(f, "HashMap<{}, {}>", k, v),
+            Type::Future(inner) => write!(f, "Future<{}>", inner),
             Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
             Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
             Type::Named(name) => write!(f, "{}", name),
@@ -155,6 +159,7 @@ pub struct Param {
 pub struct FunctionDecl {
     pub id: NodeId,
     pub name: String,
+    pub is_async: bool,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub return_type: Type,
@@ -400,6 +405,7 @@ pub enum ExprKind {
     Spawn {
         actor_name: String,
     },
+    Await(Box<Expression>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

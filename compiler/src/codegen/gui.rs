@@ -50,6 +50,7 @@ struct GuiEmitter<'a> {
     callbacks: HashMap<String, CallbackKind>,
     needed_thunks: BTreeSet<String>,
     ui_blocks: Vec<&'a UiBlock>,
+    next_textfield_id: i32,
 }
 
 /// Emits ISO C99 rendering and launch functions for all `Declaration::UiBlock` items
@@ -86,6 +87,7 @@ pub fn emit_ui_blocks(program: &Program) -> Option<String> {
         callbacks,
         needed_thunks: BTreeSet::new(),
         ui_blocks,
+        next_textfield_id: 0,
     };
 
     Some(emitter.generate())
@@ -133,6 +135,7 @@ impl<'a> GuiEmitter<'a> {
         out.push_str("    if (!ctx) {\n        return;\n    }\n");
         let _ = writeln!(out, "    u_gui_clear(ctx, {});", clear_bg.to_c_literal());
 
+        self.next_textfield_id = 0;
         self.emit_widget(&ui.root, 0, 0, root_w, root_h, true, out);
 
         out.push_str("}\n\n");
@@ -340,15 +343,70 @@ impl<'a> GuiEmitter<'a> {
                 let placeholder = prop_str(widget, "placeholder").unwrap_or("");
                 let tw = prop_int(widget, "width").unwrap_or(220).max(1);
                 let th = prop_int(widget, "height").unwrap_or(34).max(1);
+                let tf_id = prop_int(widget, "id").unwrap_or_else(|| {
+                    let id = self.next_textfield_id;
+                    self.next_textfield_id += 1;
+                    id
+                });
                 let _ = writeln!(
                     out,
-                    "    u_gui_draw_textfield(ctx, {}, {}, {}, {}, \"{}\");",
+                    "    u_gui_draw_textfield_id(ctx, {}, {}, {}, {}, {}, \"{}\");",
+                    tf_id,
                     wx,
                     wy,
                     tw,
                     th,
                     escape_c_string(placeholder)
                 );
+            }
+
+            "ScrollView" => {
+                let sw = prop_int(widget, "width").unwrap_or(w).max(1);
+                let sh = prop_int(widget, "height").unwrap_or(h).max(1);
+                let pad = prop_int(widget, "padding").unwrap_or(0).max(0);
+                let spacing = prop_int(widget, "spacing")
+                    .unwrap_or(DEFAULT_SPACING)
+                    .max(0);
+
+                if let Some(bg) = prop_color(widget, &["background", "color"]) {
+                    let _ = writeln!(
+                        out,
+                        "    u_gui_draw_rect(ctx, {}, {}, {}, {}, {});",
+                        wx,
+                        wy,
+                        sw,
+                        sh,
+                        bg.to_c_literal()
+                    );
+                }
+
+                let inner_x = wx + pad;
+                let inner_w = (sw - 2 * pad).max(0);
+                let children = collect_children(widget);
+                let mut content_h = 2 * pad;
+                for (idx, child) in children.iter().enumerate() {
+                    let (_, ch) = measure_widget(child, inner_w);
+                    content_h += ch;
+                    if idx + 1 < children.len() {
+                        content_h += spacing;
+                    }
+                }
+                let content_h = prop_int(widget, "contentHeight")
+                    .unwrap_or(content_h)
+                    .max(sh);
+
+                let _ = writeln!(
+                    out,
+                    "    u_gui_begin_scroll(ctx, {}, {}, {}, {}, {});",
+                    wx, wy, sw, sh, content_h
+                );
+                let mut cur_y = wy + pad;
+                for child in children {
+                    let (child_w, child_h) = measure_widget(child, inner_w);
+                    self.emit_widget(child, inner_x, cur_y, child_w, child_h, false, out);
+                    cur_y += child_h + spacing;
+                }
+                out.push_str("    u_gui_end_scroll(ctx);\n");
             }
 
             "Spacer" => {
@@ -402,7 +460,7 @@ impl<'a> GuiEmitter<'a> {
 /* ==================== Layout Measurement ==================== */
 
 fn is_layout_container(kind: &str) -> bool {
-    matches!(kind, "Container" | "Column" | "Row")
+    matches!(kind, "Container" | "Column" | "Row" | "ScrollView")
 }
 
 fn measure_button(widget: &Widget, label: &str) -> (i32, i32) {
@@ -536,6 +594,12 @@ fn measure_widget(widget: &Widget, avail_w: i32) -> (i32, i32) {
         "TextField" => {
             let w = prop_int(widget, "width").unwrap_or(220).max(1);
             let h = prop_int(widget, "height").unwrap_or(34).max(1);
+            (w, h)
+        }
+
+        "ScrollView" => {
+            let w = prop_int(widget, "width").unwrap_or(avail_w.max(200)).max(1);
+            let h = prop_int(widget, "height").unwrap_or(240).max(1);
             (w, h)
         }
 
@@ -764,6 +828,7 @@ mod tests {
         Declaration::Function(FunctionDecl {
             id: 0,
             name: name.to_string(),
+            is_async: false,
             type_params: Vec::new(),
             params: Vec::new(),
             return_type: Type::Void,
@@ -934,7 +999,7 @@ mod tests {
         // Text at (20, 20), height = max(24+6, 7*3+4) = 30 -> next y = 20 + 30 + 12 = 62
         assert!(code.contains("u_gui_draw_text(ctx, 20, 20, \"Hello \\\"U\\\"\\nLine2\", 24, (u_gui_color_t){ 0u, 0u, 0u, 255u });"));
         // TextField at (20, 62), height = 36 -> next y = 62 + 36 + 12 = 110
-        assert!(code.contains("u_gui_draw_textfield(ctx, 20, 62, 240, 36, \"Name...\");"));
+        assert!(code.contains("u_gui_draw_textfield_id(ctx, 0, 20, 62, 240, 36, \"Name...\");"));
 
         // Row horizontal advancement at y = 110:
         // First button at (20, 110, 100, 36) wired to u_fn_on_save
@@ -950,6 +1015,7 @@ mod tests {
                 Declaration::Function(FunctionDecl {
                     id: 1,
                     name: "inc_counter".to_string(),
+                    is_async: false,
                     type_params: Vec::new(),
                     params: Vec::new(),
                     return_type: Type::I32,
@@ -974,5 +1040,41 @@ mod tests {
         assert!(code.contains("static void u_gui_cb_thunk_inc_counter(void)"));
         assert!(code.contains("(void)u_fn_inc_counter();"));
         assert!(code.contains("u_gui_cb_thunk_inc_counter);"));
+    }
+
+    #[test]
+    fn emits_scrollview_begin_and_end() {
+        let root = widget(
+            "ScrollView",
+            vec![
+                ("width", WidgetValue::Int(300)),
+                ("height", WidgetValue::Int(150)),
+                ("padding", WidgetValue::Int(8)),
+                (
+                    "children",
+                    WidgetValue::List(vec![
+                        WidgetValue::Widget(Box::new(widget(
+                            "Text",
+                            vec![("content", WidgetValue::String("Row 1".to_string()))],
+                        ))),
+                        WidgetValue::Widget(Box::new(widget(
+                            "TextField",
+                            vec![("placeholder", WidgetValue::String("Search".to_string()))],
+                        ))),
+                    ]),
+                ),
+            ],
+        );
+        let program = Program {
+            declarations: vec![Declaration::UiBlock(UiBlock {
+                name: "scrollable".to_string(),
+                root,
+                span: Span::default(),
+            })],
+        };
+        let code = emit_ui_blocks(&program).expect("expected UI codegen output");
+        assert!(code.contains("u_gui_begin_scroll(ctx, 0, 0, 300, 150,"));
+        assert!(code.contains("u_gui_draw_textfield_id(ctx, 0,"));
+        assert!(code.contains("u_gui_end_scroll(ctx);"));
     }
 }

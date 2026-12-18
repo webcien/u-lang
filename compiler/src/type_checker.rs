@@ -131,7 +131,7 @@ impl TypeInfo {
     /// Returns true if a value of type `ty` owns heap resources and must be dropped.
     pub fn type_needs_drop(&self, ty: &Type) -> bool {
         match ty {
-            Type::OwnedStr | Type::Box(_) | Type::Vec(_) | Type::HashMap(_, _) => true,
+            Type::OwnedStr | Type::Box(_) | Type::Vec(_) | Type::HashMap(_, _) | Type::Future(_) => true,
             Type::Named(name) => self
                 .structs
                 .get(name)
@@ -335,12 +335,24 @@ impl TypeChecker {
                         );
                         continue;
                     }
+                    if f.is_async && f.name == "main" {
+                        self.error(
+                            "E0321",
+                            "'main' function cannot be declared 'async'",
+                            f.span,
+                        );
+                    }
+                    let ext_ret = if f.is_async {
+                        Type::Future(Box::new(f.return_type.clone()))
+                    } else {
+                        f.return_type.clone()
+                    };
                     self.info.functions.insert(
                         f.name.clone(),
                         FunctionSig {
                             name: f.name.clone(),
                             params: f.params.iter().map(|p| p.ty.clone()).collect(),
-                            return_type: f.return_type.clone(),
+                            return_type: ext_ret,
                             is_extern: false,
                             is_variadic: false,
                         },
@@ -565,7 +577,9 @@ impl TypeChecker {
                     self.error("E0215", format!("unknown type '{}'", name), span);
                 }
             }
-            Type::Box(inner) | Type::Vec(inner) => self.validate_type(inner, span),
+            Type::Box(inner) | Type::Vec(inner) | Type::Future(inner) => {
+                self.validate_type(inner, span)
+            }
             Type::HashMap(k, v) => {
                 self.validate_type(k, span);
                 self.validate_type(v, span);
@@ -1457,6 +1471,20 @@ impl TypeChecker {
                     inner: Box::new(inner_ty),
                 }
             }
+            ExprKind::Await(operand) => {
+                let fut_ty = self.check_expr(operand, None, ctx);
+                match fut_ty {
+                    Type::Future(inner) => *inner,
+                    other => {
+                        self.error(
+                            "E0322",
+                            format!("'await' requires a 'Future<T>', found '{}'", other),
+                            expr.span,
+                        );
+                        Type::Void
+                    }
+                }
+            }
             ExprKind::Call {
                 callee,
                 type_args,
@@ -1884,6 +1912,13 @@ impl TypeChecker {
                 Type::Ref { inner, .. } => (**inner).clone(),
                 other => other.clone(),
             };
+            if matches!(cloned_ty, Type::Future(_)) {
+                self.error(
+                    "E0323",
+                    format!("cannot clone '{}' (futures are move-only handles)", cloned_ty),
+                    span,
+                );
+            }
             self.info.method_resolutions.insert(
                 node_id,
                 ResolvedMethod::Clone {

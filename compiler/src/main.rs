@@ -253,6 +253,7 @@ fn cmd_build(
         target,
         check_leaks,
         compiled.has_gui,
+        compiled.uses_async,
         is_wasm_target,
         is_windows_target,
     );
@@ -438,6 +439,7 @@ fn invoke_c_compiler(
     target: Option<&str>,
     check_leaks: bool,
     has_gui: bool,
+    uses_async: bool,
     is_wasm_target: bool,
     is_windows_target: bool,
 ) -> Result<(), String> {
@@ -488,7 +490,12 @@ fn invoke_c_compiler(
             cmd.arg(gui_dir.join("u_gui_native.c"));
             if is_windows_target {
                 cmd.arg("-lgdi32").arg("-luser32");
+            } else {
+                cmd.arg("-ldl");
             }
+        }
+        if uses_async && !is_windows_target {
+            cmd.arg("-pthread");
         }
         cmd.arg("-o").arg(bin_out);
     }

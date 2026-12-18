@@ -8,7 +8,8 @@
     "vscode": "^1.75.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Debuggers"
   ],
   "keywords": [
     "u",
@@ -89,6 +90,54 @@
         }
       ]
     },
+    "debuggers": [
+      {
+        "type": "u",
+        "label": "U Language (u-dap)",
+        "languages": [
+          "u"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the U (.ul) source file to debug",
+                "default": "${file}"
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the debugged program",
+                "default": "${workspaceFolder}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Automatically stop after launch",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "u",
+            "request": "launch",
+            "name": "Debug U Program",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "stopOnEntry": false
+          }
+        ]
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "u"
+      }
+    ],
     "configuration": {
       "type": "object",
       "title": "U Language",
@@ -102,12 +151,18 @@
           "type": "string",
           "default": "ul",
           "description": "Path to the U Language compiler executable"
+        },
+        "u.dap.path": {
+          "type": "string",
+          "default": "u-dap",
+          "description": "Path to the U Debug Adapter (u-dap) executable"
         }
       }
     }
   },
   "activationEvents": [
-    "onLanguage:u"
+    "onLanguage:u",
+    "onDebugResolve:u"
   ],
   "scripts": {
     "vscode:prepublish": "npm run compile",

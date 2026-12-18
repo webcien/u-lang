@@ -178,6 +178,9 @@ impl Optimizer {
                 mutable,
                 operand: Box::new(self.optimize_expr(*operand)),
             },
+            ExprKind::Await(operand) => {
+                ExprKind::Await(Box::new(self.optimize_expr(*operand)))
+            }
             ExprKind::Call {
                 callee,
                 type_args,

@@ -8,9 +8,19 @@ import {
   workspace,
   window,
   commands,
+  debug,
+  CancellationToken,
+  DebugAdapterDescriptor,
+  DebugAdapterDescriptorFactory,
+  DebugAdapterExecutable,
+  DebugConfiguration,
+  DebugConfigurationProvider,
+  DebugSession,
   ExtensionContext,
   OutputChannel,
+  ProviderResult,
   Terminal,
+  WorkspaceFolder,
 } from 'vscode';
 import {
   LanguageClient,
@@ -38,14 +48,97 @@ export function activate(context: ExtensionContext) {
     commands.registerCommand('u.build', () => runCompiler('build')),
     commands.registerCommand('u.run', () => runCompiler('run')),
     commands.registerCommand('u.check', () => runCompiler('check')),
+    debug.registerDebugAdapterDescriptorFactory(
+      'u',
+      new UDebugAdapterDescriptorFactory(),
+    ),
+    debug.registerDebugConfigurationProvider(
+      'u',
+      new UDebugConfigurationProvider(),
+    ),
     output,
   );
 }
 
+class UDebugAdapterDescriptorFactory implements DebugAdapterDescriptorFactory {
+  createDebugAdapterDescriptor(
+    session: DebugSession,
+  ): ProviderResult<DebugAdapterDescriptor> {
+    const config = workspace.getConfiguration('u', session.workspaceFolder?.uri);
+    const dapPath = resolveExecutablePath(
+      config.get<string>('dap.path') || 'u-dap',
+      'u-dap',
+      session.workspaceFolder?.uri.fsPath,
+    );
+    output.appendLine(`Starting U Debug Adapter: ${dapPath}`);
+    return new DebugAdapterExecutable(dapPath, []);
+  }
+}
+
+class UDebugConfigurationProvider implements DebugConfigurationProvider {
+  provideDebugConfigurations(
+    _folder: WorkspaceFolder | undefined,
+    _token?: CancellationToken,
+  ): ProviderResult<DebugConfiguration[]> {
+    return [
+      {
+        type: 'u',
+        request: 'launch',
+        name: 'Debug U Program',
+        program: '${file}',
+        cwd: '${workspaceFolder}',
+        stopOnEntry: false,
+      },
+    ];
+  }
+
+  resolveDebugConfiguration(
+    folder: WorkspaceFolder | undefined,
+    config: DebugConfiguration,
+    _token?: CancellationToken,
+  ): ProviderResult<DebugConfiguration> {
+    if (!config.type && !config.request && !config.name) {
+      const editor = window.activeTextEditor;
+      if (editor && editor.document.languageId === 'u') {
+        if (editor.document.isUntitled) {
+          window.showErrorMessage('Save the U (.ul) file before debugging.');
+          return undefined;
+        }
+        config.type = 'u';
+        config.name = 'Debug U Program';
+        config.request = 'launch';
+        config.program = '${file}';
+        config.cwd = folder
+          ? '${workspaceFolder}'
+          : path.dirname(editor.document.fileName);
+        config.stopOnEntry = false;
+      }
+    }
+
+    if (!config.program) {
+      return window
+        .showInformationMessage('Cannot find a U (.ul) program to debug.')
+        .then(() => undefined);
+    }
+
+    if (!config.cwd) {
+      const activeFile = window.activeTextEditor?.document.fileName;
+      config.cwd = folder
+        ? '${workspaceFolder}'
+        : activeFile
+          ? path.dirname(activeFile)
+          : undefined;
+    }
+
+    return config;
+  }
+}
+
 function startLanguageServer(context: ExtensionContext) {
   const config = workspace.getConfiguration('u');
-  const serverPath = resolveServerPath(
+  const serverPath = resolveExecutablePath(
     config.get<string>('lsp.path') || 'u-lsp',
+    'u-lsp',
   );
 
   const serverOptions: ServerOptions = {
@@ -79,23 +172,28 @@ function startLanguageServer(context: ExtensionContext) {
 }
 
 /**
- * Resolve the language server executable:
+ * Resolve a U Language tool executable (e.g. u-lsp, u-dap):
  *  1. Absolute or workspace-relative configured path (if it exists).
- *  2. Bundled server next to extension.
+ *  2. Bundled executable next to the extension.
  *  3. Bare command on PATH.
  */
-function resolveServerPath(configured: string): string {
+function resolveExecutablePath(
+  configured: string,
+  bundledName: string,
+  workspaceRoot?: string,
+): string {
   if (path.isAbsolute(configured) && fs.existsSync(configured)) {
     return configured;
   }
-  const wsFolder = workspace.workspaceFolders?.[0]?.uri.fsPath;
-  if (wsFolder && configured.includes(path.sep)) {
+  const wsFolder =
+    workspaceRoot ?? workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (wsFolder && (configured.includes(path.sep) || configured.includes('/'))) {
     const resolved = path.resolve(wsFolder, configured);
     if (fs.existsSync(resolved)) {
       return resolved;
     }
   }
-  const bundled = path.join(__dirname, '..', 'bin', exeName('u-lsp'));
+  const bundled = path.join(__dirname, '..', 'bin', exeName(bundledName));
   if (fs.existsSync(bundled)) {
     return bundled;
   }

@@ -13,16 +13,15 @@
 - **ISO C99 Codegen (`codegen/c.rs`):** Compiles cleanly under `-std=c99 -Wall -Wextra -Werror` with automatic `drop`/`free` for `String`, `Box<T>`, `Vec<T>`, `HashMap<K, V>`, and structs with owned fields, verified leak-free at runtime via `-DU_CHECK_LEAKS`.
 - **CLI (`ul`):** `ul build` (with `ul.toml` auto-discovery), `ul run`, `ul check`, `ul fmt` (operator/comment-safe), `ul lint`, `ul pkg`.
 - **Language Server (`u-lsp`):** Built directly on `u_compiler` (single `initialize()` handshake, UTF-8 <-> UTF-16 safe offsets, real in-memory diagnostics, AST symbols, hover, go-to-definition, completion, safe formatting, unit tests).
-- **VS Code Extension (`editors/vscode/`):** Clean packaging (`.vscodeignore` includes runtime dependencies), PowerShell-safe `ul run`, save-before-run, fixed TextMate hex/binary number grammar, synced to `0.2.0`.
-- **Hardened Package Manager & Registry (`package_manager.rs`, `u-registry`):** Path-traversal protection (`safe_join_relative`), git option-injection fix (`--`), CRLF/HTTP smuggling blocks, FIPS 180-4 SHA-256 checksums, Bearer token auth (constant-time compare), immutable versions (`409`), body size caps (`413`), and socket timeouts.
-- **Freestanding WASM32 Backend (`codegen/wasm.rs`, `examples/wasm-browser/`):** Zero-libc C99 WASM codegen with linear heap allocator, `env.u_host_log`, `u_main` export, and working JS glue (`--target wasm32-freestanding`), verified via `zig cc` + Node.js `WebAssembly.instantiate`.
-- **Native GUI Runtime & UI Codegen (`runtime/gui/`, `codegen/gui.rs`):** Real Win32 HWND/GDI windowing + software RGB24 framebuffer + P6 PPM headless renderer (`U_GUI_HEADLESS=1`), Container/Column/Row layout, Text/Button/TextField rendering, and callback wiring.
-- **Debug Adapter Protocol (`dap/` -> `u-dap`):** Real stdio DAP server with `Content-Length` framing, `-g -O0` DWARF builds, source breakpoint verification, GDB/MI integration + direct launch fallback, and 9 unit tests.
-- **Mobile Templates (`mobile/`, `runtime/mobile_entry.c`):** Complete Android AGP 8/Gradle/CMake/JNI (off-UI-thread) and iOS SwiftPM/`XCFramework` templates with fixed `TARGET_OS_IPHONE` guard and re-entry idempotency.
-- **Runtime & CI:** Fixed `runtime/actor_runtime.c` scheduler busy-loop and double-pop; Linux + Windows CI matrix running `-D warnings` and 68 automated tests across all 4 workspace crates.
+- **Async/Await & Multi-Threaded Concurrency (`codegen/c.rs`, `runtime/actor_runtime.{h,c}`):** Full `async fn` / `await` / `Future<T>` support across lexer, parser, monomorphizer, type checker, CFG borrow checker (`E0401` on double-await, automatic join+drop for unawaited futures, 0 leaks under `-DU_CHECK_LEAKS`), and portable C99 OS-thread codegen (Win32 / POSIX `pthread`); upgraded `runtime/actor_runtime.c` with thread-safe MPSC mailboxes, slot recycling, multi-threaded worker pool (`u_runtime_init_threads`/`u_runtime_drain`/`u_runtime_shutdown`), and `u_future_t`/`u_async_spawn`.
+- **SemVer Solver, Lockfile & Native TLS (`semver.rs`, `lockfile.rs`, `package_manager.rs`, `u-registry`):** Pure-Rust SemVer 2.0.0 parser + range solver (`^`, `~`, `>=`, `*`, backtracking, cycle/conflict detection), deterministic `ul.lock` with SHA-256 integrity checks, pure-Rust TLS HTTPS (`ureq` + `rustls`), path-traversal protection, git option-injection fix (`--`), CRLF blocking, Bearer token auth (constant-time compare), immutable versions (`409`), body caps (`413`), and timeouts.
+- **Native GUI Runtime & UI Codegen (`runtime/gui/`, `codegen/gui.rs`):** Win32 HWND/GDI + dynamic Linux X11 (`dlopen("libX11.so.6")` with headless fallback) + software RGB24 framebuffer + P6 PPM headless renderer (`U_GUI_HEADLESS=1`), Container/Column/Row/`ScrollView` layout & clipping, `Text`/`Button`/interactive `TextField` (focus, keyboard input, caret), and callback wiring.
+- **VS Code Extension & DAP (`editors/vscode/`, `dap/`):** `u-dap` stdio DAP server (`-g -O0` DWARF + GDB/MI) wired directly into VS Code (`contributes.debuggers`, `contributes.breakpoints`, `u.dap.path`, F5 auto-launch configuration provider), alongside `u-lsp` and TextMate grammar (`async`/`await`/`Future`).
+- **Mobile Templates & WASM32 (`mobile/`, `codegen/wasm.rs`):** Zero-libc freestanding WASM32 backend verified in Node.js; complete Android AGP 8/Gradle/CMake/JNI and iOS SwiftPM/`XCFramework` templates backed by idempotent `runtime/mobile_entry.c`.
+- **CI Gate:** Linux + Windows matrix enforcing `RUSTFLAGS="-D warnings"` and 80 automated tests across all 4 workspace crates.
 
 ## Remaining Future Work
 
-- Multi-threaded actor scheduler & `async`/`await`
-- SemVer range solver & lockfile (`ul.lock`) + native TLS in `ul pkg`
-- Linux X11/Wayland interactive window backend for `runtime/gui/`
+- State-machine / work-stealing `async` executor optimization
+- Native macOS Cocoa & Linux Wayland backends in `runtime/gui/`
+- Public hosted registry deployment (`packages.u-lang.dev`)

@@ -1940,6 +1940,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 format!("(&({}))", place)
             }
             ExprKind::Spawn { actor_name } => format!("u_spawn_{}()", actor_name),
+            ExprKind::Await(operand) => self.emit_expr(operand),
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
                 let recv_ty = self.type_info.expr_types.get(&receiver.id);
@@ -2280,6 +2281,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
             Type::Box(inner) => format!("{}*", self.type_to_c(inner)),
             Type::Vec(inner) => format!("u_vec_{}", mangle_type(inner)),
             Type::HashMap(k, v) => format!("u_hm_{}_{}", mangle_type(k), mangle_type(v)),
+            Type::Future(_) => "void*".to_string(),
             Type::Ref {
                 mutable: false,
                 inner,
@@ -2376,6 +2378,7 @@ fn mangle_type(ty: &Type) -> String {
         Type::Box(inner) => format!("Box_{}", mangle_type(inner)),
         Type::Vec(inner) => format!("Vec_{}", mangle_type(inner)),
         Type::HashMap(k, v) => format!("HM_{}_{}", mangle_type(k), mangle_type(v)),
+        Type::Future(inner) => format!("Future_{}", mangle_type(inner)),
         Type::Ref {
             mutable: false,
             inner,

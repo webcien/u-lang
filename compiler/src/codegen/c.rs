@@ -17,6 +17,9 @@ pub struct CGenerator<'a> {
     vec_types_seen: HashSet<String>,
     map_types: Vec<(Type, Type)>,
     map_types_seen: HashSet<String>,
+    future_types: Vec<Type>,
+    future_types_seen: HashSet<String>,
+    uses_async: bool,
     current_actor_state: HashSet<String>,
     current_fn_return: Type,
     current_is_main: bool,
@@ -36,6 +39,9 @@ impl<'a> CGenerator<'a> {
             vec_types_seen: HashSet::new(),
             map_types: Vec::new(),
             map_types_seen: HashSet::new(),
+            future_types: Vec::new(),
+            future_types_seen: HashSet::new(),
+            uses_async: false,
             current_actor_state: HashSet::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
@@ -44,6 +50,11 @@ impl<'a> CGenerator<'a> {
 
     pub fn generate(mut self, program: &Program) -> String {
         self.collect_generic_types();
+        self.uses_async = !self.future_types.is_empty()
+            || program
+                .declarations
+                .iter()
+                .any(|d| matches!(d, Declaration::Function(f) if f.is_async));
         self.emit_preamble();
         self.emit_extern_decls(program);
         self.emit_struct_forward_decls(program);
@@ -54,6 +65,7 @@ impl<'a> CGenerator<'a> {
         self.emit_vec_helpers();
         self.emit_hashmap_helpers();
         self.emit_struct_helpers(program);
+        self.emit_future_helpers();
         self.emit_actor_defs(program);
         self.emit_prototypes(program);
         self.emit_implementations(program);
@@ -133,6 +145,13 @@ impl<'a> CGenerator<'a> {
                     self.map_types.push(((**k).clone(), (**v).clone()));
                 }
             }
+            Type::Future(inner) => {
+                self.register_generic_recursive(inner);
+                let key = mangle_type(inner);
+                if self.future_types_seen.insert(key) {
+                    self.future_types.push((**inner).clone());
+                }
+            }
             Type::Ref { inner, .. } => self.register_generic_recursive(inner),
             _ => {}
         }
@@ -151,15 +170,23 @@ impl<'a> CGenerator<'a> {
 #include <string.h>
 
 #ifdef U_CHECK_LEAKS
+#if defined(__GNUC__) || defined(__clang__)
+static volatile int64_t u__live_allocs = 0;
+#define U_ALLOC_INC() ((void)__sync_fetch_and_add(&u__live_allocs, 1))
+#define U_ALLOC_DEC() ((void)__sync_fetch_and_sub(&u__live_allocs, 1))
+#else
 static int64_t u__live_allocs = 0;
+#define U_ALLOC_INC() ((void)(u__live_allocs++))
+#define U_ALLOC_DEC() ((void)(u__live_allocs--))
+#endif
 static inline void* u_alloc(size_t sz) {
     void* p = malloc(sz ? sz : 1);
     if (!p) { fprintf(stderr, "u runtime: out of memory\n"); abort(); }
-    u__live_allocs++;
+    U_ALLOC_INC();
     return p;
 }
 static inline void u_dealloc(void* p) {
-    if (p) { u__live_allocs--; free(p); }
+    if (p) { U_ALLOC_DEC(); free(p); }
 }
 static void u__check_leaks_atexit(void) {
     if (u__live_allocs != 0) {
@@ -265,6 +292,49 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
 
 "#,
         );
+        if self.uses_async {
+            self.out.push_str(
+                r#"/* Portable OS threading runtime for U-Lang async/await Futures */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef HANDLE u_thread_t;
+typedef DWORD (WINAPI *u_thread_fn_t)(LPVOID);
+#define U_THREAD_RET DWORD WINAPI
+#define U_THREAD_RETURN return 0
+static inline u_thread_t u_thread_spawn(u_thread_fn_t fn, void* arg) {
+    HANDLE h = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    if (!h) { fprintf(stderr, "u async runtime: CreateThread failed\n"); abort(); }
+    return h;
+}
+static inline void u_thread_join(u_thread_t h) {
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+}
+#else
+#include <pthread.h>
+typedef pthread_t u_thread_t;
+typedef void* (*u_thread_fn_t)(void*);
+#define U_THREAD_RET void*
+#define U_THREAD_RETURN return NULL
+static inline u_thread_t u_thread_spawn(u_thread_fn_t fn, void* arg) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, fn, arg) != 0) {
+        fprintf(stderr, "u async runtime: pthread_create failed\n");
+        abort();
+    }
+    return t;
+}
+static inline void u_thread_join(u_thread_t t) {
+    pthread_join(t, NULL);
+}
+#endif
+
+"#,
+            );
+        }
     }
 
     // ==================== Declarations ====================
@@ -340,7 +410,15 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 mk, mv
             ));
         }
-        if !self.vec_types.is_empty() || !self.map_types.is_empty() {
+        let future_types = self.future_types.clone();
+        for inner in future_types {
+            let m = mangle_type(&inner);
+            self.emit_line(&format!("typedef struct u_future_{0} u_future_{0};", m));
+        }
+        if !self.vec_types.is_empty()
+            || !self.map_types.is_empty()
+            || !self.future_types.is_empty()
+        {
             self.out.push('\n');
         }
     }
@@ -993,6 +1071,92 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
         }
     }
 
+    fn emit_future_helpers(&mut self) {
+        let future_types = self.future_types.clone();
+        for inner in future_types {
+            let m = mangle_type(&inner);
+            if inner == Type::Void {
+                self.emit_line(&format!("struct u_future_{} {{", m));
+                self.indent += 1;
+                self.emit_line("u_thread_t thread;");
+                self.emit_line("bool joined;");
+                self.indent -= 1;
+                self.emit_line("};");
+
+                self.emit_line(&format!(
+                    "static inline void u_future_await_{0}(u_future_{0}* f) {{",
+                    m
+                ));
+                self.indent += 1;
+                self.emit_line("if (!f) return;");
+                self.emit_line("if (!f->joined) { u_thread_join(f->thread); f->joined = true; }");
+                self.emit_line("u_dealloc(f);");
+                self.indent -= 1;
+                self.emit_line("}");
+
+                self.emit_line(&format!(
+                    "static inline void u_future_drop_{0}(u_future_{0}** fp) {{",
+                    m
+                ));
+                self.indent += 1;
+                self.emit_line(&format!(
+                    "if (fp && *fp) {{ u_future_await_{}(*fp); *fp = NULL; }}",
+                    m
+                ));
+                self.indent -= 1;
+                self.emit_line("}\n");
+            } else {
+                let cty = self.type_to_c(&inner);
+                self.emit_line(&format!("struct u_future_{} {{", m));
+                self.indent += 1;
+                self.emit_line("u_thread_t thread;");
+                self.emit_line("bool joined;");
+                self.emit_line(&format!("{};", self.param_to_c("result", &inner)));
+                self.indent -= 1;
+                self.emit_line("};");
+
+                self.emit_line(&format!(
+                    "static inline {1} u_future_await_{0}(u_future_{0}* f) {{",
+                    m, cty
+                ));
+                self.indent += 1;
+                self.emit_line(
+                    "if (!f) { fprintf(stderr, \"u async runtime: await on null future\\n\"); abort(); }",
+                );
+                self.emit_line("if (!f->joined) { u_thread_join(f->thread); f->joined = true; }");
+                self.emit_line(&format!("{} = f->result;", self.param_to_c("__res", &inner)));
+                self.emit_line("u_dealloc(f);");
+                self.emit_line("return __res;");
+                self.indent -= 1;
+                self.emit_line("}");
+
+                self.emit_line(&format!(
+                    "static inline void u_future_drop_{0}(u_future_{0}** fp) {{",
+                    m
+                ));
+                self.indent += 1;
+                self.emit_line("if (fp && *fp) {");
+                self.indent += 1;
+                self.emit_line(&format!(
+                    "{} = u_future_await_{}(*fp);",
+                    self.param_to_c("__res", &inner),
+                    m
+                ));
+                if self.type_info.type_needs_drop(&inner) {
+                    let dcall = self.emit_drop_call("&__res", &inner);
+                    self.emit_line(&dcall);
+                } else {
+                    self.emit_line("(void)__res;");
+                }
+                self.emit_line("*fp = NULL;");
+                self.indent -= 1;
+                self.emit_line("}");
+                self.indent -= 1;
+                self.emit_line("}\n");
+            }
+        }
+    }
+
     fn emit_actor_defs(&mut self, program: &Program) {
         for decl in &program.declarations {
             if let Declaration::Actor(a) = decl {
@@ -1093,7 +1257,11 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
         if owner.is_none() && f.name == "main" {
             return "int main(void)".to_string();
         }
-        let ret = self.type_to_c(&f.return_type);
+        let ret = if f.is_async && owner.is_none() {
+            format!("u_future_{}*", mangle_type(&f.return_type))
+        } else {
+            self.type_to_c(&f.return_type)
+        };
         let c_name = match owner {
             Some(o) if is_actor => format!("u_actor_{}__{}", o, f.name),
             Some(o) => format!("u_method_{}__{}", o, f.name),
@@ -1129,6 +1297,10 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
     }
 
     fn emit_function(&mut self, f: &FunctionDecl, owner: Option<&str>, is_actor: bool) {
+        if f.is_async && owner.is_none() {
+            self.emit_async_function(f);
+            return;
+        }
         self.current_is_main = owner.is_none() && f.name == "main";
         self.current_fn_return = f.return_type.clone();
 
@@ -1172,6 +1344,115 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
         self.indent -= 1;
         self.emit_line("}\n");
         self.current_is_main = false;
+    }
+
+    fn emit_async_function(&mut self, f: &FunctionDecl) {
+        let inner_m = mangle_type(&f.return_type);
+        let inner_ret_c = self.type_to_c(&f.return_type);
+        let params_sig: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| self.param_to_c(&c_ident(&p.name), &p.ty))
+            .collect();
+        let pstr = if params_sig.is_empty() {
+            "void".to_string()
+        } else {
+            params_sig.join(", ")
+        };
+
+        // 1. Synchronous worker body function returning `T`
+        self.current_is_main = false;
+        self.current_fn_return = f.return_type.clone();
+        self.emit_line(&format!(
+            "static inline {} u_async_body_{}({}) {{",
+            inner_ret_c, f.name, pstr
+        ));
+        self.indent += 1;
+        for p in &f.params {
+            let cname = c_ident(&p.name);
+            self.emit_line(&format!("(void){};", cname));
+            if self.type_info.type_needs_drop(&p.ty) {
+                self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+            }
+        }
+        for stmt in &f.body {
+            self.emit_stmt(stmt);
+        }
+        if let Some(drops) = self.drop_plan.block_exit_drops.get(&(f.id, 0)).cloned() {
+            self.emit_drops(&drops);
+        }
+        self.indent -= 1;
+        self.emit_line("}");
+
+        // 2. Argument bundle struct
+        self.emit_line(&format!("typedef struct u_async_args_{} {{", f.name));
+        self.indent += 1;
+        self.emit_line(&format!("u_future_{}* fut;", inner_m));
+        for p in &f.params {
+            self.emit_line(&format!("{};", self.param_to_c(&c_ident(&p.name), &p.ty)));
+        }
+        self.indent -= 1;
+        self.emit_line(&format!("}} u_async_args_{};", f.name));
+
+        // 3. OS thread entry trampoline
+        self.emit_line(&format!(
+            "static U_THREAD_RET u_async_entry_{}(void* __raw) {{",
+            f.name
+        ));
+        self.indent += 1;
+        self.emit_line(&format!(
+            "u_async_args_{0}* __a = (u_async_args_{0}*)__raw;",
+            f.name
+        ));
+        self.emit_line(&format!("u_future_{}* __fut = __a->fut;", inner_m));
+        let call_args: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| format!("__a->{}", c_ident(&p.name)))
+            .collect();
+        if f.return_type == Type::Void {
+            self.emit_line(&format!(
+                "u_async_body_{}({});",
+                f.name,
+                call_args.join(", ")
+            ));
+            self.emit_line("(void)__fut;");
+        } else {
+            self.emit_line(&format!(
+                "__fut->result = u_async_body_{}({});",
+                f.name,
+                call_args.join(", ")
+            ));
+        }
+        self.emit_line("u_dealloc(__a);");
+        self.emit_line("U_THREAD_RETURN;");
+        self.indent -= 1;
+        self.emit_line("}");
+
+        // 4. Async launcher `u_fn_<name>` spawning the OS thread and returning `u_future_<m>*`
+        self.emit_line(&format!("{} {{", self.fn_signature(f, None, false)));
+        self.indent += 1;
+        self.emit_line(&format!(
+            "u_future_{0}* __fut = (u_future_{0}*)u_alloc(sizeof(u_future_{0}));",
+            inner_m
+        ));
+        self.emit_line(&format!("memset(__fut, 0, sizeof(u_future_{}));", inner_m));
+        self.emit_line(&format!(
+            "u_async_args_{0}* __args = (u_async_args_{0}*)u_alloc(sizeof(u_async_args_{0}));",
+            f.name
+        ));
+        self.emit_line("__args->fut = __fut;");
+        for p in &f.params {
+            let cname = c_ident(&p.name);
+            self.emit_line(&format!("__args->{0} = {0};", cname));
+        }
+        self.emit_line(&format!(
+            "__fut->thread = u_thread_spawn(u_async_entry_{}, __args);",
+            f.name
+        ));
+        self.emit_line("return __fut;");
+        self.indent -= 1;
+        self.emit_line("}\n");
     }
 
     // ==================== Statements ====================
@@ -1727,6 +2008,19 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 format!("(&({}))", place)
             }
             ExprKind::Spawn { actor_name } => format!("u_spawn_{}()", actor_name),
+            ExprKind::Await(operand) => {
+                let inner_ty = match self.type_info.expr_types.get(&operand.id) {
+                    Some(Type::Future(inner)) => (**inner).clone(),
+                    _ => self
+                        .type_info
+                        .expr_types
+                        .get(&expr.id)
+                        .cloned()
+                        .unwrap_or(Type::Void),
+                };
+                let fut_code = self.emit_expr(operand);
+                format!("u_future_await_{}({})", mangle_type(&inner_ty), fut_code)
+            }
             ExprKind::FieldAccess { receiver, field } => {
                 let r = self.emit_expr(receiver);
                 let recv_ty = self.type_info.expr_types.get(&receiver.id);
@@ -2037,6 +2331,7 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 mangle_type(v),
                 ptr_expr
             ),
+            Type::Future(inner) => format!("u_future_drop_{}({});", mangle_type(inner), ptr_expr),
             Type::Named(name) => format!("u_drop_{}({});", name, ptr_expr),
             _ => format!("(void)({});", ptr_expr),
         }
@@ -2057,6 +2352,7 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
             Type::Box(inner) => format!("{}*", self.type_to_c(inner)),
             Type::Vec(inner) => format!("u_vec_{}", mangle_type(inner)),
             Type::HashMap(k, v) => format!("u_hm_{}_{}", mangle_type(k), mangle_type(v)),
+            Type::Future(inner) => format!("u_future_{}*", mangle_type(inner)),
             Type::Ref {
                 mutable: false,
                 inner,
@@ -2155,6 +2451,7 @@ fn mangle_type(ty: &Type) -> String {
         Type::Box(inner) => format!("Box_{}", mangle_type(inner)),
         Type::Vec(inner) => format!("Vec_{}", mangle_type(inner)),
         Type::HashMap(k, v) => format!("HM_{}_{}", mangle_type(k), mangle_type(v)),
+        Type::Future(inner) => format!("Future_{}", mangle_type(inner)),
         Type::Ref { mutable: false, inner } => format!("ref_{}", mangle_type(inner)),
         Type::Ref { mutable: true, inner } => format!("mutref_{}", mangle_type(inner)),
         Type::Named(n) => format!("t_{}", n),

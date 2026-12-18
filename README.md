@@ -6,7 +6,7 @@
 
 **U** is a lightweight, statically typed systems programming language that compiles to portable ISO C99, with a Rust-style CFG borrow/ownership checker and automatic deterministic `drop`/`free` memory management.
 
-> **Status (`0.2.0-alpha`):** The core compiler (`u_compiler` + `ul`), standard library (`stdlib/`), freestanding WASM32 backend, native GUI runtime (`runtime/gui/`), language server (`u-lsp`), debug adapter (`u-dap`), VS Code extension, hardened registry (`u-registry`), and Android/iOS mobile templates are implemented, warning-free (`RUSTFLAGS="-D warnings"`), and verified by 68 automated tests (including native C99 `-Werror -DU_CHECK_LEAKS`, headless GUI PPM rendering, and real WebAssembly execution in Node.js).
+> **Status (`0.2.0-alpha`):** The core compiler (`u_compiler` + `ul`), standard library (`stdlib/`), `async`/`await` + `Future<T>`, multi-threaded actor runtime (`runtime/actor_runtime.c`), freestanding WASM32 backend, native GUI runtime (`runtime/gui/`), SemVer + `ul.lock` + TLS HTTPS package manager, language server (`u-lsp`), debug adapter (`u-dap`), VS Code extension (with F5 debugging), hardened registry (`u-registry`), and Android/iOS mobile templates are implemented, warning-free (`RUSTFLAGS="-D warnings"`), and verified by 80 automated tests (including native C99 `-Werror -DU_CHECK_LEAKS`, concurrent `async`/`await`, headless GUI PPM rendering, and real WebAssembly execution in Node.js).
 
 ---
 
@@ -20,16 +20,20 @@
 - **Structs, Traits & `impl`:** `type`/`struct`, `trait`, `impl Trait for Type` (with method signature conformance checking), inherent `impl Type`, `&self`/`&mut self`.
 - **Owned Collections & Bounds-Checked Indexing:** `Vec<T>` (`v[i]`, `.push()`, `.pop()`, `.len()`, `.clear()`, `.clone()`) and `HashMap<K, V>` (`.insert()`, `.contains_key()`, `.get_or()`, `.remove()`, `.len()`, `.clone()`).
 - **Module System & Standard Library (`stdlib/`):** `import "file.ul";` and `import std.{math, str, collections, core, option, result};`.
-- **Actors & C FFI:** Isolated `actor` declarations with per-instance state and `extern "C"` blocks gated behind `unsafe { ... }`.
+- **Concurrency (`async`/`await`, `Future<T>` & Multi-Threaded Actors):**
+  - `async fn` / `await` compiling to portable OS-thread `Future<T>` handles (Win32 `CreateThread` / POSIX `pthread`) with compile-time move-only ownership enforcement (`E0401` on double-await) and automatic join+drop for unawaited futures (0 leaks under `-DU_CHECK_LEAKS`).
+  - Thread-safe multi-threaded C99 actor worker pool (`runtime/actor_runtime.{h,c}`) with MPSC mailboxes, slot recycling, `u_runtime_init_threads`/`u_runtime_drain`/`u_runtime_shutdown`, and `u_async_spawn` futures, plus `extern "C"` blocks gated behind `unsafe { ... }`.
 - **Freestanding WebAssembly (`--target wasm32-freestanding`):** Zero-libc C99 WASM backend (`compiler/src/codegen/wasm.rs`) with built-in linear heap allocator, `env.u_host_log` import, `u_main` export, and browser JS glue (`examples/wasm-browser/`).
-- **Native GUI Runtime & UI DSL (`runtime/gui/`, `codegen/gui.rs`):** Portable C99 GUI runtime with Win32 HWND/GDI desktop windows (rendering + `WM_LBUTTONDOWN` button callbacks) and software RGB24 framebuffer + P6 PPM headless renderer (`U_GUI_HEADLESS=1`) for CI/testing.
+- **Native GUI Runtime & UI DSL (`runtime/gui/`, `codegen/gui.rs`):** Portable C99 GUI runtime with Win32 HWND/GDI desktop windows, dynamic Linux X11 backend (`dlopen("libX11.so.6")` with automatic headless fallback), interactive `TextField` keyboard input/focus/caret, `ScrollView` clipping + mouse-wheel scrolling, `Button` click callbacks, and software RGB24 framebuffer + P6 PPM headless renderer (`U_GUI_HEADLESS=1`).
 - **Mobile Templates (`mobile/`):** Complete Android AGP 8 / Gradle / CMake / JNI (background thread) and iOS SwiftPM / `XCFramework` build templates backed by idempotent `runtime/mobile_entry.c`.
+- **Package Ecosystem (`ul pkg`, `semver.rs`, `lockfile.rs`, `u-registry`):**
+  - Full SemVer 2.0.0 parser, version range solver (`^`, `~`, `>=`, `<=`, `*`, compound ranges) with backtracking & cycle/conflict detection, deterministic `ul.lock` lockfile with SHA-256 verification, and pure-Rust TLS HTTPS client (`ureq` + `rustls`).
+  - Hardened local package registry (`u-registry`) with Bearer token auth, immutable versions (`409`), path-traversal protection, and FIPS 180-4 SHA-256 verification.
 - **Tooling:**
-  - `ul` CLI: `ul build` (supports `ul.toml`, native GUI auto-linking, and `--target wasm32-freestanding`), `ul run`, `ul check`, `ul fmt`, `ul lint`, `ul pkg`.
+  - `ul` CLI: `ul build` (supports `ul.toml`, native GUI auto-linking, `-pthread` async linking, and `--target wasm32-freestanding`), `ul run`, `ul check`, `ul fmt`, `ul lint`, `ul pkg`.
   - `u-lsp`: Language Server built directly on `u_compiler` (in-memory diagnostics, UTF-16 safe positions, AST symbols, hover, go-to-definition, completion, formatting).
   - `u-dap`: Debug Adapter Protocol server over stdio (`Content-Length` framing, `-g -O0` DWARF builds, source breakpoint verification, GDB/MI integration + direct launch fallback).
-  - `editors/vscode/`: VS Code extension with TextMate grammar, snippets, and `ul`/`u-lsp` integration.
-  - `u-registry`: Hardened local package registry with Bearer token auth, immutable versions, path-traversal protection, and FIPS 180-4 SHA-256 verification.
+  - `editors/vscode/`: VS Code extension with TextMate grammar, snippets, `ul`/`u-lsp` integration, and built-in `u-dap` F5 debugger registration.
 
 ---
 
@@ -136,12 +140,11 @@ u-lang/
 
 ---
 
-## Roadmap (Next Milestones)
+## Roadmap (Future Enhancements)
 
-- Multi-threaded work-stealing actor scheduler + `async`/`await`
-- Full interactive Win32/Linux X11/Wayland text input & scrolling widgets in `runtime/gui/`
-- SemVer range solver (`^`, `~`, `>=`) and lockfile (`ul.lock`) in `package_manager`
-- TLS-native HTTPS client in `ul pkg`
+- Work-stealing `async` task executor (single-thread / thread-pool state-machine lowering in addition to OS-thread futures)
+- Native macOS Cocoa / Linux Wayland windowing backends in `runtime/gui/`
+- Hosted public package registry service & publishing portal (`packages.u-lang.dev`)
 
 ## License
 

@@ -71,9 +71,11 @@ fn compile_and_run(source: &str) -> (i32, String) {
         "-Werror",
         "-DU_CHECK_LEAKS",
     ])
-    .arg(&c_path)
-    .arg("-o")
-    .arg(&bin_path);
+    .arg(&c_path);
+    if compiled.uses_async && !cfg!(windows) {
+        cmd.arg("-pthread");
+    }
+    cmd.arg("-o").arg(&bin_path);
 
     let cc_out = cmd.output().expect("failed to invoke C compiler");
     if !cc_out.status.success() {
@@ -856,7 +858,9 @@ fn e2e_native_gui_headless_renders_real_ppm() {
                 height: 200,
                 background: "#1E293B",
                 padding: 16,
-                child: Column {
+                child: ScrollView {
+                    width: 288,
+                    height: 168,
                     spacing: 12,
                     children: [
                         Text { content: "U-Lang Native GUI", fontSize: 18, color: "#FFFFFF" },
@@ -897,6 +901,8 @@ fn e2e_native_gui_headless_renders_real_ppm() {
         .arg(gui_dir.join("u_gui_native.c"));
     if cfg!(windows) {
         cmd.args(["-lgdi32", "-luser32"]);
+    } else if cfg!(target_os = "linux") {
+        cmd.arg("-ldl");
     }
     cmd.arg("-o").arg(&bin_path);
 
@@ -1054,4 +1060,79 @@ WebAssembly.instantiate(bytes, {{
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn e2e_async_await_concurrent_futures_and_zero_leaks() {
+    let src = r#"
+        async fn sum_to(n: i32) -> i32 {
+            var total: i32 = 0;
+            for i in 1..(n + 1) {
+                total = total + i;
+            }
+            return total;
+        }
+
+        async fn build_greeting(prefix: String, target: String) -> String {
+            let space = string_from(" ");
+            let p1 = string_concat(&prefix, &space);
+            let out = string_concat(&p1, &target);
+            return out;
+        }
+
+        async fn background_void(x: i32) {
+            let _unused = x * 2;
+        }
+
+        fn main() {
+            // Spawn multiple concurrent OS-thread futures before awaiting
+            let f1 = sum_to(100);
+            let f2 = sum_to(200);
+            let f3 = build_greeting(string_from("Hello"), string_from("Async"));
+            let f_void = background_void(21);
+
+            // Unawaited Future<String> must auto-join and free its heap String at scope exit (0 leaks!)
+            if true {
+                let _dropped_fut = build_greeting(string_from("Drop"), string_from("Me"));
+            }
+
+            let r1 = await f1;
+            let r2 = await f2;
+            let msg = await f3;
+            await f_void;
+
+            print(r1);
+            print(r2);
+            print(msg);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(out, "5050\n20100\nHello Async\n");
+
+    // Ownership safety: awaiting the same Future twice MUST be rejected at compile time (E0401)!
+    expect_error_code(
+        r#"
+            async fn compute() -> i32 { return 7; }
+            fn main() {
+                let f = compute();
+                let a = await f;
+                let b = await f;
+                print(a + b);
+            }
+        "#,
+        "E0401",
+    );
+
+    // Type safety: awaiting a non-Future expression MUST be rejected (E0322)!
+    expect_error_code(
+        r#"
+            fn main() {
+                let x = await 42;
+                print(x);
+            }
+        "#,
+        "E0322",
+    );
+}
+
 

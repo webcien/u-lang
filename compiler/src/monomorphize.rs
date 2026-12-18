@@ -205,7 +205,12 @@ impl Monomorphizer {
                 }
             }
             Declaration::Function(f) => {
-                self.fn_returns.insert(f.name.clone(), f.return_type.clone());
+                let ret = if f.is_async {
+                    Type::Future(Box::new(f.return_type.clone()))
+                } else {
+                    f.return_type.clone()
+                };
+                self.fn_returns.insert(f.name.clone(), ret);
             }
             Declaration::ExternBlock(eb) => {
                 for ef in &eb.functions {
@@ -242,7 +247,12 @@ impl Monomorphizer {
                 if tpl.type_params.len() == args.len() {
                     let subst = build_subst(&tpl.type_params, &args);
                     let ret_ty = self.rewrite_type(tpl.return_type, &subst, span);
-                    self.fn_returns.insert(mangled.clone(), ret_ty);
+                    let ext_ret = if tpl.is_async {
+                        Type::Future(Box::new(ret_ty))
+                    } else {
+                        ret_ty
+                    };
+                    self.fn_returns.insert(mangled.clone(), ext_ret);
                 }
             }
             self.pending_fns.push_back((name.to_string(), args, span));
@@ -593,7 +603,9 @@ impl Monomorphizer {
                     Ok(())
                 }
             }
-            (Type::Box(p_in), Type::Box(c_in)) | (Type::Vec(p_in), Type::Vec(c_in)) => {
+            (Type::Box(p_in), Type::Box(c_in))
+            | (Type::Vec(p_in), Type::Vec(c_in))
+            | (Type::Future(p_in), Type::Future(c_in)) => {
                 self.unify_type(p_in, c_in, param_names, bindings)
             }
             (Type::HashMap(pk, pv), Type::HashMap(ck, cv)) => {
@@ -659,6 +671,10 @@ impl Monomorphizer {
                 mutable: *mutable,
                 inner: Box::new(self.infer_expr_type(operand, env)?),
             }),
+            ExprKind::Await(operand) => match self.infer_expr_type(operand, env)? {
+                Type::Future(inner) => Some(*inner),
+                _ => None,
+            },
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::Not => Some(Type::Bool),
                 UnaryOp::Neg => self.infer_expr_type(operand, env),
@@ -1204,6 +1220,12 @@ impl Monomorphizer {
                 mutable,
                 operand: Box::new(self.rewrite_expr(*operand, subst, env, reallocate_ids)),
             },
+            ExprKind::Await(operand) => ExprKind::Await(Box::new(self.rewrite_expr(
+                *operand,
+                subst,
+                env,
+                reallocate_ids,
+            ))),
             ExprKind::MethodCall {
                 receiver,
                 method,
@@ -1252,6 +1274,7 @@ impl Monomorphizer {
                 Box::new(self.rewrite_type(*k, subst, span)),
                 Box::new(self.rewrite_type(*v, subst, span)),
             ),
+            Type::Future(inner) => Type::Future(Box::new(self.rewrite_type(*inner, subst, span))),
             Type::Ref { mutable, inner } => Type::Ref {
                 mutable,
                 inner: Box::new(self.rewrite_type(*inner, subst, span)),
@@ -1294,6 +1317,7 @@ fn mangle_arg(ty: &Type) -> String {
         Type::Box(inner) => format!("Box_{}", mangle_arg(inner)),
         Type::Vec(inner) => format!("Vec_{}", mangle_arg(inner)),
         Type::HashMap(k, v) => format!("HM_{}_{}", mangle_arg(k), mangle_arg(v)),
+        Type::Future(inner) => format!("Future_{}", mangle_arg(inner)),
         Type::Ref {
             mutable: false,
             inner,

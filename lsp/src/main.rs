@@ -197,9 +197,9 @@ impl ULanguageServer {
     fn compute_completions(&self, params: &CompletionParams) -> Vec<CompletionItem> {
         let mut items = Vec::new();
         for kw in [
-            "fn", "let", "var", "mut", "if", "else", "match", "while", "for", "in", "return",
-            "break", "continue", "true", "false", "type", "struct", "enum", "trait", "impl",
-            "actor", "spawn", "extern", "unsafe", "import", "self",
+            "fn", "async", "await", "let", "var", "mut", "if", "else", "match", "while", "for",
+            "in", "return", "break", "continue", "true", "false", "type", "struct", "enum",
+            "trait", "impl", "actor", "spawn", "extern", "unsafe", "import", "self",
         ] {
             items.push(CompletionItem {
                 label: kw.to_string(),
@@ -208,8 +208,8 @@ impl ULanguageServer {
             });
         }
         for ty in [
-            "i32", "i64", "f64", "bool", "str", "String", "Box", "Vec", "HashMap", "Option",
-            "Result", "ptr", "void",
+            "i32", "i64", "f64", "bool", "str", "String", "Box", "Vec", "HashMap", "Future",
+            "Option", "Result", "ptr", "void",
         ] {
             items.push(CompletionItem {
                 label: ty.to_string(),

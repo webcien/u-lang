@@ -10,6 +10,7 @@ Official Visual Studio Code extension for U Language.
 - **Formatting** — Operator- and comment-safe formatting via `u-lsp`
 - **Snippets** — Common constructs (`main`, `fn`, `actor`, `if`, `for`, …)
 - **Build / Run / Check commands** — Compile and run directly from the editor
+- **Debugging (`u-dap`)** — Set breakpoints and press **F5** to debug `.ul` programs directly in VS Code
 
 ## Installation
 
@@ -35,6 +36,7 @@ code --install-extension u-language-0.2.0.vsix
 
 - U Language compiler (`ul`) installed and in PATH
 - U Language Server (`u-lsp`) installed and in PATH
+- U Debug Adapter (`u-dap`) installed and in PATH (for debugging)
 
 ## Configuration
 
@@ -43,7 +45,8 @@ You can configure the extension in VS Code settings:
 ```json
 {
   "u.lsp.path": "/path/to/u-lsp",
-  "u.compiler.path": "/path/to/ul"
+  "u.compiler.path": "/path/to/ul",
+  "u.dap.path": "/path/to/u-dap"
 }
 ```
 
@@ -54,6 +57,33 @@ Open the Command Palette (Ctrl+Shift+P) and run:
 - **U: Build** — Compile the current file
 - **U: Run** — Compile and run the current file
 - **U: Check** — Type-check without producing output
+
+## Debugging
+
+You can debug any open `.ul` file directly with `u-dap`:
+
+1. Set one or more breakpoints in the gutter of a `.ul` file.
+2. Press **F5** to launch the debugger — no `launch.json` is required for single-file debugging.
+
+To customize launch options, create a `.vscode/launch.json` file:
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "u",
+      "request": "launch",
+      "name": "Debug U Program",
+      "program": "${file}",
+      "cwd": "${workspaceFolder}",
+      "stopOnEntry": false
+    }
+  ]
+}
+```
+
+If `u-dap` is not on your `PATH`, set `"u.dap.path"` in your VS Code settings to the path of the `u-dap` executable.
 
 ## Usage
 
