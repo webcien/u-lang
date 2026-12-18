@@ -45,6 +45,14 @@ enum Commands {
         /// Enable runtime heap-leak assertions (`-DU_CHECK_LEAKS`)
         #[arg(long)]
         check_leaks: bool,
+
+        /// Build in release profile (`-O3`, honors `[profile.release]` in `ul.toml`)
+        #[arg(long)]
+        release: bool,
+
+        /// Include DWARF debug symbols (`-g`, honors `[profile.dev]` in `ul.toml`)
+        #[arg(long)]
+        debug: bool,
     },
 
     /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
@@ -55,6 +63,20 @@ enum Commands {
         /// Enable runtime heap-leak assertions (`-DU_CHECK_LEAKS`)
         #[arg(long)]
         check_leaks: bool,
+    },
+
+    /// Discover and run `fn test_*()` unit tests in a `.ul` file (with `-DU_CHECK_LEAKS`)
+    Test {
+        /// Input `.ul` source file (defaults to `ul.toml` lib/bin entry if omitted)
+        file: Option<PathBuf>,
+
+        /// Only run tests whose name contains this substring
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Disable runtime heap-leak assertions during test execution
+        #[arg(long)]
+        no_check_leaks: bool,
     },
 
     /// Lex, parse, type-check, ownership-check, and concurrency-check a `.ul` file
@@ -105,14 +127,20 @@ fn main() -> ExitCode {
             emit_c,
             no_opt,
             check_leaks,
+            release,
+            debug,
         } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
+            let (prof_opt, prof_debug) = resolve_build_profile(&resolved, release, debug);
+            let opt_level = if no_opt { 0 } else { prof_opt };
             cmd_build(
                 &resolved,
                 output.as_deref(),
                 target.as_deref(),
                 no_link,
                 emit_c,
-                !no_opt,
+                !no_opt && opt_level > 0,
+                opt_level,
+                prof_debug,
                 check_leaks,
                 false,
             )
@@ -120,6 +148,12 @@ fn main() -> ExitCode {
         Commands::Run { file, check_leaks } => {
             resolve_entry_file(file.as_deref()).and_then(|resolved| cmd_run(&resolved, check_leaks))
         }
+        Commands::Test {
+            file,
+            filter,
+            no_check_leaks,
+        } => resolve_test_file(file.as_deref())
+            .and_then(|resolved| cmd_test(&resolved, filter.as_deref(), !no_check_leaks)),
         Commands::Check { file } => cmd_check(&file),
         Commands::Fmt { file, write } => cmd_fmt(&file, write),
         Commands::Lint { file } => cmd_lint(&file),
@@ -155,6 +189,57 @@ fn resolve_entry_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
     Err("ul.toml has no [[bin]] target and src/main.ul does not exist".to_string())
 }
 
+fn resolve_test_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let manifest_path = Path::new("ul.toml");
+    if manifest_path.is_file() {
+        let pm = PackageManager::new();
+        let pkg = pm.read_manifest(manifest_path)?;
+        if let Some(lib) = pkg.lib {
+            let p = PathBuf::from(&lib.path);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        if let Some(bin) = pkg.bin.first() {
+            return Ok(PathBuf::from(&bin.path));
+        }
+    }
+    for cand in ["src/lib.ul", "src/main.ul"] {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err("no test file specified and no 'ul.toml' / src/lib.ul / src/main.ul found".to_string())
+}
+
+fn resolve_build_profile(file: &Path, release: bool, force_debug: bool) -> (u8, bool) {
+    let default_opt = if release { 3 } else { 2 };
+    let default_debug = force_debug;
+    let start_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    let Some(manifest_path) = u_compiler::package_manager::discover_manifest(start_dir) else {
+        return (default_opt, default_debug);
+    };
+    let Ok(pkg) = PackageManager::new().read_manifest(&manifest_path) else {
+        return (default_opt, default_debug);
+    };
+    let prof = if release {
+        pkg.profile.release
+    } else {
+        pkg.profile.dev
+    };
+    match prof {
+        Some(cfg) => (
+            cfg.opt_level.unwrap_or(default_opt).min(3),
+            force_debug || cfg.debug.unwrap_or(default_debug),
+        ),
+        None => (default_opt, default_debug),
+    }
+}
+
 fn cmd_check(file: &Path) -> Result<ExitCode, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
@@ -180,6 +265,8 @@ fn cmd_build(
     no_link: bool,
     emit_c: bool,
     optimize: bool,
+    opt_level: u8,
+    debug_info: bool,
     check_leaks: bool,
     quiet: bool,
 ) -> Result<ExitCode, String> {
@@ -251,6 +338,8 @@ fn cmd_build(
         &tmp_c,
         &bin_out,
         target,
+        opt_level,
+        debug_info,
         check_leaks,
         compiled.has_gui,
         compiled.uses_async,
@@ -271,7 +360,18 @@ fn cmd_run(file: &Path, check_leaks: bool) -> Result<ExitCode, String> {
     let bin_name = if cfg!(windows) { "u_run.exe" } else { "u_run" };
     let bin_path = tmp_dir.join(bin_name);
 
-    let build_code = cmd_build(file, Some(&bin_path), None, false, false, true, check_leaks, true)?;
+    let build_code = cmd_build(
+        file,
+        Some(&bin_path),
+        None,
+        false,
+        false,
+        true,
+        2,
+        false,
+        check_leaks,
+        true,
+    )?;
     if build_code != ExitCode::SUCCESS {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Ok(build_code);
@@ -284,6 +384,68 @@ fn cmd_run(file: &Path, check_leaks: bool) -> Result<ExitCode, String> {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let code = status.code().unwrap_or(1);
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
+
+fn cmd_test(file: &Path, filter: Option<&str>, check_leaks: bool) -> Result<ExitCode, String> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+    let display = file.display().to_string();
+
+    let (compiled, tests) =
+        match u_compiler::compile_tests_to_c_with_dir(&source, file.parent(), filter) {
+            Ok(res) => res,
+            Err(diags) => {
+                for d in &diags {
+                    eprint!("{}", d.format_with_source(&display, Some(&source)));
+                }
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+
+    println!("running {} test(s) from {}", tests.len(), display);
+    if tests.is_empty() {
+        println!("test result: ok. 0 passed; 0 failed");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let tmp_dir = create_temp_build_dir()?;
+    let tmp_c = tmp_dir.join("u_test_harness.c");
+    let bin_name = if cfg!(windows) {
+        "u_test_harness.exe"
+    } else {
+        "u_test_harness"
+    };
+    let bin_path = tmp_dir.join(bin_name);
+    std::fs::write(&tmp_c, &compiled.c_code)
+        .map_err(|e| format!("failed to write temporary test C file: {}", e))?;
+
+    let cc_res = invoke_c_compiler(
+        &tmp_c,
+        &bin_path,
+        None,
+        1,
+        true,
+        check_leaks,
+        compiled.has_gui,
+        compiled.uses_async,
+        false,
+        cfg!(windows),
+    );
+    if let Err(e) = cc_res {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+
+    let status = Command::new(&bin_path)
+        .status()
+        .map_err(|e| format!("failed to run test harness '{}': {}", bin_path.display(), e))?;
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if status.success() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
 }
 
 fn cmd_fmt(file: &Path, write: bool) -> Result<ExitCode, String> {
@@ -437,6 +599,8 @@ fn invoke_c_compiler(
     c_file: &Path,
     bin_out: &Path,
     target: Option<&str>,
+    opt_level: u8,
+    debug_info: bool,
     check_leaks: bool,
     has_gui: bool,
     uses_async: bool,
@@ -464,10 +628,14 @@ fn invoke_c_compiler(
         CToolchain::NativeCc(cc) => Command::new(cc),
     };
 
+    let opt_flag = format!("-O{}", opt_level.min(3));
     cmd.arg("-std=c99")
-        .arg("-O2")
+        .arg(&opt_flag)
         .arg("-Wall")
         .arg("-Wextra");
+    if debug_info && !is_wasm_target {
+        cmd.arg("-g");
+    }
 
     if is_wasm_target {
         cmd.arg("-nostdlib")

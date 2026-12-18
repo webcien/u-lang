@@ -1815,6 +1815,155 @@ impl TypeChecker {
                 }
                 return Type::Void;
             }
+            "fs_read_raw" | "env_get_raw" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", format!("{}() expects 1 '&String' argument", callee), span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error(
+                            "E0301",
+                            format!("{}() expects '&String', found '{}'", callee, t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "fs_exists" | "fs_remove" | "env_has" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", format!("{}() expects 1 '&String' argument", callee), span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error(
+                            "E0301",
+                            format!("{}() expects '&String', found '{}'", callee, t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
+            "fs_write_raw" | "str_contains" | "str_starts_with" | "str_ends_with" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 2 {
+                    self.error("E0315", format!("{}() expects 2 '&String' arguments", callee), span);
+                } else {
+                    for a in args {
+                        let t = self.check_expr(a, Some(&ref_str), ctx);
+                        if !self.types_compatible(&ref_str, &t) {
+                            self.error(
+                                "E0301",
+                                format!("{}() expects '&String', found '{}'", callee, t),
+                                a.span,
+                            );
+                        }
+                    }
+                }
+                return Type::Bool;
+            }
+            "io_eprint" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "io_eprint() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error(
+                            "E0301",
+                            format!("io_eprint() expects '&String', found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "io_last_ok" => {
+                if !args.is_empty() {
+                    self.error("E0315", "io_last_ok() expects 0 arguments", span);
+                }
+                return Type::Bool;
+            }
+            "io_read_line" => {
+                if !args.is_empty() {
+                    self.error("E0315", "io_read_line() expects 0 arguments", span);
+                }
+                return Type::OwnedStr;
+            }
+            "time_now_ms" => {
+                if !args.is_empty() {
+                    self.error("E0315", "time_now_ms() expects 0 arguments", span);
+                }
+                return Type::I64;
+            }
+            "time_sleep_ms" => {
+                if args.len() != 1 {
+                    self.error("E0315", "time_sleep_ms() expects 1 'i64' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("time_sleep_ms() expects integer, found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "int_to_string" => {
+                if args.len() != 1 {
+                    self.error("E0315", "int_to_string() expects 1 integer argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("int_to_string() expects i32 or i64, found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "str_slice" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 3 {
+                    self.error("E0315", "str_slice() expects 3 arguments (&String, i64, i64)", span);
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t0) {
+                        self.error("E0301", format!("str_slice() arg 1 expects '&String', found '{}'", t0), args[0].span);
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !t1.is_integer() {
+                        self.error("E0301", format!("str_slice() arg 2 expects integer, found '{}'", t1), args[1].span);
+                    }
+                    let t2 = self.check_expr(&args[2], Some(&Type::I64), ctx);
+                    if !t2.is_integer() {
+                        self.error("E0301", format!("str_slice() arg 3 expects integer, found '{}'", t2), args[2].span);
+                    }
+                }
+                return Type::OwnedStr;
+            }
             _ => {}
         }
 

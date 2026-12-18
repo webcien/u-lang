@@ -1,36 +1,53 @@
+// stdlib_usage.ul — Standard library showcase in U-Lang 0.2.0-alpha
+// Demonstrates importing and using std.math, std.str, std.collections, and std.core.
+
+import std.math;
+import std.str;
+import std.collections;
+import std.core;
+
 fn main() {
+    // std.math
     let a = 10;
     let b = 20;
-    
-    let maximum = max(a, b);
-    let minimum = min(a, b);
-    let absolute = abs(0 - 15);
-    
+    let maximum = max_i32(a, b);
+    let minimum = min_i32(a, b);
+    let absolute = abs_i32(-15);
+    let clamped = clamp_i32(150, 0, 100);
+    let power = pow_i32(2, 8);
+    let divisor = gcd_i32(48, 18);
+
+    assert_eq_i32(maximum, 20, "max_i32");
+    assert_eq_i32(minimum, 10, "min_i32");
+    assert_eq_i32(absolute, 15, "abs_i32");
+    assert_eq_i32(clamped, 100, "clamp_i32");
+    assert_eq_i32(power, 256, "pow_i32");
+    assert_eq_i32(divisor, 6, "gcd_i32");
+    assert_true(is_even(a), "is_even");
+
     print(maximum);
     print(minimum);
     print(absolute);
-}
 
-fn max(x: i32, y: i32) -> i32 {
-    if x > y {
-        return x;
-    } else {
-        return y;
-    }
-}
+    // std.str
+    let left = string_from("U");
+    let sep = string_from("-");
+    let right = string_from("Lang");
+    let joined = str_join_with(&left, &sep, &right);
+    print(joined);
 
-fn min(x: i32, y: i32) -> i32 {
-    if x < y {
-        return x;
-    } else {
-        return y;
-    }
-}
+    let repeated = str_repeat(&left, 3);
+    print(repeated);
 
-fn abs(x: i32) -> i32 {
-    if x < 0 {
-        return 0 - x;
-    } else {
-        return x;
-    }
+    // std.collections
+    var nums = vec_new<i32>();
+    nums.push(1);
+    nums.push(2);
+    nums.push(3);
+    nums.push(4);
+    assert_eq_i32(vec_sum_i32(&nums), 10, "vec_sum_i32");
+    assert_true(vec_contains_i32(&nums, 3), "vec_contains_i32");
+    vec_reverse_i32(&mut nums);
+    print(nums[0]);
+    print(nums[3]);
 }

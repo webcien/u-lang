@@ -1,0 +1,32 @@
+// U-Lang Standard Library: File system operations
+
+import std.result;
+
+fn read_to_string(path: &String) -> Result<String, String> {
+    let content = fs_read_raw(path);
+    if io_last_ok() {
+        return Result<String, String>::Ok(content);
+    }
+    let prefix = string_from("failed to read file: ");
+    return Result<String, String>::Err(string_concat(&prefix, path));
+}
+
+fn write_string(path: &String, content: &String) -> Result<bool, String> {
+    if fs_write_raw(path, content) {
+        return Result<bool, String>::Ok(true);
+    }
+    let prefix = string_from("failed to write file: ");
+    return Result<bool, String>::Err(string_concat(&prefix, path));
+}
+
+fn file_exists(path: &String) -> bool {
+    return fs_exists(path);
+}
+
+fn remove_file(path: &String) -> Result<bool, String> {
+    if fs_remove(path) {
+        return Result<bool, String>::Ok(true);
+    }
+    let prefix = string_from("failed to remove file: ");
+    return Result<bool, String>::Err(string_concat(&prefix, path));
+}

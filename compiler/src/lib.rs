@@ -125,3 +125,134 @@ pub fn compile_to_wasm_c_with_dir(
 pub fn compile_to_wasm_c(source: &str, optimize: bool) -> Result<CompileOutput, Vec<Diagnostic>> {
     compile_to_wasm_c_with_dir(source, None, optimize)
 }
+
+/// Discover all top-level zero-arg `fn test_*()` functions in `source` (optionally filtered by
+/// substring `filter`), synthesize a test-runner `main()` that executes each test and reports
+/// results, and compile the resulting harness to ISO C99.
+pub fn compile_tests_to_c_with_dir(
+    source: &str,
+    base_dir: Option<&Path>,
+    filter: Option<&str>,
+) -> Result<(CompileOutput, Vec<String>), Vec<Diagnostic>> {
+    let mut loader = module_loader::ModuleLoader::new(Vec::new());
+    let mut program = loader.load_source(source, base_dir)?;
+    let mut next_id = loader.next_node_id();
+    let mut alloc_id = || {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    let mut test_names: Vec<String> = Vec::new();
+    for decl in &program.declarations {
+        if let ast::Declaration::Function(f) = decl {
+            if f.name.starts_with("test_")
+                && f.params.is_empty()
+                && f.type_params.is_empty()
+                && !f.is_async
+                && f.return_type == ast::Type::Void
+                && filter.map(|flt| f.name.contains(flt)).unwrap_or(true)
+            {
+                test_names.push(f.name.clone());
+            }
+        }
+    }
+
+    // Remove any existing `fn main()` so the test harness owns the entry point.
+    program
+        .declarations
+        .retain(|d| !matches!(d, ast::Declaration::Function(f) if f.name == "main"));
+
+    // Synthesize `fn main()` calling each discovered `test_*()` and printing pass lines.
+    let span = diagnostics::Span::default();
+    let mut body = Vec::new();
+    for tname in &test_names {
+        let call_expr = ast::Expression {
+            id: alloc_id(),
+            kind: ast::ExprKind::Call {
+                callee: tname.clone(),
+                type_args: Vec::new(),
+                args: Vec::new(),
+            },
+            span,
+        };
+        body.push(ast::Statement {
+            id: alloc_id(),
+            kind: ast::StmtKind::Expr(call_expr),
+            span,
+        });
+        let ok_msg = ast::Expression {
+            id: alloc_id(),
+            kind: ast::ExprKind::Literal(ast::Literal::Str(format!("test {} ... ok", tname))),
+            span,
+        };
+        let print_call = ast::Expression {
+            id: alloc_id(),
+            kind: ast::ExprKind::Call {
+                callee: "print".to_string(),
+                type_args: Vec::new(),
+                args: vec![ok_msg],
+            },
+            span,
+        };
+        body.push(ast::Statement {
+            id: alloc_id(),
+            kind: ast::StmtKind::Expr(print_call),
+            span,
+        });
+    }
+    let summary_msg = ast::Expression {
+        id: alloc_id(),
+        kind: ast::ExprKind::Literal(ast::Literal::Str(format!(
+            "test result: ok. {} passed; 0 failed",
+            test_names.len()
+        ))),
+        span,
+    };
+    body.push(ast::Statement {
+        id: alloc_id(),
+        kind: ast::StmtKind::Expr(ast::Expression {
+            id: alloc_id(),
+            kind: ast::ExprKind::Call {
+                callee: "print".to_string(),
+                type_args: Vec::new(),
+                args: vec![summary_msg],
+            },
+            span,
+        }),
+        span,
+    });
+
+    program.declarations.push(ast::Declaration::Function(ast::FunctionDecl {
+        id: alloc_id(),
+        name: "main".to_string(),
+        is_async: false,
+        type_params: Vec::new(),
+        params: Vec::new(),
+        return_type: ast::Type::Void,
+        body,
+        span,
+    }));
+
+    let program = monomorphize::Monomorphizer::new(next_id).monomorphize(program)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    let has_gui = program
+        .declarations
+        .iter()
+        .any(|d| matches!(d, ast::Declaration::UiBlock(_)));
+    let uses_async = program
+        .declarations
+        .iter()
+        .any(|d| matches!(d, ast::Declaration::Function(f) if f.is_async));
+    let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
+    Ok((
+        CompileOutput {
+            c_code,
+            has_gui,
+            uses_async,
+        },
+        test_names,
+    ))
+}

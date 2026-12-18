@@ -1,70 +1,71 @@
-// U Language v0.9 - Widgets Demo
-// Demonstrates TextField, Button with onClick, and Image
-
-extern "C" {
-    fn skia_init();
-    fn skia_create_surface(width: i32, height: i32) -> ptr;
-    fn skia_get_canvas(surface: ptr) -> ptr;
-    fn skia_clear(canvas: ptr, r: i32, g: i32, b: i32);
-    fn skia_save_png(surface: ptr, filename: ptr);
-    fn skia_destroy_surface(surface: ptr);
-    fn skia_create_paint() -> ptr;
-    fn skia_destroy_paint(paint: ptr);
-    fn skia_paint_set_color(paint: ptr, r: i32, g: i32, b: i32, a: i32);
-    fn skia_draw_rect(canvas: ptr, x: i32, y: i32, w: i32, h: i32, paint: ptr);
-    fn skia_draw_text(canvas: ptr, text: ptr, x: i32, y: i32, size: i32, paint: ptr);
-    fn printf(format: ptr, ...) -> i32;
-}
+// widgets_demo.ul — Core Native GUI Widgets Demo in U-Lang 0.2.0-alpha
+// Demonstrates Container, Column, Row, Text, TextField, Button, Spacer, and ScrollView.
 
 fn handle_click() {
-    unsafe {
-        printf("Button clicked!\n");
-    }
-    return 0;
+    print("Button clicked!");
 }
 
-ui my_form {
-    TextField {
-        placeholder: "Enter your name",
-        width: 300,
-        height: 40
+ui widgets_demo {
+    Container {
+        title: "U-Lang Widgets Demo",
+        width: 600,
+        height: 460,
+        background: "#F8FAFC",
+        padding: 20,
+        child: Column {
+            spacing: 14,
+            children: [
+                Text {
+                    content: "U-Lang Built-in Widgets",
+                    fontSize: 22,
+                    color: "#0F172A"
+                },
+                Row {
+                    spacing: 12,
+                    children: [
+                        TextField {
+                            placeholder: "Enter your name",
+                            width: 300,
+                            height: 40
+                        },
+                        Button {
+                            label: "Click Me",
+                            width: 140,
+                            height: 40,
+                            color: "#2563EB",
+                            onClick: handle_click
+                        }
+                    ]
+                },
+                Spacer {
+                    width: 16,
+                    height: 8
+                },
+                ScrollView {
+                    width: 560,
+                    height: 220,
+                    background: "#FFFFFF",
+                    padding: 14,
+                    spacing: 10,
+                    children: [
+                        Text {
+                            content: "Widget 1: Container and Column layout",
+                            fontSize: 15,
+                            color: "#334155"
+                        },
+                        Text {
+                            content: "Widget 2: Row with TextField and Button",
+                            fontSize: 15,
+                            color: "#334155"
+                        },
+                        Text {
+                            content: "Widget 3: Scrollable content viewport",
+                            fontSize: 15,
+                            color: "#334155"
+                        }
+                    ]
+                }
+            ]
+        }
     }
-}
-
-ui my_button {
-    Button {
-        text: "Click Me",
-        width: 150,
-        height: 44,
-        onClick: handle_click
-    }
-}
-
-ui my_image {
-    Image {
-        src: "logo.png",
-        width: 100,
-        height: 100
-    }
-}
-
-fn main() {
-    unsafe {
-        skia_init();
-        
-        let surface = skia_create_surface(800, 600);
-        let canvas = skia_get_canvas(surface);
-        
-        skia_clear(canvas, 255, 255, 255);
-        
-        render_ui_my_form(canvas);
-        render_ui_my_button(canvas);
-        render_ui_my_image(canvas);
-        
-        skia_save_png(surface, "widgets_demo.png");
-        skia_destroy_surface(surface);
-        
-        printf("Widgets demo rendered!\n");
-    }
-    return 0;
 }

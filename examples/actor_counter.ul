@@ -1,46 +1,37 @@
-// actor_counter.ul — Example of actor-based concurrency in U v0.8
-// This example demonstrates the actor model with message passing
+// actor_counter.ul — Actor-based isolated-state concurrency in U-Lang 0.2.0-alpha
+// Demonstrates an actor with isolated mutable state and message-style methods.
 
 actor Counter {
-    var count: i32 = 0
-    
-    fn increment() {
-        count = count + 1;
+    var count: i32 = 0;
+
+    fn increment(self) {
+        self.count = self.count + 1;
     }
-    
-    fn decrement() {
-        count = count - 1;
+
+    fn decrement(self) {
+        self.count = self.count - 1;
     }
-    
-    fn get() -> i32 {
-        return count;
+
+    fn get(self) -> i32 {
+        return self.count;
     }
-    
-    fn reset() {
-        count = 0;
+
+    fn reset(self) {
+        self.count = 0;
     }
 }
 
 fn main() {
-    // Spawn a new counter actor
-    let counter = Counter.spawn();
-    
-    // Send messages to the actor
+    let counter = spawn Counter;
+
     counter.increment();
     counter.increment();
     counter.increment();
-    
-    // Get the current value
-    let value = counter.get().await;
-    print(value);  // Output: 3
-    
-    // Decrement
+    print(counter.get());
+
     counter.decrement();
-    let value2 = counter.get().await;
-    print(value2);  // Output: 2
-    
-    // Reset
+    print(counter.get());
+
     counter.reset();
-    let value3 = counter.get().await;
-    print(value3);  // Output: 0
+    print(counter.get());
 }

@@ -723,9 +723,24 @@ impl Monomorphizer {
                 type_args,
                 args,
             } => match callee.as_str() {
-                "string_from" | "string_concat" => Some(Type::OwnedStr),
-                "string_len" => Some(Type::I64),
-                "string_eq" => Some(Type::Bool),
+                "string_from"
+                | "string_concat"
+                | "fs_read_raw"
+                | "io_read_line"
+                | "env_get_raw"
+                | "int_to_string"
+                | "str_slice" => Some(Type::OwnedStr),
+                "string_len" | "time_now_ms" => Some(Type::I64),
+                "string_eq"
+                | "fs_write_raw"
+                | "fs_exists"
+                | "fs_remove"
+                | "io_last_ok"
+                | "env_has"
+                | "str_contains"
+                | "str_starts_with"
+                | "str_ends_with" => Some(Type::Bool),
+                "io_eprint" | "time_sleep_ms" => Some(Type::Void),
                 "box_new" => {
                     let inner = self.infer_expr_type(args.first()?, env)?;
                     Some(Type::Box(Box::new(inner)))

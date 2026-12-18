@@ -1,0 +1,53 @@
+// collections_demo.ul — Owned Collections Showcase in U-Lang 0.2.0-alpha
+// Demonstrates Vec<i32>, Vec<String>, HashMap<String, i32>, indexing,
+// cloning, mutation, and automatic zero-leak drops.
+
+fn main() {
+    // 1. Vec<i32>: push, index read/write, clone, pop
+    var nums = vec_new<i32>();
+    nums.push(10);
+    nums.push(20);
+    nums.push(30);
+    nums[1] = 25;
+
+    let nums_copy = nums.clone();
+    print(nums.len());
+    print(nums[0]);
+    print(nums[1]);
+    let last = nums.pop();
+    print(last);
+    print(nums.len());
+    print(nums_copy.len());
+
+    // 2. Vec<String>: owned elements, in-place overwrite (drops old String), clone, pop
+    var words = vec_new<String>();
+    words.push(string_from("alpha"));
+    words.push(string_from("beta"));
+    words.push(string_from("gamma"));
+    words[1] = string_from("BETA");
+
+    print(words[0]);
+    print(words[1]);
+    let words_copy = words.clone();
+    let popped = words.pop();
+    print(popped);
+    print(words_copy.len());
+
+    // 3. HashMap<String, i32>: insert, overwrite, clone, contains_key, get_or, remove
+    var scores = hashmap_new<String, i32>();
+    scores.insert(string_from("alice"), 100);
+    scores.insert(string_from("bob"), 200);
+    scores.insert(string_from("alice"), 150);
+
+    let scores_copy = scores.clone();
+    let k_alice = string_from("alice");
+    let k_bob = string_from("bob");
+    let k_missing = string_from("charlie");
+
+    print(scores.contains_key(&k_alice));
+    print(scores.get_or(&k_alice, -1));
+    print(scores.get_or(&k_missing, -1));
+    print(scores.remove(&k_bob));
+    print(scores.len());
+    print(scores_copy.len());
+}

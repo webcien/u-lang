@@ -1,4 +1,16 @@
-fn main() {
-    let x = 42;
-    return 0;
+// test_ui_basic.ul — Basic UI block smoke test in U-Lang 0.2.0-alpha
+
+ui basic_ui {
+    Container {
+        title: "Basic UI",
+        width: 320,
+        height: 180,
+        background: "#F8FAFC",
+        padding: 20,
+        child: Text {
+            content: "Basic UI Test",
+            fontSize: 18,
+            color: "#0F172A"
+        }
+    }
 }

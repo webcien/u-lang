@@ -1,59 +1,59 @@
-extern "C" {
-    fn skia_init();
-    fn skia_create_surface(width: i32, height: i32) -> ptr;
-    fn skia_get_canvas(surface: ptr) -> ptr;
-    fn skia_save_png(surface: ptr, filename: ptr);
-    fn printf(format: ptr, ...);
-}
+// gui_advanced.ul — Advanced Multi-Section GUI Demo in U-Lang 0.2.0-alpha
 
 fn handle_click() {
-    unsafe {
-        printf("Button clicked!\n");
-    }
-    return 0;
+    print("Button clicked!");
 }
 
 ui advanced_window {
     Container {
+        title: "Advanced GUI Demo",
         width: 800,
         height: 600,
-        background: rgb(240, 240, 245),
+        background: "#F0F0F5",
+        padding: 16,
         child: Column {
             spacing: 20,
             children: [
                 Container {
-                    width: 800,
-                    height: 80,
-                    background: rgb(60, 120, 220),
+                    width: 768,
+                    height: 76,
+                    background: "#3C78DC",
+                    padding: 20,
                     child: Text {
                         content: "Advanced GUI Demo",
-                        size: 28,
-                        color: rgb(255, 255, 255)
+                        fontSize: 26,
+                        color: "#FFFFFF"
                     }
                 },
                 Container {
                     width: 600,
-                    height: 400,
-                    background: rgb(255, 255, 255),
+                    height: 360,
+                    background: "#FFFFFF",
+                    padding: 20,
                     child: Column {
-                        spacing: 15,
+                        spacing: 16,
                         children: [
                             Text {
                                 content: "Form Example",
-                                size: 20
+                                fontSize: 20,
+                                color: "#1E293B"
                             },
                             TextField {
                                 placeholder: "Name",
-                                width: 500
+                                width: 500,
+                                height: 38
                             },
                             TextField {
                                 placeholder: "Email",
-                                width: 500
+                                width: 500,
+                                height: 38
                             },
                             Button {
-                                text: "Submit",
+                                label: "Submit",
                                 onClick: handle_click,
-                                width: 120
+                                width: 140,
+                                height: 40,
+                                color: "#2563EB"
                             }
                         ]
                     }
@@ -61,20 +61,4 @@ ui advanced_window {
             ]
         }
     }
-}
-
-fn main() {
-    let surface: ptr;
-    let canvas: ptr;
-    
-    unsafe {
-        skia_init();
-        surface = skia_create_surface(800, 600);
-        canvas = skia_get_canvas(surface);
-        render_ui_advanced_window(canvas);
-        skia_save_png(surface, "gui_advanced.png");
-        printf("Advanced GUI rendered!\n");
-    }
-    
-    return 0;
 }

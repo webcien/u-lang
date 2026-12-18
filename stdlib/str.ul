@@ -18,3 +18,23 @@ fn str_repeat(s: &String, count: i32) -> String {
     }
     return out;
 }
+
+fn str_has_substring(haystack: &String, needle: &String) -> bool {
+    return str_contains(haystack, needle);
+}
+
+fn str_has_prefix(s: &String, prefix: &String) -> bool {
+    return str_starts_with(s, prefix);
+}
+
+fn str_has_suffix(s: &String, suffix: &String) -> bool {
+    return str_ends_with(s, suffix);
+}
+
+fn str_substr(s: &String, start: i64, end: i64) -> String {
+    return str_slice(s, start, end);
+}
+
+fn i64_to_string(n: i64) -> String {
+    return int_to_string(n);
+}

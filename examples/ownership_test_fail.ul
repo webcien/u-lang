@@ -1,3 +1,5 @@
+// NOTE: Intentional compile-time ownership error example (expected E0401)
+
 fn main() {
     let x = string_from("owned");
     let y = x;

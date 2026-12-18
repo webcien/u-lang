@@ -1,5 +1,7 @@
+// NOTE: Intentional compile-time immutability error example (expected E0308)
+
 fn main() {
     let x = 42;
-    x = 10; // Error: x is immutable
+    x = 10; // Error E0308: cannot assign to immutable variable 'x'
     print(x);
 }

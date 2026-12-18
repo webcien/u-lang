@@ -1,0 +1,54 @@
+// async_concurrent.ul — Concurrent Async/Await Showcase in U-Lang 0.2.0-alpha
+// Demonstrates concurrent OS-thread Future<T> tasks, owned String transfer,
+// and automatic zero-leak cleanup (even for unawaited futures).
+
+async fn sum_range(start: i32, end: i32) -> i32 {
+    var total: i32 = 0;
+    for i in start..(end + 1) {
+        total = total + i;
+    }
+    return total;
+}
+
+async fn build_message(prefix: String, subject: String) -> String {
+    let sep = string_from(": ");
+    let joined = string_concat(&prefix, &sep);
+    let out = string_concat(&joined, &subject);
+    return out;
+}
+
+async fn background_work(seed: i32) {
+    let checksum = seed * 3 + 1;
+    if checksum == 0 {
+        print("unexpected");
+    }
+}
+
+fn main() {
+    // Launch multiple async tasks concurrently before awaiting any of them
+    let f_low = sum_range(1, 100);
+    let f_high = sum_range(101, 200);
+    let f_msg = build_message(
+        string_from("Status"),
+        string_from("All concurrent tasks complete"),
+    );
+    let f_bg = background_work(14);
+
+    // An unawaited Future<String> auto-joins and drops its heap String at scope exit
+    if true {
+        let _dropped = build_message(
+            string_from("Temp"),
+            string_from("Auto-joined and freed with zero leaks"),
+        );
+    }
+
+    let low = await f_low;
+    let high = await f_high;
+    let msg = await f_msg;
+    await f_bg;
+
+    print(low);
+    print(high);
+    print(low + high);
+    print(msg);
+}

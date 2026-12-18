@@ -1,0 +1,13 @@
+// U-Lang Standard Library: Time utilities
+
+fn now_ms() -> i64 {
+    return time_now_ms();
+}
+
+fn elapsed_ms(start_ms: i64) -> i64 {
+    return time_now_ms() - start_ms;
+}
+
+fn sleep_ms(ms: i64) {
+    time_sleep_ms(ms);
+}

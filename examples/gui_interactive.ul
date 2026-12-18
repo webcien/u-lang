@@ -1,0 +1,90 @@
+// gui_interactive.ul — Interactive Native GUI Showcase in U-Lang 0.2.0-alpha
+// Demonstrates Container, ScrollView, Column, Row, Text, TextField, and Button
+// with onClick callbacks compiled directly to U-Lang's native C99 GUI runtime.
+
+fn on_save_click() {
+    print("Saved settings!");
+}
+
+fn on_reset_click() {
+    print("Reset form fields.");
+}
+
+ui interactive_app {
+    Container {
+        title: "U-Lang Interactive GUI",
+        width: 640,
+        height: 480,
+        background: "#0F172A",
+        padding: 20,
+        child: Column {
+            spacing: 16,
+            children: [
+                Container {
+                    width: 600,
+                    height: 64,
+                    background: "#1E293B",
+                    padding: 16,
+                    child: Text {
+                        content: "U-Lang Native Interactive GUI",
+                        fontSize: 22,
+                        color: "#F8FAFC"
+                    }
+                },
+                ScrollView {
+                    width: 600,
+                    height: 300,
+                    background: "#1E293B",
+                    padding: 18,
+                    spacing: 14,
+                    children: [
+                        Text {
+                            content: "Profile Settings",
+                            fontSize: 18,
+                            color: "#E2E8F0"
+                        },
+                        TextField {
+                            placeholder: "Display name...",
+                            width: 480,
+                            height: 36
+                        },
+                        TextField {
+                            placeholder: "Email address...",
+                            width: 480,
+                            height: 36
+                        },
+                        Row {
+                            spacing: 12,
+                            children: [
+                                Button {
+                                    label: "Save Changes",
+                                    width: 160,
+                                    height: 38,
+                                    color: "#2563EB",
+                                    onClick: on_save_click
+                                },
+                                Button {
+                                    label: "Reset",
+                                    width: 120,
+                                    height: 38,
+                                    color: "#475569",
+                                    onClick: on_reset_click
+                                }
+                            ]
+                        },
+                        Text {
+                            content: "Supports desktop windows and U_GUI_HEADLESS=1 PPM rendering.",
+                            fontSize: 14,
+                            color: "#94A3B8"
+                        }
+                    ]
+                },
+                Text {
+                    content: "Zero external GUI framework dependencies - pure ISO C99.",
+                    fontSize: 13,
+                    color: "#94A3B8"
+                }
+            ]
+        }
+    }
+}

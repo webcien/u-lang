@@ -1135,4 +1135,203 @@ fn e2e_async_await_concurrent_futures_and_zero_leaks() {
     );
 }
 
+#[test]
+fn e2e_stdlib_fs_env_time_str_and_zero_leaks() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_file = std::env::temp_dir().join(format!("u-e2e-fs-{}-{}.txt", std::process::id(), id));
+    let escaped_path = tmp_file.display().to_string().replace('\\', "\\\\");
+
+    let src = format!(
+        r#"
+        import std.fs;
+        import std.env;
+        import std.time;
+        import std.str;
+        import std.core;
+
+        fn main() {{
+            let path = string_from("{path}");
+            let payload = string_from("Hello U-Lang FS 2026!");
+
+            let w = write_string(&path, &payload);
+            assert_true(w.is_ok(), "write_string ok");
+            assert_true(file_exists(&path), "file_exists true");
+
+            let r = read_to_string(&path);
+            match r {{
+                Result::Ok(text) => {{
+                    let needle = string_from("U-Lang");
+                    let pref = string_from("Hello");
+                    let suf = string_from("2026!");
+                    assert_true(str_has_substring(&text, &needle), "contains");
+                    assert_true(str_has_prefix(&text, &pref), "prefix");
+                    assert_true(str_has_suffix(&text, &suf), "suffix");
+                    let sub = str_substr(&text, 6, 12);
+                    print(sub);
+                }}
+                Result::Err(err) => {{
+                    print(err);
+                }}
+            }}
+
+            let rm = remove_file(&path);
+            assert_true(rm.is_ok(), "remove_file ok");
+            assert_true(!file_exists(&path), "file removed");
+
+            // Reading missing file returns Result::Err without leaking
+            let missing = read_to_string(&path);
+            assert_true(missing.is_err(), "missing file is Err");
+
+            // std.env
+            let missing_key = string_from("U_LANG_DEFINITELY_UNSET_VAR_XYZ");
+            let fallback = env_var_or(&missing_key, string_from("default-env"));
+            print(fallback);
+
+            // std.time + i64_to_string
+            let t0 = now_ms();
+            sleep_ms(5);
+            let dt = elapsed_ms(t0);
+            assert_true(t0 > 1000000000000, "epoch ms reasonable");
+            assert_true(dt >= 0, "elapsed non-negative");
+            let num_str = i64_to_string(123456);
+            print(num_str);
+        }}
+        "#,
+        path = escaped_path
+    );
+
+    let (code, out) = compile_and_run(&src);
+    let _ = std::fs::remove_file(&tmp_file);
+    assert_eq!(code, 0);
+    assert_eq!(out, "U-Lang\ndefault-env\n123456\n");
+}
+
+#[test]
+fn e2e_builtin_test_harness_runs_test_functions_without_leaks() {
+    let src = r#"
+        import std.core;
+        import std.math;
+
+        fn helper(x: i32) -> i32 {
+            return x * 2;
+        }
+
+        fn test_math_double() {
+            assert_eq_i32(helper(21), 42, "double");
+            assert_eq_i32(abs_i32(-9), 9, "abs");
+        }
+
+        fn test_owned_strings() {
+            let a = string_from("U");
+            let b = string_from("Test");
+            let c = string_concat(&a, &b);
+            assert_true(string_len(&c) == 5, "len");
+        }
+
+        fn main() {
+            print("main should not execute during ul test");
+        }
+    "#;
+
+    let (compiled, names) =
+        u_compiler::compile_tests_to_c_with_dir(src, None, None).expect("test harness compile failed");
+    assert_eq!(names, vec!["test_math_double", "test_owned_strings"]);
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir = std::env::temp_dir().join(format!("u-e2e-testrunner-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("harness.c");
+    let bin_path = tmp_dir.join(if cfg!(windows) { "harness.exe" } else { "harness" });
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let (cc, prefix_args) = find_cc();
+    let mut cmd = Command::new(&cc);
+    for a in prefix_args {
+        cmd.arg(a);
+    }
+    cmd.args(["-std=c99", "-O1", "-Wall", "-Wextra", "-Werror", "-DU_CHECK_LEAKS"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path);
+    let cc_out = cmd.output().expect("cc failed");
+    assert!(
+        cc_out.status.success(),
+        "test harness C compile failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_out = Command::new(&bin_path).output().expect("run harness failed");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(run_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+    assert!(stdout.contains("test test_math_double ... ok"));
+    assert!(stdout.contains("test test_owned_strings ... ok"));
+    assert!(stdout.contains("test result: ok. 2 passed; 0 failed"));
+    assert!(!stdout.contains("main should not execute"));
+}
+
+#[test]
+fn e2e_all_examples_pass_static_check_and_showcase_examples_run() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let examples_dir = repo_root.join("examples");
+
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&examples_dir).expect("failed to read examples/") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("ul") {
+            continue;
+        }
+        let fname = path.file_name().unwrap().to_string_lossy().to_string();
+        if fname == "ownership_test_fail.ul" {
+            let err = u_compiler::check_file(&path).unwrap_err();
+            assert!(
+                err.iter().any(|d| d.code == "E0401"),
+                "expected E0401 in ownership_test_fail.ul, got: {:?}",
+                err
+            );
+            checked += 1;
+            continue;
+        }
+        if fname == "ownership_test_immut.ul" {
+            let err = u_compiler::check_file(&path).unwrap_err();
+            assert!(
+                err.iter().any(|d| d.code == "E0308"),
+                "expected E0308 in ownership_test_immut.ul, got: {:?}",
+                err
+            );
+            checked += 1;
+            continue;
+        }
+        if let Err(diags) = u_compiler::check_file(&path) {
+            let src = std::fs::read_to_string(&path).unwrap_or_default();
+            let mut msg = format!("Example '{}' failed check_file:\n", fname);
+            for d in &diags {
+                msg.push_str(&d.format_with_source(&fname, Some(&src)));
+            }
+            panic!("{}", msg);
+        }
+        checked += 1;
+    }
+    assert!(checked >= 25, "expected at least 25 examples checked, got {}", checked);
+
+    // Also compile & run our modern showcase examples natively with -DU_CHECK_LEAKS!
+    for showcase in [
+        "async_concurrent.ul",
+        "generics_adt.ul",
+        "collections_demo.ul",
+        "stdlib_usage.ul",
+    ] {
+        let src = std::fs::read_to_string(examples_dir.join(showcase))
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", showcase, e));
+        let (code, out) = compile_and_run(&src);
+        assert_eq!(code, 0, "showcase {} exited with {}", showcase, code);
+        assert!(!out.trim().is_empty(), "showcase {} produced empty output", showcase);
+    }
+}
+
+
+
 

@@ -7,11 +7,12 @@ use crate::ast::{Declaration, ImportDecl, NodeId, Program};
 use crate::diagnostics::Diagnostic;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub struct ModuleLoader {
     search_dirs: Vec<PathBuf>,
+    package_roots: HashMap<String, PathBuf>,
     visited: HashSet<PathBuf>,
     visiting: HashSet<PathBuf>,
     next_id: NodeId,
@@ -19,12 +20,20 @@ pub struct ModuleLoader {
 
 impl ModuleLoader {
     pub fn new(extra_search_dirs: Vec<PathBuf>) -> Self {
+        Self::with_package_roots(extra_search_dirs, HashMap::new())
+    }
+
+    pub fn with_package_roots(
+        extra_search_dirs: Vec<PathBuf>,
+        package_roots: HashMap<String, PathBuf>,
+    ) -> Self {
         let mut search_dirs = extra_search_dirs;
         if let Some(stdlib) = discover_stdlib_dir() {
             search_dirs.push(stdlib);
         }
         Self {
             search_dirs,
+            package_roots,
             visited: HashSet::new(),
             visiting: HashSet::new(),
             next_id: 1,
@@ -35,6 +44,49 @@ impl ModuleLoader {
         self.next_id
     }
 
+    fn maybe_discover_packages(&mut self, base_dir: Option<&Path>) {
+        if !self.package_roots.is_empty() {
+            return;
+        }
+        let Some(dir) = base_dir else {
+            return;
+        };
+        let Some(manifest_path) = crate::package_manager::discover_manifest(dir) else {
+            return;
+        };
+        let Ok(content) = std::fs::read_to_string(&manifest_path) else {
+            return;
+        };
+        let Ok(pkg) = toml::from_str::<crate::package_manager::Package>(&content) else {
+            return;
+        };
+        let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+        let cache_dir = crate::package_manager::default_cache_dir();
+        let roots = pkg.resolve_dependency_roots(manifest_dir, &cache_dir, None);
+        if !roots.is_empty() {
+            self.package_roots = roots;
+        }
+    }
+
+    fn lookup_package_root(&self, pkg_name: &str) -> Option<&PathBuf> {
+        if let Some(root) = self.package_roots.get(pkg_name) {
+            return Some(root);
+        }
+        let hyphenated = pkg_name.replace('_', "-");
+        if let Some(root) = self.package_roots.get(&hyphenated) {
+            return Some(root);
+        }
+        let underscored = pkg_name.replace('-', "_");
+        if let Some(root) = self.package_roots.get(&underscored) {
+            return Some(root);
+        }
+        let normalized = pkg_name.replace('-', "_");
+        self.package_roots
+            .iter()
+            .find(|(k, _)| k.replace('-', "_") == normalized)
+            .map(|(_, v)| v)
+    }
+
     /// Parse a root source string (with optional base directory for relative imports)
     /// and merge all imported declarations in dependency order.
     pub fn load_source(
@@ -42,6 +94,7 @@ impl ModuleLoader {
         source: &str,
         base_dir: Option<&Path>,
     ) -> Result<Program, Vec<Diagnostic>> {
+        self.maybe_discover_packages(base_dir);
         let tokens = Lexer::new(source).tokenize().map_err(|d| vec![d])?;
         let mut parser = Parser::with_start_id(tokens, self.next_id);
         let root_prog = parser.parse().map_err(|d| vec![d])?;
@@ -80,6 +133,7 @@ impl ModuleLoader {
             )]
         })?;
         let base_dir = canonical.parent();
+        self.maybe_discover_packages(base_dir);
         let prog = self.load_source(&source, base_dir)?;
         self.visiting.remove(&canonical);
         self.visited.insert(canonical);
@@ -171,6 +225,47 @@ impl ModuleLoader {
             )]);
         }
 
+        // Package dependency imports (`import my_lib;` or `import my_lib.math;`)
+        if !imp.path.ends_with(".ul") {
+            let mut parts = imp.path.split('.');
+            if let Some(pkg_name) = parts.next() {
+                if let Some(root_dir) = self.lookup_package_root(pkg_name) {
+                    let rest: Vec<&str> = parts.collect();
+                    if rest.is_empty() {
+                        let candidates = [
+                            root_dir.join("lib.ul"),
+                            root_dir.join(format!("{}.ul", pkg_name)),
+                            root_dir.join(format!("{}.ul", pkg_name.replace('_', "-"))),
+                            root_dir.join("src").join("lib.ul"),
+                        ];
+                        for cand in candidates {
+                            if cand.is_file() {
+                                return Ok(cand);
+                            }
+                        }
+                    } else {
+                        let mut sub_rel = PathBuf::new();
+                        for (idx, seg) in rest.iter().enumerate() {
+                            if idx + 1 == rest.len() {
+                                sub_rel.push(format!("{}.ul", seg));
+                            } else {
+                                sub_rel.push(seg);
+                            }
+                        }
+                        let candidates = [
+                            root_dir.join(&sub_rel),
+                            root_dir.join("src").join(&sub_rel),
+                        ];
+                        for cand in candidates {
+                            if cand.is_file() {
+                                return Ok(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Relative file import or dotted local module
         let rel = if imp.path.ends_with(".ul") {
             imp.path.clone()
@@ -227,4 +322,142 @@ pub fn discover_stdlib_dir() -> Option<PathBuf> {
         return Some(parent_cand);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "u_lang_mod_loader_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    fn fn_names(program: &Program) -> Vec<String> {
+        program
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Declaration::Function(f) => Some(f.name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_package_dependency_imports_via_ul_toml() {
+        let tmp_root = unique_temp_dir("ul_toml_deps");
+        let app_dir = tmp_root.join("app");
+        let app_src = app_dir.join("src");
+        let dep_src = tmp_root.join("my-dep").join("src");
+
+        fs::create_dir_all(&app_src).unwrap();
+        fs::create_dir_all(&dep_src).unwrap();
+
+        fs::write(
+            app_dir.join("ul.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+my-dep = { path = "../my-dep" }
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dep_src.join("lib.ul"),
+            "fn dep_root() -> i32 {\n    return 41;\n}\n",
+        )
+        .unwrap();
+
+        fs::write(
+            dep_src.join("util.ul"),
+            "fn dep_add_one(x: i32) -> i32 {\n    return x + 1;\n}\n",
+        )
+        .unwrap();
+
+        let main_source = r#"import my_dep;
+import my_dep.util;
+
+fn main() -> i32 {
+    return dep_add_one(dep_root());
+}
+"#;
+        let main_path = app_src.join("main.ul");
+        fs::write(&main_path, main_source).unwrap();
+
+        // Test auto-discovery via load_file
+        let mut loader = ModuleLoader::new(Vec::new());
+        let program = loader
+            .load_file(&main_path)
+            .expect("load_file should resolve my_dep and my_dep.util via ul.toml");
+        let names = fn_names(&program);
+        assert!(names.contains(&"dep_root".to_string()), "got {:?}", names);
+        assert!(
+            names.contains(&"dep_add_one".to_string()),
+            "got {:?}",
+            names
+        );
+        assert!(names.contains(&"main".to_string()), "got {:?}", names);
+
+        // Test auto-discovery via load_source with base_dir
+        let mut loader2 = ModuleLoader::new(Vec::new());
+        let program2 = loader2
+            .load_source(main_source, Some(&app_src))
+            .expect("load_source should resolve my_dep and my_dep.util via ul.toml");
+        let names2 = fn_names(&program2);
+        assert!(names2.contains(&"dep_root".to_string()), "got {:?}", names2);
+        assert!(
+            names2.contains(&"dep_add_one".to_string()),
+            "got {:?}",
+            names2
+        );
+        assert!(names2.contains(&"main".to_string()), "got {:?}", names2);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_with_package_roots_explicit_and_src_fallback() {
+        let tmp_root = unique_temp_dir("explicit_roots");
+        let pkg_dir = tmp_root.join("cool-math");
+        let pkg_src = pkg_dir.join("src");
+        fs::create_dir_all(&pkg_src).unwrap();
+
+        fs::write(
+            pkg_src.join("lib.ul"),
+            "fn base_val() -> i32 {\n    return 10;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_src.join("extra.ul"),
+            "fn extra_val() -> i32 {\n    return 20;\n}\n",
+        )
+        .unwrap();
+
+        let mut roots = HashMap::new();
+        // Pass package root (parent of src/) to verify `root_dir/src/...` fallback too.
+        roots.insert("cool-math".to_string(), pkg_dir.clone());
+
+        let mut loader = ModuleLoader::with_package_roots(Vec::new(), roots);
+        let src = "import cool_math;\nimport cool_math.extra;\nfn entry() -> i32 { return base_val() + extra_val(); }\n";
+        let program = loader
+            .load_source(src, None)
+            .expect("with_package_roots should resolve hyphenated package");
+        let names = fn_names(&program);
+        assert_eq!(names, vec!["base_val", "extra_val", "entry"]);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
 }

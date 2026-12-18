@@ -1,0 +1,119 @@
+// generics_adt.ul — Generics, Trait Bounds, Inference, and ADTs in U-Lang 0.2.0-alpha
+// Demonstrates Pair<A, B>, std.option, std.result, <T: Area>, call-site inference, and match.
+
+import std.option;
+import std.result;
+
+trait Area {
+    fn area(&self) -> i32;
+}
+
+trait Labelled {
+    fn label(&self) -> str;
+}
+
+type Rect {
+    w: i32,
+    h: i32,
+}
+
+impl Area for Rect {
+    fn area(&self) -> i32 {
+        return self.w * self.h;
+    }
+}
+
+impl Labelled for Rect {
+    fn label(&self) -> str {
+        return "Rect";
+    }
+}
+
+type Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    fn first_ref(&self) -> &A {
+        return &self.first;
+    }
+}
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn swap_pair<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+    return Pair<B, A> {
+        first: p.second.clone(),
+        second: p.first.clone(),
+    };
+}
+
+fn print_area<T: Area>(shape: &T) {
+    print(shape.area());
+}
+
+fn describe<T: Area + Labelled>(shape: &T) {
+    print(shape.label());
+    print(shape.area());
+}
+
+fn safe_div(a: i32, b: i32) -> Result<i32, String> {
+    if b == 0 {
+        return Result<i32, String>::Err(string_from("division by zero"));
+    }
+    return Result<i32, String>::Ok(a / b);
+}
+
+fn find_even(n: i32) -> Option<i32> {
+    if (n % 2) == 0 {
+        return Option<i32>::Some(n);
+    }
+    return Option<i32>::None;
+}
+
+fn main() {
+    // 1. Call-site type inference without explicit type arguments
+    let num = identity(42);
+    let text = identity(string_from("inferred-string"));
+    print(num);
+    print(text);
+
+    // 2. Generic struct Pair<String, Box<i32>> + generic impl + inferred swap_pair
+    let pair = Pair<String, Box<i32>> {
+        first: string_from("score"),
+        second: box_new(99),
+    };
+    print(pair.first_ref());
+    let swapped = swap_pair(pair);
+    print(*swapped.first);
+    print(swapped.second);
+
+    // 3. Trait bounds (`<T: Area>` and `<T: Area + Labelled>`) via call-site inference
+    let rect = Rect { w: 4, h: 6 };
+    print_area(&rect);
+    describe(&rect);
+
+    // 4. Exhaustive match + std.option helpers
+    let found = find_even(12);
+    match found {
+        Option::Some(v) => { print(v); }
+        Option::None => { print("not even"); }
+    }
+    let missing = find_even(7);
+    let fallback = option_unwrap_or(missing, -1);
+    print(fallback);
+
+    // 5. Exhaustive match + std.result helpers with owned Err(String)
+    let ok_res = safe_div(100, 4);
+    match ok_res {
+        Result::Ok(v) => { print(v); }
+        Result::Err(err) => { print(err); }
+    }
+
+    let err_res = safe_div(10, 0);
+    let recovered = result_unwrap_or(err_res, 0);
+    print(recovered);
+}

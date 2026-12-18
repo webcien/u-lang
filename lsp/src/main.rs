@@ -227,6 +227,13 @@ impl ULanguageServer {
             ("vec_new", "fn vec_new<T>() -> Vec<T>"),
             ("hashmap_new", "fn hashmap_new<K, V>() -> HashMap<K, V>"),
             ("drop", "fn drop(value: T)"),
+            ("int_to_string", "fn int_to_string(n: i64) -> String"),
+            ("str_slice", "fn str_slice(s: &String, start: i64, end: i64) -> String"),
+            ("str_contains", "fn str_contains(haystack: &String, needle: &String) -> bool"),
+            ("str_starts_with", "fn str_starts_with(s: &String, prefix: &String) -> bool"),
+            ("str_ends_with", "fn str_ends_with(s: &String, suffix: &String) -> bool"),
+            ("time_now_ms", "fn time_now_ms() -> i64"),
+            ("time_sleep_ms", "fn time_sleep_ms(ms: i64)"),
         ] {
             items.push(CompletionItem {
                 label: name.to_string(),

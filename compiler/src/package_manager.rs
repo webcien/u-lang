@@ -33,6 +33,10 @@ pub struct Package {
     #[serde(default)]
     pub features: HashMap<String, Vec<String>>,
     #[serde(default)]
+    pub profile: Profiles,
+    #[serde(default)]
+    pub target: HashMap<String, TargetConfig>,
+    #[serde(default)]
     pub lib: Option<LibTarget>,
     #[serde(default)]
     pub bin: Vec<BinTarget>,
@@ -112,6 +116,196 @@ fn default_bin_path() -> String {
     "src/main.ul".to_string()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    #[serde(default, rename = "opt-level", skip_serializing_if = "Option::is_none")]
+    pub opt_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profiles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<ProfileConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ProfileConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TargetConfig {
+    #[serde(default)]
+    pub dependencies: HashMap<String, Dependency>,
+}
+
+impl Package {
+    /// Resolve declared `[dependencies]` (and matching `[target.<triple>.dependencies]`)
+    /// into a map of `dep_name -> source_root_dir` for `ModuleLoader`.
+    /// - For `path = "..."` deps, resolves relative to `manifest_dir`, checks `dep_dir/src` (or `dep_dir` if no `src/`).
+    /// - For versioned registry deps, looks up the best matching cached version under `cache_dir/<dep_name>/<ver>/src` (or `cache_dir/<dep_name>/<ver>`).
+    pub fn resolve_dependency_roots(
+        &self,
+        manifest_dir: &Path,
+        cache_dir: &Path,
+        target_triple: Option<&str>,
+    ) -> HashMap<String, PathBuf> {
+        let mut roots = HashMap::new();
+
+        for (dep_name, dep) in &self.dependencies {
+            if let Some(root) =
+                resolve_single_dependency(dep_name, dep, manifest_dir, cache_dir)
+            {
+                roots.insert(dep_name.clone(), root);
+            }
+        }
+
+        if let Some(triple) = target_triple {
+            if let Some(target_cfg) = self.target.get(triple) {
+                for (dep_name, dep) in &target_cfg.dependencies {
+                    if let Some(root) =
+                        resolve_single_dependency(dep_name, dep, manifest_dir, cache_dir)
+                    {
+                        roots.insert(dep_name.clone(), root);
+                    }
+                }
+            }
+        }
+
+        roots
+    }
+}
+
+fn resolve_single_dependency(
+    dep_name: &str,
+    dep: &Dependency,
+    manifest_dir: &Path,
+    cache_dir: &Path,
+) -> Option<PathBuf> {
+    match dep {
+        Dependency::Detailed(d) if d.path.is_some() => {
+            let rel_path = d.path.as_deref()?;
+            let dep_dir = manifest_dir.join(rel_path);
+            if !dep_dir.is_dir() {
+                return None;
+            }
+            let src_dir = dep_dir.join("src");
+            let chosen = if src_dir.is_dir() { src_dir } else { dep_dir };
+            Some(fs::canonicalize(&chosen).unwrap_or(chosen))
+        }
+        Dependency::Detailed(d) if d.git.is_some() => {
+            let git_url = d.git.as_deref()?;
+            let raw_name = git_url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(dep_name)
+                .trim_end_matches(".git");
+            if validate_package_name(raw_name).is_err() {
+                return None;
+            }
+            let git_dir = cache_dir.join("git").join(raw_name);
+            if !git_dir.is_dir() {
+                return None;
+            }
+            let src_dir = git_dir.join("src");
+            let chosen = if src_dir.is_dir() { src_dir } else { git_dir };
+            Some(fs::canonicalize(&chosen).unwrap_or(chosen))
+        }
+        Dependency::Simple(req_str) => {
+            resolve_cached_registry_dep(dep_name, req_str, cache_dir)
+        }
+        Dependency::Detailed(d) => {
+            let req_str = d.version.as_deref().unwrap_or("*");
+            resolve_cached_registry_dep(dep_name, req_str, cache_dir)
+        }
+    }
+}
+
+fn resolve_cached_registry_dep(
+    dep_name: &str,
+    req_str: &str,
+    cache_dir: &Path,
+) -> Option<PathBuf> {
+    if validate_package_name(dep_name).is_err() {
+        return None;
+    }
+    let pkg_cache_dir = cache_dir.join(dep_name);
+    if !pkg_cache_dir.is_dir() {
+        return None;
+    }
+
+    let entries = fs::read_dir(&pkg_cache_dir).ok()?;
+    let mut cached_versions: Vec<(Version, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            if let Ok(ver) = name.parse::<Version>() {
+                cached_versions.push((ver, path));
+            }
+        }
+    }
+
+    let trimmed = req_str.trim();
+    let ver_dir = if trimmed == "latest" {
+        cached_versions
+            .into_iter()
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, p)| p)
+    } else if let Ok(req) = trimmed.parse::<VersionReq>() {
+        cached_versions
+            .into_iter()
+            .filter(|(v, _)| req.matches(v))
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, p)| p)
+    } else {
+        let exact = pkg_cache_dir.join(trimmed);
+        if exact.is_dir() {
+            Some(exact)
+        } else {
+            None
+        }
+    }?;
+
+    let src_dir = ver_dir.join("src");
+    let chosen = if src_dir.is_dir() { src_dir } else { ver_dir };
+    Some(fs::canonicalize(&chosen).unwrap_or(chosen))
+}
+
+/// Walk up from `start_dir` (up to 6 levels) looking for a `ul.toml` manifest.
+pub fn discover_manifest(start_dir: &Path) -> Option<PathBuf> {
+    let base = if start_dir.as_os_str().is_empty() {
+        std::env::current_dir().ok()?
+    } else if start_dir.is_file() {
+        let parent = start_dir.parent()?;
+        if parent.as_os_str().is_empty() {
+            std::env::current_dir().ok()?
+        } else {
+            fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+        }
+    } else {
+        fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf())
+    };
+
+    for ancestor in base.ancestors().take(6) {
+        let candidate = ancestor.join("ul.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Default package cache directory (`~/.u/cache`).
+pub fn default_cache_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".u")
+        .join("cache")
+}
+
 /// A self-contained package payload exchanged with the registry.
 /// Files are stored as a map of relative path -> UTF-8 contents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,10 +341,7 @@ pub struct PackageManager {
 
 impl PackageManager {
     pub fn new() -> Self {
-        let cache_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".u")
-            .join("cache");
+        let cache_dir = default_cache_dir();
 
         // Allow overriding the registry via UL_REGISTRY (e.g. a local server).
         let registry_url = std::env::var("UL_REGISTRY")
@@ -988,6 +1179,8 @@ mod tests {
             dev_dependencies: HashMap::new(),
             build_dependencies: HashMap::new(),
             features: HashMap::new(),
+            profile: Profiles::default(),
+            target: HashMap::new(),
             lib: None,
             bin: vec![],
         };
@@ -1058,5 +1251,155 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn test_parse_complete_ul_toml_with_profiles_and_targets() {
+        let toml_str = r#"
+[package]
+name = "awesome-app"
+version = "1.0.0"
+edition = "2025"
+
+[dependencies]
+simple-dep = "1.2.0"
+detailed-dep = { version = "^2.0.0", features = ["fast", "tls"], optional = true }
+local-dep = { path = "../local-dep" }
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[target.'x86_64-linux'.dependencies]
+linux-only = "0.5.0"
+linux-local = { path = "../linux-local" }
+"#;
+
+        let pkg: Package = toml::from_str(toml_str).expect("should parse complete ul.toml");
+        assert_eq!(pkg.package.name, "awesome-app");
+        assert_eq!(pkg.package.version, "1.0.0");
+
+        let dev = pkg.profile.dev.as_ref().expect("dev profile");
+        assert_eq!(dev.opt_level, Some(0));
+        assert_eq!(dev.debug, Some(true));
+
+        let release = pkg.profile.release.as_ref().expect("release profile");
+        assert_eq!(release.opt_level, Some(3));
+        assert_eq!(release.debug, Some(false));
+
+        match pkg.dependencies.get("simple-dep") {
+            Some(Dependency::Simple(v)) => assert_eq!(v, "1.2.0"),
+            other => panic!("expected simple dep, got {:?}", other),
+        }
+        match pkg.dependencies.get("detailed-dep") {
+            Some(Dependency::Detailed(d)) => {
+                assert_eq!(d.version.as_deref(), Some("^2.0.0"));
+                assert_eq!(d.features, vec!["fast".to_string(), "tls".to_string()]);
+                assert!(d.optional);
+            }
+            other => panic!("expected detailed dep, got {:?}", other),
+        }
+        match pkg.dependencies.get("local-dep") {
+            Some(Dependency::Detailed(d)) => {
+                assert_eq!(d.path.as_deref(), Some("../local-dep"));
+            }
+            other => panic!("expected path dep, got {:?}", other),
+        }
+
+        let linux_target = pkg
+            .target
+            .get("x86_64-linux")
+            .expect("x86_64-linux target");
+        assert!(linux_target.dependencies.contains_key("linux-only"));
+        assert!(linux_target.dependencies.contains_key("linux-local"));
+    }
+
+    #[test]
+    fn test_resolve_dependency_roots_path_cache_and_target() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "u_lang_pm_resolve_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+
+        let app_dir = tmp_root.join("app");
+        let app_nested_dir = app_dir.join("src").join("sub");
+        let mylib_src = tmp_root.join("mylib").join("src");
+        let flatlib_dir = tmp_root.join("flatlib");
+        let linux_dep_src = tmp_root.join("linux-dep").join("src");
+        let cache_dir = tmp_root.join("cache");
+        let cached_v10 = cache_dir.join("reg-pkg").join("1.0.0").join("src");
+        let cached_v12 = cache_dir.join("reg-pkg").join("1.2.3").join("src");
+        let cached_v20 = cache_dir.join("reg-pkg").join("2.0.0").join("src");
+
+        fs::create_dir_all(&app_nested_dir).unwrap();
+        fs::create_dir_all(&mylib_src).unwrap();
+        fs::create_dir_all(&flatlib_dir).unwrap();
+        fs::create_dir_all(&linux_dep_src).unwrap();
+        fs::create_dir_all(&cached_v10).unwrap();
+        fs::create_dir_all(&cached_v12).unwrap();
+        fs::create_dir_all(&cached_v20).unwrap();
+
+        fs::write(mylib_src.join("lib.ul"), "fn hello() -> i32 { return 1; }\n").unwrap();
+        fs::write(flatlib_dir.join("lib.ul"), "fn flat() -> i32 { return 2; }\n").unwrap();
+        fs::write(linux_dep_src.join("lib.ul"), "fn lx() -> i32 { return 3; }\n").unwrap();
+        fs::write(cached_v12.join("lib.ul"), "fn reg() -> i32 { return 4; }\n").unwrap();
+
+        let manifest_content = r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mylib = { path = "../mylib" }
+flatlib = { path = "../flatlib" }
+reg-pkg = "^1.0.0"
+
+[target.'x86_64-linux'.dependencies]
+linux-dep = { path = "../linux-dep" }
+"#;
+        let manifest_path = app_dir.join("ul.toml");
+        fs::write(&manifest_path, manifest_content).unwrap();
+
+        // discover_manifest should walk up from nested dir to app/ul.toml
+        let discovered = discover_manifest(&app_nested_dir).expect("should discover ul.toml");
+        assert_eq!(
+            fs::canonicalize(&discovered).unwrap(),
+            fs::canonicalize(&manifest_path).unwrap()
+        );
+
+        let pkg: Package = toml::from_str(manifest_content).unwrap();
+
+        let roots_no_target = pkg.resolve_dependency_roots(&app_dir, &cache_dir, None);
+        assert_eq!(
+            roots_no_target.get("mylib"),
+            Some(&fs::canonicalize(&mylib_src).unwrap())
+        );
+        assert_eq!(
+            roots_no_target.get("flatlib"),
+            Some(&fs::canonicalize(&flatlib_dir).unwrap())
+        );
+        assert_eq!(
+            roots_no_target.get("reg-pkg"),
+            Some(&fs::canonicalize(&cached_v12).unwrap())
+        );
+        assert!(!roots_no_target.contains_key("linux-dep"));
+
+        let roots_linux =
+            pkg.resolve_dependency_roots(&app_dir, &cache_dir, Some("x86_64-linux"));
+        assert_eq!(
+            roots_linux.get("linux-dep"),
+            Some(&fs::canonicalize(&linux_dep_src).unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

@@ -1,123 +1,103 @@
-extern "C" {
-    fn skia_init();
-    fn skia_create_surface(width: i32, height: i32) -> ptr;
-    fn skia_get_canvas(surface: ptr) -> ptr;
-    fn skia_save_png(surface: ptr, filename: ptr);
-    fn printf(format: ptr, ...);
+// gui_with_ownership.ul — Memory-Safe GUI with Ownership Tracking in U-Lang 0.2.0-alpha
+// Callbacks allocate, borrow, and automatically drop owned Strings with zero leaks.
+
+fn log_event(tag: &String, detail: &String) {
+    let sep = string_from(": ");
+    let prefix = string_concat(tag, &sep);
+    let line = string_concat(&prefix, detail);
+    print(line);
 }
 
-// Button click handler with ownership transfer
 fn handle_submit_click() {
-    unsafe {
-        printf("Submit button clicked!\n");
-    }
-    return 0;
+    let tag = string_from("UI");
+    let msg = string_from("Submit button clicked!");
+    log_event(&tag, &msg);
 }
 
 fn handle_cancel_click() {
-    unsafe {
-        printf("Cancel button clicked!\n");
-    }
-    return 0;
+    let tag = string_from("UI");
+    let msg = string_from("Cancel button clicked!");
+    log_event(&tag, &msg);
 }
 
-// UI definition with ownership-safe state management
 ui main_window {
     Container {
+        title: "U-Lang Safe GUI",
         width: 800,
         height: 600,
-        background: rgb(245, 245, 250),
+        background: "#F5F5FA",
+        padding: 16,
         child: Column {
-            spacing: 20,
+            spacing: 18,
             children: [
-                // Header
                 Container {
-                    width: 800,
-                    height: 80,
-                    background: rgb(50, 100, 200),
+                    width: 768,
+                    height: 76,
+                    background: "#3264C8",
+                    padding: 20,
                     child: Text {
-                        content: "U Language - Safe GUI",
-                        size: 28,
-                        color: rgb(255, 255, 255)
+                        content: "U-Lang - Safe GUI",
+                        fontSize: 26,
+                        color: "#FFFFFF"
                     }
                 },
-                
-                // Form section
                 Container {
-                    width: 600,
+                    width: 640,
                     height: 300,
-                    background: rgb(255, 255, 255),
+                    background: "#FFFFFF",
+                    padding: 20,
                     child: Column {
-                        spacing: 15,
+                        spacing: 14,
                         children: [
                             Text {
                                 content: "User Registration",
-                                size: 20,
-                                color: rgb(50, 50, 50)
+                                fontSize: 20,
+                                color: "#323232"
                             },
                             TextField {
                                 placeholder: "Enter your name",
-                                width: 500
+                                width: 520,
+                                height: 36
                             },
                             TextField {
                                 placeholder: "Enter your email",
-                                width: 500
+                                width: 520,
+                                height: 36
                             },
                             Row {
-                                spacing: 10,
+                                spacing: 12,
                                 children: [
                                     Button {
-                                        text: "Submit",
+                                        label: "Submit",
                                         onClick: handle_submit_click,
                                         width: 120,
-                                        height: 40
+                                        height: 40,
+                                        color: "#2563EB"
                                     },
                                     Button {
-                                        text: "Cancel",
+                                        label: "Cancel",
                                         onClick: handle_cancel_click,
                                         width: 120,
-                                        height: 40
+                                        height: 40,
+                                        color: "#64748B"
                                     }
                                 ]
                             }
                         ]
                     }
                 },
-                
-                // Status section
                 Container {
-                    width: 600,
-                    height: 100,
-                    background: rgb(240, 248, 255),
+                    width: 640,
+                    height: 72,
+                    background: "#F0F8FF",
+                    padding: 18,
                     child: Text {
-                        content: "Memory-safe UI with ownership tracking",
-                        size: 14,
-                        color: rgb(100, 100, 100)
+                        content: "Memory-safe UI with compile-time ownership tracking",
+                        fontSize: 14,
+                        color: "#475569"
                     }
                 }
             ]
         }
     }
-}
-
-fn main() {
-    // Ownership: surface is owned by main
-    let surface: ptr;
-    let canvas: ptr;
-    
-    unsafe {
-        skia_init();
-        surface = skia_create_surface(800, 600);
-        canvas = skia_get_canvas(surface);
-        
-        // Render UI (ownership of canvas is borrowed here)
-        render_ui_main_window(canvas);
-        
-        // Save output
-        skia_save_png(surface, "gui_with_ownership.png");
-        
-        printf("GUI rendered with ownership safety!\n");
-    }
-    
-    return 0;
 }

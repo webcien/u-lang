@@ -1,0 +1,9 @@
+// U-Lang Standard Library: Standard I/O
+
+fn read_line() -> String {
+    return io_read_line();
+}
+
+fn eprintln(msg: &String) {
+    io_eprint(msg);
+}
