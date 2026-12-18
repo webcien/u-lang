@@ -177,14 +177,31 @@ impl Parser {
         })
     }
 
-    fn parse_type_param_list(&mut self) -> Result<Vec<String>, Diagnostic> {
+    fn parse_type_param_list(&mut self) -> Result<Vec<TypeParam>, Diagnostic> {
         if !self.match_kind(&TokenKind::Lt) {
             return Ok(Vec::new());
         }
         let mut params = Vec::new();
         while !self.check(&TokenKind::Gt) && !self.is_at_end() {
-            let (tp, _) = self.expect_ident("expected generic type parameter name")?;
-            params.push(tp);
+            let (tp_name, start_span) = self.expect_ident("expected generic type parameter name")?;
+            let mut bounds = Vec::new();
+            let mut end_span = start_span;
+            if self.match_kind(&TokenKind::Colon) {
+                loop {
+                    let (b_name, b_span) =
+                        self.expect_ident("expected trait bound name after ':' or '+'")?;
+                    bounds.push(b_name);
+                    end_span = b_span;
+                    if !self.match_kind(&TokenKind::Plus) {
+                        break;
+                    }
+                }
+            }
+            params.push(TypeParam {
+                name: tp_name,
+                bounds,
+                span: start_span.merge(end_span),
+            });
             if !self.match_kind(&TokenKind::Comma) {
                 break;
             }

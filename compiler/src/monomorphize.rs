@@ -1,13 +1,52 @@
-//! Worklist-based Generic Monomorphization pass for U-Lang.
+//! Worklist-based Generic Monomorphization, Call-Site Type Inference, and Trait Bound Checking.
 //!
 //! Specializes generic structs (`type Pair<A, B>`), generic enums (`enum Option<T>`),
-//! generic impl blocks (`impl<T> Wrapper<T>`), and generic functions (`fn id<T>(x: T) -> T`)
-//! into concrete AST declarations with globally unique `NodeId`s before type checking,
-//! borrow checking, and ISO C99 codegen.
+//! generic impl blocks (`impl<T: Bound> Wrapper<T>`), and generic functions
+//! (`fn render<T: Drawable>(x: &T)`) into concrete AST declarations with globally
+//! unique `NodeId`s.
+//!
+//! Supports:
+//! - Explicit type arguments (`identity<i32>(42)`)
+//! - Call-site type-argument inference via recursive unification (`identity(42)`, `swap_pair(p)`)
+//! - Trait bound verification (`<T: Trait1 + Trait2>`, including built-in `Copy` and `Clone`)
 
 use crate::ast::*;
 use crate::diagnostics::{Diagnostic, DiagnosticBag, Span};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Default)]
+struct InferEnv {
+    scopes: Vec<HashMap<String, Type>>,
+}
+
+impl InferEnv {
+    fn new() -> Self {
+        Self { scopes: Vec::new() }
+    }
+
+    fn enter(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn exit(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn bind(&mut self, name: String, ty: Type) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(name, ty);
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Type> {
+        for s in self.scopes.iter().rev() {
+            if let Some(t) = s.get(name) {
+                return Some(t);
+            }
+        }
+        None
+    }
+}
 
 pub struct Monomorphizer {
     next_id: NodeId,
@@ -16,10 +55,27 @@ pub struct Monomorphizer {
     generic_fns: HashMap<String, FunctionDecl>,
     generic_impls: Vec<ImplDecl>,
 
+    /// All declared trait names (for validating trait bounds).
+    known_traits: HashSet<String>,
+    /// Concrete `(trait_name, concrete_type_name)` pairs that are implemented.
+    trait_impls: HashSet<(String, String)>,
+
+    /// Reverse map: `"Pair__String__Box_i32"` -> `("Pair", [OwnedStr, Box(I32)])`
+    /// Used by call-site unification to match `Pair<A, B>` against an instantiated `Pair__...`.
+    mangled_to_generic: HashMap<String, (String, Vec<Type>)>,
+
+    /// Concrete type metadata for call-site expression type inference.
+    fn_returns: HashMap<String, Type>,
+    struct_fields: HashMap<String, HashMap<String, Type>>,
+    enum_variants: HashMap<String, HashMap<String, Option<Type>>>,
+    method_returns: HashMap<(String, String), Type>,
+
     instantiated_types: HashSet<String>,
     instantiated_fns: HashSet<String>,
     pending_types: VecDeque<(String, Vec<Type>, Span)>,
     pending_fns: VecDeque<(String, Vec<Type>, Span)>,
+    /// Deferred trait bound checks verified once all monomorphized impls are registered.
+    bound_checks: Vec<(TypeParam, Type, String, Span)>,
 
     emitted_decls: Vec<Declaration>,
     diagnostics: DiagnosticBag,
@@ -33,10 +89,18 @@ impl Monomorphizer {
             generic_enums: HashMap::new(),
             generic_fns: HashMap::new(),
             generic_impls: Vec::new(),
+            known_traits: HashSet::new(),
+            trait_impls: HashSet::new(),
+            mangled_to_generic: HashMap::new(),
+            fn_returns: HashMap::new(),
+            struct_fields: HashMap::new(),
+            enum_variants: HashMap::new(),
+            method_returns: HashMap::new(),
             instantiated_types: HashSet::new(),
             instantiated_fns: HashSet::new(),
             pending_types: VecDeque::new(),
             pending_fns: VecDeque::new(),
+            bound_checks: Vec::new(),
             emitted_decls: Vec::new(),
             diagnostics: DiagnosticBag::new(),
         }
@@ -51,7 +115,7 @@ impl Monomorphizer {
     pub fn monomorphize(mut self, program: Program) -> Result<Program, Vec<Diagnostic>> {
         let mut concrete_decls = Vec::new();
 
-        // 1. Separate generic templates from concrete declarations
+        // 1. Separate generic templates from concrete declarations and pre-index metadata
         for decl in program.declarations {
             match decl {
                 Declaration::Struct(s) if !s.type_params.is_empty() => {
@@ -66,15 +130,20 @@ impl Monomorphizer {
                 Declaration::Impl(imp) if !imp.type_params.is_empty() => {
                     self.generic_impls.push(imp);
                 }
-                other => concrete_decls.push(other),
+                other => {
+                    self.index_concrete_decl_header(&other);
+                    concrete_decls.push(other);
+                }
             }
         }
 
-        // 2. Rewrite concrete declarations, collecting initial generic instantiations
+        // 2. Rewrite concrete declarations (also pre-resolving types in signatures so inference sees concrete types)
         let empty_subst = HashMap::new();
         let mut rewritten_concrete = Vec::with_capacity(concrete_decls.len());
         for decl in concrete_decls {
-            rewritten_concrete.push(self.rewrite_decl(decl, &empty_subst, false));
+            let rw = self.rewrite_decl(decl, &empty_subst, false);
+            self.index_concrete_decl_header(&rw);
+            rewritten_concrete.push(rw);
         }
 
         // 3. Drain worklist until fixed point (handles nested & transitive generics!)
@@ -87,11 +156,16 @@ impl Monomorphizer {
             }
         }
 
+        // 4. Verify all recorded trait bounds against the complete set of concrete + monomorphized impls
+        let checks = std::mem::take(&mut self.bound_checks);
+        for (tp, concrete_ty, owner_desc, use_span) in checks {
+            self.verify_single_param_bounds(&tp, &concrete_ty, &owner_desc, use_span);
+        }
+
         if self.diagnostics.has_errors() {
             return Err(self.diagnostics.into_vec());
         }
 
-        // Emit monomorphized types/impls/fns before concrete declarations
         let mut all_decls = self.emitted_decls;
         all_decls.extend(rewritten_concrete);
         Ok(Program {
@@ -99,8 +173,60 @@ impl Monomorphizer {
         })
     }
 
+    fn index_concrete_decl_header(&mut self, decl: &Declaration) {
+        match decl {
+            Declaration::Trait(t) => {
+                self.known_traits.insert(t.name.clone());
+            }
+            Declaration::Struct(s) => {
+                let mut flds = HashMap::new();
+                for f in &s.fields {
+                    flds.insert(f.name.clone(), f.ty.clone());
+                }
+                self.struct_fields.insert(s.name.clone(), flds);
+            }
+            Declaration::Enum(e) => {
+                let mut vars = HashMap::new();
+                for v in &e.variants {
+                    vars.insert(v.name.clone(), v.payload.clone());
+                }
+                self.enum_variants.insert(e.name.clone(), vars);
+            }
+            Declaration::Impl(imp) => {
+                if let Some(tr) = &imp.trait_name {
+                    self.trait_impls
+                        .insert((tr.clone(), imp.target_type.clone()));
+                }
+                for m in &imp.methods {
+                    self.method_returns.insert(
+                        (imp.target_type.clone(), m.name.clone()),
+                        m.return_type.clone(),
+                    );
+                }
+            }
+            Declaration::Function(f) => {
+                self.fn_returns.insert(f.name.clone(), f.return_type.clone());
+            }
+            Declaration::ExternBlock(eb) => {
+                for ef in &eb.functions {
+                    self.fn_returns
+                        .insert(ef.name.clone(), ef.return_type.clone());
+                }
+            }
+            Declaration::Actor(a) => {
+                for m in &a.methods {
+                    self.method_returns
+                        .insert((a.name.clone(), m.name.clone()), m.return_type.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn request_type(&mut self, name: &str, args: Vec<Type>, span: Span) -> String {
         let mangled = mangle_instance(name, &args);
+        self.mangled_to_generic
+            .insert(mangled.clone(), (name.to_string(), args.clone()));
         if self.instantiated_types.insert(mangled.clone()) {
             self.pending_types
                 .push_back((name.to_string(), args, span));
@@ -111,9 +237,107 @@ impl Monomorphizer {
     fn request_fn(&mut self, name: &str, args: Vec<Type>, span: Span) -> String {
         let mangled = mangle_instance(name, &args);
         if self.instantiated_fns.insert(mangled.clone()) {
+            // Pre-register specialized return type so nested calls (e.g. `id(id(42))`) infer cleanly!
+            if let Some(tpl) = self.generic_fns.get(name).cloned() {
+                if tpl.type_params.len() == args.len() {
+                    let subst = build_subst(&tpl.type_params, &args);
+                    let ret_ty = self.rewrite_type(tpl.return_type, &subst, span);
+                    self.fn_returns.insert(mangled.clone(), ret_ty);
+                }
+            }
             self.pending_fns.push_back((name.to_string(), args, span));
         }
         mangled
+    }
+
+    fn record_bound_checks(
+        &mut self,
+        type_params: &[TypeParam],
+        args: &[Type],
+        owner_desc: &str,
+        span: Span,
+    ) {
+        for (tp, arg) in type_params.iter().zip(args.iter()) {
+            if !tp.bounds.is_empty() {
+                self.bound_checks
+                    .push((tp.clone(), arg.clone(), owner_desc.to_string(), span));
+            }
+        }
+    }
+
+    fn verify_single_param_bounds(
+        &mut self,
+        tp: &TypeParam,
+        concrete_ty: &Type,
+        owner_desc: &str,
+        span: Span,
+    ) {
+        for bound in &tp.bounds {
+            if bound == "Copy" {
+                if !concrete_ty.is_copy() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E0221",
+                            format!(
+                                "type '{}' does not satisfy trait bound 'Copy' required by '{}'",
+                                concrete_ty, owner_desc
+                            ),
+                            Some(span),
+                        )
+                        .with_hint(format!(
+                            "type parameter '{}' requires Copy (only primitives, str, ptr, and &T are Copy)",
+                            tp.name
+                        )),
+                    );
+                }
+                continue;
+            }
+            if bound == "Clone" {
+                if matches!(concrete_ty, Type::Ref { mutable: true, .. }) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0221",
+                        format!(
+                            "type '{}' does not satisfy trait bound 'Clone' required by '{}'",
+                            concrete_ty, owner_desc
+                        ),
+                        Some(span),
+                    ));
+                }
+                continue;
+            }
+            if !self.known_traits.contains(bound) {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0211",
+                    format!(
+                        "unknown trait '{}' in bound on type parameter '{}' of '{}'",
+                        bound, tp.name, owner_desc
+                    ),
+                    Some(tp.span),
+                ));
+                continue;
+            }
+
+            let satisfied = match concrete_ty {
+                Type::Named(tname) => self.trait_impls.contains(&(bound.clone(), tname.clone())),
+                _ => false,
+            };
+            if !satisfied {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E0221",
+                        format!(
+                            "type '{}' does not satisfy trait bound '{}' required by '{}'",
+                            concrete_ty, bound, owner_desc
+                        ),
+                        Some(span),
+                    )
+                    .with_hint(format!(
+                        "implement `impl {} for {} {{ ... }}`",
+                        bound, concrete_ty
+                    )),
+                );
+            }
+        }
     }
 
     fn instantiate_type(&mut self, name: &str, args: &[Type], span: Span) {
@@ -133,8 +357,9 @@ impl Monomorphizer {
                 ));
                 return;
             }
+            self.record_bound_checks(&tpl.type_params, args, name, span);
             let subst = build_subst(&tpl.type_params, args);
-            let fields = tpl
+            let fields: Vec<StructField> = tpl
                 .fields
                 .into_iter()
                 .map(|mut f| {
@@ -142,13 +367,15 @@ impl Monomorphizer {
                     f
                 })
                 .collect();
-            self.emitted_decls.push(Declaration::Struct(StructDecl {
+            let decl = Declaration::Struct(StructDecl {
                 name: mangled.clone(),
                 type_params: Vec::new(),
                 fields,
                 span: tpl.span,
-            }));
-            self.instantiate_impls_for(name, &mangled, args);
+            });
+            self.index_concrete_decl_header(&decl);
+            self.emitted_decls.push(decl);
+            self.instantiate_impls_for(name, &mangled, args, span);
             return;
         }
 
@@ -166,6 +393,7 @@ impl Monomorphizer {
                 ));
                 return;
             }
+            self.record_bound_checks(&tpl.type_params, args, name, span);
             let subst = build_subst(&tpl.type_params, args);
             let variants = tpl
                 .variants
@@ -175,13 +403,15 @@ impl Monomorphizer {
                     v
                 })
                 .collect();
-            self.emitted_decls.push(Declaration::Enum(EnumDecl {
+            let decl = Declaration::Enum(EnumDecl {
                 name: mangled.clone(),
                 type_params: Vec::new(),
                 variants,
                 span: tpl.span,
-            }));
-            self.instantiate_impls_for(name, &mangled, args);
+            });
+            self.index_concrete_decl_header(&decl);
+            self.emitted_decls.push(decl);
+            self.instantiate_impls_for(name, &mangled, args, span);
             return;
         }
 
@@ -192,7 +422,13 @@ impl Monomorphizer {
         ));
     }
 
-    fn instantiate_impls_for(&mut self, base_name: &str, mangled_name: &str, args: &[Type]) {
+    fn instantiate_impls_for(
+        &mut self,
+        base_name: &str,
+        mangled_name: &str,
+        args: &[Type],
+        use_span: Span,
+    ) {
         let matching: Vec<ImplDecl> = self
             .generic_impls
             .iter()
@@ -201,8 +437,13 @@ impl Monomorphizer {
             .collect();
 
         for imp in matching {
+            let owner_desc = match &imp.trait_name {
+                Some(tr) => format!("impl {} for {}", tr, base_name),
+                None => format!("impl {}", base_name),
+            };
+            self.record_bound_checks(&imp.type_params, args, &owner_desc, use_span);
+
             let mut subst = build_subst(&imp.type_params, args);
-            // Also rewrite bare `base_name` (from `self` params) to `mangled_name`
             subst.insert(base_name.to_string(), Type::Named(mangled_name.to_string()));
 
             let methods = imp
@@ -210,14 +451,16 @@ impl Monomorphizer {
                 .into_iter()
                 .map(|m| self.rewrite_fn(m, &subst, true))
                 .collect();
-            self.emitted_decls.push(Declaration::Impl(ImplDecl {
+            let decl = Declaration::Impl(ImplDecl {
                 type_params: Vec::new(),
                 trait_name: imp.trait_name,
                 target_type: mangled_name.to_string(),
                 target_type_args: Vec::new(),
                 methods,
                 span: imp.span,
-            }));
+            });
+            self.index_concrete_decl_header(&decl);
+            self.emitted_decls.push(decl);
         }
     }
 
@@ -247,11 +490,269 @@ impl Monomorphizer {
             ));
             return;
         }
+        self.record_bound_checks(&tpl.type_params, args, name, span);
         let subst = build_subst(&tpl.type_params, args);
         let mut specialized = self.rewrite_fn(tpl, &subst, true);
         specialized.name = mangled;
         specialized.type_params.clear();
-        self.emitted_decls.push(Declaration::Function(specialized));
+        let decl = Declaration::Function(specialized);
+        self.index_concrete_decl_header(&decl);
+        self.emitted_decls.push(decl);
+    }
+
+    // ==================== Call-Site Type Argument Inference ====================
+
+    fn infer_generic_call_args(
+        &mut self,
+        callee: &str,
+        args: &[Expression],
+        env: &InferEnv,
+        span: Span,
+    ) -> Option<Vec<Type>> {
+        let tpl = self.generic_fns.get(callee)?.clone();
+        let param_names: HashSet<String> =
+            tpl.type_params.iter().map(|tp| tp.name.clone()).collect();
+        let mut bindings: HashMap<String, Type> = HashMap::new();
+
+        for (param, arg_expr) in tpl.params.iter().zip(args.iter()) {
+            if let Some(arg_ty) = self.infer_expr_type(arg_expr, env) {
+                if let Err((tp_name, prev_ty, new_ty)) =
+                    self.unify_type(&param.ty, &arg_ty, &param_names, &mut bindings)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0222",
+                        format!(
+                            "conflicting inferred types for type parameter '{}' in call to '{}': '{}' vs '{}'",
+                            tp_name, callee, prev_ty, new_ty
+                        ),
+                        Some(arg_expr.span),
+                    ));
+                    return None;
+                }
+            }
+        }
+
+        let mut inferred = Vec::with_capacity(tpl.type_params.len());
+        for tp in &tpl.type_params {
+            match bindings.get(&tp.name) {
+                Some(ty) => inferred.push(ty.clone()),
+                None => {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E0222",
+                            format!(
+                                "cannot infer type argument '{}' in call to generic function '{}'",
+                                tp.name, callee
+                            ),
+                            Some(span),
+                        )
+                        .with_hint(format!(
+                            "specify type arguments explicitly, e.g. `{}<...>(...)`",
+                            callee
+                        )),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(inferred)
+    }
+
+    fn unify_type(
+        &self,
+        pattern: &Type,
+        concrete: &Type,
+        param_names: &HashSet<String>,
+        bindings: &mut HashMap<String, Type>,
+    ) -> Result<(), (String, Type, Type)> {
+        match (pattern, concrete) {
+            (Type::Named(p), c) if param_names.contains(p) => {
+                if let Some(existing) = bindings.get(p) {
+                    if existing != c {
+                        return Err((p.clone(), existing.clone(), c.clone()));
+                    }
+                } else {
+                    bindings.insert(p.clone(), c.clone());
+                }
+                Ok(())
+            }
+            (
+                Type::Ref {
+                    mutable: p_mut,
+                    inner: p_in,
+                },
+                Type::Ref {
+                    mutable: c_mut,
+                    inner: c_in,
+                },
+            ) => {
+                // `&mut T` can coerce to `&T`
+                if !*p_mut || *c_mut {
+                    self.unify_type(p_in, c_in, param_names, bindings)
+                } else {
+                    Ok(())
+                }
+            }
+            (Type::Box(p_in), Type::Box(c_in)) | (Type::Vec(p_in), Type::Vec(c_in)) => {
+                self.unify_type(p_in, c_in, param_names, bindings)
+            }
+            (Type::HashMap(pk, pv), Type::HashMap(ck, cv)) => {
+                self.unify_type(pk, ck, param_names, bindings)?;
+                self.unify_type(pv, cv, param_names, bindings)
+            }
+            (
+                Type::Generic {
+                    name: p_name,
+                    args: p_args,
+                },
+                Type::Named(c_mangled),
+            ) => {
+                if let Some((c_base, c_args)) = self.mangled_to_generic.get(c_mangled) {
+                    if c_base == p_name && c_args.len() == p_args.len() {
+                        for (pa, ca) in p_args.iter().zip(c_args.iter()) {
+                            self.unify_type(pa, ca, param_names, bindings)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (
+                Type::Generic {
+                    name: p_name,
+                    args: p_args,
+                },
+                Type::Generic {
+                    name: c_name,
+                    args: c_args,
+                },
+            ) if p_name == c_name && p_args.len() == c_args.len() => {
+                for (pa, ca) in p_args.iter().zip(c_args.iter()) {
+                    self.unify_type(pa, ca, param_names, bindings)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn infer_expr_type(&self, expr: &Expression, env: &InferEnv) -> Option<Type> {
+        match &expr.kind {
+            ExprKind::Literal(lit) => Some(match lit {
+                Literal::Int(v) => {
+                    if *v > i32::MAX as i64 || *v < i32::MIN as i64 {
+                        Type::I64
+                    } else {
+                        Type::I32
+                    }
+                }
+                Literal::Float(_) => Type::F64,
+                Literal::Bool(_) => Type::Bool,
+                Literal::Str(_) => Type::Str,
+                Literal::Null => Type::Ptr,
+            }),
+            ExprKind::Ident(n) => env.lookup(n).cloned(),
+            ExprKind::SelfValue => env.lookup("self").cloned(),
+            ExprKind::StructInit { name, .. } => Some(Type::Named(name.clone())),
+            ExprKind::EnumInit { enum_name, .. } => Some(Type::Named(enum_name.clone())),
+            ExprKind::Spawn { actor_name } => Some(Type::ActorRef(actor_name.clone())),
+            ExprKind::Borrow { mutable, operand } => Some(Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.infer_expr_type(operand, env)?),
+            }),
+            ExprKind::Unary { op, operand } => match op {
+                UnaryOp::Not => Some(Type::Bool),
+                UnaryOp::Neg => self.infer_expr_type(operand, env),
+                UnaryOp::Deref => match self.infer_expr_type(operand, env)? {
+                    Type::Ref { inner, .. } | Type::Box(inner) => Some(*inner),
+                    _ => None,
+                },
+            },
+            ExprKind::Binary { left, op, .. } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => Some(Type::Bool),
+                _ => self.infer_expr_type(left, env),
+            },
+            ExprKind::FieldAccess { receiver, field } => {
+                let rty = self.infer_expr_type(receiver, env)?;
+                let base = match rty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => *inner,
+                    other => other,
+                };
+                if let Type::Named(sname) = base {
+                    self.struct_fields.get(&sname)?.get(field).cloned()
+                } else {
+                    None
+                }
+            }
+            ExprKind::Index { target, .. } => {
+                let tty = self.infer_expr_type(target, env)?;
+                let base = match tty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => *inner,
+                    other => other,
+                };
+                if let Type::Vec(elem) = base {
+                    Some(*elem)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => match callee.as_str() {
+                "string_from" | "string_concat" => Some(Type::OwnedStr),
+                "string_len" => Some(Type::I64),
+                "string_eq" => Some(Type::Bool),
+                "box_new" => {
+                    let inner = self.infer_expr_type(args.first()?, env)?;
+                    Some(Type::Box(Box::new(inner)))
+                }
+                "vec_new" => Some(Type::Vec(Box::new(type_args.first()?.clone()))),
+                "hashmap_new" => Some(Type::HashMap(
+                    Box::new(type_args.first()?.clone()),
+                    Box::new(type_args.get(1)?.clone()),
+                )),
+                "print" | "print_int" | "print_str" | "drop" => Some(Type::Void),
+                other => self.fn_returns.get(other).cloned(),
+            },
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                let rty = self.infer_expr_type(receiver, env)?;
+                let base = match rty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => *inner,
+                    other => other,
+                };
+                if method == "clone" {
+                    return Some(base);
+                }
+                match &base {
+                    Type::Vec(elem) => match method.as_str() {
+                        "pop" => Some((**elem).clone()),
+                        "len" => Some(Type::I64),
+                        "is_empty" => Some(Type::Bool),
+                        _ => Some(Type::Void),
+                    },
+                    Type::HashMap(_, val) => match method.as_str() {
+                        "get_or" => Some((**val).clone()),
+                        "contains_key" | "remove" => Some(Type::Bool),
+                        "len" => Some(Type::I64),
+                        _ => Some(Type::Void),
+                    },
+                    Type::Named(owner) | Type::ActorRef(owner) => {
+                        self.method_returns.get(&(owner.clone(), method.clone())).cloned()
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     // ==================== Recursive AST Rewriting ====================
@@ -297,6 +798,8 @@ impl Monomorphizer {
                 Declaration::Impl(imp)
             }
             Declaration::Actor(mut a) => {
+                let mut env = InferEnv::new();
+                env.enter();
                 a.state_vars = a
                     .state_vars
                     .into_iter()
@@ -305,14 +808,22 @@ impl Monomorphizer {
                             sv.id = self.alloc_id();
                         }
                         sv.ty = sv.ty.map(|t| self.rewrite_type(t, subst, sv.span));
-                        sv.initializer = self.rewrite_expr(sv.initializer, subst, reallocate_ids);
+                        sv.initializer =
+                            self.rewrite_expr(sv.initializer, subst, &env, reallocate_ids);
+                        let inferred = sv
+                            .ty
+                            .clone()
+                            .or_else(|| self.infer_expr_type(&sv.initializer, &env));
+                        if let Some(t) = inferred {
+                            env.bind(sv.name.clone(), t);
+                        }
                         sv
                     })
                     .collect();
                 a.methods = a
                     .methods
                     .into_iter()
-                    .map(|m| self.rewrite_fn(m, subst, reallocate_ids))
+                    .map(|m| self.rewrite_fn_with_outer(m, subst, &env, reallocate_ids))
                     .collect();
                 Declaration::Actor(a)
             }
@@ -322,18 +833,34 @@ impl Monomorphizer {
 
     fn rewrite_fn(
         &mut self,
+        f: FunctionDecl,
+        subst: &HashMap<String, Type>,
+        reallocate_ids: bool,
+    ) -> FunctionDecl {
+        let env = InferEnv::new();
+        self.rewrite_fn_with_outer(f, subst, &env, reallocate_ids)
+    }
+
+    fn rewrite_fn_with_outer(
+        &mut self,
         mut f: FunctionDecl,
         subst: &HashMap<String, Type>,
+        outer_env: &InferEnv,
         reallocate_ids: bool,
     ) -> FunctionDecl {
         if reallocate_ids {
             f.id = self.alloc_id();
         }
+        let mut env = InferEnv {
+            scopes: outer_env.scopes.clone(),
+        };
+        env.enter();
         f.params = f
             .params
             .into_iter()
             .map(|mut p| {
                 p.ty = self.rewrite_type(p.ty, subst, p.span);
+                env.bind(p.name.clone(), p.ty.clone());
                 p
             })
             .collect();
@@ -341,8 +868,9 @@ impl Monomorphizer {
         f.body = f
             .body
             .into_iter()
-            .map(|s| self.rewrite_stmt(s, subst, reallocate_ids))
+            .map(|s| self.rewrite_stmt(s, subst, &mut env, reallocate_ids))
             .collect();
+        env.exit();
         f
     }
 
@@ -350,6 +878,7 @@ impl Monomorphizer {
         &mut self,
         mut stmt: Statement,
         subst: &HashMap<String, Type>,
+        env: &mut InferEnv,
         reallocate_ids: bool,
     ) -> Statement {
         if reallocate_ids {
@@ -361,89 +890,183 @@ impl Monomorphizer {
                 mutable,
                 ty,
                 value,
-            } => StmtKind::Let {
-                name,
-                mutable,
-                ty: ty.map(|t| self.rewrite_type(t, subst, stmt.span)),
-                value: self.rewrite_expr(value, subst, reallocate_ids),
-            },
+            } => {
+                let rw_ty = ty.map(|t| self.rewrite_type(t, subst, stmt.span));
+                let rw_val = self.rewrite_expr(value, subst, env, reallocate_ids);
+                let bound = rw_ty
+                    .clone()
+                    .or_else(|| self.infer_expr_type(&rw_val, env));
+                if let Some(t) = bound {
+                    env.bind(name.clone(), t);
+                }
+                StmtKind::Let {
+                    name,
+                    mutable,
+                    ty: rw_ty,
+                    value: rw_val,
+                }
+            }
             StmtKind::Assign { target, value } => StmtKind::Assign {
-                target: self.rewrite_expr(target, subst, reallocate_ids),
-                value: self.rewrite_expr(value, subst, reallocate_ids),
+                target: self.rewrite_expr(target, subst, env, reallocate_ids),
+                value: self.rewrite_expr(value, subst, env, reallocate_ids),
             },
             StmtKind::If {
                 condition,
                 then_branch,
                 else_branch,
-            } => StmtKind::If {
-                condition: self.rewrite_expr(condition, subst, reallocate_ids),
-                then_branch: then_branch
+            } => {
+                let cond = self.rewrite_expr(condition, subst, env, reallocate_ids);
+                env.enter();
+                let then_b = then_branch
                     .into_iter()
-                    .map(|s| self.rewrite_stmt(s, subst, reallocate_ids))
-                    .collect(),
-                else_branch: else_branch.map(|eb| {
-                    eb.into_iter()
-                        .map(|s| self.rewrite_stmt(s, subst, reallocate_ids))
-                        .collect()
-                }),
-            },
-            StmtKind::Match { scrutinee, arms } => StmtKind::Match {
-                scrutinee: self.rewrite_expr(scrutinee, subst, reallocate_ids),
-                arms: arms
+                    .map(|s| self.rewrite_stmt(s, subst, env, reallocate_ids))
+                    .collect();
+                env.exit();
+                let else_b = else_branch.map(|eb| {
+                    env.enter();
+                    let r = eb
+                        .into_iter()
+                        .map(|s| self.rewrite_stmt(s, subst, env, reallocate_ids))
+                        .collect();
+                    env.exit();
+                    r
+                });
+                StmtKind::If {
+                    condition: cond,
+                    then_branch: then_b,
+                    else_branch: else_b,
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let scr = self.rewrite_expr(scrutinee, subst, env, reallocate_ids);
+                let scr_ty = self.infer_expr_type(&scr, env);
+                let new_arms = arms
                     .into_iter()
                     .map(|mut arm| {
                         if reallocate_ids {
                             arm.id = self.alloc_id();
                         }
+                        env.enter();
+                        // Bind payload variable type if known so generic calls inside match arms infer!
+                        if let MatchPattern::Variant {
+                            variant_name,
+                            binding: Some(bname),
+                            ..
+                        } = &arm.pattern
+                        {
+                            if bname != "_" {
+                                if let Some(pty) =
+                                    self.infer_match_binding_type(scr_ty.as_ref(), variant_name)
+                                {
+                                    env.bind(bname.clone(), pty);
+                                }
+                            }
+                        }
                         arm.body = arm
                             .body
                             .into_iter()
-                            .map(|s| self.rewrite_stmt(s, subst, reallocate_ids))
+                            .map(|s| self.rewrite_stmt(s, subst, env, reallocate_ids))
                             .collect();
+                        env.exit();
                         arm
                     })
-                    .collect(),
-            },
-            StmtKind::While { condition, body } => StmtKind::While {
-                condition: self.rewrite_expr(condition, subst, reallocate_ids),
-                body: body
+                    .collect();
+                StmtKind::Match {
+                    scrutinee: scr,
+                    arms: new_arms,
+                }
+            }
+            StmtKind::While { condition, body } => {
+                let cond = self.rewrite_expr(condition, subst, env, reallocate_ids);
+                env.enter();
+                let b = body
                     .into_iter()
-                    .map(|s| self.rewrite_stmt(s, subst, reallocate_ids))
-                    .collect(),
-            },
+                    .map(|s| self.rewrite_stmt(s, subst, env, reallocate_ids))
+                    .collect();
+                env.exit();
+                StmtKind::While {
+                    condition: cond,
+                    body: b,
+                }
+            }
             StmtKind::ForRange {
                 variable,
                 start,
                 end,
                 body,
-            } => StmtKind::ForRange {
-                variable,
-                start: self.rewrite_expr(start, subst, reallocate_ids),
-                end: self.rewrite_expr(end, subst, reallocate_ids),
-                body: body
+            } => {
+                let s_expr = self.rewrite_expr(start, subst, env, reallocate_ids);
+                let e_expr = self.rewrite_expr(end, subst, env, reallocate_ids);
+                let iter_ty = match (
+                    self.infer_expr_type(&s_expr, env),
+                    self.infer_expr_type(&e_expr, env),
+                ) {
+                    (Some(Type::I64), _) | (_, Some(Type::I64)) => Type::I64,
+                    _ => Type::I32,
+                };
+                env.enter();
+                env.bind(variable.clone(), iter_ty);
+                let b = body
                     .into_iter()
-                    .map(|s| self.rewrite_stmt(s, subst, reallocate_ids))
-                    .collect(),
-            },
-            StmtKind::Return(opt) => {
-                StmtKind::Return(opt.map(|e| self.rewrite_expr(e, subst, reallocate_ids)))
+                    .map(|s| self.rewrite_stmt(s, subst, env, reallocate_ids))
+                    .collect();
+                env.exit();
+                StmtKind::ForRange {
+                    variable,
+                    start: s_expr,
+                    end: e_expr,
+                    body: b,
+                }
             }
-            StmtKind::Unsafe(body) => StmtKind::Unsafe(
-                body.into_iter()
-                    .map(|s| self.rewrite_stmt(s, subst, reallocate_ids))
-                    .collect(),
-            ),
-            StmtKind::Expr(e) => StmtKind::Expr(self.rewrite_expr(e, subst, reallocate_ids)),
+            StmtKind::Return(opt) => {
+                StmtKind::Return(opt.map(|e| self.rewrite_expr(e, subst, env, reallocate_ids)))
+            }
+            StmtKind::Unsafe(body) => {
+                env.enter();
+                let b = body
+                    .into_iter()
+                    .map(|s| self.rewrite_stmt(s, subst, env, reallocate_ids))
+                    .collect();
+                env.exit();
+                StmtKind::Unsafe(b)
+            }
+            StmtKind::Expr(e) => StmtKind::Expr(self.rewrite_expr(e, subst, env, reallocate_ids)),
             StmtKind::Break => StmtKind::Break,
             StmtKind::Continue => StmtKind::Continue,
         };
         stmt
     }
 
+    fn infer_match_binding_type(&self, scr_ty: Option<&Type>, variant_name: &str) -> Option<Type> {
+        let scr_ty = scr_ty?;
+        let (is_ref, ref_mut, enum_name) = match scr_ty {
+            Type::Named(n) => (false, false, n.as_str()),
+            Type::Ref { mutable, inner } => match inner.as_ref() {
+                Type::Named(n) => (true, *mutable, n.as_str()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let payload_ty = self
+            .enum_variants
+            .get(enum_name)?
+            .get(variant_name)?
+            .clone()?;
+        if is_ref {
+            Some(Type::Ref {
+                mutable: ref_mut,
+                inner: Box::new(payload_ty),
+            })
+        } else {
+            Some(payload_ty)
+        }
+    }
+
     fn rewrite_expr(
         &mut self,
         mut expr: Expression,
         subst: &HashMap<String, Type>,
+        env: &InferEnv,
         reallocate_ids: bool,
     ) -> Expression {
         if reallocate_ids {
@@ -458,7 +1081,7 @@ impl Monomorphizer {
             } => {
                 let fields = fields
                     .into_iter()
-                    .map(|(k, v)| (k, self.rewrite_expr(v, subst, reallocate_ids)))
+                    .map(|(k, v)| (k, self.rewrite_expr(v, subst, env, reallocate_ids)))
                     .collect();
                 if !type_args.is_empty() {
                     let concrete: Vec<Type> = type_args
@@ -485,7 +1108,8 @@ impl Monomorphizer {
                 variant_name,
                 payload,
             } => {
-                let payload = payload.map(|p| Box::new(self.rewrite_expr(*p, subst, reallocate_ids)));
+                let payload =
+                    payload.map(|p| Box::new(self.rewrite_expr(*p, subst, env, reallocate_ids)));
                 if !type_args.is_empty() {
                     let concrete: Vec<Type> = type_args
                         .into_iter()
@@ -519,9 +1143,9 @@ impl Monomorphizer {
                 type_args,
                 args,
             } => {
-                let args = args
+                let args: Vec<Expression> = args
                     .into_iter()
-                    .map(|a| self.rewrite_expr(a, subst, reallocate_ids))
+                    .map(|a| self.rewrite_expr(a, subst, env, reallocate_ids))
                     .collect();
                 if !type_args.is_empty() {
                     let concrete: Vec<Type> = type_args
@@ -542,6 +1166,23 @@ impl Monomorphizer {
                             args,
                         }
                     }
+                } else if self.generic_fns.contains_key(&callee) {
+                    // Call-site generic type argument inference!
+                    if let Some(inferred) = self.infer_generic_call_args(&callee, &args, env, span)
+                    {
+                        let mangled = self.request_fn(&callee, inferred, span);
+                        ExprKind::Call {
+                            callee: mangled,
+                            type_args: Vec::new(),
+                            args,
+                        }
+                    } else {
+                        ExprKind::Call {
+                            callee,
+                            type_args: Vec::new(),
+                            args,
+                        }
+                    }
                 } else {
                     ExprKind::Call {
                         callee,
@@ -551,37 +1192,37 @@ impl Monomorphizer {
                 }
             }
             ExprKind::Binary { left, op, right } => ExprKind::Binary {
-                left: Box::new(self.rewrite_expr(*left, subst, reallocate_ids)),
+                left: Box::new(self.rewrite_expr(*left, subst, env, reallocate_ids)),
                 op,
-                right: Box::new(self.rewrite_expr(*right, subst, reallocate_ids)),
+                right: Box::new(self.rewrite_expr(*right, subst, env, reallocate_ids)),
             },
             ExprKind::Unary { op, operand } => ExprKind::Unary {
                 op,
-                operand: Box::new(self.rewrite_expr(*operand, subst, reallocate_ids)),
+                operand: Box::new(self.rewrite_expr(*operand, subst, env, reallocate_ids)),
             },
             ExprKind::Borrow { mutable, operand } => ExprKind::Borrow {
                 mutable,
-                operand: Box::new(self.rewrite_expr(*operand, subst, reallocate_ids)),
+                operand: Box::new(self.rewrite_expr(*operand, subst, env, reallocate_ids)),
             },
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
             } => ExprKind::MethodCall {
-                receiver: Box::new(self.rewrite_expr(*receiver, subst, reallocate_ids)),
+                receiver: Box::new(self.rewrite_expr(*receiver, subst, env, reallocate_ids)),
                 method,
                 args: args
                     .into_iter()
-                    .map(|a| self.rewrite_expr(a, subst, reallocate_ids))
+                    .map(|a| self.rewrite_expr(a, subst, env, reallocate_ids))
                     .collect(),
             },
             ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess {
-                receiver: Box::new(self.rewrite_expr(*receiver, subst, reallocate_ids)),
+                receiver: Box::new(self.rewrite_expr(*receiver, subst, env, reallocate_ids)),
                 field,
             },
             ExprKind::Index { target, index } => ExprKind::Index {
-                target: Box::new(self.rewrite_expr(*target, subst, reallocate_ids)),
-                index: Box::new(self.rewrite_expr(*index, subst, reallocate_ids)),
+                target: Box::new(self.rewrite_expr(*target, subst, env, reallocate_ids)),
+                index: Box::new(self.rewrite_expr(*index, subst, env, reallocate_ids)),
             },
             other => other,
         };
@@ -627,10 +1268,10 @@ impl Monomorphizer {
     }
 }
 
-fn build_subst(params: &[String], args: &[Type]) -> HashMap<String, Type> {
+fn build_subst(params: &[TypeParam], args: &[Type]) -> HashMap<String, Type> {
     params
         .iter()
-        .cloned()
+        .map(|tp| tp.name.clone())
         .zip(args.iter().cloned())
         .collect()
 }
@@ -653,8 +1294,14 @@ fn mangle_arg(ty: &Type) -> String {
         Type::Box(inner) => format!("Box_{}", mangle_arg(inner)),
         Type::Vec(inner) => format!("Vec_{}", mangle_arg(inner)),
         Type::HashMap(k, v) => format!("HM_{}_{}", mangle_arg(k), mangle_arg(v)),
-        Type::Ref { mutable: false, inner } => format!("Ref_{}", mangle_arg(inner)),
-        Type::Ref { mutable: true, inner } => format!("MutRef_{}", mangle_arg(inner)),
+        Type::Ref {
+            mutable: false,
+            inner,
+        } => format!("Ref_{}", mangle_arg(inner)),
+        Type::Ref {
+            mutable: true,
+            inner,
+        } => format!("MutRef_{}", mangle_arg(inner)),
         Type::Named(n) => n.clone(),
         Type::Generic { name, args } => mangle_instance(name, args),
         Type::ActorRef(n) => format!("Actor_{}", n),

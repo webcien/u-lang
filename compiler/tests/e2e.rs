@@ -489,6 +489,140 @@ fn e2e_rejects_ownership_borrow_and_type_errors() {
         "#,
         "E0401",
     );
+    // Unsatisfied user trait bound (`E0221`)
+    expect_error_code(
+        r#"
+            trait Printable { fn show(&self); }
+            type Plain { x: i32 }
+            fn display<T: Printable>(item: &T) { item.show(); }
+            fn main() {
+                let p = Plain { x: 1 };
+                display(&p);
+            }
+        "#,
+        "E0221",
+    );
+    // Unsatisfied built-in `Copy` bound on owned `String` (`E0221`)
+    expect_error_code(
+        r#"
+            fn dup_copy<T: Copy>(x: T) -> T { return x; }
+            fn main() {
+                let s = dup_copy(string_from("not-copy"));
+                print(s);
+            }
+        "#,
+        "E0221",
+    );
+    // Conflicting inferred types for generic parameter `T` (`E0222`)
+    expect_error_code(
+        r#"
+            fn pick_first<T>(a: T, b: T) -> T { return a; }
+            fn main() {
+                let x = pick_first(10, "oops");
+                print(x);
+            }
+        "#,
+        "E0222",
+    );
+}
+
+#[test]
+fn e2e_generic_type_inference_and_trait_bounds() {
+    let src = r#"
+        import std.option;
+        import std.result;
+
+        trait Area {
+            fn area(&self) -> i32;
+        }
+
+        trait Labelled {
+            fn label(&self) -> str;
+        }
+
+        type Rect {
+            w: i32,
+            h: i32,
+        }
+
+        impl Area for Rect {
+            fn area(&self) -> i32 {
+                return self.w * self.h;
+            }
+        }
+
+        impl Labelled for Rect {
+            fn label(&self) -> str {
+                return "Rect";
+            }
+        }
+
+        type Wrapper<T: Area> {
+            inner: T,
+        }
+
+        impl<T: Area> Area for Wrapper<T> {
+            fn area(&self) -> i32 {
+                return self.inner.area() * 2;
+            }
+        }
+
+        fn identity<T>(x: T) -> T {
+            return x;
+        }
+
+        fn print_area<T: Area>(shape: &T) {
+            print(shape.area());
+        }
+
+        fn describe<T: Area + Labelled>(shape: &T) {
+            print(shape.label());
+            print(shape.area());
+        }
+
+        fn copy_twice<T: Copy>(x: T) -> T {
+            let a = x;
+            let b = x;
+            return b;
+        }
+
+        fn main() {
+            // 1. Nested call-site type inference (no `<...>` needed!)
+            print(identity(identity(42)));
+            let s = identity(string_from("inferred-string"));
+            print(s);
+
+            // 2. Built-in `Copy` bound satisfied by i32
+            print(copy_twice(77));
+
+            // 3. Single and multi trait bounds (`Area`, `Area + Labelled`) inferred from `&Rect`
+            let r = Rect { w: 3, h: 5 };
+            describe(&r);
+
+            // 4. Generic struct with trait bound + generic trait impl satisfying `Area`!
+            let wrapped = Wrapper<Rect> { inner: r };
+            print_area(&wrapped);
+
+            // 5. Generic stdlib `option_unwrap_or` and `result_unwrap_or` via call-site inference!
+            let opt_some = Option<String>::Some(string_from("found"));
+            let v1 = option_unwrap_or(opt_some, string_from("unused-default"));
+            print(v1);
+
+            let opt_none = Option<String>::None;
+            let v2 = option_unwrap_or(opt_none, string_from("fallback-val"));
+            print(v2);
+
+            let res_err = Result<i32, String>::Err(string_from("boom"));
+            let n = result_unwrap_or(res_err, -1);
+            print(n);
+        }
+    "#;
+    let (code, out) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "42\ninferred-string\n77\nRect\n15\n30\nfound\nfallback-val\n-1\n"
+    );
 }
 
 #[test]

@@ -327,46 +327,113 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
     }
 
     fn emit_struct_bodies(&mut self, program: &Program) {
+        // Emit structs and enums in topological dependency order so by-value nested types are always complete in C99.
+        let mut type_decls: std::collections::HashMap<String, &Declaration> =
+            std::collections::HashMap::new();
+        let mut decl_order: Vec<String> = Vec::new();
         for decl in &program.declarations {
             match decl {
                 Declaration::Struct(s) => {
-                    self.emit_line(&format!("struct u_type_{} {{", s.name));
-                    self.indent += 1;
-                    if s.fields.is_empty() {
-                        self.emit_line("uint8_t _empty;");
-                    } else {
-                        for f in &s.fields {
-                            self.emit_line(&format!("{};", self.param_to_c(&f.name, &f.ty)));
-                        }
-                    }
-                    self.indent -= 1;
-                    self.emit_line("};");
-                    self.out.push('\n');
+                    type_decls.insert(s.name.clone(), decl);
+                    decl_order.push(s.name.clone());
                 }
                 Declaration::Enum(e) => {
-                    self.emit_line(&format!("struct u_type_{} {{", e.name));
-                    self.indent += 1;
-                    self.emit_line("int32_t tag;");
-                    let has_payload = e.variants.iter().any(|v| v.payload.is_some());
-                    if has_payload {
-                        self.emit_line("union {");
-                        self.indent += 1;
-                        for (tag, v) in e.variants.iter().enumerate() {
+                    type_decls.insert(e.name.clone(), decl);
+                    decl_order.push(e.name.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let mut emitted: HashSet<String> = HashSet::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        let mut sorted: Vec<String> = Vec::new();
+
+        fn visit_type_deps(
+            name: &str,
+            type_decls: &std::collections::HashMap<String, &Declaration>,
+            emitted: &mut HashSet<String>,
+            visiting: &mut HashSet<String>,
+            sorted: &mut Vec<String>,
+        ) {
+            if emitted.contains(name) || !visiting.insert(name.to_string()) {
+                return;
+            }
+            if let Some(decl) = type_decls.get(name) {
+                let mut deps = Vec::new();
+                match decl {
+                    Declaration::Struct(s) => {
+                        for f in &s.fields {
+                            collect_by_value_named_deps(&f.ty, &mut deps);
+                        }
+                    }
+                    Declaration::Enum(e) => {
+                        for v in &e.variants {
                             if let Some(pty) = &v.payload {
+                                collect_by_value_named_deps(pty, &mut deps);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for dep in deps {
+                    visit_type_deps(&dep, type_decls, emitted, visiting, sorted);
+                }
+            }
+            visiting.remove(name);
+            emitted.insert(name.to_string());
+            sorted.push(name.to_string());
+        }
+
+        for name in decl_order {
+            visit_type_deps(&name, &type_decls, &mut emitted, &mut visiting, &mut sorted);
+        }
+
+        for name in sorted {
+            if let Some(decl) = type_decls.get(&name) {
+                match decl {
+                    Declaration::Struct(s) => {
+                        self.emit_line(&format!("struct u_type_{} {{", s.name));
+                        self.indent += 1;
+                        if s.fields.is_empty() {
+                            self.emit_line("uint8_t _empty;");
+                        } else {
+                            for f in &s.fields {
                                 self.emit_line(&format!(
                                     "{};",
-                                    self.param_to_c(&format!("v{}", tag), pty)
+                                    self.param_to_c(&c_ident(&f.name), &f.ty)
                                 ));
                             }
                         }
                         self.indent -= 1;
-                        self.emit_line("} data;");
+                        self.emit_line("};");
+                        self.out.push('\n');
                     }
-                    self.indent -= 1;
-                    self.emit_line("};");
-                    self.out.push('\n');
+                    Declaration::Enum(e) => {
+                        self.emit_line(&format!("struct u_type_{} {{", e.name));
+                        self.indent += 1;
+                        self.emit_line("int32_t tag;");
+                        let has_payload = e.variants.iter().any(|v| v.payload.is_some());
+                        if has_payload {
+                            self.emit_line("union {");
+                            self.indent += 1;
+                            for (tag, v) in e.variants.iter().enumerate() {
+                                if let Some(pty) = &v.payload {
+                                    self.emit_line(&format!(
+                                        "{};",
+                                        self.param_to_c(&format!("v{}", tag), pty)
+                                    ));
+                                }
+                            }
+                            self.indent -= 1;
+                            self.emit_line("} data;");
+                        }
+                        self.indent -= 1;
+                        self.emit_line("};");
+                        self.out.push('\n');
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -796,8 +863,9 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                         self.emit_line("dst._empty = src->_empty;");
                     } else {
                         for f in &s.fields {
-                            let rhs = self.emit_clone_expr(&format!("(src->{})", f.name), &f.ty);
-                            self.emit_line(&format!("dst.{} = {};", f.name, rhs));
+                            let fname = c_ident(&f.name);
+                            let rhs = self.emit_clone_expr(&format!("(src->{})", fname), &f.ty);
+                            self.emit_line(&format!("dst.{} = {};", fname, rhs));
                         }
                     }
                     self.emit_line("return dst;");
@@ -813,7 +881,8 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                     self.emit_line("(void)s;");
                     for f in s.fields.iter().rev() {
                         if self.type_info.type_needs_drop(&f.ty) {
-                            let call = self.emit_drop_call(&format!("(&s->{})", f.name), &f.ty);
+                            let fname = c_ident(&f.name);
+                            let call = self.emit_drop_call(&format!("(&s->{})", fname), &f.ty);
                             self.emit_line(&call);
                         }
                     }
@@ -1029,7 +1098,7 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                     params.push(format!("const u_type_{}* self", o));
                 }
             } else {
-                params.push(self.param_to_c(&p.name, &p.ty));
+                params.push(self.param_to_c(&c_ident(&p.name), &p.ty));
             }
         }
         let pstr = if params.is_empty() {
@@ -1053,16 +1122,17 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
             self.emit_line("atexit(u__check_leaks_atexit);");
             self.emit_line("#endif");
         }
-        if is_actor {
+        if is_actor || f.params.iter().any(|p| p.is_self) {
             self.emit_line("(void)self;");
         }
 
         // Silence unused parameter warnings in generated C and declare drop flags for owned params
         for p in &f.params {
             if !p.is_self {
-                self.emit_line(&format!("(void){};", p.name));
+                let cname = c_ident(&p.name);
+                self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&p.ty) {
-                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", p.name));
+                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
                 }
             }
         }
@@ -1096,24 +1166,26 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                     .get(&stmt.id)
                     .cloned()
                     .unwrap_or(Type::I32);
+                let cname = c_ident(name);
                 let rhs = self.emit_expr(value);
-                self.emit_line(&format!("{} = {};", self.param_to_c(name, &ty), rhs));
-                self.emit_line(&format!("(void){};", name));
+                self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
+                self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&ty) {
-                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", name));
+                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
                 }
             }
             StmtKind::Assign { target, value } => {
                 if let Some((var_name, var_ty)) = self.drop_plan.overwrite_drops.get(&stmt.id).cloned()
                 {
+                    let cname = c_ident(&var_name);
                     // Compute RHS first into a temp (handles `s = string_concat(&s, &other)` safely!)
                     let tmp = self.next_tmp("rhs");
                     let rhs = self.emit_expr(value);
                     self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &var_ty), rhs));
-                    let drop_call = self.emit_drop_call(&format!("&{}", var_name), &var_ty);
-                    self.emit_line(&format!("if (__drop_{}) {{ {} }}", var_name, drop_call));
-                    self.emit_line(&format!("{} = {};", var_name, tmp));
-                    self.emit_line(&format!("__drop_{} = true;", var_name));
+                    let drop_call = self.emit_drop_call(&format!("&{}", cname), &var_ty);
+                    self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, drop_call));
+                    self.emit_line(&format!("{} = {};", cname, tmp));
+                    self.emit_line(&format!("__drop_{} = true;", cname));
                 } else if let ExprKind::Index {
                     target: vec_expr,
                     index,
@@ -1161,7 +1233,7 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                             if self.type_info.type_needs_drop(ty)
                                 && !self.current_actor_state.contains(var_name)
                             {
-                                self.emit_line(&format!("__drop_{} = true;", var_name));
+                                self.emit_line(&format!("__drop_{} = true;", c_ident(var_name)));
                             }
                         }
                     }
@@ -1255,26 +1327,27 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                             self.indent += 1;
                             if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info) {
                                 if bname != "_" {
+                                    let cb = c_ident(bname);
                                     if is_ref {
                                         self.emit_line(&format!(
                                             "{} = &({}->data.v{});",
-                                            self.param_to_c(bname, bty),
+                                            self.param_to_c(&cb, bty),
                                             mtmp,
                                             tag
                                         ));
-                                        self.emit_line(&format!("(void){};", bname));
+                                        self.emit_line(&format!("(void){};", cb));
                                     } else {
                                         self.emit_line(&format!(
                                             "{} = {}.data.v{};",
-                                            self.param_to_c(bname, bty),
+                                            self.param_to_c(&cb, bty),
                                             mtmp,
                                             tag
                                         ));
-                                        self.emit_line(&format!("(void){};", bname));
+                                        self.emit_line(&format!("(void){};", cb));
                                         if self.type_info.type_needs_drop(bty) {
                                             self.emit_line(&format!(
                                                 "bool __drop_{0} = true; (void)__drop_{0};",
-                                                bname
+                                                cb
                                             ));
                                         }
                                     }
@@ -1504,8 +1577,9 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
     fn emit_drops(&mut self, drops: &[(String, Type)]) {
         for (var_name, ty) in drops {
             if self.type_info.type_needs_drop(ty) && !self.current_actor_state.contains(var_name) {
-                let dcall = self.emit_drop_call(&format!("&{}", var_name), ty);
-                self.emit_line(&format!("if (__drop_{}) {{ {} }}", var_name, dcall));
+                let cname = c_ident(var_name);
+                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, dcall));
             }
         }
     }
@@ -1518,7 +1592,7 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 if self.current_actor_state.contains(name) {
                     format!("self->{}", name)
                 } else {
-                    name.clone()
+                    c_ident(name)
                 }
             }
             ExprKind::Unary {
@@ -1581,13 +1655,15 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 if self.current_actor_state.contains(name) {
                     return format!("self->{}", name);
                 }
+                let cname = c_ident(name);
                 if let Some(moved_var) = self.drop_plan.moved_ident_exprs.get(&expr.id) {
                     let ty = self.type_info.expr_types.get(&expr.id);
                     if ty.map(|t| self.type_info.type_needs_drop(t)).unwrap_or(false) {
-                        return format!("(__drop_{0} = false, {0})", moved_var);
+                        let cmoved = c_ident(moved_var);
+                        return format!("(__drop_{0} = false, {0})", cmoved);
                     }
                 }
-                name.clone()
+                cname
             }
             ExprKind::StructInit { name, fields, .. } => {
                 if fields.is_empty() {
@@ -1595,7 +1671,7 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
                 } else {
                     let parts: Vec<String> = fields
                         .iter()
-                        .map(|(k, v)| format!(".{} = {}", k, self.emit_expr(v)))
+                        .map(|(k, v)| format!(".{} = {}", c_ident(k), self.emit_expr(v)))
                         .collect();
                     format!("(u_type_{}){{ {} }}", name, parts.join(", "))
                 }
@@ -2005,6 +2081,31 @@ static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
         }
         self.out.push_str(line);
         self.out.push('\n');
+    }
+}
+
+fn collect_by_value_named_deps(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Named(n) => out.push(n.clone()),
+        Type::Vec(inner) => collect_by_value_named_deps(inner, out),
+        Type::HashMap(k, v) => {
+            collect_by_value_named_deps(k, out);
+            collect_by_value_named_deps(v, out);
+        }
+        // Pointers / references / Box only need forward typedefs
+        Type::Box(_) | Type::Ref { .. } => {}
+        _ => {}
+    }
+}
+
+/// Escape C99 reserved keywords so valid U identifiers like `default` or `union` compile cleanly.
+fn c_ident(name: &str) -> String {
+    match name {
+        "auto" | "case" | "char" | "const" | "default" | "do" | "double" | "enum" | "extern"
+        | "float" | "goto" | "inline" | "int" | "long" | "register" | "restrict" | "short"
+        | "signed" | "sizeof" | "static" | "struct" | "switch" | "typedef" | "union"
+        | "unsigned" | "void" | "volatile" => format!("u_kw_{}", name),
+        other => other.to_string(),
     }
 }
 

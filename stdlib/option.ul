@@ -17,3 +17,10 @@ impl<T> Option<T> {
         return !self.is_some();
     }
 }
+
+fn option_unwrap_or<T>(opt: Option<T>, default: T) -> T {
+    match opt {
+        Option::Some(v) => { return v; }
+        Option::None => { return default; }
+    }
+}

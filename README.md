@@ -15,7 +15,7 @@
 - **Rust-Style Ownership, Borrowing & Automatic `drop`/`free`:**
   - `Copy` primitives (`i32`, `i64`, `f64`, `bool`, `str`, `ptr`, `&T`) vs `Move` owned types (`String`, `Box<T>`, `Vec<T>`, `HashMap<K, V>`, structs, enums, `&mut T`).
   - Aliasing XOR mutability (`&T` shared borrows vs `&mut T` exclusive borrows), dangling-reference prevention, CFG branch joins (`MaybeMoved`), loop fixed-point checking, and LIFO automatic `drop`/`free` emission on scope exits, overwrites, and `return`/`break`/`continue`.
-- **Generics with Monomorphization:** Generic functions (`fn id<T>(x: T) -> T`), generic structs (`type Pair<A, B>`), generic enums (`enum Option<T>`, `enum Result<T, E>`), and generic `impl<T>` blocks specialized into typed ISO C99.
+- **Generics with Monomorphization, Type Inference & Trait Bounds:** Generic functions (`fn render<T: Drawable>(x: &T)`), generic structs (`type Pair<A, B>`), generic enums (`enum Option<T>`, `enum Result<T, E>`), generic `impl<T: Bound>` blocks, call-site type-argument inference (`identity(42)`, `option_unwrap_or(opt, fallback)`), and trait bound checking (`<T: Area + Labelled>`, built-in `Copy`/`Clone`).
 - **Algebraic Data Types (`enum`) & Exhaustive `match`:** Tagged unions with typed payloads, exhaustive pattern checking (`E0320`), borrowed (`match &opt`) and consuming (`match opt`) matches with automatic payload dropping.
 - **Structs, Traits & `impl`:** `type`/`struct`, `trait`, `impl Trait for Type` (with method signature conformance checking), inherent `impl Type`, `&self`/`&mut self`.
 - **Owned Collections & Bounds-Checked Indexing:** `Vec<T>` (`v[i]`, `.push()`, `.pop()`, `.len()`, `.clear()`, `.clone()`) and `HashMap<K, V>` (`.insert()`, `.contains_key()`, `.get_or()`, `.remove()`, `.len()`, `.clone()`).
@@ -132,11 +132,10 @@ u-lang/
 
 ## Roadmap (Next Milestones)
 
-- Generic type-argument inference at call sites (`identity(42)` without explicit `<i32>`)
-- Trait bounds on generic parameters (`fn print_all<T: Display>(...)`)
 - Native GUI / Skia C runtime implementation
 - Freestanding WASM browser runtime & JS bindings
 - Complete Android / iOS build templates
+- Debug Adapter Protocol (`u-dap`)
 
 ## License
 

@@ -17,3 +17,10 @@ impl<T, E> Result<T, E> {
         return !self.is_ok();
     }
 }
+
+fn result_unwrap_or<T, E>(res: Result<T, E>, default: T) -> T {
+    match res {
+        Result::Ok(v) => { return v; }
+        Result::Err(_) => { return default; }
+    }
+}

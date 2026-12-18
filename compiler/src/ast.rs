@@ -136,6 +136,13 @@ pub struct ImportDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
@@ -148,7 +155,7 @@ pub struct Param {
 pub struct FunctionDecl {
     pub id: NodeId,
     pub name: String,
-    pub type_params: Vec<String>,
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub return_type: Type,
     pub body: Vec<Statement>,
@@ -165,7 +172,7 @@ pub struct StructField {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub name: String,
-    pub type_params: Vec<String>,
+    pub type_params: Vec<TypeParam>,
     pub fields: Vec<StructField>,
     pub span: Span,
 }
@@ -180,7 +187,7 @@ pub struct EnumVariant {
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub name: String,
-    pub type_params: Vec<String>,
+    pub type_params: Vec<TypeParam>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
 }
@@ -202,7 +209,7 @@ pub struct TraitDecl {
 
 #[derive(Debug, Clone)]
 pub struct ImplDecl {
-    pub type_params: Vec<String>,
+    pub type_params: Vec<TypeParam>,
     /// `Some(trait_name)` for `impl Trait for Type`, `None` for inherent `impl Type`.
     pub trait_name: Option<String>,
     pub target_type: String,
