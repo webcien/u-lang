@@ -273,6 +273,7 @@ pub struct TraitMethodSig {
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: Type,
+    pub body: Option<Vec<Statement>>,
     pub span: Span,
 }
 
@@ -281,6 +282,7 @@ pub struct TraitDecl {
     pub name: String,
     pub is_pub: bool,
     pub module_id: usize,
+    pub assoc_types: Vec<String>,
     pub methods: Vec<TraitMethodSig>,
     pub span: Span,
 }
@@ -292,6 +294,7 @@ pub struct ImplDecl {
     pub trait_name: Option<String>,
     pub target_type: String,
     pub target_type_args: Vec<Type>,
+    pub assoc_types: Vec<(String, Type)>,
     pub methods: Vec<FunctionDecl>,
     pub module_id: usize,
     pub span: Span,

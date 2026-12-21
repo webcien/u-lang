@@ -21,6 +21,7 @@ pub struct ModuleLoader {
     visiting: HashSet<PathBuf>,
     next_id: NodeId,
     next_module_id: usize,
+    macros: HashMap<String, crate::macro_expander::MacroDef>,
 }
 
 impl ModuleLoader {
@@ -49,6 +50,7 @@ impl ModuleLoader {
             visiting: HashSet::new(),
             next_id: 1,
             next_module_id: 1,
+            macros: HashMap::new(),
         }
     }
 
@@ -123,7 +125,9 @@ impl ModuleLoader {
         base_dir: Option<&Path>,
     ) -> Result<Program, Vec<Diagnostic>> {
         self.maybe_discover_packages(base_dir);
+        self.macros.clear();
         let tokens = Lexer::new(source).tokenize().map_err(|d| vec![d])?;
+        let tokens = crate::macro_expander::expand_tokens(tokens, &mut self.macros)?;
         let mut parser = Parser::with_start_id(tokens, self.next_id)
             .with_cfg(self.enabled_features.clone(), self.target_os.clone());
         let root_prog = parser.parse().map_err(|d| vec![d])?;
@@ -208,6 +212,7 @@ impl ModuleLoader {
         })?;
 
         let tokens = Lexer::new(&source).tokenize().map_err(|d| vec![d])?;
+        let tokens = crate::macro_expander::expand_tokens(tokens, &mut self.macros)?;
         let mut parser = Parser::with_start_id(tokens, self.next_id)
             .with_cfg(self.enabled_features.clone(), self.target_os.clone());
         let prog = parser.parse().map_err(|d| vec![d])?;

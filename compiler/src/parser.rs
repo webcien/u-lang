@@ -490,25 +490,51 @@ impl Parser {
         let start = self.expect(&TokenKind::Trait, "expected 'trait'")?.span;
         let (name, _) = self.expect_ident("expected trait name")?;
         self.expect(&TokenKind::LBrace, "expected '{' after trait name")?;
+        let mut assoc_types = Vec::new();
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            if self.match_kind(&TokenKind::Type) {
+                let (assoc_name, _) = self.expect_ident("expected associated type name")?;
+                self.expect(
+                    &TokenKind::Semicolon,
+                    "expected ';' after associated type declaration",
+                )?;
+                assoc_types.push(assoc_name);
+                continue;
+            }
             let m_start = self.expect(&TokenKind::Fn, "expected 'fn' in trait")?.span;
             let (m_name, _) = self.expect_ident("expected trait method name")?;
             self.expect(&TokenKind::LParen, "expected '(' after method name")?;
-            let (params, _) = self.parse_param_list(Some("Self"))?;
+            let (params, mut param_stmts) = self.parse_param_list(Some("Self"))?;
             self.expect(&TokenKind::RParen, "expected ')' after parameters")?;
             let return_type = if self.match_kind(&TokenKind::Arrow) {
                 self.parse_type()?
             } else {
                 Type::Void
             };
-            let m_end = self
-                .expect(&TokenKind::Semicolon, "expected ';' after trait method signature")?
-                .span;
+            let (body, m_end) = if self.check(&TokenKind::LBrace) {
+                let (stmts, end) = self.parse_block()?;
+                let stmts = if param_stmts.is_empty() {
+                    stmts
+                } else {
+                    param_stmts.extend(stmts);
+                    param_stmts
+                };
+                (Some(stmts), end)
+            } else {
+                let end = self
+                    .expect(
+                        &TokenKind::Semicolon,
+                        "expected ';' or '{' after trait method signature",
+                    )?
+                    .span;
+                (None, end)
+            };
             methods.push(TraitMethodSig {
                 name: m_name,
                 params,
                 return_type,
+                body,
                 span: m_start.merge(m_end),
             });
         }
@@ -519,6 +545,7 @@ impl Parser {
             name,
             is_pub,
             module_id: 0,
+            assoc_types,
             methods,
             span: start.merge(end),
         })
@@ -539,8 +566,20 @@ impl Parser {
         };
 
         self.expect(&TokenKind::LBrace, "expected '{' to start impl block")?;
+        let mut assoc_types = Vec::new();
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            if self.match_kind(&TokenKind::Type) {
+                let (assoc_name, _) = self.expect_ident("expected associated type name")?;
+                self.expect(&TokenKind::Eq, "expected '=' after associated type name")?;
+                let ty = self.parse_type()?;
+                self.expect(
+                    &TokenKind::Semicolon,
+                    "expected ';' after associated type binding",
+                )?;
+                assoc_types.push((assoc_name, ty));
+                continue;
+            }
             let _method_pub = self.match_kind(&TokenKind::Pub);
             methods.push(self.parse_function(Some(&target_type), true)?);
         }
@@ -552,6 +591,7 @@ impl Parser {
             trait_name,
             target_type,
             target_type_args,
+            assoc_types,
             methods,
             module_id: 0,
             span: start.merge(end),
@@ -956,7 +996,11 @@ impl Parser {
                 if other.is_empty() {
                     return Err(Diagnostic::error("E0105", "empty type name", Some(span)));
                 }
-                if self.check(&TokenKind::Lt) {
+                if self.match_kind(&TokenKind::ColonColon) {
+                    let (assoc, _) =
+                        self.expect_ident("expected associated type name after '::'")?;
+                    Ok(Type::Named(format!("{}::{}", other, assoc)))
+                } else if self.check(&TokenKind::Lt) {
                     let args = self.parse_optional_type_args()?;
                     Ok(Type::Generic {
                         name: other.to_string(),

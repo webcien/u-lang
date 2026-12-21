@@ -12,6 +12,7 @@ pub mod formatter;
 pub mod lexer;
 pub mod linter;
 pub mod lockfile;
+pub mod macro_expander;
 pub mod module_loader;
 pub mod monomorphize;
 pub mod optimizer;
@@ -269,6 +270,53 @@ pub fn compile_to_wasm_c_with_dir(
 /// Compile an in-memory U source string to freestanding WASM32 C99.
 pub fn compile_to_wasm_c(source: &str, optimize: bool) -> Result<CompileOutput, Vec<Diagnostic>> {
     compile_to_wasm_c_with_dir(source, None, optimize)
+}
+
+fn compile_loaded_to_llvm_ir(
+    program: ast::Program,
+    next_node_id: ast::NodeId,
+    optimize: bool,
+) -> Result<String, Vec<Diagnostic>> {
+    let program = monomorphize::Monomorphizer::new(next_node_id).monomorphize(program)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    let program = if optimize {
+        optimizer::Optimizer::new().optimize(program)
+    } else {
+        program
+    };
+    Ok(codegen::llvm::LlvmGenerator::new(&type_info).generate(&program))
+}
+
+/// Compile an in-memory U source string (with optional `base_dir`) to textual LLVM IR (`.ll`)
+/// using `CompileOptions`.
+pub fn compile_to_llvm_ir_with_options(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+) -> Result<String, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, None);
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_llvm_ir(program, loader.next_node_id(), options.optimize)
+}
+
+/// Compile an in-memory U source string (with optional `base_dir`) to textual LLVM IR (`.ll`).
+pub fn compile_to_llvm_ir_with_dir(
+    source: &str,
+    base_dir: Option<&Path>,
+    optimize: bool,
+) -> Result<String, Vec<Diagnostic>> {
+    let options = CompileOptions {
+        optimize,
+        ..CompileOptions::default()
+    };
+    compile_to_llvm_ir_with_options(source, base_dir, &options)
+}
+
+/// Compile an in-memory U source string to textual LLVM IR (`.ll`).
+pub fn compile_to_llvm_ir(source: &str, optimize: bool) -> Result<String, Vec<Diagnostic>> {
+    compile_to_llvm_ir_with_dir(source, None, optimize)
 }
 
 fn compile_loaded_tests_to_c(

@@ -422,32 +422,41 @@ impl<'a> OwnershipChecker<'a> {
                     ExprKind::Ident(var_name) => {
                         if let Some(vs) = state.lookup(var_name).cloned() {
                             if !vs.mutable {
-                                self.error(
+                                self.error_with_hint(
                                     "E0406",
                                     format!("cannot assign to immutable variable '{}'", var_name),
                                     stmt.span,
+                                    format!("declare '{}' as mutable using 'var' instead of 'let'", var_name),
                                 );
                             }
-                            if !vs.borrows.is_empty() {
-                                self.error(
+                            if let Some(borrow) = vs.borrows.first() {
+                                self.error_with_hint(
                                     "E0405",
                                     format!(
                                         "cannot assign to '{}' because it is currently borrowed",
                                         var_name
                                     ),
                                     stmt.span,
+                                    format!(
+                                        "active borrow started at line {}; finish using the borrow before assigning to '{}'",
+                                        borrow.span.line, var_name
+                                    ),
                                 );
                             }
                             // Check lifetime if assigning a reference into an outer variable
                             if let Some((ref src_name, src_depth)) = rhs_borrow {
                                 if src_depth > vs.decl_depth {
-                                    self.error(
+                                    self.error_with_hint(
                                         "E0407",
                                         format!(
                                             "borrowed value '{}' does not live long enough to be assigned to '{}'",
                                             src_name, var_name
                                         ),
                                         stmt.span,
+                                        format!(
+                                            "assign an owned value (e.g. '{}.clone()') instead, or ensure '{}' outlives '{}'",
+                                            src_name, src_name, var_name
+                                        ),
                                     );
                                 }
                             }
@@ -667,13 +676,17 @@ impl<'a> OwnershipChecker<'a> {
                 // Reject moving non-Copy Vec elements in `for x in vec` (require `for x in &vec`)
                 if let Type::Vec(elem) = &iter_ty {
                     if !elem.is_copy() {
-                        self.error(
+                        self.error_with_hint(
                             "E0409",
                             format!(
                                 "cannot iterate by value over Vec<{}> of non-Copy elements; use 'for {} in &vec' to borrow",
                                 elem, variable
                             ),
                             iterable.span,
+                            format!(
+                                "borrow the collection with 'for {} in &vec' or clone elements inside the loop",
+                                variable
+                            ),
                         );
                     }
                 }
@@ -724,13 +737,17 @@ impl<'a> OwnershipChecker<'a> {
                     if let Some((src_name, src_depth)) = self.extract_borrow_source(expr, state) {
                         if let Some(vs) = state.lookup(&src_name) {
                             if !vs.is_param && src_depth > 0 {
-                                self.error(
+                                self.error_with_hint(
                                     "E0407",
                                     format!(
                                         "cannot return reference to local variable '{}' (dangling reference)",
                                         src_name
                                     ),
                                     expr.span,
+                                    format!(
+                                        "return an owned value (e.g. '{}.clone()') instead of a reference to local '{}', or borrow a value that outlives this function",
+                                        src_name, src_name
+                                    ),
                                 );
                             }
                         }
@@ -825,11 +842,15 @@ impl<'a> OwnershipChecker<'a> {
         if let Some((name, _)) = self.place_root_var(expr, state) {
             if let Some(vs) = state.lookup(&name).cloned() {
                 self.ensure_owned(&name, &vs, span);
-                if !vs.borrows.is_empty() {
-                    self.error(
+                if let Some(borrow) = vs.borrows.first() {
+                    self.error_with_hint(
                         "E0405",
                         format!("cannot mutate '{}' while it is borrowed", name),
                         span,
+                        format!(
+                            "active borrow started at line {}; finish using the borrow before mutating '{}'",
+                            borrow.span.line, name
+                        ),
                     );
                 }
             }
@@ -852,31 +873,43 @@ impl<'a> OwnershipChecker<'a> {
 
         if mutable {
             if !vs.mutable {
-                self.error(
+                self.error_with_hint(
                     "E0406",
                     format!("cannot borrow immutable variable '{}' as mutable", target_name),
                     span,
+                    format!(
+                        "declare '{}' as mutable using 'var' instead of 'let'",
+                        target_name
+                    ),
                 );
             }
-            if !vs.borrows.is_empty() {
-                self.error(
+            if let Some(borrow) = vs.borrows.first() {
+                self.error_with_hint(
                     "E0404",
                     format!(
                         "cannot borrow '{}' as mutable because it is already borrowed",
                         target_name
                     ),
                     span,
+                    format!(
+                        "previous borrow started at line {}; end the previous borrow before borrowing '{}' mutably, or use '.clone()'",
+                        borrow.span.line, target_name
+                    ),
                 );
                 return;
             }
-        } else if vs.borrows.iter().any(|b| b.mutable) {
-            self.error(
+        } else if let Some(borrow) = vs.borrows.iter().find(|b| b.mutable) {
+            self.error_with_hint(
                 "E0403",
                 format!(
                     "cannot borrow '{}' as immutable because it is already mutably borrowed",
                     target_name
                 ),
                 span,
+                format!(
+                    "active mutable borrow started at line {}; end the previous borrow before borrowing '{}' again, or use '.clone()'",
+                    borrow.span.line, target_name
+                ),
             );
             return;
         }
@@ -952,11 +985,15 @@ impl<'a> OwnershipChecker<'a> {
                     return;
                 }
                 if consuming && !vs.ty.is_copy() {
-                    if !vs.borrows.is_empty() {
-                        self.error(
+                    if let Some(borrow) = vs.borrows.first() {
+                        self.error_with_hint(
                             "E0405",
                             format!("cannot move '{}' while it is borrowed", name),
                             expr.span,
+                            format!(
+                                "active borrow started at line {}; finish using the borrow before moving '{}'",
+                                borrow.span.line, name
+                            ),
                         );
                         return;
                     }
@@ -971,14 +1008,18 @@ impl<'a> OwnershipChecker<'a> {
                     }
                 } else {
                     // Reading: forbidden if mutably borrowed
-                    if vs.borrows.iter().any(|b| b.mutable) {
-                        self.error(
+                    if let Some(borrow) = vs.borrows.iter().find(|b| b.mutable) {
+                        self.error_with_hint(
                             "E0403",
                             format!(
                                 "cannot read '{}' while it is mutably borrowed",
                                 name
                             ),
                             expr.span,
+                            format!(
+                                "active mutable borrow started at line {}; end the previous borrow before reading '{}', or use '.clone()'",
+                                borrow.span.line, name
+                            ),
                         );
                     }
                 }
@@ -1074,13 +1115,14 @@ impl<'a> OwnershipChecker<'a> {
                     if consuming {
                         if let Some(out_ty) = self.type_info.expr_types.get(&expr.id) {
                             if !out_ty.is_copy() {
-                                self.error(
+                                self.error_with_hint(
                                     "E0409",
                                     format!(
                                         "cannot move out of dereference of type '{}'; use '.clone()'",
                                         out_ty
                                     ),
                                     expr.span,
+                                    "use '.clone()' to take an owned copy or borrow instead of moving out of the dereference",
                                 );
                             }
                         }
@@ -1107,13 +1149,14 @@ impl<'a> OwnershipChecker<'a> {
                 if consuming {
                     if let Some(fty) = self.type_info.expr_types.get(&expr.id) {
                         if !fty.is_copy() {
-                            self.error(
+                            self.error_with_hint(
                                 "E0409",
                                 format!(
                                     "cannot partially move non-Copy field of type '{}'; use '.clone()' or borrow '&'",
                                     fty
                                 ),
                                 expr.span,
+                                "use '.clone()' to get an owned copy or borrow the field with '&s.field'",
                             );
                         }
                     }
@@ -1124,13 +1167,14 @@ impl<'a> OwnershipChecker<'a> {
                 if consuming {
                     if let Some(ety) = self.type_info.expr_types.get(&expr.id) {
                         if !ety.is_copy() {
-                            self.error(
+                            self.error_with_hint(
                                 "E0409",
                                 format!(
                                     "cannot partially move non-Copy tuple element of type '{}'; use '.clone()' or borrow '&'",
                                     ety
                                 ),
                                 expr.span,
+                                "destructure the tuple with 'let (a, _) = tuple;', or use '.clone()' / borrow '&tuple.0'",
                             );
                         }
                     }
@@ -1141,13 +1185,14 @@ impl<'a> OwnershipChecker<'a> {
                 if consuming {
                     if let Some(ety) = self.type_info.expr_types.get(&expr.id) {
                         if !ety.is_copy() {
-                            self.error(
+                            self.error_with_hint(
                                 "E0409",
                                 format!(
                                     "cannot move non-Copy element of type '{}' out of Vec index; use '.clone()', '&v[i]', or '.pop()'",
                                     ety
                                 ),
                                 expr.span,
+                                "use '.clone()' to copy the element, borrow it with '&v[i]', or remove it with '.pop()'",
                             );
                         }
                     }
@@ -1158,17 +1203,21 @@ impl<'a> OwnershipChecker<'a> {
             ExprKind::Call { callee, args, .. } => {
                 if self.type_info.indirect_calls.contains(&expr.id) {
                     if let Some(vs) = state.lookup(callee).cloned() {
-                        if self.ensure_owned(callee, &vs, expr.span)
-                            && vs.borrows.iter().any(|b| b.mutable)
-                        {
-                            self.error(
-                                "E0403",
-                                format!(
-                                    "cannot call '{}' while it is mutably borrowed",
-                                    callee
-                                ),
-                                expr.span,
-                            );
+                        if self.ensure_owned(callee, &vs, expr.span) {
+                            if let Some(borrow) = vs.borrows.iter().find(|b| b.mutable) {
+                                self.error_with_hint(
+                                    "E0403",
+                                    format!(
+                                        "cannot call '{}' while it is mutably borrowed",
+                                        callee
+                                    ),
+                                    expr.span,
+                                    format!(
+                                        "active mutable borrow started at line {}; end the previous borrow before calling '{}', or use '.clone()'",
+                                        borrow.span.line, callee
+                                    ),
+                                );
+                            }
                         }
                     }
                     for arg in args {
@@ -1201,17 +1250,21 @@ impl<'a> OwnershipChecker<'a> {
                 // Verify every captured outer variable is alive and not mutably borrowed
                 for (cap_name, _) in &captures {
                     if let Some(vs) = state.lookup(cap_name).cloned() {
-                        if self.ensure_owned(cap_name, &vs, expr.span)
-                            && vs.borrows.iter().any(|b| b.mutable)
-                        {
-                            self.error(
-                                "E0403",
-                                format!(
-                                    "cannot capture '{}' while it is mutably borrowed",
-                                    cap_name
-                                ),
-                                expr.span,
-                            );
+                        if self.ensure_owned(cap_name, &vs, expr.span) {
+                            if let Some(borrow) = vs.borrows.iter().find(|b| b.mutable) {
+                                self.error_with_hint(
+                                    "E0403",
+                                    format!(
+                                        "cannot capture '{}' while it is mutably borrowed",
+                                        cap_name
+                                    ),
+                                    expr.span,
+                                    format!(
+                                        "active mutable borrow started at line {}; end the previous borrow before capturing '{}', or use '.clone()'",
+                                        borrow.span.line, cap_name
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -1263,8 +1316,15 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
-    fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
-        self.diagnostics.push(Diagnostic::error(code, msg, Some(span)));
+    fn error_with_hint(
+        &mut self,
+        code: &str,
+        msg: impl Into<String>,
+        span: Span,
+        hint: impl Into<String>,
+    ) {
+        self.diagnostics
+            .push(Diagnostic::error(code, msg, Some(span)).with_hint(hint));
     }
 }
 
@@ -1409,5 +1469,55 @@ mod tests {
             }
         "#;
         assert!(run_ownership(src).is_ok());
+    }
+
+    #[test]
+    fn test_tuple_index_move_hint_suggests_destructuring() {
+        let src = r#"
+            fn main() {
+                let t = (string_from("a"), 1);
+                let s = t.0;
+                print(s);
+            }
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        let diag = err.iter().find(|d| d.code == "E0409").expect("expected E0409");
+        assert!(
+            diag.hint.as_deref().unwrap_or("").contains("let ("),
+            "expected destructuring hint, got: {:?}",
+            diag.hint
+        );
+    }
+
+    #[test]
+    fn test_borrow_conflict_and_e0407_include_hints() {
+        let conflict_src = r#"
+            fn main() {
+                var x = 1;
+                let r1 = &mut x;
+                let r2 = &x;
+                print(*r1 + *r2);
+            }
+        "#;
+        let conflict_err = run_ownership(conflict_src).unwrap_err();
+        let e0403 = conflict_err
+            .iter()
+            .find(|d| d.code == "E0403")
+            .expect("expected E0403");
+        assert!(!e0403.hint.as_deref().unwrap_or("").is_empty());
+
+        let dangling_src = r#"
+            fn bad() -> &i32 {
+                let x = 42;
+                return &x;
+            }
+            fn main() {}
+        "#;
+        let dangling_err = run_ownership(dangling_src).unwrap_err();
+        let e0407 = dangling_err
+            .iter()
+            .find(|d| d.code == "E0407")
+            .expect("expected E0407");
+        assert!(!e0407.hint.as_deref().unwrap_or("").is_empty());
     }
 }

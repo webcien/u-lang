@@ -57,6 +57,8 @@ pub struct Monomorphizer {
 
     /// All declared trait names (for validating trait bounds).
     known_traits: HashSet<String>,
+    /// Trait declarations (used to materialize default method implementations into impl blocks).
+    traits: HashMap<String, TraitDecl>,
     /// Concrete `(trait_name, concrete_type_name)` pairs that are implemented.
     trait_impls: HashSet<(String, String)>,
 
@@ -92,6 +94,7 @@ impl Monomorphizer {
             generic_fns: HashMap::new(),
             generic_impls: Vec::new(),
             known_traits: HashSet::new(),
+            traits: HashMap::new(),
             trait_impls: HashSet::new(),
             mangled_to_generic: HashMap::new(),
             fn_returns: HashMap::new(),
@@ -141,8 +144,16 @@ impl Monomorphizer {
             }
         }
 
-        // 2. Rewrite concrete declarations (also pre-resolving types in signatures so inference sees concrete types)
+        // 1b. Materialize default trait methods into concrete impl blocks before rewriting/indexing
+        //     so that default method bodies get rewritten and return-type indexed cleanly.
         let empty_subst = HashMap::new();
+        for decl in &mut concrete_decls {
+            if let Declaration::Impl(imp) = decl {
+                self.materialize_default_trait_methods(imp, &empty_subst);
+            }
+        }
+
+        // 2. Rewrite concrete declarations (also pre-resolving types in signatures so inference sees concrete types)
         let mut rewritten_concrete = Vec::with_capacity(concrete_decls.len());
         for decl in concrete_decls {
             let rw = self.rewrite_decl(decl, &empty_subst, false);
@@ -184,6 +195,7 @@ impl Monomorphizer {
             }
             Declaration::Trait(t) => {
                 self.known_traits.insert(t.name.clone());
+                self.traits.insert(t.name.clone(), t.clone());
             }
             Declaration::Struct(s) => {
                 let mut flds = HashMap::new();
@@ -473,22 +485,92 @@ impl Monomorphizer {
             let mut subst = build_subst(&imp.type_params, args);
             subst.insert(base_name.to_string(), Type::Named(mangled_name.to_string()));
 
+            let mut assoc_subst = subst.clone();
+            let assoc_types: Vec<(String, Type)> = imp
+                .assoc_types
+                .into_iter()
+                .map(|(assoc_name, ty)| {
+                    let concrete_ty = self.rewrite_type(ty, &subst, imp.span);
+                    assoc_subst.insert(format!("Self::{}", assoc_name), concrete_ty.clone());
+                    (assoc_name, concrete_ty)
+                })
+                .collect();
+
             let methods = imp
                 .methods
                 .into_iter()
-                .map(|m| self.rewrite_fn(m, &subst, true))
+                .map(|m| self.rewrite_fn(m, &assoc_subst, true))
                 .collect();
-            let decl = Declaration::Impl(ImplDecl {
+            let mut decl_impl = ImplDecl {
                 type_params: Vec::new(),
                 trait_name: imp.trait_name,
                 target_type: mangled_name.to_string(),
                 target_type_args: Vec::new(),
+                assoc_types,
                 methods,
                 module_id: imp.module_id,
                 span: imp.span,
-            });
+            };
+            self.materialize_default_trait_methods(&mut decl_impl, &assoc_subst);
+            let decl = Declaration::Impl(decl_impl);
             self.index_concrete_decl_header(&decl);
             self.emitted_decls.push(decl);
+        }
+    }
+
+    fn materialize_default_trait_methods(
+        &mut self,
+        imp: &mut ImplDecl,
+        subst: &HashMap<String, Type>,
+    ) {
+        let Some(trait_name) = imp.trait_name.clone() else {
+            return;
+        };
+        let Some(trait_decl) = self.traits.get(&trait_name).cloned() else {
+            return;
+        };
+
+        let self_ty = if imp.target_type_args.is_empty() {
+            Type::Named(imp.target_type.clone())
+        } else {
+            Type::Generic {
+                name: imp.target_type.clone(),
+                args: imp.target_type_args.clone(),
+            }
+        };
+        let mut method_subst = subst.clone();
+        method_subst.insert("Self".to_string(), self_ty);
+        let assoc_types = imp.assoc_types.clone();
+        for (assoc_name, ty) in assoc_types {
+            let concrete_ty = self.rewrite_type(ty, subst, imp.span);
+            method_subst.insert(format!("Self::{}", assoc_name), concrete_ty);
+        }
+
+        for sig in trait_decl.methods {
+            let Some(default_body) = sig.body else {
+                continue;
+            };
+            if imp.methods.iter().any(|m| m.name == sig.name) {
+                continue;
+            }
+            let synth = FunctionDecl {
+                id: self.alloc_id(),
+                name: sig.name,
+                is_async: false,
+                is_pub: true,
+                module_id: imp.module_id,
+                type_params: Vec::new(),
+                params: sig.params,
+                return_type: sig.return_type,
+                body: default_body,
+                span: sig.span,
+            };
+            let rewritten = self.rewrite_fn(synth, &method_subst, true);
+            self.method_returns.insert(
+                (imp.target_type.clone(), rewritten.name.clone()),
+                rewritten.return_type.clone(),
+            );
+            imp.methods.push(rewritten);
         }
     }
 
@@ -1083,10 +1165,20 @@ impl Monomorphizer {
                 Declaration::Enum(e)
             }
             Declaration::Impl(mut imp) => {
+                let mut assoc_subst = subst.clone();
+                imp.assoc_types = imp
+                    .assoc_types
+                    .into_iter()
+                    .map(|(assoc_name, ty)| {
+                        let concrete_ty = self.rewrite_type(ty, subst, imp.span);
+                        assoc_subst.insert(format!("Self::{}", assoc_name), concrete_ty.clone());
+                        (assoc_name, concrete_ty)
+                    })
+                    .collect();
                 imp.methods = imp
                     .methods
                     .into_iter()
-                    .map(|m| self.rewrite_fn(m, subst, reallocate_ids))
+                    .map(|m| self.rewrite_fn(m, &assoc_subst, reallocate_ids))
                     .collect();
                 Declaration::Impl(imp)
             }

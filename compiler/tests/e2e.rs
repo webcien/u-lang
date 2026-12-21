@@ -3805,6 +3805,170 @@ const logs = [];
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn e2e_macros_and_default_trait_methods_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        macro_rules! double {
+            ($x:expr) => { ($x) * 2 };
+        }
+
+        macro_rules! add_all {
+            ($a:expr, $b:expr) => { ($a) + ($b) };
+            ($a:expr, $b:expr, $c:expr) => { ($a) + ($b) + ($c) };
+        }
+
+        trait Greeter {
+            fn base(&self) -> i32;
+            fn doubled(&self) -> i32 {
+                return self.base() * 2;
+            }
+        }
+
+        type Alpha { v: i32 }
+        type Beta { v: i32 }
+
+        impl Greeter for Alpha {
+            fn base(&self) -> i32 {
+                return self.v;
+            }
+        }
+
+        impl Greeter for Beta {
+            fn base(&self) -> i32 {
+                return self.v;
+            }
+            fn doubled(&self) -> i32 {
+                return self.v * 10;
+            }
+        }
+
+        fn main() {
+            print(double!(7));
+            print(add_all!(1, 2));
+            print(add_all!(1, 2, 3));
+            print(double!(add_all!(3, 4)));
+
+            let a = Alpha { v: 5 };
+            let b = Beta { v: 5 };
+            print(a.doubled());
+            print(b.doubled());
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(out.trim(), "14\n3\n6\n14\n10\n50");
+}
+
+#[test]
+fn e2e_associated_types_and_llvm_ir() {
+    let (code, out) = compile_and_run(
+        r#"
+        trait Producer {
+            type Item;
+            fn produce(&self) -> Self::Item;
+            fn produce_twice(&self) -> (Self::Item, Self::Item) {
+                let first = self.produce();
+                let second = self.produce();
+                return (first, second);
+            }
+        }
+
+        type NumGen {
+            base: i32,
+        }
+
+        impl Producer for NumGen {
+            type Item = i32;
+            fn produce(&self) -> Self::Item {
+                return self.base + 1;
+            }
+        }
+
+        type StrGen {
+            label: str,
+        }
+
+        impl Producer for StrGen {
+            type Item = str;
+            fn produce(&self) -> Self::Item {
+                return self.label;
+            }
+        }
+
+        fn main() {
+            let ng = NumGen { base: 41 };
+            print(ng.produce());
+            let (a, b) = ng.produce_twice();
+            print(f"{a},{b}");
+
+            let sg = StrGen { label: "ok" };
+            print(sg.produce());
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(out.trim(), "42\n42,42\nok");
+
+    // Missing associated type -> E0215
+    expect_error_code(
+        r#"
+        trait HasItem {
+            type Item;
+            fn get(&self) -> Self::Item;
+        }
+        type BoxI { v: i32 }
+        impl HasItem for BoxI {
+            fn get(&self) -> i32 {
+                return self.v;
+            }
+        }
+        fn main() {}
+        "#,
+        "E0215",
+    );
+
+    // Unknown associated type -> E0216
+    expect_error_code(
+        r#"
+        trait HasItem {
+            type Item;
+            fn get(&self) -> Self::Item;
+        }
+        type BoxI { v: i32 }
+        impl HasItem for BoxI {
+            type Item = i32;
+            type Extra = bool;
+            fn get(&self) -> Self::Item {
+                return self.v;
+            }
+        }
+        fn main() {}
+        "#,
+        "E0216",
+    );
+
+    // Optional textual LLVM IR backend
+    let ir = u_compiler::compile_to_llvm_ir(
+        r#"
+        fn add(a: i32, b: i32) -> i32 {
+            return a + b;
+        }
+        fn main() {
+            let s = add(10, 32);
+            print(s);
+        }
+        "#,
+        true,
+    )
+    .expect("LLVM IR emission failed");
+    assert!(ir.contains("define i32 @add("), "missing @add in IR:\n{ir}");
+    assert!(ir.contains("define i32 @main("), "missing @main in IR:\n{ir}");
+    assert!(ir.contains("printf"), "missing @printf call in IR:\n{ir}");
+}
+
+
+
 
 
 

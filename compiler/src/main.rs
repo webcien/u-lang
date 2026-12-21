@@ -9,6 +9,8 @@ use u_compiler::linter::{Linter, LinterConfig};
 use u_compiler::package_manager::{Package, PackageManager};
 use u_compiler::CompileOptions;
 
+mod build_cache;
+
 #[derive(ClapParser)]
 #[command(name = "ul", version = env!("CARGO_PKG_VERSION"))]
 #[command(about = "U: A safe, lightweight systems programming language")]
@@ -40,6 +42,10 @@ enum Commands {
         #[arg(long)]
         emit_c: bool,
 
+        /// Emit textual LLVM IR (`.ll`) instead of linking via C
+        #[arg(long)]
+        emit_llvm: bool,
+
         /// Disable AST constant-folding optimizations
         #[arg(long)]
         no_opt: bool,
@@ -67,6 +73,10 @@ enum Commands {
         /// Do not activate the `default` feature in `ul.toml`
         #[arg(long)]
         no_default_features: bool,
+
+        /// Disable the incremental build cache
+        #[arg(long)]
+        no_cache: bool,
     },
 
     /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
@@ -165,6 +175,7 @@ fn main() -> ExitCode {
             target,
             no_link,
             emit_c,
+            emit_llvm,
             no_opt,
             check_leaks,
             release,
@@ -172,6 +183,7 @@ fn main() -> ExitCode {
             locked,
             features,
             no_default_features,
+            no_cache,
         } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
             if locked {
                 let start_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
@@ -187,12 +199,14 @@ fn main() -> ExitCode {
                 target.as_deref(),
                 no_link,
                 emit_c,
+                emit_llvm,
                 !no_opt && opt_level > 0,
                 opt_level,
                 prof_debug,
                 check_leaks,
                 &features,
                 no_default_features,
+                no_cache,
                 false,
             )
         }),
@@ -533,12 +547,14 @@ fn cmd_build(
     target: Option<&str>,
     no_link: bool,
     emit_c: bool,
+    emit_llvm: bool,
     optimize: bool,
     opt_level: u8,
     debug_info: bool,
     check_leaks: bool,
     cli_features: &[String],
     no_default_features: bool,
+    no_cache: bool,
     quiet: bool,
 ) -> Result<ExitCode, String> {
     let ctx = resolve_project_context(file, cli_features, no_default_features, target)?;
@@ -551,9 +567,118 @@ fn cmd_build(
     let display = file.display().to_string();
 
     let is_wasm_target = target.map(|t| t.contains("wasm")).unwrap_or(false);
+    let is_windows_target = target
+        .map(|t| t.contains("windows"))
+        .unwrap_or(cfg!(windows));
+    let target_os = target_os_from_triple(target);
+
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or_else(|| format!("invalid input file name '{}'", file.display()))?;
+
+    if emit_llvm {
+        let options = CompileOptions {
+            enabled_features: ctx.enabled_features,
+            target_os,
+            optimize,
+        };
+        let ll_code = match u_compiler::compile_to_llvm_ir_with_options(
+            &source,
+            file.parent(),
+            &options,
+        ) {
+            Ok(ir) => ir,
+            Err(diags) => {
+                for d in &diags {
+                    eprint!("{}", d.format_with_source(&display, Some(&source)));
+                }
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+        let ll_out = output
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("{}.ll", stem)));
+        std::fs::write(&ll_out, &ll_code)
+            .map_err(|e| format!("failed to write '{}': {}", ll_out.display(), e))?;
+        println!("Generated LLVM IR: {}", ll_out.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let cache_key = if !no_cache {
+        let input = build_cache::BuildCacheInput {
+            root_file: file,
+            source: &source,
+            manifest_dir: ctx.manifest_dir.as_deref(),
+            target,
+            target_os: &target_os,
+            is_wasm_target,
+            is_windows_target,
+            opt_level,
+            optimize,
+            debug_info,
+            check_leaks,
+            enabled_features: &ctx.enabled_features,
+            package_roots: ctx.package_roots.as_ref(),
+        };
+        Some(build_cache::BuildCacheKey::compute(&input))
+    } else {
+        None
+    };
+
+    if no_link {
+        let c_out = output
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("{}.c", stem)));
+        if let Some(key) = &cache_key {
+            if let Some(cached_c) = key.lookup_cached_c() {
+                std::fs::write(&c_out, &cached_c)
+                    .map_err(|e| format!("failed to write '{}': {}", c_out.display(), e))?;
+                println!("Generated C: {}", c_out.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+    }
+
+    let bin_out = match output {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if is_wasm_target {
+                PathBuf::from(format!("{}.wasm", stem))
+            } else if is_windows_target {
+                PathBuf::from(format!("{}.exe", stem))
+            } else {
+                PathBuf::from(stem)
+            }
+        }
+    };
+
+    if !no_link {
+        if let Some(key) = &cache_key {
+            let cached_bin = key.lookup_cached_bin();
+            let cached_c = if emit_c { key.lookup_cached_c() } else { None };
+            let cache_hit = cached_bin.is_some() && (!emit_c || cached_c.is_some());
+            if cache_hit {
+                if let Some(src_bin) = cached_bin {
+                    if std::fs::copy(&src_bin, &bin_out).is_ok() {
+                        if let Some(c_code) = cached_c {
+                            let c_copy = bin_out.with_extension("c");
+                            let _ = std::fs::write(&c_copy, c_code);
+                        }
+                        if !quiet {
+                            println!("Built: {}", bin_out.display());
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                }
+            }
+        }
+    }
+
     let options = CompileOptions {
         enabled_features: ctx.enabled_features,
-        target_os: target_os_from_triple(target),
+        target_os,
         optimize,
     };
     let compiled = match (is_wasm_target, ctx.package_roots) {
@@ -581,11 +706,9 @@ fn cmd_build(
         }
     };
 
-    let stem = file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && !s.starts_with('-'))
-        .ok_or_else(|| format!("invalid input file name '{}'", file.display()))?;
+    if let Some(key) = &cache_key {
+        key.store_c(&compiled.c_code);
+    }
 
     if no_link {
         let c_out = output
@@ -596,23 +719,6 @@ fn cmd_build(
         println!("Generated C: {}", c_out.display());
         return Ok(ExitCode::SUCCESS);
     }
-
-    let is_windows_target = target
-        .map(|t| t.contains("windows"))
-        .unwrap_or(cfg!(windows));
-
-    let bin_out = match output {
-        Some(p) => p.to_path_buf(),
-        None => {
-            if is_wasm_target {
-                PathBuf::from(format!("{}.wasm", stem))
-            } else if is_windows_target {
-                PathBuf::from(format!("{}.exe", stem))
-            } else {
-                PathBuf::from(stem)
-            }
-        }
-    };
 
     // Always write intermediate C in an isolated temporary directory (never pollute CWD)
     let tmp_dir = create_temp_build_dir()?;
@@ -642,6 +748,10 @@ fn cmd_build(
     let _ = std::fs::remove_dir_all(&tmp_dir);
     compile_res?;
 
+    if let Some(key) = &cache_key {
+        key.store_bin(&bin_out);
+    }
+
     if !quiet {
         println!("Built: {}", bin_out.display());
     }
@@ -664,12 +774,14 @@ fn cmd_run(
         None,
         false,
         false,
+        false,
         true,
         2,
         false,
         check_leaks,
         cli_features,
         no_default_features,
+        false,
         true,
     )?;
     if build_code != ExitCode::SUCCESS {

@@ -92,6 +92,7 @@ pub enum TokenKind {
     Ellipsis,   // ...
     Question,   // ?
     Hash,       // #
+    Dollar,     // $
 
     Eof,
 }
@@ -252,6 +253,7 @@ impl<'a> Lexer<'a> {
             ';' => TokenKind::Semicolon,
             '?' => TokenKind::Question,
             '#' => TokenKind::Hash,
+            '$' => TokenKind::Dollar,
             '+' => {
                 if self.match_char('=') {
                     TokenKind::PlusEq

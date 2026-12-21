@@ -38,6 +38,7 @@ pub struct EnumInfo {
 #[derive(Debug, Clone)]
 pub struct TraitInfo {
     pub name: String,
+    pub assoc_types: Vec<String>,
     pub methods: HashMap<String, TraitMethodSig>,
     pub is_pub: bool,
     pub module_id: usize,
@@ -349,6 +350,7 @@ impl TypeChecker {
                         t.name.clone(),
                         TraitInfo {
                             name: t.name.clone(),
+                            assoc_types: t.assoc_types.clone(),
                             methods,
                             is_pub: t.is_pub,
                             module_id: t.module_id,
@@ -588,30 +590,118 @@ impl TypeChecker {
                         imp.module_id,
                         imp.span,
                     );
+                    let self_ty = if imp.target_type_args.is_empty() {
+                        Type::Named(imp.target_type.clone())
+                    } else {
+                        Type::Generic {
+                            name: imp.target_type.clone(),
+                            args: imp.target_type_args.clone(),
+                        }
+                    };
+                    for req_assoc in &trait_info.assoc_types {
+                        if !imp.assoc_types.iter().any(|(name, _)| name == req_assoc) {
+                            self.error(
+                                "E0215",
+                                format!(
+                                    "impl of trait '{}' for '{}' is missing required associated type '{}'",
+                                    trait_name, imp.target_type, req_assoc
+                                ),
+                                imp.span,
+                            );
+                        }
+                    }
+                    let mut assoc_map = HashMap::new();
+                    for (act_assoc, act_ty) in &imp.assoc_types {
+                        if !trait_info.assoc_types.contains(act_assoc) {
+                            self.error(
+                                "E0216",
+                                format!(
+                                    "associated type '{}' is not a member of trait '{}'",
+                                    act_assoc, trait_name
+                                ),
+                                imp.span,
+                            );
+                        }
+                        self.validate_type(act_ty, imp.module_id, imp.span);
+                        assoc_map.insert(format!("Self::{}", act_assoc), act_ty.clone());
+                    }
+                    fn subst_self_ty(
+                        ty: &Type,
+                        self_ty: &Type,
+                        assoc_map: &HashMap<String, Type>,
+                    ) -> Type {
+                        match ty {
+                            Type::Named(n) if n == "Self" => self_ty.clone(),
+                            Type::Named(n) => assoc_map
+                                .get(n)
+                                .cloned()
+                                .unwrap_or_else(|| Type::Named(n.clone())),
+                            Type::Ref { mutable, inner } => Type::Ref {
+                                mutable: *mutable,
+                                inner: Box::new(subst_self_ty(inner, self_ty, assoc_map)),
+                            },
+                            Type::Box(inner) => {
+                                Type::Box(Box::new(subst_self_ty(inner, self_ty, assoc_map)))
+                            }
+                            Type::Vec(inner) => {
+                                Type::Vec(Box::new(subst_self_ty(inner, self_ty, assoc_map)))
+                            }
+                            Type::HashMap(k, v) => Type::HashMap(
+                                Box::new(subst_self_ty(k, self_ty, assoc_map)),
+                                Box::new(subst_self_ty(v, self_ty, assoc_map)),
+                            ),
+                            Type::Future(inner) => {
+                                Type::Future(Box::new(subst_self_ty(inner, self_ty, assoc_map)))
+                            }
+                            Type::Tuple(elems) => Type::Tuple(
+                                elems
+                                    .iter()
+                                    .map(|e| subst_self_ty(e, self_ty, assoc_map))
+                                    .collect(),
+                            ),
+                            Type::Function { params, ret } => Type::Function {
+                                params: params
+                                    .iter()
+                                    .map(|p| subst_self_ty(p, self_ty, assoc_map))
+                                    .collect(),
+                                ret: Box::new(subst_self_ty(ret, self_ty, assoc_map)),
+                            },
+                            Type::Generic { name, args } => Type::Generic {
+                                name: name.clone(),
+                                args: args
+                                    .iter()
+                                    .map(|a| subst_self_ty(a, self_ty, assoc_map))
+                                    .collect(),
+                            },
+                            other => other.clone(),
+                        }
+                    }
                     for (req_name, req_sig) in &trait_info.methods {
                         match impl_methods.get(req_name) {
                             None => {
-                                self.error(
-                                    "E0212",
-                                    format!(
-                                        "impl of trait '{}' for '{}' is missing required method '{}'",
-                                        trait_name, imp.target_type, req_name
-                                    ),
-                                    imp.span,
-                                );
+                                if req_sig.body.is_none() {
+                                    self.error(
+                                        "E0212",
+                                        format!(
+                                            "impl of trait '{}' for '{}' is missing required method '{}'",
+                                            trait_name, imp.target_type, req_name
+                                        ),
+                                        imp.span,
+                                    );
+                                }
                             }
                             Some(actual) => {
-                                let req_non_self: Vec<&Type> = req_sig
+                                let req_non_self: Vec<Type> = req_sig
                                     .params
                                     .iter()
                                     .filter(|p| !p.is_self)
-                                    .map(|p| &p.ty)
+                                    .map(|p| subst_self_ty(&p.ty, &self_ty, &assoc_map))
                                     .collect();
-                                let act_non_self: Vec<&Type> = actual
+                                let act_non_self: Vec<Type> = actual
                                     .params
                                     .iter()
                                     .filter(|p| !p.is_self)
-                                    .map(|p| &p.ty)
+                                    .map(|p| p.ty.clone())
                                     .collect();
                                 if req_non_self != act_non_self {
                                     self.error(
@@ -623,7 +713,9 @@ impl TypeChecker {
                                         actual.span,
                                     );
                                 }
-                                if req_sig.return_type != actual.return_type {
+                                let expected_ret =
+                                    subst_self_ty(&req_sig.return_type, &self_ty, &assoc_map);
+                                if expected_ret != actual.return_type {
                                     self.error(
                                         "E0214",
                                         format!(
@@ -632,7 +724,7 @@ impl TypeChecker {
                                             trait_name,
                                             imp.target_type,
                                             actual.return_type,
-                                            req_sig.return_type
+                                            expected_ret
                                         ),
                                         actual.span,
                                     );
