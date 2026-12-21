@@ -1,10 +1,52 @@
 //! Abstract Syntax Tree (AST) for U-Lang with source spans and node IDs.
 
 use crate::diagnostics::Span;
+use std::collections::HashSet;
 use std::fmt;
 
 /// Unique identifier for AST expression/statement nodes (used to attach type & drop info).
 pub type NodeId = usize;
+
+/// Conditional compilation predicate parsed from `#[cfg(...)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CfgExpr {
+    Feature(String),
+    TargetOs(String),
+    Not(Box<CfgExpr>),
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+}
+
+impl CfgExpr {
+    pub fn eval(&self, features: &HashSet<String>, target_os: &str) -> bool {
+        match self {
+            CfgExpr::Feature(name) => features.contains(name),
+            CfgExpr::TargetOs(os) => {
+                if os == "unix" {
+                    matches!(target_os, "linux" | "macos" | "unix")
+                } else {
+                    target_os == os
+                }
+            }
+            CfgExpr::Not(inner) => !inner.eval(features, target_os),
+            CfgExpr::All(exprs) => exprs.iter().all(|e| e.eval(features, target_os)),
+            CfgExpr::Any(exprs) => exprs.iter().any(|e| e.eval(features, target_os)),
+        }
+    }
+}
+
+/// Returns the default `target_os` string for the host platform (`"windows"`, `"linux"`, `"macos"`, or `"unix"`).
+pub fn default_target_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unix"
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {

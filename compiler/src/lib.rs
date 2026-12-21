@@ -22,7 +22,25 @@ pub mod semver;
 pub mod type_checker;
 
 use diagnostics::Diagnostic;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    pub enabled_features: HashSet<String>,
+    pub target_os: String,
+    pub optimize: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            enabled_features: HashSet::new(),
+            target_os: ast::default_target_os().to_string(),
+            optimize: false,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct CompileOutput {
@@ -33,15 +51,61 @@ pub struct CompileOutput {
     pub uses_net: bool,
 }
 
-/// Check an in-memory U source string (resolving imports relative to `base_dir` if provided).
-pub fn check_source_with_dir(source: &str, base_dir: Option<&Path>) -> Result<(), Vec<Diagnostic>> {
-    let mut loader = module_loader::ModuleLoader::new(Vec::new());
+fn make_loader(
+    options: &CompileOptions,
+    target_os_override: Option<&str>,
+    package_roots: Option<HashMap<String, PathBuf>>,
+) -> module_loader::ModuleLoader {
+    let target_os = target_os_override.unwrap_or(&options.target_os);
+    let loader = match package_roots {
+        Some(roots) => module_loader::ModuleLoader::with_package_roots(Vec::new(), roots),
+        None => module_loader::ModuleLoader::new(Vec::new()),
+    };
+    loader.with_cfg(options.enabled_features.clone(), target_os.to_string())
+}
+
+fn effective_wasm_target_os(options: &CompileOptions) -> &str {
+    if options.target_os.is_empty() || options.target_os == ast::default_target_os() {
+        "wasm"
+    } else {
+        options.target_os.as_str()
+    }
+}
+
+/// Check an in-memory U source string with explicit compile options and package roots.
+pub fn check_source_with_package_roots(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    package_roots: HashMap<String, PathBuf>,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, Some(package_roots));
     let program = loader.load_source(source, base_dir)?;
     let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
     let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
     concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
     Ok(())
+}
+
+/// Check an in-memory U source string with conditional compilation options.
+pub fn check_source_with_options(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, None);
+    let program = loader.load_source(source, base_dir)?;
+    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    Ok(())
+}
+
+/// Check an in-memory U source string (resolving imports relative to `base_dir` if provided).
+pub fn check_source_with_dir(source: &str, base_dir: Option<&Path>) -> Result<(), Vec<Diagnostic>> {
+    check_source_with_options(source, base_dir, &CompileOptions::default())
 }
 
 /// Check an in-memory U source string (with `std.*` imports automatically discovered).
@@ -60,15 +124,12 @@ pub fn check_file(path: &Path) -> Result<(), Vec<Diagnostic>> {
     Ok(())
 }
 
-/// Compile an in-memory U source string (with optional `base_dir`) to ISO C99.
-pub fn compile_to_c_with_dir(
-    source: &str,
-    base_dir: Option<&Path>,
+fn compile_loaded_to_c(
+    program: ast::Program,
+    next_node_id: ast::NodeId,
     optimize: bool,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
-    let mut loader = module_loader::ModuleLoader::new(Vec::new());
-    let program = loader.load_source(source, base_dir)?;
-    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
+    let program = monomorphize::Monomorphizer::new(next_node_id).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
     let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
     concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
@@ -100,20 +161,53 @@ pub fn compile_to_c_with_dir(
     })
 }
 
+/// Compile an in-memory U source string to ISO C99 with explicit options and package roots.
+pub fn compile_to_c_with_package_roots(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    package_roots: HashMap<String, PathBuf>,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, Some(package_roots));
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_c(program, loader.next_node_id(), options.optimize)
+}
+
+/// Compile an in-memory U source string (with optional `base_dir`) to ISO C99 using `CompileOptions`.
+pub fn compile_to_c_with_options(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, None);
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_c(program, loader.next_node_id(), options.optimize)
+}
+
+/// Compile an in-memory U source string (with optional `base_dir`) to ISO C99.
+pub fn compile_to_c_with_dir(
+    source: &str,
+    base_dir: Option<&Path>,
+    optimize: bool,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let options = CompileOptions {
+        optimize,
+        ..CompileOptions::default()
+    };
+    compile_to_c_with_options(source, base_dir, &options)
+}
+
 /// Compile an in-memory U source string to ISO C99.
 pub fn compile_to_c(source: &str, optimize: bool) -> Result<CompileOutput, Vec<Diagnostic>> {
     compile_to_c_with_dir(source, None, optimize)
 }
 
-/// Compile an in-memory U source string (with optional `base_dir`) to freestanding WASM32 C99 (zero libc).
-pub fn compile_to_wasm_c_with_dir(
-    source: &str,
-    base_dir: Option<&Path>,
+fn compile_loaded_to_wasm_c(
+    program: ast::Program,
+    next_node_id: ast::NodeId,
     optimize: bool,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
-    let mut loader = module_loader::ModuleLoader::new(Vec::new());
-    let program = loader.load_source(source, base_dir)?;
-    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
+    let program = monomorphize::Monomorphizer::new(next_node_id).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
     let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
     concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
@@ -132,22 +226,57 @@ pub fn compile_to_wasm_c_with_dir(
     })
 }
 
+/// Compile an in-memory U source string to freestanding WASM32 C99 with explicit options and package roots.
+pub fn compile_to_wasm_c_with_package_roots(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    package_roots: HashMap<String, PathBuf>,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let target_os = effective_wasm_target_os(options);
+    let mut loader = make_loader(options, Some(target_os), Some(package_roots));
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_wasm_c(program, loader.next_node_id(), options.optimize)
+}
+
+/// Compile an in-memory U source string (with optional `base_dir`) to freestanding WASM32 C99 (zero libc)
+/// using `CompileOptions` (default `target_os` is `"wasm"`).
+pub fn compile_to_wasm_c_with_options(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let target_os = effective_wasm_target_os(options);
+    let mut loader = make_loader(options, Some(target_os), None);
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_wasm_c(program, loader.next_node_id(), options.optimize)
+}
+
+/// Compile an in-memory U source string (with optional `base_dir`) to freestanding WASM32 C99 (zero libc).
+pub fn compile_to_wasm_c_with_dir(
+    source: &str,
+    base_dir: Option<&Path>,
+    optimize: bool,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let options = CompileOptions {
+        target_os: "wasm".to_string(),
+        optimize,
+        ..CompileOptions::default()
+    };
+    compile_to_wasm_c_with_options(source, base_dir, &options)
+}
+
 /// Compile an in-memory U source string to freestanding WASM32 C99.
 pub fn compile_to_wasm_c(source: &str, optimize: bool) -> Result<CompileOutput, Vec<Diagnostic>> {
     compile_to_wasm_c_with_dir(source, None, optimize)
 }
 
-/// Discover all top-level zero-arg `fn test_*()` functions in `source` (optionally filtered by
-/// substring `filter`), synthesize a test-runner `main()` that executes each test and reports
-/// results, and compile the resulting harness to ISO C99.
-pub fn compile_tests_to_c_with_dir(
-    source: &str,
-    base_dir: Option<&Path>,
+fn compile_loaded_tests_to_c(
+    mut program: ast::Program,
+    mut next_id: ast::NodeId,
     filter: Option<&str>,
+    optimize: bool,
 ) -> Result<(CompileOutput, Vec<String>), Vec<Diagnostic>> {
-    let mut loader = module_loader::ModuleLoader::new(Vec::new());
-    let mut program = loader.load_source(source, base_dir)?;
-    let mut next_id = loader.next_node_id();
     let mut alloc_id = || {
         let id = next_id;
         next_id += 1;
@@ -247,32 +376,42 @@ pub fn compile_tests_to_c_with_dir(
         span,
     }));
 
-    let program = monomorphize::Monomorphizer::new(next_id).monomorphize(program)?;
-    let type_info = type_checker::TypeChecker::new().check(&program)?;
-    let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
-    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
-    let has_gui = program
-        .declarations
-        .iter()
-        .any(|d| matches!(d, ast::Declaration::UiBlock(_)));
-    let uses_async = program
-        .declarations
-        .iter()
-        .any(|d| matches!(d, ast::Declaration::Function(f) if f.is_async));
-    let uses_actors = program
-        .declarations
-        .iter()
-        .any(|d| matches!(d, ast::Declaration::Actor(_)));
-    let uses_net = codegen::c::program_uses_net(&program);
-    let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
-    Ok((
-        CompileOutput {
-            c_code,
-            has_gui,
-            uses_async,
-            uses_actors,
-            uses_net,
-        },
-        test_names,
-    ))
+    let output = compile_loaded_to_c(program, next_id, optimize)?;
+    Ok((output, test_names))
+}
+
+/// Discover and compile `fn test_*()` functions with explicit options and package roots.
+pub fn compile_tests_to_c_with_package_roots(
+    source: &str,
+    base_dir: Option<&Path>,
+    filter: Option<&str>,
+    options: &CompileOptions,
+    package_roots: HashMap<String, PathBuf>,
+) -> Result<(CompileOutput, Vec<String>), Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, Some(package_roots));
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_tests_to_c(program, loader.next_node_id(), filter, options.optimize)
+}
+
+/// Discover all top-level zero-arg `fn test_*()` functions in `source` using `CompileOptions`.
+pub fn compile_tests_to_c_with_options(
+    source: &str,
+    base_dir: Option<&Path>,
+    filter: Option<&str>,
+    options: &CompileOptions,
+) -> Result<(CompileOutput, Vec<String>), Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, None);
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_tests_to_c(program, loader.next_node_id(), filter, options.optimize)
+}
+
+/// Discover all top-level zero-arg `fn test_*()` functions in `source` (optionally filtered by
+/// substring `filter`), synthesize a test-runner `main()` that executes each test and reports
+/// results, and compile the resulting harness to ISO C99.
+pub fn compile_tests_to_c_with_dir(
+    source: &str,
+    base_dir: Option<&Path>,
+    filter: Option<&str>,
+) -> Result<(CompileOutput, Vec<String>), Vec<Diagnostic>> {
+    compile_tests_to_c_with_options(source, base_dir, filter, &CompileOptions::default())
 }

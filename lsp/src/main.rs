@@ -214,12 +214,22 @@ impl ULanguageServer {
     }
 
     fn compute_completions(&self, params: &CompletionParams) -> Vec<CompletionItem> {
+        let uri = &params.text_document_position.text_document.uri;
+        let pos = params.text_document_position.position;
+        if let Some(text) = self.documents.get(uri) {
+            if let Some(prefix) = line_prefix_at_utf16_position(text, pos) {
+                if is_stdlib_import_context(prefix) {
+                    return stdlib_import_completions();
+                }
+            }
+        }
+
         let mut items = Vec::new();
         let mut seen = HashSet::new();
         for kw in [
-            "fn", "async", "await", "let", "var", "mut", "if", "else", "match", "while", "for",
-            "in", "return", "break", "continue", "true", "false", "type", "struct", "enum",
-            "trait", "impl", "actor", "spawn", "extern", "unsafe", "import", "self",
+            "fn", "async", "await", "let", "var", "const", "pub", "mut", "if", "else", "match",
+            "while", "for", "in", "return", "break", "continue", "true", "false", "type", "struct",
+            "enum", "trait", "impl", "actor", "spawn", "extern", "unsafe", "import", "self",
         ] {
             if seen.insert(kw.to_string()) {
                 items.push(CompletionItem {
@@ -269,7 +279,6 @@ impl ULanguageServer {
             }
         }
 
-        let uri = &params.text_document_position.text_document.uri;
         if let Some(text) = self.documents.get(uri) {
             if let Some(prog) = parse_lenient(text) {
                 push_program_completions(&prog, None, &mut items, &mut seen);
@@ -832,7 +841,8 @@ fn hover_in_program(prog: &Program, word: &str) -> Option<String> {
     for decl in &prog.declarations {
         match decl {
             Declaration::Const(c) if c.name == word => {
-                return Some(format!("```u\nconst {}: {}\n```", c.name, c.ty));
+                let vis = if c.is_pub { "pub " } else { "" };
+                return Some(format!("```u\n{}const {}: {}\n```", vis, c.name, c.ty));
             }
             Declaration::Function(f) if f.name == word => {
                 return Some(format!("```u\n{}\n```", format_fn_sig(f)));
@@ -888,6 +898,9 @@ fn hover_for_word(text: &str, word: &str) -> Option<String> {
         "Box" => "Owned heap allocation `Box<T>` (`Move`, automatically dropped).",
         "Vec" => "Owned growable array `Vec<T>` (`Move`, bounds-checked indexing `v[i]`).",
         "HashMap" => "Owned hash map `HashMap<K, V>` (`Move`, automatically drops keys & values).",
+        "Future" => "Owned handle `Future<T>` to a concurrent `async` task (`Move`; resolved with `await`, auto-joined & dropped if unawaited).",
+        "Option" => "Generic optional value `Option<T>` (`Some(T)` | `None`) from `std.option`.",
+        "Result" => "Generic fallible value `Result<T, E>` (`Ok(T)` | `Err(E)`) from `std.result`.",
         "i32" => "32-bit signed integer (`Copy`).",
         "i64" => "64-bit signed integer (`Copy`).",
         "f64" => "64-bit IEEE-754 floating-point number (`Copy`).",
@@ -895,6 +908,16 @@ fn hover_for_word(text: &str, word: &str) -> Option<String> {
         "str" => "Borrowed string slice (`Copy`).",
         "ptr" => "Raw C pointer for `unsafe` FFI (`Copy`).",
         "drop" => "`fn drop(value: T)` — explicitly consumes and frees an owned value.",
+        "async" => "Marks a function as asynchronous; calling an `async fn` spawns concurrent work and returns `Future<T>`.",
+        "await" => "Consumes a `Future<T>`, waits for the async task to complete, and yields `T`.",
+        "const" => "Declares a compile-time constant item (`const NAME: Type = expr;`).",
+        "pub" => "Marks a declaration (function, const, type, enum, trait, actor) as publicly visible across modules.",
+        "match" => "Exhaustive pattern matching expression/statement over enums, literals, and bindings.",
+        "unsafe" => "Marks a block permitted to call `extern` FFI functions or manipulate raw `ptr` values.",
+        "extern" => "Declares foreign functions (e.g. `extern \"C\" { ... }`) for C ABI interoperability.",
+        "actor" => "Declares an isolated concurrent actor with encapsulated state and message handlers.",
+        "spawn" => "Instantiates and starts a new actor instance asynchronously.",
+        "cfg" => "Conditional compilation attribute (`#[cfg(feature = \"...\")]`, `#[cfg(target_os = \"...\")]`, `#[cfg(windows)]`, etc.).",
         _ => return None,
     };
     Some(builtin.to_string())
@@ -1071,6 +1094,8 @@ fn is_valid_u_identifier(name: &str) -> bool {
         name,
         "fn" | "let"
             | "var"
+            | "const"
+            | "pub"
             | "mut"
             | "if"
             | "else"
@@ -1154,6 +1179,68 @@ fn word_at_utf16_position(text: &str, pos: Position) -> Option<String> {
     } else {
         None
     }
+}
+
+const STDLIB_MODULES: &[(&str, &str)] = &[
+    ("core", "Core assertions and panic helpers"),
+    ("math", "Math utilities (abs, min, max, clamp, pow, gcd, lcm)"),
+    ("str", "String utilities (trim, split, replace, parse_i64, case conversion)"),
+    ("collections", "Collection helpers for Vec and HashMap"),
+    ("option", "Generic Option<T> enum and unwrap/map helpers"),
+    ("result", "Generic Result<T, E> enum and error-handling helpers"),
+    ("fs", "File system operations (read, write, append, remove, exists)"),
+    ("io", "Standard I/O helpers (read_line, eprint)"),
+    ("env", "Environment variable access (env_var, env_set)"),
+    ("time", "Time and sleep utilities (now_ms, sleep_ms, elapsed_ms)"),
+    ("process", "Process arguments, exit codes, and command execution"),
+    ("json", "JSON serialization and field extraction helpers"),
+    ("net", "Portable TCP networking (TcpListener, TcpStream)"),
+    ("http", "Pure-U HTTP/1.1 client and server utilities built on std.net"),
+];
+
+fn line_prefix_at_utf16_position(text: &str, pos: Position) -> Option<&str> {
+    let line_str = text.split('\n').nth(pos.line as usize)?;
+    let line_str = line_str.strip_suffix('\r').unwrap_or(line_str);
+    let target_utf16 = pos.character as usize;
+    let mut cur_utf16 = 0usize;
+    let mut byte_idx = line_str.len();
+    for (idx, ch) in line_str.char_indices() {
+        if cur_utf16 >= target_utf16 {
+            byte_idx = idx;
+            break;
+        }
+        cur_utf16 += ch.len_utf16();
+    }
+    Some(&line_str[..byte_idx])
+}
+
+fn is_stdlib_import_context(line_prefix: &str) -> bool {
+    let trimmed = line_prefix.trim_start();
+    let Some(rest) = trimmed.strip_prefix("import") else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let after_import = rest.trim_start();
+    let Some(partial_mod) = after_import.strip_prefix("std.") else {
+        return false;
+    };
+    partial_mod
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn stdlib_import_completions() -> Vec<CompletionItem> {
+    STDLIB_MODULES
+        .iter()
+        .map(|(name, detail)| CompletionItem {
+            label: (*name).to_string(),
+            kind: Some(CompletionItemKind::MODULE),
+            detail: Some((*detail).to_string()),
+            ..Default::default()
+        })
+        .collect()
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -1417,5 +1504,137 @@ mod tests {
         assert!(updated.contains("let foobar = x + 1;"));
         assert!(updated.contains("fn bar_baz(x: i32) -> i32"));
         assert!(updated.contains("return bar_baz(41);"));
+    }
+
+    #[test]
+    fn test_stdlib_import_completions() {
+        let uri = Url::parse("file:///test_std_import.ul").unwrap();
+        let mut server = ULanguageServer::new();
+
+        let src_dot = "import std.";
+        server.documents.insert(uri.clone(), src_dot.to_string());
+        let items = server.compute_completions(&CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, src_dot.len() as u32),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        });
+
+        let expected = [
+            "core",
+            "math",
+            "str",
+            "collections",
+            "option",
+            "result",
+            "fs",
+            "io",
+            "env",
+            "time",
+            "process",
+            "json",
+            "net",
+            "http",
+        ];
+        assert_eq!(items.len(), expected.len());
+        for module in expected {
+            let item = items
+                .iter()
+                .find(|c| c.label == module)
+                .unwrap_or_else(|| panic!("missing stdlib module completion: {}", module));
+            assert_eq!(item.kind, Some(CompletionItemKind::MODULE));
+            assert!(
+                item.detail.as_deref().is_some_and(|d| !d.is_empty()),
+                "expected non-empty detail for std.{}",
+                module
+            );
+        }
+
+        // Partial module prefix (`import std.ht`) also returns the 14 stdlib modules
+        let src_partial = "  import std.ht\nfn main() {}\n";
+        server
+            .documents
+            .insert(uri.clone(), src_partial.to_string());
+        let partial_items = server.compute_completions(&CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(0, 15),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        });
+        assert_eq!(partial_items.len(), 14);
+        assert!(partial_items.iter().any(|c| c.label == "http"));
+        assert!(partial_items.iter().any(|c| c.label == "net"));
+        assert!(partial_items.iter().any(|c| c.label == "json"));
+        assert!(partial_items.iter().any(|c| c.label == "fs"));
+
+        // Non-import line returns normal completions rather than stdlib-only modules
+        let normal_items = server.compute_completions(&CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(1, 3),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: None,
+        });
+        assert!(normal_items
+            .iter()
+            .any(|c| c.label == "fn" && c.kind == Some(CompletionItemKind::KEYWORD)));
+    }
+
+    #[test]
+    fn test_const_and_builtin_hover() {
+        let src = concat!(
+            "const MAX_RETRIES: i32 = 3;\n",
+            "pub const DEFAULT_PORT: i32 = 8080;\n",
+            "fn main() {}\n",
+        );
+
+        let max_hover = hover_for_word(src, "MAX_RETRIES").expect("hover for const MAX_RETRIES");
+        assert!(
+            max_hover.contains("const MAX_RETRIES: i32"),
+            "unexpected const hover: {}",
+            max_hover
+        );
+
+        let port_hover =
+            hover_for_word(src, "DEFAULT_PORT").expect("hover for pub const DEFAULT_PORT");
+        assert!(
+            port_hover.contains("pub const DEFAULT_PORT: i32"),
+            "unexpected pub const hover: {}",
+            port_hover
+        );
+
+        for (word, expected_substr) in [
+            ("Future", "Future<T>"),
+            ("Option", "Option<T>"),
+            ("Result", "Result<T, E>"),
+            ("async", "Future<T>"),
+            ("await", "Future<T>"),
+            ("const", "constant"),
+            ("pub", "publicly visible"),
+            ("match", "pattern matching"),
+            ("unsafe", "FFI"),
+            ("extern", "C ABI"),
+            ("actor", "actor"),
+            ("spawn", "actor"),
+            ("cfg", "#[cfg"),
+        ] {
+            let doc = hover_for_word(src, word)
+                .unwrap_or_else(|| panic!("expected built-in hover for '{}'", word));
+            assert!(
+                doc.contains(expected_substr),
+                "hover for '{}' did not contain '{}': {}",
+                word,
+                expected_substr,
+                doc
+            );
+        }
     }
 }

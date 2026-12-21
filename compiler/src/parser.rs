@@ -3,6 +3,7 @@
 use crate::ast::*;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::lexer::{Token, TokenKind};
+use std::collections::HashSet;
 
 enum GenericFollow {
     Call,
@@ -16,6 +17,8 @@ pub struct Parser {
     next_id: NodeId,
     allow_struct_literal: bool,
     pending_gt: bool,
+    enabled_features: HashSet<String>,
+    target_os: String,
 }
 
 impl Parser {
@@ -30,7 +33,15 @@ impl Parser {
             next_id: start_id,
             allow_struct_literal: true,
             pending_gt: false,
+            enabled_features: HashSet::new(),
+            target_os: default_target_os().to_string(),
         }
+    }
+
+    pub fn with_cfg(mut self, features: HashSet<String>, target_os: impl Into<String>) -> Self {
+        self.enabled_features = features;
+        self.target_os = target_os.into();
+        self
     }
 
     pub fn next_node_id(&self) -> NodeId {
@@ -46,7 +57,14 @@ impl Parser {
     pub fn parse(&mut self) -> Result<Program, Diagnostic> {
         let mut declarations = Vec::new();
         while !self.is_at_end() {
-            declarations.push(self.parse_declaration()?);
+            let cfgs = self.parse_cfg_attributes()?;
+            let decl = self.parse_declaration()?;
+            let active = cfgs
+                .iter()
+                .all(|cfg| cfg.eval(&self.enabled_features, &self.target_os));
+            if active {
+                declarations.push(decl);
+            }
         }
         Ok(Program { declarations })
     }
@@ -176,6 +194,106 @@ impl Parser {
                 "E0101",
                 format!("{}, got {:?}", msg, self.peek().kind),
                 Some(self.peek().span),
+            )),
+        }
+    }
+
+    fn expect_string(&mut self, msg: &str) -> Result<String, Diagnostic> {
+        match self.peek().kind.clone() {
+            TokenKind::Str(s) => {
+                self.advance();
+                Ok(s)
+            }
+            _ => Err(Diagnostic::error(
+                "E0101",
+                format!("{}, got {:?}", msg, self.peek().kind),
+                Some(self.peek().span),
+            )),
+        }
+    }
+
+    // ==================== Attributes (`#[cfg(...)]`) ====================
+
+    fn parse_cfg_attributes(&mut self) -> Result<Vec<CfgExpr>, Diagnostic> {
+        let mut cfgs = Vec::new();
+        while self.match_kind(&TokenKind::Hash) {
+            self.expect(&TokenKind::LBracket, "expected '[' after '#' in attribute")?;
+            let (attr_name, attr_span) =
+                self.expect_ident("expected attribute name after '#['")?;
+            if attr_name != "cfg" {
+                return Err(Diagnostic::error(
+                    "E0101",
+                    format!(
+                        "unsupported attribute '{}'; only 'cfg' is supported",
+                        attr_name
+                    ),
+                    Some(attr_span),
+                ));
+            }
+            self.expect(&TokenKind::LParen, "expected '(' after 'cfg'")?;
+            let expr = self.parse_cfg_expr()?;
+            self.expect(&TokenKind::RParen, "expected ')' after cfg expression")?;
+            self.expect(&TokenKind::RBracket, "expected ']' to close '#[cfg(...)]'")?;
+            cfgs.push(expr);
+        }
+        Ok(cfgs)
+    }
+
+    fn parse_cfg_expr(&mut self) -> Result<CfgExpr, Diagnostic> {
+        let (pred, span) = self.expect_ident(
+            "expected cfg predicate ('feature', 'target_os', 'not', 'all', or 'any')",
+        )?;
+        match pred.as_str() {
+            "feature" => {
+                self.expect(&TokenKind::Eq, "expected '=' after 'feature' in cfg")?;
+                let val = self.expect_string("expected feature name string after 'feature ='")?;
+                Ok(CfgExpr::Feature(val))
+            }
+            "target_os" => {
+                self.expect(&TokenKind::Eq, "expected '=' after 'target_os' in cfg")?;
+                let val = self.expect_string("expected target OS string after 'target_os ='")?;
+                Ok(CfgExpr::TargetOs(val))
+            }
+            "not" => {
+                self.expect(&TokenKind::LParen, "expected '(' after 'not' in cfg")?;
+                let inner = self.parse_cfg_expr()?;
+                self.expect(&TokenKind::RParen, "expected ')' after 'not(...)' in cfg")?;
+                Ok(CfgExpr::Not(Box::new(inner)))
+            }
+            "all" | "any" => {
+                self.expect(
+                    &TokenKind::LParen,
+                    &format!("expected '(' after '{}' in cfg", pred),
+                )?;
+                let mut items = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        items.push(self.parse_cfg_expr()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.check(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(
+                    &TokenKind::RParen,
+                    &format!("expected ')' after '{}(...)' in cfg", pred),
+                )?;
+                if pred == "all" {
+                    Ok(CfgExpr::All(items))
+                } else {
+                    Ok(CfgExpr::Any(items))
+                }
+            }
+            other => Err(Diagnostic::error(
+                "E0101",
+                format!(
+                    "unknown cfg predicate '{}'; expected 'feature', 'target_os', 'not', 'all', or 'any'",
+                    other
+                ),
+                Some(span),
             )),
         }
     }
@@ -2413,5 +2531,44 @@ mod tests {
         "#;
         let prog = parse_ok(src);
         assert_eq!(prog.declarations.len(), 3);
+    }
+
+    #[test]
+    fn test_parse_cfg_attributes_and_inactive_syntax_check() {
+        let src = r#"
+            #[cfg(feature = "extra")]
+            fn extra_fn() -> i32 { return 1; }
+
+            #[cfg(not(feature = "extra"))]
+            fn fallback_fn() -> i32 { return 2; }
+
+            #[cfg(all(feature = "a", any(feature = "b", target_os = "linux")))]
+            fn combo_fn() -> i32 { return 3; }
+        "#;
+
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let mut feats = HashSet::new();
+        feats.insert("a".to_string());
+        let prog = Parser::new(tokens)
+            .with_cfg(feats, "linux")
+            .parse()
+            .unwrap();
+        let names: Vec<String> = prog
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Declaration::Function(f) => Some(f.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["fallback_fn", "combo_fn"]);
+
+        // Syntax errors inside inactive #[cfg] declarations must still be caught!
+        let bad_inactive = r#"
+            #[cfg(feature = "never_enabled")]
+            fn broken( -> i32 { return 0; }
+        "#;
+        let bad_tokens = Lexer::new(bad_inactive).tokenize().unwrap();
+        assert!(Parser::new(bad_tokens).parse().is_err());
     }
 }

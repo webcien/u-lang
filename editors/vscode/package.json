@@ -65,6 +65,16 @@
         "command": "u.check",
         "title": "U: Check",
         "icon": "$(check)"
+      },
+      {
+        "command": "u.testFile",
+        "title": "U: Test File",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "u.lintFile",
+        "title": "U: Lint File",
+        "icon": "$(checklist)"
       }
     ],
     "menus": {
@@ -86,6 +96,14 @@
         },
         {
           "command": "u.check",
+          "when": "editorLangId == u"
+        },
+        {
+          "command": "u.testFile",
+          "when": "editorLangId == u"
+        },
+        {
+          "command": "u.lintFile",
           "when": "editorLangId == u"
         }
       ]

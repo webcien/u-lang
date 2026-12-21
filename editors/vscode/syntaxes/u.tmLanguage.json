@@ -37,6 +37,21 @@
       "patterns": [
         {
           "name": "meta.attribute.u",
+          "match": "(#\\[)\\s*([a-zA-Z_][a-zA-Z0-9_]*)([^\\]]*)(\\])",
+          "captures": {
+            "1": { "name": "punctuation.definition.attribute.u" },
+            "2": { "name": "entity.name.tag.attribute.u" },
+            "3": {
+              "patterns": [
+                { "include": "#strings" },
+                { "include": "#operators" }
+              ]
+            },
+            "4": { "name": "punctuation.definition.attribute.u" }
+          }
+        },
+        {
+          "name": "meta.attribute.u",
           "match": "#\\[[^\\]]*\\]"
         }
       ]

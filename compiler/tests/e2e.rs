@@ -2611,6 +2611,385 @@ int main(void) {
     );
 }
 
+fn compile_and_run_with_options(
+    source: &str,
+    base_dir: Option<&std::path::Path>,
+    options: &u_compiler::CompileOptions,
+) -> (i32, String) {
+    let compiled = u_compiler::compile_to_c_with_options(source, base_dir, options)
+        .unwrap_or_else(|diags| {
+            let mut msg = String::from("U compilation failed:\n");
+            for d in &diags {
+                msg.push_str(&d.format_with_source("<test>", Some(source)));
+            }
+            panic!("{}", msg);
+        });
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir = std::env::temp_dir().join(format!("u-e2e-cfg-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("prog.c");
+    let bin_path = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let (cc, prefix_args) = find_cc();
+    let mut cmd = Command::new(&cc);
+    for a in prefix_args {
+        cmd.arg(a);
+    }
+    cmd.args([
+        "-std=c99",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DU_CHECK_LEAKS",
+    ])
+    .arg(&c_path);
+    if (compiled.uses_async || compiled.uses_actors) && !cfg!(windows) {
+        cmd.arg("-pthread");
+    }
+    if compiled.uses_net && cfg!(windows) {
+        cmd.arg("-lws2_32");
+    }
+    cmd.arg("-o").arg(&bin_path);
+
+    let cc_out = cmd.output().expect("failed to invoke C compiler");
+    if !cc_out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "C compiler failed with -Werror!\n--- GENERATED C ---\n{}\n--- STDERR ---\n{}",
+            compiled.c_code,
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+    }
+
+    let run_out = Command::new(&bin_path)
+        .output()
+        .expect("failed to run compiled binary");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let exit_code = run_out.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        !stderr.contains("U_LEAK_DETECTED"),
+        "Memory leak detected!\nstderr: {}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+    (exit_code, stdout)
+}
+
+#[test]
+fn e2e_cfg_features_target_os_and_manifest_features() {
+    use std::collections::HashSet;
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_root =
+        std::env::temp_dir().join(format!("u-e2e-cfg-proj-{}-{}", std::process::id(), id));
+    let app_dir = tmp_root.join("app");
+    let app_src = app_dir.join("src");
+    let opt_src = tmp_root.join("opt-mod").join("src");
+    std::fs::create_dir_all(&app_src).unwrap();
+    std::fs::create_dir_all(&opt_src).unwrap();
+
+    // Manifest with default, transitive, and optional dependency features
+    let manifest_toml = r#"
+[package]
+name = "cfg-demo"
+version = "0.1.0"
+
+[dependencies]
+opt-mod = { path = "../opt-mod", optional = true }
+
+[features]
+default = ["a"]
+a = []
+b = []
+extra = ["a", "b", "dep:opt-mod"]
+"#;
+    std::fs::write(app_dir.join("ul.toml"), manifest_toml).unwrap();
+    std::fs::write(
+        opt_src.join("lib.ul"),
+        r#"
+#[cfg(feature = "extra")]
+pub fn opt_bonus() -> i32 {
+    return 100;
+}
+
+#[cfg(not(feature = "extra"))]
+pub fn opt_bonus() -> i32 {
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let host_os = u_compiler::ast::default_target_os();
+    let other_os = if host_os == "windows" {
+        "linux"
+    } else {
+        "windows"
+    };
+
+    let src = format!(
+        r#"
+#[cfg(feature = "opt-mod")]
+import opt_mod;
+
+#[cfg(feature = "does_not_exist")]
+import "nonexistent_module.ul";
+
+#[cfg(feature = "extra")]
+fn mode_val() -> i32 {{
+    return opt_bonus() + 7;
+}}
+
+#[cfg(not(feature = "extra"))]
+fn mode_val() -> i32 {{
+    return 1;
+}}
+
+#[cfg(all(feature = "a", feature = "b"))]
+fn all_val() -> i32 {{
+    return 20;
+}}
+
+#[cfg(not(all(feature = "a", feature = "b")))]
+fn all_val() -> i32 {{
+    return 2;
+}}
+
+#[cfg(any(feature = "a", feature = "missing"))]
+fn any_val() -> i32 {{
+    return 30;
+}}
+
+#[cfg(not(any(feature = "a", feature = "missing")))]
+fn any_val() -> i32 {{
+    return 3;
+}}
+
+#[cfg(target_os = "{host_os}")]
+fn os_tag() -> i32 {{
+    return 400;
+}}
+
+#[cfg(target_os = "{other_os}")]
+fn os_tag() -> i32 {{
+    return 999;
+}}
+
+fn main() {{
+    print(mode_val());
+    print(all_val());
+    print(any_val());
+    print(os_tag());
+}}
+"#,
+        host_os = host_os,
+        other_os = other_os
+    );
+
+    let pkg: u_compiler::package_manager::Package = toml::from_str(manifest_toml).unwrap();
+
+    // 1. Default features (`default` -> `a`, without `extra` or `b`)
+    let default_feats = pkg.resolve_enabled_features(&[], false).unwrap();
+    let opts_default = u_compiler::CompileOptions {
+        enabled_features: default_feats,
+        target_os: host_os.to_string(),
+        optimize: true,
+    };
+    let (code1, out1) = compile_and_run_with_options(&src, Some(&app_src), &opts_default);
+    assert_eq!(code1, 0);
+    assert_eq!(out1, "1\n2\n30\n400\n");
+
+    // 2. `--no-default-features` (empty feature set)
+    let no_def_feats = pkg.resolve_enabled_features(&[], true).unwrap();
+    let opts_none = u_compiler::CompileOptions {
+        enabled_features: no_def_feats,
+        target_os: host_os.to_string(),
+        optimize: true,
+    };
+    let (code2, out2) = compile_and_run_with_options(&src, Some(&app_src), &opts_none);
+    assert_eq!(code2, 0);
+    assert_eq!(out2, "1\n2\n3\n400\n");
+
+    // 3. `--features extra` (expands `a`, `b`, and optional dep `opt-mod`)
+    let extra_feats = pkg
+        .resolve_enabled_features(&["extra".to_string()], false)
+        .unwrap();
+    let opts_extra = u_compiler::CompileOptions {
+        enabled_features: extra_feats,
+        target_os: host_os.to_string(),
+        optimize: true,
+    };
+    let (code3, out3) = compile_and_run_with_options(&src, Some(&app_src), &opts_extra);
+    assert_eq!(code3, 0);
+    assert_eq!(out3, "107\n20\n30\n400\n");
+
+    // 4. `compile_to_wasm_c_with_options` activates `#[cfg(target_os = "wasm")]` by default!
+    let wasm_src = r#"
+#[cfg(target_os = "wasm")]
+fn platform_code() -> i32 {
+    return 77701;
+}
+
+#[cfg(not(target_os = "wasm"))]
+fn platform_code() -> i32 {
+    return 11101;
+}
+
+#[cfg(feature = "wasm_extra")]
+fn extra_code() -> i32 {
+    return 55005;
+}
+
+#[cfg(not(feature = "wasm_extra"))]
+fn extra_code() -> i32 {
+    return 11001;
+}
+
+fn main() {
+    print(platform_code() + extra_code());
+}
+"#;
+    let mut wasm_feats = HashSet::new();
+    wasm_feats.insert("wasm_extra".to_string());
+    let wasm_opts = u_compiler::CompileOptions {
+        enabled_features: wasm_feats,
+        ..u_compiler::CompileOptions::default()
+    };
+    let wasm_out = u_compiler::compile_to_wasm_c_with_options(wasm_src, None, &wasm_opts)
+        .expect("wasm compile with options should succeed");
+    assert!(
+        wasm_out.c_code.contains("77701"),
+        "expected wasm target_os branch (77701) in generated C:\n{}",
+        wasm_out.c_code
+    );
+    assert!(
+        !wasm_out.c_code.contains("11101"),
+        "non-wasm branch (11101) should be excluded"
+    );
+    assert!(
+        wasm_out.c_code.contains("55005"),
+        "expected enabled wasm_extra branch (55005) in generated C"
+    );
+    assert!(
+        !wasm_out.c_code.contains("11001"),
+        "disabled wasm_extra fallback (11001) should be excluded"
+    );
+
+    // 5. CLI `ul build` executes `build.ul` with `[build-dependencies]` and UL_* env vars,
+    //    and fails cleanly if `build.ul` exits non-zero.
+    let bdep_src = tmp_root.join("build-helper").join("src");
+    std::fs::create_dir_all(&bdep_src).unwrap();
+    std::fs::write(
+        bdep_src.join("lib.ul"),
+        "pub fn build_magic() -> i32 { return 42; }\n",
+    )
+    .unwrap();
+    let manifest_with_build = format!(
+        "{}\n[build-dependencies]\nbuild-helper = {{ path = \"../build-helper\" }}\n",
+        manifest_toml
+    );
+    std::fs::write(app_dir.join("ul.toml"), &manifest_with_build).unwrap();
+    std::fs::write(app_src.join("main.ul"), &src).unwrap();
+    std::fs::write(
+        app_dir.join("build.ul"),
+        r#"
+import build_helper;
+import std.env;
+import std.fs;
+
+fn main() {
+    let k_pkg = string_from("UL_PACKAGE_NAME");
+    let k_ver = string_from("UL_PACKAGE_VERSION");
+    let k_dir = string_from("UL_MANIFEST_DIR");
+    let pkg = env_var_or(&k_pkg, string_from("missing"));
+    let ver = env_var_or(&k_ver, string_from("missing"));
+    let dir = env_var_or(&k_dir, string_from("missing"));
+    let magic = int_to_string(build_magic() as i64);
+    let sep = string_from("|");
+    let line1 = string_concat(&pkg, &sep);
+    let line2 = string_concat(&line1, &ver);
+    let line3 = string_concat(&line2, &sep);
+    let line4 = string_concat(&line3, &magic);
+    let line5 = string_concat(&line4, &sep);
+    let full = string_concat(&line5, &dir);
+    let out_path = string_from("build_marker.txt");
+    let _res = write_string(&out_path, &full);
+}
+"#,
+    )
+    .unwrap();
+
+    let ul_bin = env!("CARGO_BIN_EXE_ul");
+    let out_bin = tmp_root.join(if cfg!(windows) {
+        "cfg_demo_cli.exe"
+    } else {
+        "cfg_demo_cli"
+    });
+    let build_ok = Command::new(ul_bin)
+        .current_dir(&app_dir)
+        .args(["build", "--features", "extra", "-o"])
+        .arg(&out_bin)
+        .output()
+        .expect("failed to invoke ul build");
+    assert!(
+        build_ok.status.success(),
+        "ul build with build.ul failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_ok.stdout),
+        String::from_utf8_lossy(&build_ok.stderr)
+    );
+    let marker = std::fs::read_to_string(app_dir.join("build_marker.txt"))
+        .expect("build.ul should have written build_marker.txt");
+    assert!(
+        marker.starts_with("cfg-demo|0.1.0|42|") && marker.len() > "cfg-demo|0.1.0|42|".len(),
+        "unexpected build_marker.txt content: {}",
+        marker
+    );
+    let cli_run = Command::new(&out_bin)
+        .output()
+        .expect("failed to run CLI-built binary");
+    assert!(cli_run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cli_run.stdout).replace("\r\n", "\n"),
+        "107\n20\n30\n400\n"
+    );
+
+    // Failing `build.ul` (non-zero exit) must fail `ul build` cleanly.
+    std::fs::write(
+        app_dir.join("build.ul"),
+        r#"
+import std.process;
+
+fn main() {
+    exit_process(3);
+}
+"#,
+    )
+    .unwrap();
+    let build_fail = Command::new(ul_bin)
+        .current_dir(&app_dir)
+        .args(["build", "--no-link"])
+        .output()
+        .expect("failed to invoke ul build with failing build.ul");
+    assert!(
+        !build_fail.status.success(),
+        "ul build should fail when build.ul exits non-zero"
+    );
+    let fail_stderr = String::from_utf8_lossy(&build_fail.stderr);
+    assert!(
+        fail_stderr.contains("exited with status 3"),
+        "expected build script failure message, got: {}",
+        fail_stderr
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
 
 
 

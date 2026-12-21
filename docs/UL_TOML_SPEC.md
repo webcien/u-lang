@@ -1,7 +1,7 @@
 # `ul.toml` & `ul.lock` Manifest Specification
 
 **Version:** `0.2.0-alpha`  
-**Status:** Implemented in `compiler/src/package_manager.rs`, `semver.rs`, `lockfile.rs`, and `module_loader.rs`
+**Status:** Implemented in `compiler/src/package_manager.rs`, `semver.rs`, `lockfile.rs`, `parser.rs`, `module_loader.rs`, and `main.rs`
 
 ---
 
@@ -28,6 +28,8 @@ repository = "https://github.com/example/my-app"
 http-utils = "^1.2.0"
 # Detailed registry dependency
 metrics = { version = ">=1.0.0, <2.0.0", optional = false }
+# Optional local path dependency (enabled via `[features]`)
+tls-extra = { path = "../tls-extra", optional = true }
 # Local path dependency
 shared = { path = "../shared" }
 # Git dependency (tag, branch, or rev)
@@ -35,6 +37,15 @@ net-kit = { git = "https://github.com/example/net-kit", tag = "v0.4.0" }
 
 [dev-dependencies]
 test-helpers = { path = "../test-helpers" }
+
+[build-dependencies]
+codegen-tools = { path = "../codegen-tools" }
+
+[features]
+default = ["logging"]
+logging = []
+tls = ["dep:tls-extra"]
+full = ["logging", "tls"]
 
 [profile.dev]
 opt-level = 0
@@ -106,11 +117,30 @@ Target-specific dependencies merged automatically when compiling for a matching 
 
 Defines library root (`src/lib.ul` default) and binary targets (`src/main.ul` default) discovered automatically when running `ul build` or `ul run` inside a package directory.
 
-### Planned / Future Sections
+### `[features]` & Conditional Compilation (`#[cfg(...)]`)
 
-The following sections are parsed for forward compatibility and planned for future compiler releases:
-- `[build-dependencies]` and build scripts
-- Conditional compilation driven by `[features]` flags
+Packages may declare named Cargo-style features in `[features]` and gate optional dependencies (`optional = true`) or top-level U declarations with `#[cfg(...)]`:
+
+- **`default` feature:** Activated automatically unless `--no-default-features` is passed.
+- **Transitive expansion:** Feature arrays may reference other features in `[features]`, optional dependency names, or explicit `"dep:<name>"` entries. Unknown feature names and feature dependency cycles are rejected with clear errors.
+- **Optional dependency gating:** Dependencies with `optional = true` are only exposed to `ModuleLoader` when activated by an enabled feature (or requested directly via `--features <dep_name>`).
+- **CLI flags:** `--features <f1,f2>` (or `--features=<f1,f2>`) and `--no-default-features` are supported across `ul build`, `ul run`, `ul check`, and `ul test`.
+- **Supported `#[cfg(...)]` predicates on top-level declarations (including `import`):**
+  - `#[cfg(feature = "name")]`
+  - `#[cfg(target_os = "windows" | "linux" | "macos" | "wasm" | "unix")]`
+  - `#[cfg(not(<expr>))]`
+  - `#[cfg(all(<expr>, ...))]`
+  - `#[cfg(any(<expr>, ...))]`
+
+Inactive declarations are still parsed for syntax validity, and inactive `#[cfg(...)] import ...;` statements are dropped before module resolution so platform- or feature-specific imports never fail when disabled. When compiling for `wasm32-freestanding`, `target_os` defaults to `"wasm"`.
+
+### `[build-dependencies]` & `build.ul` Build Scripts
+
+If a `build.ul` file exists alongside `ul.toml`, `ul build` automatically compiles and executes it on the host before compiling the main package:
+
+- `build.ul` imports are resolved exclusively against `[build-dependencies]` (via `resolve_build_dependency_roots`) and `std.*`.
+- The build script runs with its working directory set to the manifest directory and receives the environment variables `UL_PACKAGE_NAME`, `UL_PACKAGE_VERSION`, and `UL_MANIFEST_DIR`.
+- If `build.ul` fails to compile or exits with a non-zero status code, the main build aborts cleanly with an error.
 
 ---
 
@@ -149,10 +179,10 @@ ul pkg update                         # Refresh dependencies & regenerate ul.loc
 ul pkg publish                        # Package tarball + SHA-256 and publish via Bearer token
 
 # Build, run, and test
-ul build [--debug | --release] [--locked] [--target wasm32-freestanding]
-ul run [--check-leaks] [file.ul]
-ul test [file.ul] [--filter <pattern>]
-ul check <file.ul>
+ul build [--debug | --release] [--locked] [--target wasm32-freestanding] [--features <f1,f2>] [--no-default-features]
+ul run [--check-leaks] [--features <f1,f2>] [--no-default-features] [file.ul]
+ul test [file.ul] [--filter <pattern>] [--features <f1,f2>] [--no-default-features]
+ul check <file.ul> [--features <f1,f2>] [--no-default-features]
 ul fmt <file.ul>
 ul lint <file.ul>
 ```

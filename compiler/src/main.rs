@@ -1,11 +1,13 @@
 //! U-Lang CLI (`ul`) — build, run, check, format, lint, and package management.
 
 use clap::{Parser as ClapParser, Subcommand};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use u_compiler::formatter::{Formatter, FormatterConfig};
 use u_compiler::linter::{Linter, LinterConfig};
-use u_compiler::package_manager::PackageManager;
+use u_compiler::package_manager::{Package, PackageManager};
+use u_compiler::CompileOptions;
 
 #[derive(ClapParser)]
 #[command(name = "ul", version = env!("CARGO_PKG_VERSION"))]
@@ -57,6 +59,14 @@ enum Commands {
         /// Require `ul.lock` to exist and strictly match all `ul.toml` dependencies
         #[arg(long)]
         locked: bool,
+
+        /// Comma-separated list of features to activate
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+
+        /// Do not activate the `default` feature in `ul.toml`
+        #[arg(long)]
+        no_default_features: bool,
     },
 
     /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
@@ -67,6 +77,14 @@ enum Commands {
         /// Enable runtime heap-leak assertions (`-DU_CHECK_LEAKS`)
         #[arg(long)]
         check_leaks: bool,
+
+        /// Comma-separated list of features to activate
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+
+        /// Do not activate the `default` feature in `ul.toml`
+        #[arg(long)]
+        no_default_features: bool,
     },
 
     /// Discover and run `fn test_*()` unit tests in a `.ul` file (with `-DU_CHECK_LEAKS`)
@@ -81,12 +99,28 @@ enum Commands {
         /// Disable runtime heap-leak assertions during test execution
         #[arg(long)]
         no_check_leaks: bool,
+
+        /// Comma-separated list of features to activate
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+
+        /// Do not activate the `default` feature in `ul.toml`
+        #[arg(long)]
+        no_default_features: bool,
     },
 
     /// Lex, parse, type-check, ownership-check, and concurrency-check a `.ul` file
     Check {
         /// Input `.ul` source file
         file: PathBuf,
+
+        /// Comma-separated list of features to activate
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+
+        /// Do not activate the `default` feature in `ul.toml`
+        #[arg(long)]
+        no_default_features: bool,
     },
 
     /// Format a `.ul` source file
@@ -136,6 +170,8 @@ fn main() -> ExitCode {
             release,
             debug,
             locked,
+            features,
+            no_default_features,
         } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
             if locked {
                 let start_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
@@ -155,19 +191,38 @@ fn main() -> ExitCode {
                 opt_level,
                 prof_debug,
                 check_leaks,
+                &features,
+                no_default_features,
                 false,
             )
         }),
-        Commands::Run { file, check_leaks } => {
-            resolve_entry_file(file.as_deref()).and_then(|resolved| cmd_run(&resolved, check_leaks))
-        }
+        Commands::Run {
+            file,
+            check_leaks,
+            features,
+            no_default_features,
+        } => resolve_entry_file(file.as_deref())
+            .and_then(|resolved| cmd_run(&resolved, check_leaks, &features, no_default_features)),
         Commands::Test {
             file,
             filter,
             no_check_leaks,
-        } => resolve_test_file(file.as_deref())
-            .and_then(|resolved| cmd_test(&resolved, filter.as_deref(), !no_check_leaks)),
-        Commands::Check { file } => cmd_check(&file),
+            features,
+            no_default_features,
+        } => resolve_test_file(file.as_deref()).and_then(|resolved| {
+            cmd_test(
+                &resolved,
+                filter.as_deref(),
+                !no_check_leaks,
+                &features,
+                no_default_features,
+            )
+        }),
+        Commands::Check {
+            file,
+            features,
+            no_default_features,
+        } => cmd_check(&file, &features, no_default_features),
         Commands::Fmt { file, write } => cmd_fmt(&file, write),
         Commands::Lint { file } => cmd_lint(&file),
         Commands::Pkg { subcommand } => cmd_pkg(subcommand),
@@ -253,11 +308,211 @@ fn resolve_build_profile(file: &Path, release: bool, force_debug: bool) -> (u8, 
     }
 }
 
-fn cmd_check(file: &Path) -> Result<ExitCode, String> {
+struct ProjectContext {
+    manifest_dir: Option<PathBuf>,
+    manifest: Option<Package>,
+    enabled_features: HashSet<String>,
+    package_roots: Option<HashMap<String, PathBuf>>,
+}
+
+fn target_os_from_triple(target: Option<&str>) -> String {
+    match target {
+        Some(t) => {
+            let lower = t.to_ascii_lowercase();
+            if lower.contains("wasm") {
+                "wasm".to_string()
+            } else if lower.contains("windows") || lower.contains("mingw") || lower.contains("msvc")
+            {
+                "windows".to_string()
+            } else if lower.contains("darwin") || lower.contains("macos") || lower.contains("apple")
+            {
+                "macos".to_string()
+            } else if lower.contains("linux") {
+                "linux".to_string()
+            } else {
+                u_compiler::ast::default_target_os().to_string()
+            }
+        }
+        None => u_compiler::ast::default_target_os().to_string(),
+    }
+}
+
+fn resolve_project_context(
+    file: &Path,
+    cli_features: &[String],
+    no_default_features: bool,
+    target: Option<&str>,
+) -> Result<ProjectContext, String> {
+    let start_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(manifest_path) = u_compiler::package_manager::discover_manifest(start_dir) {
+        let manifest = PackageManager::new().read_manifest(&manifest_path)?;
+        let enabled_features =
+            manifest.resolve_enabled_features(cli_features, no_default_features)?;
+        let manifest_dir = manifest_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let cache_dir = u_compiler::package_manager::default_cache_dir();
+        let package_roots = manifest.resolve_dependency_roots_with_features(
+            &manifest_dir,
+            &cache_dir,
+            target,
+            &enabled_features,
+        );
+        Ok(ProjectContext {
+            manifest_dir: Some(manifest_dir),
+            manifest: Some(manifest),
+            enabled_features,
+            package_roots: Some(package_roots),
+        })
+    } else {
+        let mut enabled_features = HashSet::new();
+        for raw in cli_features {
+            for part in raw.split(',') {
+                let f = part.trim();
+                if !f.is_empty() {
+                    enabled_features.insert(f.to_string());
+                }
+            }
+        }
+        Ok(ProjectContext {
+            manifest_dir: None,
+            manifest: None,
+            enabled_features,
+            package_roots: None,
+        })
+    }
+}
+
+fn run_build_script(
+    manifest_dir: &Path,
+    manifest: &Package,
+    enabled_features: &HashSet<String>,
+    main_file: &Path,
+    quiet: bool,
+) -> Result<(), String> {
+    let build_ul = manifest_dir.join("build.ul");
+    if !build_ul.is_file() {
+        return Ok(());
+    }
+    if let (Ok(canon_build), Ok(canon_main)) = (
+        std::fs::canonicalize(&build_ul),
+        std::fs::canonicalize(main_file),
+    ) {
+        if canon_build == canon_main {
+            return Ok(());
+        }
+    }
+
+    let source = std::fs::read_to_string(&build_ul)
+        .map_err(|e| format!("failed to read build script '{}': {}", build_ul.display(), e))?;
+    let display = build_ul.display().to_string();
+
+    let cache_dir = u_compiler::package_manager::default_cache_dir();
+    let build_dep_roots = manifest.resolve_build_dependency_roots(manifest_dir, &cache_dir);
+    let options = CompileOptions {
+        enabled_features: enabled_features.clone(),
+        target_os: u_compiler::ast::default_target_os().to_string(),
+        optimize: false,
+    };
+
+    let compiled = u_compiler::compile_to_c_with_package_roots(
+        &source,
+        Some(manifest_dir),
+        &options,
+        build_dep_roots,
+    )
+    .map_err(|diags| {
+        let mut msg = format!("build script '{}' failed to compile:\n", display);
+        for d in &diags {
+            msg.push_str(&d.format_with_source(&display, Some(&source)));
+        }
+        msg
+    })?;
+
+    let tmp_dir = create_temp_build_dir()?;
+    let tmp_c = tmp_dir.join("build_script.c");
+    let bin_name = if cfg!(windows) {
+        "build_script.exe"
+    } else {
+        "build_script"
+    };
+    let bin_path = tmp_dir.join(bin_name);
+    std::fs::write(&tmp_c, &compiled.c_code)
+        .map_err(|e| format!("failed to write temporary build script C file: {}", e))?;
+
+    let cc_res = invoke_c_compiler(
+        &tmp_c,
+        &bin_path,
+        None,
+        1,
+        false,
+        false,
+        compiled.has_gui,
+        compiled.uses_async,
+        compiled.uses_actors,
+        compiled.uses_net,
+        false,
+        cfg!(windows),
+    );
+    if let Err(e) = cc_res {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!("failed to compile build script '{}': {}", display, e));
+    }
+
+    if !quiet {
+        println!("Running build script: {}", build_ul.display());
+    }
+
+    let abs_manifest_dir =
+        std::fs::canonicalize(manifest_dir).unwrap_or_else(|_| manifest_dir.to_path_buf());
+    let status = Command::new(&bin_path)
+        .current_dir(manifest_dir)
+        .env("UL_PACKAGE_NAME", &manifest.package.name)
+        .env("UL_PACKAGE_VERSION", &manifest.package.version)
+        .env("UL_MANIFEST_DIR", &abs_manifest_dir)
+        .status()
+        .map_err(|e| format!("failed to execute build script '{}': {}", display, e))?;
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    if !status.success() {
+        let code = status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        return Err(format!(
+            "build script '{}' exited with status {}",
+            display, code
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_check(
+    file: &Path,
+    cli_features: &[String],
+    no_default_features: bool,
+) -> Result<ExitCode, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
-    match u_compiler::check_source_with_dir(&source, file.parent()) {
+    let ctx = resolve_project_context(file, cli_features, no_default_features, None)?;
+    let options = CompileOptions {
+        enabled_features: ctx.enabled_features,
+        target_os: u_compiler::ast::default_target_os().to_string(),
+        optimize: false,
+    };
+    let check_res = match ctx.package_roots {
+        Some(roots) => u_compiler::check_source_with_package_roots(
+            &source,
+            file.parent(),
+            &options,
+            roots,
+        ),
+        None => u_compiler::check_source_with_options(&source, file.parent(), &options),
+    };
+    match check_res {
         Ok(()) => {
             println!("OK: {} passed all checks", display);
             Ok(ExitCode::SUCCESS)
@@ -271,6 +526,7 @@ fn cmd_check(file: &Path) -> Result<ExitCode, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_build(
     file: &Path,
     output: Option<&Path>,
@@ -281,17 +537,39 @@ fn cmd_build(
     opt_level: u8,
     debug_info: bool,
     check_leaks: bool,
+    cli_features: &[String],
+    no_default_features: bool,
     quiet: bool,
 ) -> Result<ExitCode, String> {
+    let ctx = resolve_project_context(file, cli_features, no_default_features, target)?;
+    if let (Some(manifest_dir), Some(manifest)) = (&ctx.manifest_dir, &ctx.manifest) {
+        run_build_script(manifest_dir, manifest, &ctx.enabled_features, file, quiet)?;
+    }
+
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
 
     let is_wasm_target = target.map(|t| t.contains("wasm")).unwrap_or(false);
-    let compiled = if is_wasm_target {
-        u_compiler::compile_to_wasm_c_with_dir(&source, file.parent(), optimize)
-    } else {
-        u_compiler::compile_to_c_with_dir(&source, file.parent(), optimize)
+    let options = CompileOptions {
+        enabled_features: ctx.enabled_features,
+        target_os: target_os_from_triple(target),
+        optimize,
+    };
+    let compiled = match (is_wasm_target, ctx.package_roots) {
+        (true, Some(roots)) => u_compiler::compile_to_wasm_c_with_package_roots(
+            &source,
+            file.parent(),
+            &options,
+            roots,
+        ),
+        (true, None) => {
+            u_compiler::compile_to_wasm_c_with_options(&source, file.parent(), &options)
+        }
+        (false, Some(roots)) => {
+            u_compiler::compile_to_c_with_package_roots(&source, file.parent(), &options, roots)
+        }
+        (false, None) => u_compiler::compile_to_c_with_options(&source, file.parent(), &options),
     };
     let compiled = match compiled {
         Ok(c) => c,
@@ -370,7 +648,12 @@ fn cmd_build(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_run(file: &Path, check_leaks: bool) -> Result<ExitCode, String> {
+fn cmd_run(
+    file: &Path,
+    check_leaks: bool,
+    cli_features: &[String],
+    no_default_features: bool,
+) -> Result<ExitCode, String> {
     let tmp_dir = create_temp_build_dir()?;
     let bin_name = if cfg!(windows) { "u_run.exe" } else { "u_run" };
     let bin_path = tmp_dir.join(bin_name);
@@ -385,6 +668,8 @@ fn cmd_run(file: &Path, check_leaks: bool) -> Result<ExitCode, String> {
         2,
         false,
         check_leaks,
+        cli_features,
+        no_default_features,
         true,
     )?;
     if build_code != ExitCode::SUCCESS {
@@ -401,21 +686,45 @@ fn cmd_run(file: &Path, check_leaks: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
 
-fn cmd_test(file: &Path, filter: Option<&str>, check_leaks: bool) -> Result<ExitCode, String> {
+fn cmd_test(
+    file: &Path,
+    filter: Option<&str>,
+    check_leaks: bool,
+    cli_features: &[String],
+    no_default_features: bool,
+) -> Result<ExitCode, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
 
-    let (compiled, tests) =
-        match u_compiler::compile_tests_to_c_with_dir(&source, file.parent(), filter) {
-            Ok(res) => res,
-            Err(diags) => {
-                for d in &diags {
-                    eprint!("{}", d.format_with_source(&display, Some(&source)));
-                }
-                return Ok(ExitCode::FAILURE);
+    let ctx = resolve_project_context(file, cli_features, no_default_features, None)?;
+    let options = CompileOptions {
+        enabled_features: ctx.enabled_features,
+        target_os: u_compiler::ast::default_target_os().to_string(),
+        optimize: false,
+    };
+
+    let compiled_res = match ctx.package_roots {
+        Some(roots) => u_compiler::compile_tests_to_c_with_package_roots(
+            &source,
+            file.parent(),
+            filter,
+            &options,
+            roots,
+        ),
+        None => {
+            u_compiler::compile_tests_to_c_with_options(&source, file.parent(), filter, &options)
+        }
+    };
+    let (compiled, tests) = match compiled_res {
+        Ok(res) => res,
+        Err(diags) => {
+            for d in &diags {
+                eprint!("{}", d.format_with_source(&display, Some(&source)));
             }
-        };
+            return Ok(ExitCode::FAILURE);
+        }
+    };
 
     println!("running {} test(s) from {}", tests.len(), display);
     if tests.is_empty() {

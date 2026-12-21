@@ -48,6 +48,8 @@ export function activate(context: ExtensionContext) {
     commands.registerCommand('u.build', () => runCompiler('build')),
     commands.registerCommand('u.run', () => runCompiler('run')),
     commands.registerCommand('u.check', () => runCompiler('check')),
+    commands.registerCommand('u.testFile', () => runCompiler('test')),
+    commands.registerCommand('u.lintFile', () => runCompiler('lint')),
     debug.registerDebugAdapterDescriptorFactory(
       'u',
       new UDebugAdapterDescriptorFactory(),
@@ -211,15 +213,20 @@ function quoteForShell(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
-async function runCompiler(action: 'build' | 'run' | 'check') {
+async function runCompiler(
+  action: 'build' | 'run' | 'check' | 'test' | 'lint',
+) {
   const editor = window.activeTextEditor;
   if (!editor || editor.document.languageId !== 'u') {
     window.showErrorMessage('Open a U (.ul) file first.');
     return;
   }
 
-  if (editor.document.isDirty) {
-    await editor.document.save();
+  if (editor.document.isDirty || editor.document.isUntitled) {
+    const saved = await editor.document.save();
+    if (!saved) {
+      return;
+    }
   }
 
   const file = editor.document.fileName;

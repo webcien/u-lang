@@ -90,6 +90,7 @@ pub enum TokenKind {
     DotDot,     // ..
     Ellipsis,   // ...
     Question,   // ?
+    Hash,       // #
 
     Eof,
 }
@@ -247,6 +248,7 @@ impl<'a> Lexer<'a> {
             }
             ';' => TokenKind::Semicolon,
             '?' => TokenKind::Question,
+            '#' => TokenKind::Hash,
             '+' => {
                 if self.match_char('=') {
                     TokenKind::PlusEq
@@ -617,5 +619,20 @@ mod tests {
         assert_eq!(tokens[4].kind, TokenKind::DotDot);
         assert_eq!(tokens[5].kind, TokenKind::Int(10));
         assert_eq!(tokens[6].kind, TokenKind::Ellipsis);
+    }
+
+    #[test]
+    fn test_hash_attribute_tokens() {
+        let src = r#"#[cfg(feature = "extra")]"#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Hash);
+        assert_eq!(tokens[1].kind, TokenKind::LBracket);
+        assert_eq!(tokens[2].kind, TokenKind::Ident("cfg".into()));
+        assert_eq!(tokens[3].kind, TokenKind::LParen);
+        assert_eq!(tokens[4].kind, TokenKind::Ident("feature".into()));
+        assert_eq!(tokens[5].kind, TokenKind::Eq);
+        assert_eq!(tokens[6].kind, TokenKind::Str("extra".into()));
+        assert_eq!(tokens[7].kind, TokenKind::RParen);
+        assert_eq!(tokens[8].kind, TokenKind::RBracket);
     }
 }

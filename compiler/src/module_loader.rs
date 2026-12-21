@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 pub struct ModuleLoader {
     search_dirs: Vec<PathBuf>,
     package_roots: HashMap<String, PathBuf>,
+    auto_discover_packages: bool,
+    enabled_features: HashSet<String>,
+    target_os: String,
+    cfg_explicit: bool,
     visited: HashSet<PathBuf>,
     visiting: HashSet<PathBuf>,
     next_id: NodeId,
@@ -21,7 +25,9 @@ pub struct ModuleLoader {
 
 impl ModuleLoader {
     pub fn new(extra_search_dirs: Vec<PathBuf>) -> Self {
-        Self::with_package_roots(extra_search_dirs, HashMap::new())
+        let mut loader = Self::with_package_roots(extra_search_dirs, HashMap::new());
+        loader.auto_discover_packages = true;
+        loader
     }
 
     pub fn with_package_roots(
@@ -35,6 +41,10 @@ impl ModuleLoader {
         Self {
             search_dirs,
             package_roots,
+            auto_discover_packages: false,
+            enabled_features: HashSet::new(),
+            target_os: crate::ast::default_target_os().to_string(),
+            cfg_explicit: false,
             visited: HashSet::new(),
             visiting: HashSet::new(),
             next_id: 1,
@@ -42,12 +52,19 @@ impl ModuleLoader {
         }
     }
 
+    pub fn with_cfg(mut self, features: HashSet<String>, target_os: impl Into<String>) -> Self {
+        self.enabled_features = features;
+        self.target_os = target_os.into();
+        self.cfg_explicit = true;
+        self
+    }
+
     pub fn next_node_id(&self) -> NodeId {
         self.next_id
     }
 
     fn maybe_discover_packages(&mut self, base_dir: Option<&Path>) {
-        if !self.package_roots.is_empty() {
+        if !self.auto_discover_packages || !self.package_roots.is_empty() {
             return;
         }
         let Some(dir) = base_dir else {
@@ -64,7 +81,16 @@ impl ModuleLoader {
         };
         let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
         let cache_dir = crate::package_manager::default_cache_dir();
-        let roots = pkg.resolve_dependency_roots(manifest_dir, &cache_dir, None);
+        let roots = if self.cfg_explicit {
+            pkg.resolve_dependency_roots_with_features(
+                manifest_dir,
+                &cache_dir,
+                None,
+                &self.enabled_features,
+            )
+        } else {
+            pkg.resolve_dependency_roots(manifest_dir, &cache_dir, None)
+        };
         if !roots.is_empty() {
             self.package_roots = roots;
         }
@@ -98,7 +124,8 @@ impl ModuleLoader {
     ) -> Result<Program, Vec<Diagnostic>> {
         self.maybe_discover_packages(base_dir);
         let tokens = Lexer::new(source).tokenize().map_err(|d| vec![d])?;
-        let mut parser = Parser::with_start_id(tokens, self.next_id);
+        let mut parser = Parser::with_start_id(tokens, self.next_id)
+            .with_cfg(self.enabled_features.clone(), self.target_os.clone());
         let root_prog = parser.parse().map_err(|d| vec![d])?;
         self.next_id = parser.next_node_id();
 
@@ -181,7 +208,8 @@ impl ModuleLoader {
         })?;
 
         let tokens = Lexer::new(&source).tokenize().map_err(|d| vec![d])?;
-        let mut parser = Parser::with_start_id(tokens, self.next_id);
+        let mut parser = Parser::with_start_id(tokens, self.next_id)
+            .with_cfg(self.enabled_features.clone(), self.target_os.clone());
         let prog = parser.parse().map_err(|d| vec![d])?;
         self.next_id = parser.next_node_id();
 

@@ -9,7 +9,7 @@
 
 use crate::lockfile::{LockedPackage, Lockfile, LOCKFILE_NAME};
 use crate::semver::{DependencySolver, Version, VersionReq};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -139,8 +139,132 @@ pub struct TargetConfig {
 }
 
 impl Package {
+    fn is_optional_dep(&self, name: &str) -> bool {
+        if matches!(
+            self.dependencies.get(name),
+            Some(Dependency::Detailed(d)) if d.optional
+        ) {
+            return true;
+        }
+        self.target.values().any(|t| {
+            matches!(
+                t.dependencies.get(name),
+                Some(Dependency::Detailed(d)) if d.optional
+            )
+        })
+    }
+
+    /// Resolve the complete set of enabled features from `ul.toml`'s `[features]` table
+    /// combined with CLI `--features` and `--no-default-features`.
+    pub fn resolve_enabled_features(
+        &self,
+        cli_features: &[String],
+        no_default_features: bool,
+    ) -> Result<HashSet<String>, String> {
+        let mut seeds: Vec<String> = Vec::new();
+
+        if !no_default_features && self.features.contains_key("default") {
+            seeds.push("default".to_string());
+        }
+
+        for raw in cli_features {
+            for part in raw.split(',') {
+                let feat = part.trim();
+                if feat.is_empty() {
+                    continue;
+                }
+                if !self.features.contains_key(feat) && !self.is_optional_dep(feat) {
+                    return Err(format!("unknown feature '{}' in ul.toml", feat));
+                }
+                seeds.push(feat.to_string());
+            }
+        }
+
+        let mut enabled = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut visiting = Vec::new();
+
+        for seed in seeds {
+            self.expand_feature(&seed, &mut visiting, &mut visited, &mut enabled)?;
+        }
+
+        Ok(enabled)
+    }
+
+    fn expand_feature(
+        &self,
+        feat: &str,
+        visiting: &mut Vec<String>,
+        visited: &mut HashSet<String>,
+        enabled: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if let Some(pos) = visiting.iter().position(|f| f == feat) {
+            let mut cycle: Vec<&str> = visiting[pos..].iter().map(|s| s.as_str()).collect();
+            cycle.push(feat);
+            return Err(format!(
+                "feature cycle detected in ul.toml: {}",
+                cycle.join(" -> ")
+            ));
+        }
+        if visited.contains(feat) {
+            return Ok(());
+        }
+
+        enabled.insert(feat.to_string());
+        visiting.push(feat.to_string());
+
+        if let Some(entries) = self.features.get(feat) {
+            for raw_entry in entries {
+                let entry = raw_entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                if let Some(dep_name) = entry.strip_prefix("dep:") {
+                    if !self.is_optional_dep(dep_name) {
+                        return Err(format!(
+                            "feature '{}' references unknown optional dependency '{}' in ul.toml",
+                            feat, dep_name
+                        ));
+                    }
+                    enabled.insert(dep_name.to_string());
+                } else if self.features.contains_key(entry) {
+                    self.expand_feature(entry, visiting, visited, enabled)?;
+                } else if self.is_optional_dep(entry) {
+                    enabled.insert(entry.to_string());
+                } else if let Some((dep_part, _dep_feat)) = entry.split_once('/') {
+                    let weak = dep_part.ends_with('?');
+                    let dep_name = dep_part.trim_end_matches('?');
+                    if self.dependencies.contains_key(dep_name)
+                        || self
+                            .target
+                            .values()
+                            .any(|t| t.dependencies.contains_key(dep_name))
+                    {
+                        if !weak && self.is_optional_dep(dep_name) {
+                            enabled.insert(dep_name.to_string());
+                        }
+                    } else {
+                        return Err(format!(
+                            "unknown feature '{}' referenced by '{}' in ul.toml",
+                            entry, feat
+                        ));
+                    }
+                } else {
+                    return Err(format!(
+                        "unknown feature '{}' referenced by '{}' in ul.toml",
+                        entry, feat
+                    ));
+                }
+            }
+        }
+
+        visiting.pop();
+        visited.insert(feat.to_string());
+        Ok(())
+    }
+
     /// Resolve declared `[dependencies]` (and matching `[target.<triple>.dependencies]`)
-    /// into a map of `dep_name -> source_root_dir` for `ModuleLoader`.
+    /// into a map of `dep_name -> source_root_dir` for `ModuleLoader`, using default features.
     /// - For `path = "..."` deps, resolves relative to `manifest_dir`, checks `dep_dir/src` (or `dep_dir` if no `src/`).
     /// - For versioned registry deps, looks up the best matching cached version under `cache_dir/<dep_name>/<ver>/src` (or `cache_dir/<dep_name>/<ver>`).
     pub fn resolve_dependency_roots(
@@ -149,9 +273,29 @@ impl Package {
         cache_dir: &Path,
         target_triple: Option<&str>,
     ) -> HashMap<String, PathBuf> {
+        let enabled = self
+            .resolve_enabled_features(&[], false)
+            .unwrap_or_default();
+        self.resolve_dependency_roots_with_features(manifest_dir, cache_dir, target_triple, &enabled)
+    }
+
+    /// Resolve declared `[dependencies]` (and matching `[target.<triple>.dependencies]`)
+    /// honoring optional dependency gating against `enabled_features`.
+    pub fn resolve_dependency_roots_with_features(
+        &self,
+        manifest_dir: &Path,
+        cache_dir: &Path,
+        target_triple: Option<&str>,
+        enabled_features: &HashSet<String>,
+    ) -> HashMap<String, PathBuf> {
         let mut roots = HashMap::new();
 
         for (dep_name, dep) in &self.dependencies {
+            if matches!(dep, Dependency::Detailed(d) if d.optional)
+                && !enabled_features.contains(dep_name)
+            {
+                continue;
+            }
             if let Some(root) =
                 resolve_single_dependency(dep_name, dep, manifest_dir, cache_dir)
             {
@@ -162,6 +306,11 @@ impl Package {
         if let Some(triple) = target_triple {
             if let Some(target_cfg) = self.target.get(triple) {
                 for (dep_name, dep) in &target_cfg.dependencies {
+                    if matches!(dep, Dependency::Detailed(d) if d.optional)
+                        && !enabled_features.contains(dep_name)
+                    {
+                        continue;
+                    }
                     if let Some(root) =
                         resolve_single_dependency(dep_name, dep, manifest_dir, cache_dir)
                     {
@@ -171,6 +320,23 @@ impl Package {
             }
         }
 
+        roots
+    }
+
+    /// Resolve `[build-dependencies]` into a map of `dep_name -> source_root_dir` for `build.ul`.
+    pub fn resolve_build_dependency_roots(
+        &self,
+        manifest_dir: &Path,
+        cache_dir: &Path,
+    ) -> HashMap<String, PathBuf> {
+        let mut roots = HashMap::new();
+        for (dep_name, dep) in &self.build_dependencies {
+            if let Some(root) =
+                resolve_single_dependency(dep_name, dep, manifest_dir, cache_dir)
+            {
+                roots.insert(dep_name.clone(), root);
+            }
+        }
         roots
     }
 }
@@ -1846,6 +2012,181 @@ local-lib = { path = "../local-lib" }
             err_bad_sha.contains("u-json"),
             "expected error to name offending package u-json, got: {}",
             err_bad_sha
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_resolve_enabled_features_defaults_transitive_and_no_default() {
+        let toml_str = r#"
+[package]
+name = "feat-app"
+version = "0.1.0"
+
+[dependencies]
+opt-tls = { path = "../opt-tls", optional = true }
+opt-zstd = { path = "../opt-zstd", optional = true }
+
+[features]
+default = ["core", "net"]
+core = ["shared"]
+net = ["shared", "dep:opt-tls"]
+shared = []
+compression = ["opt-zstd"]
+extra = ["compression"]
+"#;
+        let pkg: Package = toml::from_str(toml_str).expect("manifest should parse");
+
+        // 1. Default features expand transitively (including diamond `shared` and `dep:opt-tls`).
+        let defaults = pkg
+            .resolve_enabled_features(&[], false)
+            .expect("default feature resolution should succeed");
+        assert!(defaults.contains("default"));
+        assert!(defaults.contains("core"));
+        assert!(defaults.contains("net"));
+        assert!(defaults.contains("shared"));
+        assert!(defaults.contains("opt-tls"));
+        assert!(!defaults.contains("compression"));
+        assert!(!defaults.contains("opt-zstd"));
+        assert!(!defaults.contains("extra"));
+
+        // 2. CLI comma-separated features combine with defaults.
+        let combined = pkg
+            .resolve_enabled_features(&["extra, shared".to_string()], false)
+            .expect("combined feature resolution should succeed");
+        assert!(combined.contains("default"));
+        assert!(combined.contains("extra"));
+        assert!(combined.contains("compression"));
+        assert!(combined.contains("opt-zstd"));
+        assert!(combined.contains("opt-tls"));
+
+        // 3. --no-default-features disables `default` and its transitive graph.
+        let none = pkg
+            .resolve_enabled_features(&[], true)
+            .expect("no-default-features should succeed");
+        assert!(none.is_empty(), "expected empty set, got {:?}", none);
+
+        // 4. --no-default-features + explicit optional dependency name activates it directly.
+        let only_opt = pkg
+            .resolve_enabled_features(&["opt-zstd".to_string()], true)
+            .expect("direct optional dep feature should succeed");
+        assert_eq!(only_opt.len(), 1);
+        assert!(only_opt.contains("opt-zstd"));
+    }
+
+    #[test]
+    fn test_resolve_enabled_features_rejects_unknown_and_cycles() {
+        let toml_unknown = r#"
+[package]
+name = "bad-feat"
+version = "0.1.0"
+
+[features]
+default = ["a"]
+a = []
+"#;
+        let pkg: Package = toml::from_str(toml_unknown).unwrap();
+        let err = pkg
+            .resolve_enabled_features(&["nonexistent".to_string()], false)
+            .expect_err("unknown CLI feature must fail");
+        assert!(
+            err.contains("unknown feature 'nonexistent'"),
+            "unexpected error: {}",
+            err
+        );
+
+        let toml_cycle = r#"
+[package]
+name = "cycle-feat"
+version = "0.1.0"
+
+[features]
+alpha = ["beta"]
+beta = ["gamma"]
+gamma = ["alpha"]
+"#;
+        let cycle_pkg: Package = toml::from_str(toml_cycle).unwrap();
+        let cycle_err = cycle_pkg
+            .resolve_enabled_features(&["alpha".to_string()], true)
+            .expect_err("feature cycle must fail");
+        assert!(
+            cycle_err.contains("cycle") && cycle_err.contains("alpha"),
+            "unexpected cycle error: {}",
+            cycle_err
+        );
+    }
+
+    #[test]
+    fn test_optional_dep_gating_and_build_dependencies() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "u_lang_pm_opt_build_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+
+        let app_dir = tmp_root.join("app");
+        let req_src = tmp_root.join("req-lib").join("src");
+        let opt_src = tmp_root.join("opt-lib").join("src");
+        let bdep_src = tmp_root.join("codegen-helper").join("src");
+        let cache_dir = tmp_root.join("cache");
+
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&req_src).unwrap();
+        fs::create_dir_all(&opt_src).unwrap();
+        fs::create_dir_all(&bdep_src).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        fs::write(req_src.join("lib.ul"), "pub fn r() -> i32 { return 1; }\n").unwrap();
+        fs::write(opt_src.join("lib.ul"), "pub fn o() -> i32 { return 2; }\n").unwrap();
+        fs::write(bdep_src.join("lib.ul"), "pub fn b() -> i32 { return 3; }\n").unwrap();
+
+        let toml_str = r#"
+[package]
+name = "gated-app"
+version = "0.1.0"
+
+[dependencies]
+req-lib = { path = "../req-lib" }
+opt-lib = { path = "../opt-lib", optional = true }
+
+[build-dependencies]
+codegen-helper = { path = "../codegen-helper" }
+
+[features]
+default = []
+with-opt = ["dep:opt-lib"]
+"#;
+        let pkg: Package = toml::from_str(toml_str).unwrap();
+
+        // Without `with-opt`, optional dependency is excluded.
+        let default_roots = pkg.resolve_dependency_roots(&app_dir, &cache_dir, None);
+        assert!(default_roots.contains_key("req-lib"));
+        assert!(!default_roots.contains_key("opt-lib"));
+        assert!(!default_roots.contains_key("codegen-helper"));
+
+        // With `with-opt`, optional dependency is included.
+        let enabled = pkg
+            .resolve_enabled_features(&["with-opt".to_string()], false)
+            .unwrap();
+        let feat_roots =
+            pkg.resolve_dependency_roots_with_features(&app_dir, &cache_dir, None, &enabled);
+        assert!(feat_roots.contains_key("req-lib"));
+        assert_eq!(
+            feat_roots.get("opt-lib"),
+            Some(&fs::canonicalize(&opt_src).unwrap())
+        );
+
+        // `[build-dependencies]` resolves independently for `build.ul`.
+        let build_roots = pkg.resolve_build_dependency_roots(&app_dir, &cache_dir);
+        assert_eq!(build_roots.len(), 1);
+        assert_eq!(
+            build_roots.get("codegen-helper"),
+            Some(&fs::canonicalize(&bdep_src).unwrap())
         );
 
         let _ = fs::remove_dir_all(&tmp_root);
