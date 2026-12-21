@@ -32,8 +32,10 @@
 #endif
 #include <windows.h>
 #else
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -148,6 +150,67 @@ static void u_cond_broadcast(u_cond_t* cv) {
     WakeAllConditionVariable(&cv->cv);
 #else
     pthread_cond_broadcast(&cv->cv);
+#endif
+}
+
+typedef struct {
+#ifdef _WIN32
+    ULONGLONG end_ms;
+#else
+    struct timespec end_ts;
+#endif
+} u_deadline_t;
+
+static void u_deadline_init(u_deadline_t* dl, uint64_t timeout_ms) {
+#ifdef _WIN32
+    ULONGLONG now = GetTickCount64();
+    if ((ULONGLONG)timeout_ms > ((ULONGLONG)UINT64_MAX - now)) {
+        dl->end_ms = (ULONGLONG)UINT64_MAX;
+    } else {
+        dl->end_ms = now + (ULONGLONG)timeout_ms;
+    }
+#else
+    clock_gettime(CLOCK_REALTIME, &dl->end_ts);
+    dl->end_ts.tv_sec += (time_t)(timeout_ms / 1000ULL);
+    dl->end_ts.tv_nsec += (long)((timeout_ms % 1000ULL) * 1000000ULL);
+    if (dl->end_ts.tv_nsec >= 1000000000L) {
+        dl->end_ts.tv_sec += 1;
+        dl->end_ts.tv_nsec -= 1000000000L;
+    }
+#endif
+}
+
+static bool u_deadline_expired(const u_deadline_t* dl) {
+#ifdef _WIN32
+    return GetTickCount64() >= dl->end_ms;
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (now.tv_sec != dl->end_ts.tv_sec) {
+        return now.tv_sec > dl->end_ts.tv_sec;
+    }
+    return now.tv_nsec >= dl->end_ts.tv_nsec;
+#endif
+}
+
+// Returns true if signalled/spurious wakeup before deadline, false on timeout.
+static bool u_cond_timedwait(u_cond_t* cv, u_mutex_t* m, const u_deadline_t* dl) {
+#ifdef _WIN32
+    ULONGLONG now = GetTickCount64();
+    if (now >= dl->end_ms) {
+        return false;
+    }
+    ULONGLONG diff = dl->end_ms - now;
+    DWORD ms = (diff > (ULONGLONG)0xFFFFFFFEUL) ? (DWORD)0xFFFFFFFEUL : (DWORD)diff;
+    if (!SleepConditionVariableCS(&cv->cv, &m->cs, ms)) {
+        if (GetLastError() == ERROR_TIMEOUT) {
+            return false;
+        }
+    }
+    return true;
+#else
+    int rc = pthread_cond_timedwait(&cv->cv, &m->mtx, &dl->end_ts);
+    return rc != ETIMEDOUT;
 #endif
 }
 
@@ -587,6 +650,7 @@ static void u_actor_finalize_slot_locked(u_actor_t* actor) {
     actor->in_queue = false;
     actor->running = false;
     actor->terminate_pending = false;
+    actor->cancelled = 0;
     if (u_runtime.actor_count > 0) {
         u_runtime.actor_count--;
     }
@@ -1146,6 +1210,7 @@ static u_actor_t* u_actor_spawn_internal(
     actor->in_queue = false;
     actor->running = false;
     actor->terminate_pending = false;
+    actor->cancelled = 0;
 
     u_runtime.actor_count++;
 
@@ -1192,6 +1257,31 @@ void u_actor_terminate(u_actor_t* actor) {
     }
 
     u_mutex_unlock(&rt_state.lock);
+}
+
+void u_actor_cancel(u_actor_t* actor) {
+    if (!actor) {
+        return;
+    }
+    u_runtime_ensure_sync();
+    u_mutex_lock(&rt_state.lock);
+    if (actor->occupied && actor->state != U_ACTOR_TERMINATED) {
+        actor->cancelled = 1;
+        u_cond_broadcast(&rt_state.help_cv);
+        u_cond_broadcast(&rt_state.work_cv);
+    }
+    u_mutex_unlock(&rt_state.lock);
+}
+
+int u_actor_is_cancelled(u_actor_t* actor) {
+    if (!actor) {
+        return 0;
+    }
+    u_runtime_ensure_sync();
+    u_mutex_lock(&rt_state.lock);
+    int cancelled = actor->cancelled;
+    u_mutex_unlock(&rt_state.lock);
+    return cancelled;
 }
 
 static u_actor_t* u_actor_find_locked(u_actor_id_t id) {
@@ -1260,6 +1350,144 @@ bool u_actor_send_by_id(u_actor_id_t actor_id, u_message_t msg) {
     bool ok = actor ? u_actor_send_locked(actor, msg) : false;
     u_mutex_unlock(&rt_state.lock);
     return ok;
+}
+
+int u_actor_send_timeout_ms(u_actor_t* actor, int32_t msg_id, void* payload, uint64_t timeout_ms) {
+    if (!actor) {
+        return -1;
+    }
+
+    u_runtime_ensure_sync();
+
+    u_message_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = U_MSG_CUSTOM;
+    memcpy(msg.data.custom, &msg_id, sizeof(msg_id));
+    memcpy(msg.data.custom + sizeof(msg_id), &payload, sizeof(payload));
+
+    u_deadline_t dl;
+    u_deadline_init(&dl, timeout_ms);
+
+    u_mutex_lock(&rt_state.lock);
+    for (;;) {
+        if (!actor->occupied || actor->state == U_ACTOR_TERMINATED ||
+            actor->terminate_pending || actor->cancelled) {
+            u_mutex_unlock(&rt_state.lock);
+            return -1;
+        }
+        if (u_actor_send_locked(actor, msg)) {
+            u_mutex_unlock(&rt_state.lock);
+            return 0;
+        }
+        if (timeout_ms == 0 || u_deadline_expired(&dl)) {
+            u_mutex_unlock(&rt_state.lock);
+            return -2;
+        }
+
+        rt_state.help_waiters++;
+        rt_state.full_mailbox_waiters++;
+        (void)u_cond_timedwait(&rt_state.help_cv, &rt_state.lock, &dl);
+        rt_state.full_mailbox_waiters--;
+        rt_state.help_waiters--;
+    }
+}
+
+int u_actor_call_timeout_ms(
+    u_actor_t* actor,
+    int32_t msg_id,
+    void* payload,
+    void** out_reply,
+    uint64_t timeout_ms
+) {
+    if (!actor) {
+        return -1;
+    }
+
+    u_runtime_ensure_sync();
+
+    u_sync_call_t* req = (u_sync_call_t*)calloc(1, sizeof(u_sync_call_t));
+    if (!req) {
+        return -1;
+    }
+    req->msg_type = msg_id;
+    req->payload = payload;
+    req->reply = NULL;
+    req->ok = false;
+    req->done = false;
+    req->refcount = 2; // Caller + enqueued mailbox message
+
+    u_message_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.type = U_MSG_CALL_SYNC;
+    msg.data.pointer = req;
+
+    u_deadline_t dl;
+    u_deadline_init(&dl, timeout_ms);
+
+    u_mutex_lock(&rt_state.lock);
+
+    // Phase 1: enqueue onto actor's mailbox with deadline
+    for (;;) {
+        if (!actor->occupied || actor->state == U_ACTOR_TERMINATED ||
+            actor->terminate_pending || actor->cancelled ||
+            actor->call_handler == NULL) {
+            free(req);
+            u_mutex_unlock(&rt_state.lock);
+            return -1;
+        }
+        if (u_is_actor_on_current_thread(actor)) {
+            // Re-entrant self/cycle synchronous call on the same thread would deadlock
+            free(req);
+            u_mutex_unlock(&rt_state.lock);
+            return -1;
+        }
+        if (u_actor_send_locked(actor, msg)) {
+            break;
+        }
+        if (timeout_ms == 0 || u_deadline_expired(&dl)) {
+            free(req);
+            u_mutex_unlock(&rt_state.lock);
+            return -2;
+        }
+
+        rt_state.help_waiters++;
+        rt_state.full_mailbox_waiters++;
+        (void)u_cond_timedwait(&rt_state.help_cv, &rt_state.lock, &dl);
+        rt_state.full_mailbox_waiters--;
+        rt_state.help_waiters--;
+    }
+
+    // Phase 2: wait for synchronous reply until done, cancelled/closed, or timeout
+    while (!req->done) {
+        if (!actor->occupied || actor->state == U_ACTOR_TERMINATED ||
+            actor->terminate_pending || actor->cancelled) {
+            u_sync_call_release_locked(req);
+            u_mutex_unlock(&rt_state.lock);
+            return -1;
+        }
+        if (timeout_ms == 0 || u_deadline_expired(&dl)) {
+            u_sync_call_release_locked(req);
+            u_mutex_unlock(&rt_state.lock);
+            return -2;
+        }
+
+        rt_state.help_waiters++;
+        (void)u_cond_timedwait(&rt_state.help_cv, &rt_state.lock, &dl);
+        rt_state.help_waiters--;
+    }
+
+    bool ok = req->ok;
+    void* reply = req->reply;
+    u_sync_call_release_locked(req);
+    u_mutex_unlock(&rt_state.lock);
+
+    if (ok) {
+        if (out_reply != NULL) {
+            *out_reply = reply;
+        }
+        return 0;
+    }
+    return -1;
 }
 
 bool u_actor_call_sync(u_actor_id_t target, int32_t msg_type, void* payload, void** out_reply) {

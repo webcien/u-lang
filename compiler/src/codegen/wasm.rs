@@ -243,33 +243,116 @@ U_UNUSED static inline bool u_cstr_eq(const char* a, const char* b) {
     return a[i] == b[i];
 }
 
-/* Built-in linear bump+reset heap allocator (1 MiB, 8-byte aligned) */
-static uint8_t u_wasm_heap[1024 * 1024];
-static size_t u_wasm_heap_pos = 0u;
+/* Built-in 8-byte-aligned coalescing free-list allocator (1 MiB initial pool + wasm memory.grow) */
+typedef struct u_blk {
+    size_t size;
+    int32_t free;
+    int32_t _pad;
+    struct u_blk* next;
+} u_blk_t;
+
+static uint8_t u_wasm_heap[1024 * 1024] __attribute__((aligned(8)));
+static u_blk_t* u_heap_head = NULL;
+
+static inline void u_heap_init(void) {
+    u_heap_head = (u_blk_t*)u_wasm_heap;
+    u_heap_head->size = sizeof(u_wasm_heap) - sizeof(u_blk_t);
+    u_heap_head->free = 1;
+    u_heap_head->_pad = 0;
+    u_heap_head->next = NULL;
+}
 
 __attribute__((export_name("u_alloc")))
-void* u_alloc(size_t sz) {
-    if (sz == 0u) {
-        sz = 1u;
+void* u_alloc(size_t n) {
+    if (u_heap_head == NULL) {
+        u_heap_init();
     }
-    size_t aligned = (u_wasm_heap_pos + 7u) & ~(size_t)7u;
-    if (aligned > sizeof(u_wasm_heap) || sz > sizeof(u_wasm_heap) - aligned) {
-        u_host_log("u runtime: wasm heap out of memory", 34u);
-        __builtin_trap();
+    if (n == 0u) {
+        n = 8u;
     }
-    void* ptr = (void*)&u_wasm_heap[aligned];
-    u_wasm_heap_pos = aligned + sz;
-    return ptr;
+    size_t aligned = (n + 7u) & ~(size_t)7u;
+    if (aligned < n) {
+        return NULL;
+    }
+    u_blk_t* blk = u_heap_head;
+    u_blk_t* tail = NULL;
+    while (blk != NULL) {
+        if (blk->free && blk->size >= aligned) {
+            if (blk->size - aligned >= sizeof(u_blk_t) + 8u) {
+                u_blk_t* rem = (u_blk_t*)((uint8_t*)(blk + 1) + aligned);
+                rem->size = blk->size - aligned - sizeof(u_blk_t);
+                rem->free = 1;
+                rem->_pad = 0;
+                rem->next = blk->next;
+                blk->size = aligned;
+                blk->next = rem;
+            }
+            blk->free = 0;
+            return (void*)(blk + 1);
+        }
+        tail = blk;
+        blk = blk->next;
+    }
+#ifdef __wasm__
+    if (aligned <= ~(size_t)0u - sizeof(u_blk_t)) {
+        size_t needed = aligned + sizeof(u_blk_t);
+        size_t pages = (needed <= ~(size_t)0u - 65535u)
+            ? ((needed + 65535u) / 65536u)
+            : 0u;
+        if (pages > 0u && pages <= (size_t)0x7fffffffu) {
+            int32_t prev = (int32_t)__builtin_wasm_memory_grow(0, pages);
+            if (prev >= 0) {
+                size_t grow_bytes = pages * 65536u;
+                u_blk_t* grown = (u_blk_t*)(uintptr_t)((size_t)prev * 65536u);
+                grown->size = grow_bytes - sizeof(u_blk_t);
+                grown->free = 1;
+                grown->_pad = 0;
+                grown->next = NULL;
+                if (tail != NULL) {
+                    tail->next = grown;
+                } else {
+                    u_heap_head = grown;
+                }
+                if (grown->size - aligned >= sizeof(u_blk_t) + 8u) {
+                    u_blk_t* rem = (u_blk_t*)((uint8_t*)(grown + 1) + aligned);
+                    rem->size = grown->size - aligned - sizeof(u_blk_t);
+                    rem->free = 1;
+                    rem->_pad = 0;
+                    rem->next = NULL;
+                    grown->size = aligned;
+                    grown->next = rem;
+                }
+                grown->free = 0;
+                return (void*)(grown + 1);
+            }
+        }
+    }
+#endif
+    return NULL;
 }
 
 __attribute__((export_name("u_dealloc")))
 void u_dealloc(void* p) {
-    (void)p;
+    if (p == NULL) {
+        return;
+    }
+    u_blk_t* hdr = ((u_blk_t*)p) - 1;
+    hdr->free = 1;
+    u_blk_t* blk = u_heap_head;
+    while (blk != NULL && blk->next != NULL) {
+        if (blk->free && blk->next->free &&
+            (uint8_t*)(blk + 1) + blk->size == (uint8_t*)blk->next) {
+            blk->size += sizeof(u_blk_t) + blk->next->size;
+            blk->next = blk->next->next;
+        } else {
+            blk = blk->next;
+        }
+    }
 }
 
 __attribute__((export_name("u_heap_reset")))
 void u_heap_reset(void) {
-    u_wasm_heap_pos = 0u;
+    u_heap_init();
 }
 
 /* Freestanding logging helpers via env.u_host_log */

@@ -87,3 +87,66 @@ jobs:
 
       - name: Validate WASM browser JS glue syntax
         run: node --check examples/wasm-browser/u-wasm-glue.js
+
+  # Cross-target ISO C99 syntax and compile checks via Zig.
+  # - Strict targets: wasm32-freestanding, aarch64-linux-musl
+  # - Experimental targets (continue-on-error): riscv64-linux-musl, aarch64-linux-android
+  cross-targets:
+    name: Cross-Target C99 Checks (Zig)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig toolchain
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.13.0'
+
+      # Strict: freestanding WASM32 ABI smoke check (no libc, mirrors codegen/wasm.rs)
+      - name: Check wasm32-freestanding C99 compile (strict)
+        shell: bash
+        run: |
+          cat <<'EOF' > /tmp/u_wasm_check.c
+          #include <stdint.h>
+          #include <stdbool.h>
+          #include <stddef.h>
+
+          extern void u_host_log(const char *ptr, int32_t len);
+
+          int32_t u_main(void) {
+              static const char msg[] = "Hello, U-Lang WASM!";
+              u_host_log(msg, (int32_t)(sizeof(msg) - 1));
+              return 0;
+          }
+          EOF
+          zig cc -target wasm32-freestanding -std=c99 -O2 -Wall -Wextra -Werror \
+            -nostdlib -shared -Wl,--export-dynamic \
+            /tmp/u_wasm_check.c -o /tmp/u_wasm_check.wasm
+          rm -f /tmp/u_wasm_check.c /tmp/u_wasm_check.wasm
+
+      # Strict: aarch64-linux-musl runtime compile check
+      - name: Check aarch64-linux-musl C99 compile (strict)
+        shell: bash
+        run: |
+          zig cc -target aarch64-linux-musl -std=c99 -Wall -Wextra -Werror \
+            -c runtime/actor_runtime.c -o /tmp/actor_runtime_aarch64_musl.o
+          rm -f /tmp/actor_runtime_aarch64_musl.o
+
+      # Experimental: riscv64-linux-musl runtime compile check
+      - name: Check riscv64-linux-musl C99 compile (experimental)
+        continue-on-error: true
+        shell: bash
+        run: |
+          zig cc -target riscv64-linux-musl -std=c99 -Wall -Wextra -Werror \
+            -c runtime/actor_runtime.c -o /tmp/actor_runtime_riscv64_musl.o
+          rm -f /tmp/actor_runtime_riscv64_musl.o
+
+      # Experimental: aarch64-linux-android (NDK headers may vary outside Android SDK)
+      - name: Check aarch64-linux-android C99 compile (experimental)
+        continue-on-error: true
+        shell: bash
+        run: |
+          zig cc -target aarch64-linux-android -std=c99 -Wall -Wextra -Werror \
+            -c runtime/actor_runtime.c -o /tmp/actor_runtime_aarch64_android.o
+          rm -f /tmp/actor_runtime_aarch64_android.o

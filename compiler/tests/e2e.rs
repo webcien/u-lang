@@ -4269,6 +4269,120 @@ const logs = [];
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn e2e_stdlib_wave3_str_math_collections_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        import std.collections;
+        import std.math;
+        import std.str;
+
+        fn main() {
+            // 1. std.str advanced helpers
+            let blank = string_from("   \t ");
+            let hello = string_from("hello");
+            print(str_is_blank(&blank));
+            print(str_is_blank(&hello));
+
+            let lines_src = string_from("a\r\nb\nc");
+            let lines = str_split_lines(&lines_src);
+            let sep = string_from("|");
+            let joined = str_join_vec(&lines, &sep);
+            print(&joined);
+
+            let hay = string_from("ababa-aba");
+            let needle = string_from("aba");
+            print(str_count_occurrences(&hay, &needle));
+
+            let fill = string_from("0");
+            let num_s = string_from("7");
+            let pl = str_pad_left(&num_s, 3, &fill);
+            let pr = str_pad_right(&num_s, 3, &fill);
+            let tr = str_truncate(&hay, 5);
+            let pre = string_from("[");
+            let suf = string_from("]");
+            let wr = str_wrap_with(&hello, &pre, &suf);
+            print(f"{pl}:{pr}:{tr}:{wr}");
+
+            // 2. std.math pure f64 scientific functions
+            print(abs_f64(-3.5));
+            print(floor_f64(2.9));
+            print(ceil_f64(2.1));
+            print(round_f64(2.6));
+            print(sqrt_f64(16.0));
+            print(pow_f64(2.0, 5.0));
+
+            // Trig identity: sin^2 + cos^2 ~= 1
+            let angle = deg_to_rad(30.0);
+            let s = sin_f64(angle);
+            let c = cos_f64(angle);
+            let id = s * s + c * c;
+            print(abs_f64(id - 1.0) < 0.0001);
+            print(abs_f64(ln_f64(exp_f64(2.0)) - 2.0) < 0.0001);
+
+            // 3. std.collections Vec/Tuple & HashMap combinators
+            var nums = vec_new<i32>();
+            nums.push(1);
+            nums.push(2);
+            nums.push(3);
+            nums.push(4);
+            nums.push(5);
+
+            let (evens, odds) = vec_partition(&nums, is_even);
+            print(f"even={evens.len()} odd={odds.len()}");
+
+            let tk = vec_take(&nums, 2);
+            let dr = vec_drop(&nums, 3);
+            let cp = vec_chunk_pairs(&nums);
+            print(f"tk={tk.len()} dr={dr.len()} cp={cp.len()}");
+
+            var pairs = vec_new<(i32, i32)>();
+            pairs.push((1, 10));
+            pairs.push((2, 20));
+            pairs.push((3, 30));
+            let (ks, vs) = vec_unzip(&pairs);
+            print(f"unzip={ks.len()},{vs[2]}");
+
+            var hm = hm_from_pairs(&pairs);
+            print(hm_contains_all(&hm, &ks));
+            var qk = vec_new<i32>();
+            qk.push(2);
+            qk.push(99);
+            print(hm_count_present(&hm, &qk));
+            let vals = hm_collect_values(&hm, &qk, -1);
+            print(f"vals={vals[0]},{vals[1]}");
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        [
+            "true",
+            "false",
+            "a|b|c",
+            "2",
+            "007:700:ababa:[hello]",
+            "3.5",
+            "2",
+            "3",
+            "3",
+            "4",
+            "32",
+            "true",
+            "true",
+            "even=2 odd=3",
+            "tk=2 dr=2 cp=2",
+            "unzip=3,30",
+            "true",
+            "1",
+            "vals=20,-1",
+        ]
+        .join("\n")
+    );
+}
+
+
 
 
 

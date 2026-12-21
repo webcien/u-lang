@@ -86,3 +86,130 @@ pub fn str_to_uppercase(s: &String) -> String {
 pub fn str_to_lowercase(s: &String) -> String {
     return str_to_lower(s);
 }
+
+pub fn str_is_blank(s: &String) -> bool {
+    let trimmed = str_trim(s);
+    return string_len(&trimmed) == 0;
+}
+
+pub fn str_join_vec(parts: &Vec<String>, sep: &String) -> String {
+    var out = string_from("");
+    let n = parts.len();
+    var i: i64 = 0;
+    while i < n {
+        if i > 0 {
+            out = string_concat(&out, sep);
+        }
+        out = string_concat(&out, &parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn str_split_lines(s: &String) -> Vec<String> {
+    let crlf = string_from("\r\n");
+    let lf = string_from("\n");
+    let normalized = str_replace(s, &crlf, &lf);
+    return str_split(&normalized, &lf);
+}
+
+pub fn str_slice_from(s: &String, start: i64) -> String {
+    let n = string_len(s);
+    var lo: i64 = start;
+    if lo < 0 {
+        lo = 0;
+    }
+    if lo >= n {
+        return string_from("");
+    }
+    return str_slice(s, lo, n);
+}
+
+pub fn str_slice_to(s: &String, end: i64) -> String {
+    let n = string_len(s);
+    var hi: i64 = end;
+    if hi <= 0 {
+        return string_from("");
+    }
+    if hi > n {
+        hi = n;
+    }
+    return str_slice(s, 0, hi);
+}
+
+pub fn str_count_occurrences(haystack: &String, needle: &String) -> i64 {
+    let nlen = string_len(needle);
+    let hlen = string_len(haystack);
+    if nlen == 0 || nlen > hlen {
+        return 0;
+    }
+    var count: i64 = 0;
+    var rest = str_slice(haystack, 0, hlen);
+    var done = false;
+    while !done {
+        let pos = str_find(&rest, needle);
+        if pos < 0 {
+            done = true;
+        } else {
+            count = count + 1;
+            let next_start = pos + nlen;
+            let rlen = string_len(&rest);
+            if next_start >= rlen {
+                done = true;
+            } else {
+                rest = str_slice(&rest, next_start, rlen);
+            }
+        }
+    }
+    return count;
+}
+
+pub fn str_pad_left(s: &String, target_len: i64, fill: &String) -> String {
+    let slen = string_len(s);
+    let flen = string_len(fill);
+    if slen >= target_len || flen == 0 {
+        return str_slice(s, 0, slen);
+    }
+    let needed = target_len - slen;
+    var pad = string_from("");
+    while string_len(&pad) < needed {
+        pad = string_concat(&pad, fill);
+    }
+    if string_len(&pad) > needed {
+        pad = str_slice(&pad, 0, needed);
+    }
+    return string_concat(&pad, s);
+}
+
+pub fn str_pad_right(s: &String, target_len: i64, fill: &String) -> String {
+    let slen = string_len(s);
+    let flen = string_len(fill);
+    if slen >= target_len || flen == 0 {
+        return str_slice(s, 0, slen);
+    }
+    let needed = target_len - slen;
+    var pad = string_from("");
+    while string_len(&pad) < needed {
+        pad = string_concat(&pad, fill);
+    }
+    if string_len(&pad) > needed {
+        pad = str_slice(&pad, 0, needed);
+    }
+    return string_concat(s, &pad);
+}
+
+pub fn str_truncate(s: &String, max_len: i64) -> String {
+    if max_len <= 0 {
+        return string_from("");
+    }
+    let n = string_len(s);
+    if n <= max_len {
+        return str_slice(s, 0, n);
+    }
+    return str_slice(s, 0, max_len);
+}
+
+pub fn str_wrap_with(s: &String, prefix: &String, suffix: &String) -> String {
+    let first = string_concat(prefix, s);
+    return string_concat(&first, suffix);
+}

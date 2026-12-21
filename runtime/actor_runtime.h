@@ -91,6 +91,7 @@ typedef struct u_actor {
     bool in_queue;        // Currently queued in ready queue
     bool running;         // Currently executing a message on a worker
     bool terminate_pending; // Deferred termination while handler is running
+    int cancelled;        // Cooperative cancellation flag (mutex-protected)
 } u_actor_t;
 
 // Runtime structure
@@ -129,12 +130,16 @@ void u_runtime_get_stats(u_runtime_stats_t* out_stats);
 u_actor_t* u_actor_spawn(const char* name, void (*handler)(u_actor_t*, u_message_t), void* user_data);
 u_actor_id_t u_actor_spawn_with_reply(void* initial_state, u_actor_handler_t send_handler, u_actor_call_handler_t call_handler);
 void u_actor_terminate(u_actor_t* actor);
+void u_actor_cancel(u_actor_t* actor);
+int u_actor_is_cancelled(u_actor_t* actor);
 u_actor_t* u_actor_find(u_actor_id_t id);
 
 // Message passing & synchronous request-reply
 bool u_actor_send(u_actor_t* actor, u_message_t msg);
 bool u_actor_send_by_id(u_actor_id_t actor_id, u_message_t msg);
+int u_actor_send_timeout_ms(u_actor_t* actor, int32_t msg_id, void* payload, uint64_t timeout_ms);
 bool u_actor_call_sync(u_actor_id_t target, int32_t msg_type, void* payload, void** out_reply);
+int u_actor_call_timeout_ms(u_actor_t* actor, int32_t msg_id, void* payload, void** out_reply, uint64_t timeout_ms);
 u_message_t u_actor_receive(u_actor_t* actor);
 bool u_actor_has_messages(u_actor_t* actor);
 

@@ -185,3 +185,134 @@ pub fn vec_sort_by<T: Copy>(v: &mut Vec<T>, less: fn(T, T) -> bool) {
         i = i + 1;
     }
 }
+
+pub fn vec_partition<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> (Vec<T>, Vec<T>) {
+    var yes = vec_new<T>();
+    var no = vec_new<T>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        let item = v[i];
+        if pred(item) {
+            yes.push(item);
+        } else {
+            no.push(item);
+        }
+        i = i + 1;
+    }
+    return (yes, no);
+}
+
+pub fn vec_unzip<T: Copy, U: Copy>(pairs: &Vec<(T, U)>) -> (Vec<T>, Vec<U>) {
+    var first = vec_new<T>();
+    var second = vec_new<U>();
+    let n = pairs.len();
+    var i: i64 = 0;
+    while i < n {
+        let pair = pairs[i];
+        first.push(pair.0);
+        second.push(pair.1);
+        i = i + 1;
+    }
+    return (first, second);
+}
+
+pub fn vec_take<T: Copy>(v: &Vec<T>, n: i64) -> Vec<T> {
+    var out = vec_new<T>();
+    if n <= 0 {
+        return out;
+    }
+    var limit = v.len();
+    if n < limit {
+        limit = n;
+    }
+    var i: i64 = 0;
+    while i < limit {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn vec_drop<T: Copy>(v: &Vec<T>, n: i64) -> Vec<T> {
+    var out = vec_new<T>();
+    let len = v.len();
+    var i: i64 = 0;
+    if n > 0 {
+        i = n;
+    }
+    while i < len {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn vec_chunk_pairs<T: Copy>(v: &Vec<T>) -> Vec<(T, T)> {
+    var out = vec_new<(T, T)>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i + 1 < n {
+        out.push((v[i], v[i + 1]));
+        i = i + 2;
+    }
+    return out;
+}
+
+pub fn hm_from_pairs<K: Copy, V: Copy>(pairs: &Vec<(K, V)>) -> HashMap<K, V> {
+    var map = hashmap_new<K, V>();
+    let n = pairs.len();
+    var i: i64 = 0;
+    while i < n {
+        let pair = pairs[i];
+        map.insert(pair.0, pair.1);
+        i = i + 1;
+    }
+    return map;
+}
+
+pub fn hm_merge_pairs<K: Copy, V: Copy>(dst: &mut HashMap<K, V>, pairs: &Vec<(K, V)>) {
+    let n = pairs.len();
+    var i: i64 = 0;
+    while i < n {
+        let pair = pairs[i];
+        dst.insert(pair.0, pair.1);
+        i = i + 1;
+    }
+}
+
+pub fn hm_contains_all<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>) -> bool {
+    let n = keys.len();
+    var i: i64 = 0;
+    while i < n {
+        if !map.contains_key(&keys[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn hm_count_present<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>) -> i64 {
+    var count: i64 = 0;
+    let n = keys.len();
+    var i: i64 = 0;
+    while i < n {
+        if map.contains_key(&keys[i]) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+pub fn hm_collect_values<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>, default_val: V) -> Vec<V> {
+    var out = vec_new<V>();
+    let n = keys.len();
+    var i: i64 = 0;
+    while i < n {
+        out.push(map.get_or(&keys[i], default_val));
+        i = i + 1;
+    }
+    return out;
+}
