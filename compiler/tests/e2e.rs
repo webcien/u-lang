@@ -4437,6 +4437,316 @@ fn e2e_scientific_floats_utf8_and_hashmap_iter_zero_leaks() {
     );
 }
 
+#[test]
+fn e2e_wasm32_allocator_stress_over_1mib() {
+    let src = r#"
+        fn make_and_sum(iter: i64, count: i64) -> i64 {
+            var v = vec_new<i64>();
+            var i: i64 = 0;
+            while i < count {
+                v.push(iter + i);
+                i = i + 1;
+            }
+            var sum: i64 = 0;
+            var j: i64 = 0;
+            while j < v.len() {
+                sum = sum + v[j];
+                j = j + 1;
+            }
+            return sum;
+        }
+
+        fn check_two_live(count: i64) -> i64 {
+            var a = vec_new<i64>();
+            var b = vec_new<i64>();
+            var i: i64 = 0;
+            while i < count {
+                a.push(i + 1);
+                b.push(count - i);
+                i = i + 1;
+            }
+            var sum: i64 = 0;
+            var j: i64 = 0;
+            while j < count {
+                sum = sum + a[j] + b[j];
+                j = j + 1;
+            }
+            return sum;
+        }
+
+        fn main() {
+            // 20 iterations of 16,384 i64 elements (128 KiB final buffer each):
+            // ~2.5 MiB final-buffer churn (> 1 MiB initial pool) plus intermediate
+            // doubling reallocations, verifying u_dealloc coalescing and reuse.
+            var total: i64 = 0;
+            var iter: i64 = 0;
+            while iter < 20 {
+                total = total + make_and_sum(iter, 16384);
+                iter = iter + 1;
+            }
+            // Two simultaneously live 256 KiB Vec<i64> buffers (512 KiB live together).
+            let pair_sum: i64 = check_two_live(32768);
+            print(total);
+            print(pair_sum);
+            print("OK");
+        }
+    "#;
+
+    let compiled =
+        u_compiler::compile_to_wasm_c(src, true).expect("WASM allocator stress C codegen failed");
+
+    // Verify freestanding free-list allocator is emitted with zero libc headers.
+    assert!(
+        compiled.c_code.contains("u_blk_t"),
+        "expected coalescing free-list block struct u_blk_t in generated C"
+    );
+    assert!(
+        compiled.c_code.contains("u_dealloc"),
+        "expected u_dealloc in generated C"
+    );
+    assert!(
+        compiled.c_code.contains("__builtin_wasm_memory_grow"),
+        "expected __builtin_wasm_memory_grow in generated C"
+    );
+    assert!(!compiled.c_code.contains("#include <stdio.h>"));
+    assert!(!compiled.c_code.contains("#include <stdlib.h>"));
+    assert!(!compiled.c_code.contains("#include <string.h>"));
+
+    // Expected deterministic checksums:
+    // - total = sum_{iter=0..19} sum_{i=0..16383} (iter + i)
+    //         = 16384 * (19 * 20 / 2) + 20 * (16383 * 16384 / 2)
+    //         = 3112960 + 2684190720 = 2687303680
+    // - pair_sum = sum_{i=0..32767} ((i + 1) + (32768 - i))
+    //            = 32768 * 32769 = 1073774592
+    let expected_lines = "2687303680\n1073774592\nOK";
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("u-e2e-wasm-alloc-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("alloc_stress.c");
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    // Always compile and execute the real emitted coalescing free-list allocator on the host
+    // so this test runs even on machines without zig/node.
+    let wrapper_path = tmp_dir.join("host_wrapper.c");
+    let host_bin = tmp_dir.join(if cfg!(windows) {
+        "alloc_stress_host.exe"
+    } else {
+        "alloc_stress_host"
+    });
+    let host_wrapper = r#"#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-attributes"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wattributes"
+#endif
+
+void u_host_log(const char* ptr, uint32_t len) {
+    fwrite(ptr, 1u, (size_t)len, stdout);
+    fputc('\n', stdout);
+}
+
+#include "alloc_stress.c"
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+int main(void) {
+    return (int)u_main();
+}
+"#;
+    std::fs::write(&wrapper_path, host_wrapper).unwrap();
+
+    let (cc, cc_prefix) = find_cc();
+    let mut host_cmd = Command::new(&cc);
+    for arg in &cc_prefix {
+        host_cmd.arg(arg);
+    }
+    let host_compile = host_cmd
+        .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(&wrapper_path)
+        .arg("-o")
+        .arg(&host_bin)
+        .output()
+        .expect("failed to invoke host C compiler for wasm allocator stress test");
+    assert!(
+        host_compile.status.success(),
+        "host C compile of wasm allocator stress test failed:\nstderr:\n{}\n\ngenerated C:\n{}",
+        String::from_utf8_lossy(&host_compile.stderr),
+        compiled.c_code
+    );
+
+    let host_run = Command::new(&host_bin)
+        .output()
+        .expect("failed to run host wasm allocator stress binary");
+    assert!(
+        host_run.status.success(),
+        "host wasm allocator stress binary exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+        host_run.status.code(),
+        String::from_utf8_lossy(&host_run.stdout),
+        String::from_utf8_lossy(&host_run.stderr)
+    );
+    let host_stdout = String::from_utf8_lossy(&host_run.stdout)
+        .replace("\r\n", "\n")
+        .trim()
+        .to_string();
+    assert_eq!(host_stdout, expected_lines);
+
+    // When zig is available, also compile for wasm32-freestanding and execute with node if present.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let zig_exe = if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        Some(PathBuf::from("zig"))
+    } else {
+        let exe_name = if cfg!(windows) { "zig.exe" } else { "zig" };
+        std::fs::read_dir(repo_root.join("zig"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path().join(exe_name))
+                    .find(|p| p.is_file())
+            })
+    };
+
+    if let Some(zig) = zig_exe {
+        let wasm_path = tmp_dir.join("alloc_stress.wasm");
+        let status = Command::new(&zig)
+            .args([
+                "cc",
+                "-target",
+                "wasm32-freestanding",
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-nostdlib",
+                "-shared",
+                "-Wl,--export-dynamic",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&wasm_path)
+            .output()
+            .expect("failed to invoke zig cc for wasm32 allocator stress");
+        assert!(
+            status.status.success(),
+            "zig cc wasm32 allocator stress failed:\nstderr:\n{}\n\ngenerated C:\n{}",
+            String::from_utf8_lossy(&status.stderr),
+            compiled.c_code
+        );
+
+        let wasm_bytes = std::fs::read(&wasm_path).unwrap();
+        assert!(wasm_bytes.starts_with(b"\0asm"));
+        assert!(wasm_bytes.len() > 100);
+
+        let has_node = Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_node {
+            let runner = format!(
+                r#"
+const fs = require("fs");
+const bytes = fs.readFileSync({:?});
+const logs = [];
+(async () => {{
+  let mem = null;
+  const {{ instance }} = await WebAssembly.instantiate(bytes, {{
+    env: {{
+      u_host_log(ptr, len) {{
+        const view = new Uint8Array(mem.buffer, ptr, len);
+        logs.push(new TextDecoder().decode(view));
+      }}
+    }}
+  }});
+  mem = instance.exports.memory;
+  const rc = instance.exports.u_main ? instance.exports.u_main() : instance.exports.main();
+  console.log("RC=" + rc);
+  console.log(logs.join("\n"));
+}})();
+"#,
+                wasm_path.to_string_lossy().to_string()
+            );
+            let run_out = Command::new("node")
+                .arg("-e")
+                .arg(runner)
+                .output()
+                .expect("failed to run node for wasm32 allocator stress");
+            assert!(
+                run_out.status.success(),
+                "node wasm32 allocator stress failed:\n{}",
+                String::from_utf8_lossy(&run_out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&run_out.stdout)
+                .replace("\r\n", "\n")
+                .trim()
+                .to_string();
+            assert_eq!(stdout, format!("RC=0\n{}", expected_lines));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn e2e_actor_cancel_builtins_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        actor Worker {
+            var count: i32 = 0;
+            fn tick(&mut self, n: i32) {
+                self.count = self.count + n;
+            }
+            fn get(&self) -> i32 {
+                return self.count;
+            }
+        }
+
+        fn main() {
+            let w = spawn Worker;
+            print(actor_is_cancelled(w));
+            w.tick(7);
+            actor_cancel(w);
+            print(actor_is_cancelled(w));
+            print(w.get());
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(out.trim(), "false\ntrue\n7");
+
+    // Non-actor argument -> E0301
+    expect_error_code(
+        r#"
+        fn main() {
+            let x = 42;
+            actor_cancel(x);
+        }
+        "#,
+        "E0301",
+    );
+}
+
+
 
 
 

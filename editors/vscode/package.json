@@ -1,7 +1,7 @@
 {
   "name": "u-language",
   "displayName": "U Language",
-  "description": "Language support for U Language — syntax highlighting, IntelliSense, build and run",
+  "description": "Language support for U Language — syntax highlighting, IntelliSense (tuples, f-strings, macro_rules!, dyn Trait), debugging, and ul doc/repl/profile workflows",
   "version": "0.2.0",
   "publisher": "webcien",
   "engines": {
@@ -15,7 +15,13 @@
     "u",
     "u-lang",
     "systems",
-    "programming"
+    "programming",
+    "f-strings",
+    "tuples",
+    "macros",
+    "dyn-trait",
+    "lsp",
+    "dap"
   ],
   "repository": {
     "type": "git",
@@ -186,7 +192,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package"
+    "package": "npx --yes @vscode/vsce package --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^18.0.0",

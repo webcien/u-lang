@@ -1161,6 +1161,7 @@ typedef struct {
     u_actor_msg_t* head;
     u_actor_msg_t* tail;
     bool scheduled;
+    int cancelled;
 } u_actor_mbox_t;
 
 typedef struct u_actor_reg_node {
@@ -1236,6 +1237,26 @@ static inline void u_actor_call(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
     msg->done = false;
     u_actor_enqueue_mbox(mbox, msg);
     u_async_await_flag(&msg->done);
+}
+
+static inline U_MAYBE_UNUSED void u_actor_cancel(void* actor) {
+    if (!actor) return;
+    u_async_pool_ensure_init();
+    u_actor_mbox_t* mbox = (u_actor_mbox_t*)actor;
+    u_async_lock();
+    mbox->cancelled = 1;
+    u_async_broadcast_done();
+    u_async_unlock();
+}
+
+static inline U_MAYBE_UNUSED bool u_actor_is_cancelled(void* actor) {
+    if (!actor) return false;
+    u_async_pool_ensure_init();
+    u_actor_mbox_t* mbox = (u_actor_mbox_t*)actor;
+    u_async_lock();
+    bool cancelled = (mbox->cancelled != 0);
+    u_async_unlock();
+    return cancelled;
 }
 
 static inline void u_actor_registry_register(void* actor, void (*drop_fn)(void* actor)) {
@@ -5648,6 +5669,10 @@ static inline u_vec_String u_env_args(void) {
             "env_has" => format!("u_env_has({})", self.emit_expr(&args[0])),
             "time_now_ms" => "u_time_now_ms()".to_string(),
             "time_sleep_ms" => format!("u_time_sleep_ms((int64_t)({}))", self.emit_expr(&args[0])),
+            "actor_cancel" => format!("u_actor_cancel((void*)({}))", self.emit_expr(&args[0])),
+            "actor_is_cancelled" => {
+                format!("u_actor_is_cancelled((void*)({}))", self.emit_expr(&args[0]))
+            }
             "int_to_string" => format!("u_int_to_string((int64_t)({}))", self.emit_expr(&args[0])),
             "float_to_string" => {
                 format!("u_float_to_string((double)({}))", self.emit_expr(&args[0]))

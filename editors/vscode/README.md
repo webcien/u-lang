@@ -4,13 +4,13 @@ Official Visual Studio Code extension for U Language.
 
 ## Features
 
-- **Syntax Highlighting** — Full syntax highlighting for U Language
-- **Language Server** — IntelliSense, code completion, hover, and real compiler diagnostics
+- **Syntax Highlighting** — Full syntax highlighting for U Language, including f-strings (`f"..."`), native tuples, `macro_rules!`, `dyn Trait`, and scientific notation float literals (`1.0e-15`)
+- **Language Server** — IntelliSense, code completion (including tuple `.0`/`.1` field completions), hover, and real compiler diagnostics
 - **Go to Definition & Document Symbols** — Navigate functions, structs, traits, and actors
 - **Formatting** — Operator- and comment-safe formatting via `u-lsp`
 - **Snippets** — Common constructs (`main`, `fn`, `actor`, `if`, `for`, …)
 - **Build / Run / Check commands** — Compile and run directly from the editor
-- **Debugging (`u-dap`)** — Set breakpoints and press **F5** to debug `.ul` programs directly in VS Code
+- **Debugging (`u-dap`)** — Set breakpoints and press **F5** to debug `.ul` programs directly in VS Code (with tuple/enum pretty formatting)
 
 ## Installation
 
@@ -31,6 +31,8 @@ npm run compile
 npm run package
 code --install-extension u-language-0.2.0.vsix
 ```
+
+`npm run package` runs `npx --yes @vscode/vsce package --no-dependencies` to produce a standalone `.vsix` bundle.
 
 ## Requirements
 
@@ -57,6 +59,18 @@ Open the Command Palette (Ctrl+Shift+P) and run:
 - **U: Build** — Compile the current file
 - **U: Run** — Compile and run the current file
 - **U: Check** — Type-check without producing output
+- **U: Test File** — Run tests in the current file
+- **U: Lint File** — Run static lint checks on the current file
+
+## CLI Tools
+
+The `ul` CLI also provides:
+
+- `ul doc` — Generate Markdown/HTML documentation
+- `ul repl` — Interactive U Language REPL
+- `ul profile` — Profile compiled U programs
+- `ul build --emit-llvm` — Emit textual LLVM IR (`.ll`)
+- `--no-cache` — Bypass the incremental build cache (`target/u-cache/`)
 
 ## Debugging
 

@@ -311,6 +311,7 @@ void* u_alloc(size_t n) {
         tail = blk;
         blk = blk->next;
     }
+    (void)tail;
 #ifdef __wasm__
     if (aligned <= ~(size_t)0u - sizeof(u_blk_t)) {
         size_t needed = aligned + sizeof(u_blk_t);

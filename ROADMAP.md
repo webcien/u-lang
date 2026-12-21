@@ -47,7 +47,7 @@ All 14 core modules are implemented in `stdlib/`:
 - **Native C99 backend**: ISO C99 code generation compiled to static/native binaries (Linux, Windows, macOS)
 - **Optional LLVM IR backend**: textual LLVM IR emitter (`--emit-llvm`, `.ll`)
 - **WebAssembly backend**: freestanding `wasm32` target via `zig cc` with coalescing free-list allocator and `__builtin_wasm_memory_grow`
-- **Actor runtime**: FIFO actor mailboxes, actor scheduling, and cancellation/timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
+- **Actor runtime**: FIFO actor mailboxes, actor scheduling, and cancellation/timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`) plus U-Lang builtins (`actor_cancel`, `actor_is_cancelled`)
 - **Async & concurrency**: stackless async state machines and cooperative thread pool
 - **Native GUI DSL**: GUI widget DSL with native platform backends
 - **C FFI**: interop with C libraries (e.g., `printf`, `malloc`)
@@ -61,7 +61,7 @@ All 14 core modules are implemented in `stdlib/`:
 - **Docs, REPL & profiling**: `ul doc` (Markdown/HTML), `ul repl`, and `ul profile`
 - **Code quality**: formatter and static linter
 - **Testing**: `ul test` harness, deterministic lexer/parser fuzzing, and cross-feature e2e regression suite
-- **Editor support**: VS Code extension
+- **Editor support**: VS Code extension with `.vsix` packaging script (`npm run package`)
 
 ---
 
@@ -85,10 +85,11 @@ All 14 core modules are implemented in `stdlib/`:
 | **Stdlib** | `core`, `option`, `result`, `math` (`f64` trig/sqrt/exp/ln/pow), `str` (UTF-8 helpers), `collections` | ✅ Complete |
 | **Stdlib** | `fs`, `io`, `env`, `time`, `process`, `net`, `http`, `json` | ✅ Complete |
 | **Stdlib** | `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`, `HashMap` combinators (`keys()`/`entries()`) | ✅ Complete |
-| **Stdlib** | U-Lang wrappers for actor cancellation & timeouts | Planned |
+| **Stdlib** | Actor cancellation U-Lang builtins (`actor_cancel`, `actor_is_cancelled`) | ✅ Complete |
+| **Stdlib** | U-Lang wrappers for actor timeouts | Planned |
 | **Runtime** | ISO C99 native backend | ✅ Complete |
 | **Runtime** | WASM32 freestanding backend (`zig cc`) & coalescing free-list growable allocator | ✅ Complete |
-| **Runtime** | WASM32 > 1 MiB stress test | Planned |
+| **Runtime** | WASM32 > 1 MiB allocator stress test | ✅ Complete |
 | **Runtime** | FIFO actor mailboxes, cancellation & timeouts (C runtime API) | ✅ Complete |
 | **Runtime** | Stackless async state machines & cooperative thread pool | ✅ Complete |
 | **Runtime** | Native GUI DSL backends | ✅ Complete |
@@ -98,7 +99,7 @@ All 14 core modules are implemented in `stdlib/`:
 | **Tooling** | `u-lsp` (tuple `.0`/`.1` completions), `u-dap` (tuple/enum pretty formatting), VS Code extension | ✅ Complete |
 | **Tooling** | `ul doc` (Markdown/HTML), `ul repl`, `ul profile` | ✅ Complete |
 | **Tooling** | Formatter, linter, `ul test`, deterministic lexer/parser fuzzing & regression suite | ✅ Complete |
-| **Tooling** | VS Code `.vsix` release | Planned |
+| **Tooling** | VS Code `.vsix` packaging script (`npm run package`) | ✅ Complete |
 | **Compiler** | Incremental build cache (`target/u-cache/`, `--no-cache`) & parallel C TU compilation | ✅ Complete |
 | **Platforms** | Linux, Windows, macOS, WASM32 | ✅ Complete |
 | **Platforms** | Cross-target CI (`wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-linux-android`) | ✅ Complete |
@@ -109,9 +110,8 @@ All 14 core modules are implemented in `stdlib/`:
 ## Upcoming Roadmap
 
 ### Near-Term (Runtime & Stdlib Ergonomics)
-- U-Lang wrappers for actor cancellation & timeouts (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
-- WASM32 > 1 MiB heap stress test
-- VS Code `.vsix` packaged release
+- U-Lang wrappers for actor timeouts (`u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
+- Automated VS Code `.vsix` release artifact publishing
 
 ### Mid-Term (Language & Backend Depth)
 - Macro repetitions and hygiene for `macro_rules!`
