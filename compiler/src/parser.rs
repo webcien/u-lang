@@ -495,7 +495,7 @@ impl Parser {
             let m_start = self.expect(&TokenKind::Fn, "expected 'fn' in trait")?.span;
             let (m_name, _) = self.expect_ident("expected trait method name")?;
             self.expect(&TokenKind::LParen, "expected '(' after method name")?;
-            let params = self.parse_param_list(Some("Self"))?;
+            let (params, _) = self.parse_param_list(Some("Self"))?;
             self.expect(&TokenKind::RParen, "expected ')' after parameters")?;
             let return_type = if self.match_kind(&TokenKind::Arrow) {
                 self.parse_type()?
@@ -719,7 +719,7 @@ impl Parser {
         let (name, _) = self.expect_ident("expected function name")?;
         let type_params = self.parse_type_param_list()?;
         self.expect(&TokenKind::LParen, "expected '(' after function name")?;
-        let params = self.parse_param_list(self_type)?;
+        let (params, mut param_stmts) = self.parse_param_list(self_type)?;
         self.expect(&TokenKind::RParen, "expected ')' after parameters")?;
         let return_type = if self.match_kind(&TokenKind::Arrow) {
             self.parse_type()?
@@ -727,6 +727,12 @@ impl Parser {
             Type::Void
         };
         let (body, end) = self.parse_block()?;
+        let body = if param_stmts.is_empty() {
+            body
+        } else {
+            param_stmts.extend(body);
+            param_stmts
+        };
         let id = self.alloc_id();
         Ok(FunctionDecl {
             id,
@@ -742,10 +748,14 @@ impl Parser {
         })
     }
 
-    fn parse_param_list(&mut self, self_type: Option<&str>) -> Result<Vec<Param>, Diagnostic> {
+    fn parse_param_list(
+        &mut self,
+        self_type: Option<&str>,
+    ) -> Result<(Vec<Param>, Vec<Statement>), Diagnostic> {
         let mut params = Vec::new();
+        let mut prologue = Vec::new();
         if self.check(&TokenKind::RParen) {
-            return Ok(params);
+            return Ok((params, prologue));
         }
         loop {
             let p_start = self.peek().span;
@@ -800,6 +810,33 @@ impl Parser {
                     is_self: true,
                     span: p_start.merge(p_end),
                 });
+            } else if self.match_kind(&TokenKind::LParen) {
+                let bindings = self.parse_tuple_pattern(false)?;
+                self.expect(&TokenKind::Colon, "expected ':' after tuple parameter pattern")?;
+                let ty = self.parse_type()?;
+                let p_end = self.previous().span;
+                let param_span = p_start.merge(p_end);
+                let synth_name = format!("__u_param_{}", params.len());
+                params.push(Param {
+                    name: synth_name.clone(),
+                    ty: ty.clone(),
+                    is_self: false,
+                    span: param_span,
+                });
+                let ident_expr = Expression {
+                    id: self.alloc_id(),
+                    kind: ExprKind::Ident(synth_name),
+                    span: param_span,
+                };
+                prologue.push(Statement {
+                    id: self.alloc_id(),
+                    kind: StmtKind::LetTuple {
+                        bindings,
+                        ty: Some(ty),
+                        value: ident_expr,
+                    },
+                    span: param_span,
+                });
             } else {
                 let (p_name, _) = self.expect_ident("expected parameter name")?;
                 self.expect(&TokenKind::Colon, "expected ':' after parameter name")?;
@@ -820,7 +857,7 @@ impl Parser {
                 break; // allow trailing comma
             }
         }
-        Ok(params)
+        Ok((params, prologue))
     }
 
     // ==================== Types ====================
@@ -1073,6 +1110,40 @@ impl Parser {
         }
     }
 
+    fn parse_tuple_pattern(&mut self, outer_mut: bool) -> Result<Vec<TuplePattern>, Diagnostic> {
+        let mut bindings = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+            let elem_mut = if self.match_kind(&TokenKind::Mut) {
+                true
+            } else {
+                outer_mut
+            };
+            if self.match_kind(&TokenKind::LParen) {
+                let inner = self.parse_tuple_pattern(elem_mut)?;
+                bindings.push(TuplePattern::Tuple(inner));
+            } else {
+                let (bname, _) =
+                    self.expect_ident("expected binding name or '_' in tuple destructuring")?;
+                if bname == "_" {
+                    bindings.push(TuplePattern::Wildcard);
+                } else {
+                    bindings.push(TuplePattern::Ident {
+                        name: bname,
+                        mutable: elem_mut,
+                    });
+                }
+            }
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(
+            &TokenKind::RParen,
+            "expected ')' after tuple destructuring bindings",
+        )?;
+        Ok(bindings)
+    }
+
     fn parse_let_or_var(&mut self) -> Result<Statement, Diagnostic> {
         let mut mutable = matches!(self.peek().kind, TokenKind::Var);
         let start = self.advance().span;
@@ -1080,24 +1151,7 @@ impl Parser {
             mutable = true; // also accept `let mut x = ...;`
         }
         if self.match_kind(&TokenKind::LParen) {
-            let mut bindings = Vec::new();
-            while !self.check(&TokenKind::RParen) && !self.is_at_end() {
-                let elem_mut = if self.match_kind(&TokenKind::Mut) {
-                    true
-                } else {
-                    mutable
-                };
-                let (bname, _) =
-                    self.expect_ident("expected binding name or '_' in tuple destructuring")?;
-                bindings.push((bname, elem_mut));
-                if !self.match_kind(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(
-                &TokenKind::RParen,
-                "expected ')' after tuple destructuring bindings",
-            )?;
+            let bindings = self.parse_tuple_pattern(mutable)?;
             let ty = if self.match_kind(&TokenKind::Colon) {
                 Some(self.parse_type()?)
             } else {
@@ -1264,7 +1318,23 @@ impl Parser {
     }
 
     fn parse_match_pattern(&mut self) -> Result<MatchPattern, Diagnostic> {
+        self.parse_match_pattern_inner(false)
+    }
+
+    fn parse_match_pattern_inner(&mut self, in_tuple: bool) -> Result<MatchPattern, Diagnostic> {
         match self.peek().kind.clone() {
+            TokenKind::LParen => {
+                self.advance();
+                let mut elems = Vec::new();
+                while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+                    elems.push(self.parse_match_pattern_inner(true)?);
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "expected ')' after tuple pattern")?;
+                return Ok(MatchPattern::Tuple(elems));
+            }
             TokenKind::Int(n) => {
                 self.advance();
                 return Ok(MatchPattern::Literal(Literal::Int(n)));
@@ -1313,6 +1383,9 @@ impl Parser {
             self.expect_ident("expected match pattern (literal, variant name, or '_')")?;
         if first == "_" {
             return Ok(MatchPattern::Wildcard);
+        }
+        if in_tuple && !self.check(&TokenKind::ColonColon) && !self.check(&TokenKind::LParen) {
+            return Ok(MatchPattern::Ident(first));
         }
         let (enum_name, variant_name) = if self.match_kind(&TokenKind::ColonColon) {
             let (v, _) = self.expect_ident("expected variant name after '::'")?;

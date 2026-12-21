@@ -375,7 +375,7 @@ pub enum StmtKind {
         value: Expression,
     },
     LetTuple {
-        bindings: Vec<(String, bool)>,
+        bindings: Vec<TuplePattern>,
         ty: Option<Type>,
         value: Expression,
     },
@@ -422,6 +422,14 @@ pub struct MatchArm {
     pub span: Span,
 }
 
+/// Pattern element for nested tuple destructuring in `let` and function parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TuplePattern {
+    Ident { name: String, mutable: bool },
+    Wildcard,
+    Tuple(Vec<TuplePattern>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MatchPattern {
     /// `EnumName::Variant` or `EnumName::Variant(binding)` (or shorthand `Variant` / `Variant(binding)`)
@@ -432,6 +440,10 @@ pub enum MatchPattern {
     },
     /// Literal pattern (`0`, `-1`, `true`, `false`, `"GET"`)
     Literal(Literal),
+    /// Tuple pattern (`(0, y)`, `(x, _)`, `((a, b), c)`)
+    Tuple(Vec<MatchPattern>),
+    /// Binding pattern inside a tuple pattern (`x` in `(0, x)`)
+    Ident(String),
     /// `_` wildcard arm
     Wildcard,
 }

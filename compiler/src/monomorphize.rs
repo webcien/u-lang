@@ -686,6 +686,60 @@ impl Monomorphizer {
         }
     }
 
+    fn bind_tuple_pattern_types(env: &mut InferEnv, bindings: &[TuplePattern], ty: Option<Type>) {
+        if let Some(Type::Tuple(elems)) = ty {
+            for (pat, elem_ty) in bindings.iter().zip(elems.into_iter()) {
+                match pat {
+                    TuplePattern::Ident { name, .. } => {
+                        if name != "_" {
+                            env.bind(name.clone(), elem_ty);
+                        }
+                    }
+                    TuplePattern::Wildcard => {}
+                    TuplePattern::Tuple(inner) => {
+                        Self::bind_tuple_pattern_types(env, inner, Some(elem_ty));
+                    }
+                }
+            }
+        }
+    }
+
+    fn bind_match_pattern_types(
+        &self,
+        env: &mut InferEnv,
+        pattern: &MatchPattern,
+        scr_ty: Option<&Type>,
+    ) {
+        match pattern {
+            MatchPattern::Variant {
+                variant_name,
+                binding: Some(bname),
+                ..
+            } => {
+                if bname != "_" {
+                    if let Some(pty) = self.infer_match_binding_type(scr_ty, variant_name) {
+                        env.bind(bname.clone(), pty);
+                    }
+                }
+            }
+            MatchPattern::Ident(name) => {
+                if name != "_" {
+                    if let Some(t) = scr_ty {
+                        env.bind(name.clone(), t.clone());
+                    }
+                }
+            }
+            MatchPattern::Tuple(pats) => {
+                if let Some(Type::Tuple(elems)) = scr_ty {
+                    for (pat, elem_ty) in pats.iter().zip(elems.iter()) {
+                        self.bind_match_pattern_types(env, pat, Some(elem_ty));
+                    }
+                }
+            }
+            MatchPattern::Variant { .. } | MatchPattern::Literal(_) | MatchPattern::Wildcard => {}
+        }
+    }
+
     fn infer_expr_type(&self, expr: &Expression, env: &InferEnv) -> Option<Type> {
         match &expr.kind {
             ExprKind::Literal(lit) => Some(match lit {
@@ -732,19 +786,11 @@ impl Monomorphizer {
                         scopes: env.scopes.clone(),
                     };
                     arm_env.enter();
-                    if let MatchPattern::Variant {
-                        variant_name,
-                        binding: Some(bname),
-                        ..
-                    } = &arm.pattern
+                    if let MatchPattern::Variant { .. }
+                    | MatchPattern::Tuple(_)
+                    | MatchPattern::Ident(_) = &arm.pattern
                     {
-                        if bname != "_" {
-                            if let Some(pty) =
-                                self.infer_match_binding_type(scr_ty.as_ref(), variant_name)
-                            {
-                                arm_env.bind(bname.clone(), pty);
-                            }
-                        }
+                        self.bind_match_pattern_types(&mut arm_env, &arm.pattern, scr_ty.as_ref());
                     }
                     if let Some(t) = self.infer_expr_type(&arm.value, &arm_env) {
                         return Some(t);
@@ -784,13 +830,7 @@ impl Monomorphizer {
                             let tup_ty = ty
                                 .clone()
                                 .or_else(|| self.infer_expr_type(value, &block_env));
-                            if let Some(Type::Tuple(elems)) = tup_ty {
-                                for ((name, _), elem_ty) in bindings.iter().zip(elems.into_iter()) {
-                                    if name != "_" {
-                                        block_env.bind(name.clone(), elem_ty);
-                                    }
-                                }
-                            }
+                            Self::bind_tuple_pattern_types(&mut block_env, bindings, tup_ty);
                         }
                         _ => {}
                     }
@@ -1169,13 +1209,7 @@ impl Monomorphizer {
                 let tup_ty = rw_ty
                     .clone()
                     .or_else(|| self.infer_expr_type(&rw_val, env));
-                if let Some(Type::Tuple(elems)) = tup_ty {
-                    for ((name, _), elem_ty) in bindings.iter().zip(elems.into_iter()) {
-                        if name != "_" {
-                            env.bind(name.clone(), elem_ty);
-                        }
-                    }
-                }
+                Self::bind_tuple_pattern_types(env, &bindings, tup_ty);
                 StmtKind::LetTuple {
                     bindings,
                     ty: rw_ty,
@@ -1224,20 +1258,7 @@ impl Monomorphizer {
                         }
                         env.enter();
                         // Bind payload variable type if known so generic calls inside match arms infer!
-                        if let MatchPattern::Variant {
-                            variant_name,
-                            binding: Some(bname),
-                            ..
-                        } = &arm.pattern
-                        {
-                            if bname != "_" {
-                                if let Some(pty) =
-                                    self.infer_match_binding_type(scr_ty.as_ref(), variant_name)
-                                {
-                                    env.bind(bname.clone(), pty);
-                                }
-                            }
-                        }
+                        self.bind_match_pattern_types(env, &arm.pattern, scr_ty.as_ref());
                         arm.body = arm
                             .body
                             .into_iter()
@@ -1586,20 +1607,7 @@ impl Monomorphizer {
                             scopes: env.scopes.clone(),
                         };
                         arm_env.enter();
-                        if let MatchPattern::Variant {
-                            variant_name,
-                            binding: Some(bname),
-                            ..
-                        } = &arm.pattern
-                        {
-                            if bname != "_" {
-                                if let Some(pty) =
-                                    self.infer_match_binding_type(scr_ty.as_ref(), variant_name)
-                                {
-                                    arm_env.bind(bname.clone(), pty);
-                                }
-                            }
-                        }
+                        self.bind_match_pattern_types(&mut arm_env, &arm.pattern, scr_ty.as_ref());
                         arm.value = self.rewrite_expr(arm.value, subst, &arm_env, reallocate_ids);
                         arm
                     })

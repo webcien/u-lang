@@ -305,6 +305,63 @@ impl<'a> OwnershipChecker<'a> {
     }
 
     /// Returns `true` if control unconditionally diverges (`return` / `break` / `continue`).
+    fn bind_tuple_pattern_ownership(
+        &mut self,
+        pats: &[TuplePattern],
+        ty: &Type,
+        state: &mut FlowState,
+    ) {
+        if let Type::Tuple(elems) = ty {
+            for (pat, elem_ty) in pats.iter().zip(elems.iter()) {
+                match pat {
+                    TuplePattern::Wildcard => {}
+                    TuplePattern::Ident { name, mutable } => {
+                        state.bind(name.clone(), elem_ty.clone(), *mutable, false, None);
+                    }
+                    TuplePattern::Tuple(inner) => {
+                        self.bind_tuple_pattern_ownership(inner, elem_ty, state);
+                    }
+                }
+            }
+        }
+    }
+
+    fn bind_match_pattern_ownership(
+        &mut self,
+        pattern: &MatchPattern,
+        ty: &Type,
+        arm_id: NodeId,
+        state: &mut FlowState,
+    ) {
+        match pattern {
+            MatchPattern::Variant {
+                binding: Some(bname),
+                ..
+            } => {
+                if bname != "_" {
+                    if let Some((_, _, Some(bty))) = self.type_info.match_arm_info.get(&arm_id) {
+                        state.bind(bname.clone(), bty.clone(), false, false, None);
+                    }
+                }
+            }
+            MatchPattern::Ident(name) => {
+                if name != "_" {
+                    state.bind(name.clone(), ty.clone(), false, false, None);
+                }
+            }
+            MatchPattern::Tuple(pats) => {
+                if let Type::Tuple(elems) = ty {
+                    for (pat, elem_ty) in pats.iter().zip(elems.iter()) {
+                        self.bind_match_pattern_ownership(pat, elem_ty, arm_id, state);
+                    }
+                }
+            }
+            MatchPattern::Wildcard
+            | MatchPattern::Literal(_)
+            | MatchPattern::Variant { binding: None, .. } => {}
+        }
+    }
+
     fn check_stmts(&mut self, stmts: &[Statement], state: &mut FlowState, record_plan: bool) -> bool {
         let mut diverged = false;
         for stmt in stmts {
@@ -344,14 +401,14 @@ impl<'a> OwnershipChecker<'a> {
             } => {
                 self.check_expr(value, true, state, record_plan);
                 state.release_temp_borrows();
-                let elem_tys = match self.type_info.expr_types.get(&value.id).or(ty.as_ref()) {
-                    Some(Type::Tuple(elems)) => elems.clone(),
-                    _ => Vec::new(),
-                };
-                for ((name, mutable), elem_ty) in bindings.iter().zip(elem_tys.into_iter()) {
-                    if name != "_" {
-                        state.bind(name.clone(), elem_ty, *mutable, false, None);
-                    }
+                if let Some(tuple_ty) = self
+                    .type_info
+                    .expr_types
+                    .get(&value.id)
+                    .or(ty.as_ref())
+                    .cloned()
+                {
+                    self.bind_tuple_pattern_ownership(bindings, &tuple_ty, state);
                 }
                 false
             }
@@ -499,19 +556,7 @@ impl<'a> OwnershipChecker<'a> {
                 for arm in arms {
                     let mut arm_state = state.clone();
                     arm_state.enter_scope();
-                    if let MatchPattern::Variant {
-                        binding: Some(bname),
-                        ..
-                    } = &arm.pattern
-                    {
-                        if bname != "_" {
-                            if let Some((_, _, Some(bty))) =
-                                self.type_info.match_arm_info.get(&arm.id)
-                            {
-                                arm_state.bind(bname.clone(), bty.clone(), false, false, None);
-                            }
-                        }
-                    }
+                    self.bind_match_pattern_ownership(&arm.pattern, &scr_ty, arm.id, &mut arm_state);
                     let arm_div = self.check_stmts(&arm.body, &mut arm_state, record_plan);
                     let arm_drops = arm_state.exit_scope(self.type_info);
                     if record_plan {
@@ -975,19 +1020,7 @@ impl<'a> OwnershipChecker<'a> {
                 for arm in arms {
                     let mut arm_state = state.clone();
                     arm_state.enter_scope();
-                    if let MatchPattern::Variant {
-                        binding: Some(bname),
-                        ..
-                    } = &arm.pattern
-                    {
-                        if bname != "_" {
-                            if let Some((_, _, Some(bty))) =
-                                self.type_info.match_arm_info.get(&arm.id)
-                            {
-                                arm_state.bind(bname.clone(), bty.clone(), false, false, None);
-                            }
-                        }
-                    }
+                    self.bind_match_pattern_ownership(&arm.pattern, &scr_ty, arm.id, &mut arm_state);
                     self.check_expr(&arm.value, true, &mut arm_state, record_plan);
                     arm_state.release_temp_borrows();
                     let arm_drops = arm_state.exit_scope(self.type_info);

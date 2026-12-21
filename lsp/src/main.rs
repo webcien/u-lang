@@ -24,8 +24,8 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use u_compiler::ast::{
-    Declaration, ExprKind, Expression, FormatPart, ImportDecl, Literal, Program, Statement,
-    StmtKind, Type,
+    Declaration, ExprKind, Expression, FormatPart, ImportDecl, Literal, MatchPattern, Program,
+    Statement, StmtKind, TuplePattern, Type,
 };
 use u_compiler::diagnostics::{Diagnostic as CompilerDiag, Severity, Span};
 use u_compiler::formatter::{Formatter, FormatterConfig};
@@ -827,21 +827,94 @@ fn infer_expr_type(expr: &Expression, env: &HashMap<String, Type>) -> Option<Typ
     }
 }
 
-fn infer_tuple_elem_type(
-    elem_idx: usize,
-    annotated: Option<&Type>,
-    value: &Expression,
-    env: &HashMap<String, Type>,
-) -> Option<Type> {
-    if let Some(Type::Tuple(elems)) = annotated {
-        if let Some(t) = elems.get(elem_idx) {
-            return Some(t.clone());
+fn collect_tuple_pattern_bindings(
+    patterns: &[TuplePattern],
+    tuple_ty: Option<&Type>,
+    span: Span,
+    env: &mut HashMap<String, Type>,
+    out: &mut Vec<LocalBinding>,
+) {
+    let elem_tys = match tuple_ty {
+        Some(Type::Tuple(elems)) => Some(elems.as_slice()),
+        _ => None,
+    };
+    for (idx, pat) in patterns.iter().enumerate() {
+        let elem_ty = elem_tys.and_then(|elems| elems.get(idx));
+        match pat {
+            TuplePattern::Ident { name, mutable } => {
+                if name == "_" {
+                    continue;
+                }
+                if let Some(t) = elem_ty {
+                    env.insert(name.clone(), t.clone());
+                }
+                out.push(LocalBinding {
+                    name: name.clone(),
+                    ty: elem_ty.cloned(),
+                    mutable: *mutable,
+                    is_tuple_destructure: true,
+                    span,
+                });
+            }
+            TuplePattern::Wildcard => {}
+            TuplePattern::Tuple(nested) => {
+                collect_tuple_pattern_bindings(nested, elem_ty, span, env, out);
+            }
         }
     }
-    if let Some(Type::Tuple(elems)) = infer_expr_type(value, env) {
-        return elems.get(elem_idx).cloned();
+}
+
+fn collect_match_pattern_bindings(
+    pattern: &MatchPattern,
+    ty: Option<&Type>,
+    span: Span,
+    env: &mut HashMap<String, Type>,
+    out: &mut Vec<LocalBinding>,
+) {
+    match pattern {
+        MatchPattern::Tuple(elems) => {
+            let elem_tys = match ty {
+                Some(Type::Tuple(ts)) => Some(ts.as_slice()),
+                _ => None,
+            };
+            for (idx, elem) in elems.iter().enumerate() {
+                let elem_ty = elem_tys.and_then(|ts| ts.get(idx));
+                collect_match_pattern_bindings(elem, elem_ty, span, env, out);
+            }
+        }
+        MatchPattern::Ident(name) => {
+            if name == "_" {
+                return;
+            }
+            if let Some(t) = ty {
+                env.insert(name.clone(), t.clone());
+            }
+            out.push(LocalBinding {
+                name: name.clone(),
+                ty: ty.cloned(),
+                mutable: false,
+                is_tuple_destructure: false,
+                span,
+            });
+        }
+        MatchPattern::Variant {
+            binding: Some(name),
+            ..
+        } => {
+            if name != "_" {
+                out.push(LocalBinding {
+                    name: name.clone(),
+                    ty: None,
+                    mutable: false,
+                    is_tuple_destructure: false,
+                    span,
+                });
+            }
+        }
+        MatchPattern::Variant { binding: None, .. }
+        | MatchPattern::Literal(_)
+        | MatchPattern::Wildcard => {}
     }
-    None
 }
 
 fn collect_local_bindings_in_expr(
@@ -917,7 +990,15 @@ fn collect_local_bindings_in_expr(
         }
         ExprKind::Match { scrutinee, arms } => {
             collect_local_bindings_in_expr(scrutinee, env, out);
+            let scrut_ty = infer_expr_type(scrutinee, env);
             for arm in arms {
+                collect_match_pattern_bindings(
+                    &arm.pattern,
+                    scrut_ty.as_ref(),
+                    arm.span,
+                    env,
+                    out,
+                );
                 collect_local_bindings_in_expr(&arm.value, env, out);
             }
         }
@@ -976,22 +1057,14 @@ fn collect_local_bindings(
                 value,
             } => {
                 collect_local_bindings_in_expr(value, env, out);
-                for (idx, (bname, bmut)) in bindings.iter().enumerate() {
-                    if bname == "_" {
-                        continue;
-                    }
-                    let elem_ty = infer_tuple_elem_type(idx, ty.as_ref(), value, env);
-                    if let Some(ref t) = elem_ty {
-                        env.insert(bname.clone(), t.clone());
-                    }
-                    out.push(LocalBinding {
-                        name: bname.clone(),
-                        ty: elem_ty,
-                        mutable: *bmut,
-                        is_tuple_destructure: true,
-                        span: stmt.span,
-                    });
-                }
+                let resolved_ty = ty.clone().or_else(|| infer_expr_type(value, env));
+                collect_tuple_pattern_bindings(
+                    bindings,
+                    resolved_ty.as_ref(),
+                    stmt.span,
+                    env,
+                    out,
+                );
             }
             StmtKind::Assign { target, value } => {
                 collect_local_bindings_in_expr(target, env, out);
@@ -1010,7 +1083,15 @@ fn collect_local_bindings(
             }
             StmtKind::Match { scrutinee, arms } => {
                 collect_local_bindings_in_expr(scrutinee, env, out);
+                let scrut_ty = infer_expr_type(scrutinee, env);
                 for arm in arms {
+                    collect_match_pattern_bindings(
+                        &arm.pattern,
+                        scrut_ty.as_ref(),
+                        arm.span,
+                        env,
+                        out,
+                    );
                     collect_local_bindings(&arm.body, env, out);
                 }
             }

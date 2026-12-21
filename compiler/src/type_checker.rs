@@ -983,42 +983,9 @@ impl TypeChecker {
                     val_ty.clone()
                 };
                 match &final_ty {
-                    Type::Tuple(elems) => {
-                        if elems.len() != bindings.len() {
-                            self.error(
-                                "E0301",
-                                format!(
-                                    "tuple destructuring expects {} element(s), found tuple '{}' of length {}",
-                                    bindings.len(),
-                                    final_ty,
-                                    elems.len()
-                                ),
-                                stmt.span,
-                            );
-                        }
+                    Type::Tuple(_) => {
                         let mut seen = HashSet::new();
-                        for ((name, mutable), elem_ty) in bindings.iter().zip(elems.iter()) {
-                            if name != "_" {
-                                if !seen.insert(name.as_str()) {
-                                    self.error(
-                                        "E0208",
-                                        format!("duplicate binding '{}' in tuple pattern", name),
-                                        stmt.span,
-                                    );
-                                }
-                                if *elem_ty == Type::Void {
-                                    self.error(
-                                        "E0303",
-                                        format!(
-                                            "cannot bind variable '{}' to a void expression",
-                                            name
-                                        ),
-                                        stmt.span,
-                                    );
-                                }
-                                self.bind_local(name.clone(), elem_ty.clone(), *mutable);
-                            }
-                        }
+                        self.bind_tuple_pattern(bindings, &final_ty, stmt.span, &mut seen);
                     }
                     _ => {
                         self.error(
@@ -1090,6 +1057,22 @@ impl TypeChecker {
                             MatchPattern::Wildcard => {
                                 has_wildcard = true;
                             }
+                            MatchPattern::Ident(name) => {
+                                has_wildcard = true;
+                                if name != "_" {
+                                    self.bind_local(name.clone(), scr_ty.clone(), false);
+                                }
+                            }
+                            MatchPattern::Tuple(_) => {
+                                self.error(
+                                    "E0319",
+                                    format!(
+                                        "cannot use tuple pattern when matching on '{}'",
+                                        scr_ty
+                                    ),
+                                    arm.span,
+                                );
+                            }
                             MatchPattern::Literal(lit) => {
                                 self.check_literal_pattern(
                                     lit,
@@ -1130,6 +1113,70 @@ impl TypeChecker {
                             "E0320",
                             format!(
                                 "non-exhaustive match on '{}': add a '_' wildcard arm",
+                                scr_ty
+                            ),
+                            stmt.span,
+                        );
+                    }
+                    return all_arms_return;
+                }
+
+                if matches!(scr_ty, Type::Tuple(_)) {
+                    let mut has_wildcard = false;
+                    let mut all_arms_return = !arms.is_empty();
+
+                    for arm in arms {
+                        self.enter_scope();
+                        match &arm.pattern {
+                            MatchPattern::Wildcard => {
+                                has_wildcard = true;
+                            }
+                            MatchPattern::Ident(name) => {
+                                has_wildcard = true;
+                                if name != "_" {
+                                    self.bind_local(name.clone(), scr_ty.clone(), false);
+                                }
+                            }
+                            MatchPattern::Tuple(pats) => {
+                                if is_irrefutable_pattern(&arm.pattern) {
+                                    has_wildcard = true;
+                                }
+                                let mut seen = HashSet::new();
+                                self.check_tuple_match_pattern(pats, &scr_ty, arm.span, &mut seen);
+                            }
+                            MatchPattern::Literal(_) => {
+                                self.error(
+                                    "E0319",
+                                    format!(
+                                        "cannot use literal pattern when matching on tuple '{}'",
+                                        scr_ty
+                                    ),
+                                    arm.span,
+                                );
+                            }
+                            MatchPattern::Variant { .. } => {
+                                self.error(
+                                    "E0319",
+                                    format!(
+                                        "cannot use enum variant pattern when matching on tuple '{}'",
+                                        scr_ty
+                                    ),
+                                    arm.span,
+                                );
+                            }
+                        }
+                        let arm_ret = self.check_block_statements(&arm.body, ctx);
+                        if !arm_ret {
+                            all_arms_return = false;
+                        }
+                        self.exit_scope();
+                    }
+
+                    if !has_wildcard {
+                        self.error(
+                            "E0320",
+                            format!(
+                                "non-exhaustive match on '{}': add a '_' wildcard or irrefutable tuple arm",
                                 scr_ty
                             ),
                             stmt.span,
@@ -1185,6 +1232,26 @@ impl TypeChecker {
                             self.info
                                 .match_arm_info
                                 .insert(arm.id, (enum_name.clone(), None, None));
+                        }
+                        MatchPattern::Ident(name) => {
+                            self.error(
+                                "E0319",
+                                format!(
+                                    "cannot use binding pattern '{}' when matching on enum '{}'",
+                                    name, enum_name
+                                ),
+                                arm.span,
+                            );
+                        }
+                        MatchPattern::Tuple(_) => {
+                            self.error(
+                                "E0319",
+                                format!(
+                                    "cannot use tuple pattern when matching on enum '{}'",
+                                    enum_name
+                                ),
+                                arm.span,
+                            );
                         }
                         MatchPattern::Literal(_) => {
                             self.error(
@@ -1616,19 +1683,7 @@ impl TypeChecker {
                 for part in parts {
                     if let FormatPart::Expr(e) = part {
                         let part_ty = self.check_expr(e, None, ctx);
-                        let supported = matches!(
-                            part_ty,
-                            Type::I32
-                                | Type::I64
-                                | Type::F64
-                                | Type::Bool
-                                | Type::Str
-                                | Type::OwnedStr
-                        ) || matches!(
-                            &part_ty,
-                            Type::Ref { inner, .. } if **inner == Type::OwnedStr
-                        );
-                        if !supported {
+                        if !self.is_formattable_type(&part_ty) {
                             self.error(
                                 "E0301",
                                 format!(
@@ -2373,6 +2428,22 @@ impl TypeChecker {
                     MatchPattern::Wildcard => {
                         has_wildcard = true;
                     }
+                    MatchPattern::Ident(name) => {
+                        has_wildcard = true;
+                        if name != "_" {
+                            self.bind_local(name.clone(), scr_ty.clone(), false);
+                        }
+                    }
+                    MatchPattern::Tuple(_) => {
+                        self.error(
+                            "E0319",
+                            format!(
+                                "cannot use tuple pattern when matching on '{}'",
+                                scr_ty
+                            ),
+                            arm.span,
+                        );
+                    }
                     MatchPattern::Literal(lit) => {
                         self.check_literal_pattern(
                             lit,
@@ -2435,6 +2506,84 @@ impl TypeChecker {
             return unified_ty.unwrap_or(Type::Void);
         }
 
+        if matches!(scr_ty, Type::Tuple(_)) {
+            let mut has_wildcard = false;
+            let mut unified_ty: Option<Type> = expected.cloned();
+
+            for arm in arms {
+                self.enter_scope();
+                match &arm.pattern {
+                    MatchPattern::Wildcard => {
+                        has_wildcard = true;
+                    }
+                    MatchPattern::Ident(name) => {
+                        has_wildcard = true;
+                        if name != "_" {
+                            self.bind_local(name.clone(), scr_ty.clone(), false);
+                        }
+                    }
+                    MatchPattern::Tuple(pats) => {
+                        if is_irrefutable_pattern(&arm.pattern) {
+                            has_wildcard = true;
+                        }
+                        let mut seen = HashSet::new();
+                        self.check_tuple_match_pattern(pats, &scr_ty, arm.span, &mut seen);
+                    }
+                    MatchPattern::Literal(_) => {
+                        self.error(
+                            "E0319",
+                            format!(
+                                "cannot use literal pattern when matching on tuple '{}'",
+                                scr_ty
+                            ),
+                            arm.span,
+                        );
+                    }
+                    MatchPattern::Variant { .. } => {
+                        self.error(
+                            "E0319",
+                            format!(
+                                "cannot use enum variant pattern when matching on tuple '{}'",
+                                scr_ty
+                            ),
+                            arm.span,
+                        );
+                    }
+                }
+                let arm_ty = self.check_expr(&arm.value, unified_ty.as_ref(), ctx);
+                self.exit_scope();
+
+                match &unified_ty {
+                    None => unified_ty = Some(arm_ty),
+                    Some(exp_ty) => {
+                        if !self.types_compatible(exp_ty, &arm_ty) {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "match arms have incompatible types: expected '{}', found '{}'",
+                                    exp_ty, arm_ty
+                                ),
+                                arm.value.span,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if !has_wildcard {
+                self.error(
+                    "E0320",
+                    format!(
+                        "non-exhaustive match on '{}': add a '_' wildcard or irrefutable tuple arm",
+                        scr_ty
+                    ),
+                    span,
+                );
+            }
+
+            return unified_ty.unwrap_or(Type::Void);
+        }
+
         let (is_ref, ref_mut, enum_name) = match &scr_ty {
             Type::Named(n) => (false, false, n.clone()),
             Type::Ref { mutable, inner } => match inner.as_ref() {
@@ -2482,6 +2631,26 @@ impl TypeChecker {
                     self.info
                         .match_arm_info
                         .insert(arm.id, (enum_name.clone(), None, None));
+                }
+                MatchPattern::Ident(name) => {
+                    self.error(
+                        "E0319",
+                        format!(
+                            "cannot use binding pattern '{}' when matching on enum '{}'",
+                            name, enum_name
+                        ),
+                        arm.span,
+                    );
+                }
+                MatchPattern::Tuple(_) => {
+                    self.error(
+                        "E0319",
+                        format!(
+                            "cannot use tuple pattern when matching on enum '{}'",
+                            enum_name
+                        ),
+                        arm.span,
+                    );
                 }
                 MatchPattern::Literal(_) => {
                     self.error(
@@ -4007,6 +4176,167 @@ impl TypeChecker {
         self.scopes.pop();
     }
 
+    fn bind_tuple_pattern(
+        &mut self,
+        pats: &[TuplePattern],
+        ty: &Type,
+        span: Span,
+        seen: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Tuple(elems) => {
+                if elems.len() != pats.len() {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "tuple destructuring expects {} element(s), found tuple '{}' of length {}",
+                            pats.len(),
+                            ty,
+                            elems.len()
+                        ),
+                        span,
+                    );
+                }
+                for (pat, elem_ty) in pats.iter().zip(elems.iter()) {
+                    match pat {
+                        TuplePattern::Wildcard => {}
+                        TuplePattern::Ident { name, mutable } => {
+                            if !seen.insert(name.clone()) {
+                                self.error(
+                                    "E0208",
+                                    format!("duplicate binding '{}' in tuple pattern", name),
+                                    span,
+                                );
+                            }
+                            if *elem_ty == Type::Void {
+                                self.error(
+                                    "E0303",
+                                    format!(
+                                        "cannot bind variable '{}' to a void expression",
+                                        name
+                                    ),
+                                    span,
+                                );
+                            }
+                            self.bind_local(name.clone(), elem_ty.clone(), *mutable);
+                        }
+                        TuplePattern::Tuple(inner) => {
+                            self.bind_tuple_pattern(inner, elem_ty, span, seen);
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "E0301",
+                    format!(
+                        "cannot destructure non-tuple type '{}' in tuple let binding",
+                        ty
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
+    fn is_formattable_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::I32
+            | Type::I64
+            | Type::F64
+            | Type::Bool
+            | Type::Str
+            | Type::OwnedStr => true,
+            Type::Ref { inner, .. } => **inner == Type::OwnedStr,
+            Type::Tuple(elems) => elems.iter().all(|e| self.is_formattable_type(e)),
+            _ => false,
+        }
+    }
+
+    fn check_tuple_match_pattern(
+        &mut self,
+        pats: &[MatchPattern],
+        ty: &Type,
+        span: Span,
+        seen: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Tuple(elems) => {
+                if elems.len() != pats.len() {
+                    self.error(
+                        "E0301",
+                        format!(
+                            "tuple pattern expects {} element(s), found tuple '{}' of length {}",
+                            pats.len(),
+                            ty,
+                            elems.len()
+                        ),
+                        span,
+                    );
+                }
+                for (pat, elem_ty) in pats.iter().zip(elems.iter()) {
+                    match pat {
+                        MatchPattern::Wildcard => {}
+                        MatchPattern::Ident(name) => {
+                            if !seen.insert(name.clone()) {
+                                self.error(
+                                    "E0208",
+                                    format!("duplicate binding '{}' in tuple match pattern", name),
+                                    span,
+                                );
+                            }
+                            if *elem_ty == Type::Void {
+                                self.error(
+                                    "E0303",
+                                    format!(
+                                        "cannot bind variable '{}' to a void expression",
+                                        name
+                                    ),
+                                    span,
+                                );
+                            }
+                            self.bind_local(name.clone(), elem_ty.clone(), false);
+                        }
+                        MatchPattern::Literal(lit) => {
+                            let mut dummy_t = false;
+                            let mut dummy_f = false;
+                            self.check_literal_pattern(
+                                lit,
+                                elem_ty,
+                                span,
+                                &mut dummy_t,
+                                &mut dummy_f,
+                            );
+                        }
+                        MatchPattern::Tuple(inner) => {
+                            self.check_tuple_match_pattern(inner, elem_ty, span, seen);
+                        }
+                        MatchPattern::Variant { .. } => {
+                            self.error(
+                                "E0319",
+                                format!(
+                                    "cannot use enum variant pattern when matching on '{}'",
+                                    elem_ty
+                                ),
+                                span,
+                            );
+                        }
+                    }
+                }
+            }
+            other => {
+                self.error(
+                    "E0319",
+                    format!(
+                        "cannot use tuple pattern when matching on non-tuple type '{}'",
+                        other
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
     fn bind_local(&mut self, name: String, ty: Type, mutable: bool) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, LocalBinding { ty, mutable });
@@ -4062,6 +4392,14 @@ pub(crate) fn is_literal_match_type(ty: &Type) -> bool {
         ty,
         Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::OwnedStr
     ) || matches!(ty, Type::Ref { inner, .. } if **inner == Type::OwnedStr)
+}
+
+fn is_irrefutable_pattern(pat: &MatchPattern) -> bool {
+    match pat {
+        MatchPattern::Wildcard | MatchPattern::Ident(_) => true,
+        MatchPattern::Tuple(pats) => pats.iter().all(is_irrefutable_pattern),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -123,3 +123,65 @@ pub fn vec_find_first<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Option<T> {
     }
     return Option<T>::None;
 }
+
+pub fn vec_zip<T: Copy, U: Copy>(a: &Vec<T>, b: &Vec<U>) -> Vec<(T, U)> {
+    var out = vec_new<(T, U)>();
+    var n = a.len();
+    let nb = b.len();
+    if nb < n {
+        n = nb;
+    }
+    var i: i64 = 0;
+    while i < n {
+        out.push((a[i], b[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn vec_enumerate<T: Copy>(v: &Vec<T>) -> Vec<(i64, T)> {
+    var out = vec_new<(i64, T)>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        out.push((i, v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn vec_flat_map<T: Copy, U: Copy>(v: &Vec<T>, f: fn(T) -> Vec<U>) -> Vec<U> {
+    var out = vec_new<U>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        let chunk = f(v[i]);
+        let m = chunk.len();
+        var j: i64 = 0;
+        while j < m {
+            out.push(chunk[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn vec_sort_by<T: Copy>(v: &mut Vec<T>, less: fn(T, T) -> bool) {
+    let n = v.len();
+    var i: i64 = 1;
+    while i < n {
+        let key = v[i];
+        var j: i64 = i;
+        while j > 0 {
+            if less(key, v[j - 1]) {
+                v[j] = v[j - 1];
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        v[j] = key;
+        i = i + 1;
+    }
+}

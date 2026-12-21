@@ -139,6 +139,42 @@ impl Linter {
         self.lint_stmts(&f.body, bag);
     }
 
+    fn lint_tuple_pattern(
+        &self,
+        bindings: &[TuplePattern],
+        span: Span,
+        seen: &mut HashSet<String>,
+        bag: &mut DiagnosticBag,
+    ) {
+        for pat in bindings {
+            match pat {
+                TuplePattern::Wildcard => {}
+                TuplePattern::Ident { name, .. } => {
+                    if name == "_" {
+                        continue;
+                    }
+                    if self.config.check_naming_conventions && !is_snake_case(name) {
+                        bag.push(Diagnostic::warning(
+                            "W0204",
+                            format!("variable '{}' should use snake_case naming", name),
+                            Some(span),
+                        ));
+                    }
+                    if !seen.insert(name.clone()) {
+                        bag.push(Diagnostic::warning(
+                            "W0205",
+                            format!("duplicate binding '{}' in tuple destructuring", name),
+                            Some(span),
+                        ));
+                    }
+                }
+                TuplePattern::Tuple(inner) => {
+                    self.lint_tuple_pattern(inner, span, seen, bag);
+                }
+            }
+        }
+    }
+
     fn lint_stmts(&self, stmts: &[Statement], bag: &mut DiagnosticBag) {
         for stmt in stmts {
             match &stmt.kind {
@@ -149,25 +185,7 @@ impl Linter {
                     bindings, value, ..
                 } => {
                     let mut seen = HashSet::new();
-                    for (name, _) in bindings {
-                        if name == "_" {
-                            continue;
-                        }
-                        if self.config.check_naming_conventions && !is_snake_case(name) {
-                            bag.push(Diagnostic::warning(
-                                "W0204",
-                                format!("variable '{}' should use snake_case naming", name),
-                                Some(stmt.span),
-                            ));
-                        }
-                        if !seen.insert(name.as_str()) {
-                            bag.push(Diagnostic::warning(
-                                "W0205",
-                                format!("duplicate binding '{}' in tuple destructuring", name),
-                                Some(stmt.span),
-                            ));
-                        }
-                    }
+                    self.lint_tuple_pattern(bindings, stmt.span, &mut seen, bag);
                     self.lint_expr(value, bag);
                 }
                 StmtKind::Assign { target, value } => {

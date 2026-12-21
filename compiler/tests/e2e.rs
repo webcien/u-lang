@@ -3465,6 +3465,347 @@ const logs = [];
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn e2e_vec_tuple_combinators_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        import std.collections;
+
+        fn main() {
+            // 1. vec_zip with different-length vectors
+            var a = vec_new<i32>();
+            a.push(10);
+            a.push(20);
+            a.push(30);
+            a.push(40);
+
+            var b = vec_new<i32>();
+            b.push(1);
+            b.push(2);
+            b.push(3);
+
+            let zipped = vec_zip(&a, &b);
+            print(f"zip_len={zipped.len()}");
+            var i: i64 = 0;
+            while i < zipped.len() {
+                let p = zipped[i];
+                let (x, y) = p;
+                print(f"zip[{i}]=({p.0},{p.1})/{x},{y}");
+                i = i + 1;
+            }
+
+            // 2. vec_enumerate
+            let en = vec_enumerate(&b);
+            print(f"enum_len={en.len()}");
+            i = 0;
+            while i < en.len() {
+                let (idx, val) = en[i];
+                print(f"enum[{i}]=({idx},{val})");
+                i = i + 1;
+            }
+
+            // 3. vec_flat_map returning newly allocated Vec<i32> per element
+            let flat = vec_flat_map(&b, |x: i32| -> Vec<i32> {
+                var inner = vec_new<i32>();
+                inner.push(x);
+                inner.push(x * 10);
+                inner
+            });
+            print(f"flat_len={flat.len()}");
+            i = 0;
+            while i < flat.len() {
+                print(f"flat[{i}]={flat[i]}");
+                i = i + 1;
+            }
+
+            // 4. vec_sort_by ascending, descending, and empty vector
+            var nums = vec_new<i32>();
+            nums.push(5);
+            nums.push(1);
+            nums.push(4);
+            nums.push(2);
+            nums.push(3);
+
+            vec_sort_by(&mut nums, |x: i32, y: i32| x < y);
+            print(f"asc={nums[0]},{nums[1]},{nums[2]},{nums[3]},{nums[4]}");
+
+            vec_sort_by(&mut nums, |x: i32, y: i32| x > y);
+            print(f"desc={nums[0]},{nums[1]},{nums[2]},{nums[3]},{nums[4]}");
+
+            var empty = vec_new<i32>();
+            vec_sort_by(&mut empty, |x: i32, y: i32| x < y);
+            print(f"empty_len={empty.len()}");
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        [
+            "zip_len=3",
+            "zip[0]=(10,1)/10,1",
+            "zip[1]=(20,2)/20,2",
+            "zip[2]=(30,3)/30,3",
+            "enum_len=3",
+            "enum[0]=(0,1)",
+            "enum[1]=(1,2)",
+            "enum[2]=(2,3)",
+            "flat_len=6",
+            "flat[0]=1",
+            "flat[1]=10",
+            "flat[2]=2",
+            "flat[3]=20",
+            "flat[4]=3",
+            "flat[5]=30",
+            "asc=1,2,3,4,5",
+            "desc=5,4,3,2,1",
+            "empty_len=0",
+        ]
+        .join("\n")
+    );
+}
+
+#[test]
+fn e2e_tuples_advanced_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        fn add_pair((a, b): (i32, i32)) -> i32 {
+            return a + b;
+        }
+
+        fn nested_param(((a, _), flag): ((i32, String), bool)) -> i32 {
+            if flag {
+                return a * 10;
+            }
+            return a;
+        }
+
+        fn classify(p: (i32, i32)) -> str {
+            return match p {
+                (0, 0) => "origin",
+                (0, _) => "y-axis",
+                (_, 0) => "x-axis",
+                _ => "quadrant",
+            };
+        }
+
+        fn main() {
+            // 1. Nested destructuring with mut and zero-leak owned String discard
+            let deep = ((1, string_from("drop_inner")), (2, 3));
+            let ((mut a, _), (b, c)) = deep;
+            a += b + c;
+            print(f"nested={a}");
+
+            // 2. Function parameter destructuring (flat and nested with owned discard)
+            print(f"add_pair={add_pair((7, 8))}");
+            let np = nested_param(((4, string_from("gone")), true));
+            print(f"nested_param={np}");
+
+            // 3. Match expressions on tuples
+            print(classify((0, 0)));
+            print(classify((0, 5)));
+            print(classify((5, 0)));
+            print(classify((3, 4)));
+
+            // 4. Match statement on tuple with owned String binding (no double-free / no leak)
+            let labeled = (1, string_from("alpha"));
+            match labeled {
+                (1, name) => { print(f"matched={name}"); }
+                (_, _) => { print("other"); }
+            }
+
+            // 5. if let tuple destructuring
+            let pt = (0, 99);
+            if let (0, y) = pt {
+                print(f"if_let_y={y}");
+            }
+
+            let tagged = (42, string_from("discard_if_let"));
+            if let (tag, _) = tagged {
+                print(f"if_let_tag={tag}");
+            }
+
+            // 6. Direct f"{t}" interpolation of entire tuples (1-tuple, pair, nested, temp rvalue)
+            let one = (42,);
+            let pair = (10, 20);
+            let nested_fmt = ((1, true), string_from("ok"));
+            print(f"one={one}");
+            print(f"pair={pair}");
+            print(f"nested_fmt={nested_fmt}");
+            let tmp_s = string_from("tmp");
+            print(f"rval={(3, tmp_s)}");
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        [
+            "nested=6",
+            "add_pair=15",
+            "nested_param=40",
+            "origin",
+            "y-axis",
+            "x-axis",
+            "quadrant",
+            "matched=alpha",
+            "if_let_y=99",
+            "if_let_tag=42",
+            "one=(42,)",
+            "pair=(10, 20)",
+            "nested_fmt=((1, true), ok)",
+            "rval=(3, tmp)",
+        ]
+        .join("\n")
+    );
+
+    // Formatting a tuple containing a non-formattable struct -> E0301
+    expect_error_code(
+        r#"
+        type S { x: i32 }
+        fn main() {
+            let t = (1, S { x: 2 });
+            let s = f"{t}";
+            print(&s);
+        }
+        "#,
+        "E0301",
+    );
+}
+
+#[test]
+fn e2e_wasm32_tuples_advanced_execute() {
+    let src = r#"
+        fn sum_nested(((a, b), c): ((i32, i32), i32)) -> i32 {
+            return a + b + c;
+        }
+
+        fn main() {
+            let ((x, _), y) = ((10, string_from("drop")), 5);
+            print(x + y);
+            print(sum_nested(((1, 2), 3)));
+
+            let p = (0, 7);
+            match p {
+                (0, v) => { print(f"pair={p} v={v}"); }
+                _ => { print("no"); }
+            }
+        }
+    "#;
+
+    let compiled =
+        u_compiler::compile_to_wasm_c(src, true).expect("WASM advanced tuple codegen failed");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let zig_exe = if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        Some(PathBuf::from("zig"))
+    } else {
+        let exe_name = if cfg!(windows) { "zig.exe" } else { "zig" };
+        std::fs::read_dir(repo_root.join("zig"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path().join(exe_name))
+                    .find(|p| p.is_file())
+            })
+    };
+
+    let Some(zig) = zig_exe else {
+        return;
+    };
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("u-e2e-wasm-tup-adv-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("tuples_adv.c");
+    let wasm_path = tmp_dir.join("tuples_adv.wasm");
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let status = Command::new(&zig)
+        .args([
+            "cc",
+            "-target",
+            "wasm32-freestanding",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-nostdlib",
+            "-shared",
+            "-Wl,--export-dynamic",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to invoke zig cc for wasm32 advanced tuples");
+    assert!(
+        status.status.success(),
+        "zig cc wasm32 advanced tuples failed:\nstderr:\n{}\n\ngenerated C:\n{}",
+        String::from_utf8_lossy(&status.stderr),
+        compiled.c_code
+    );
+
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_node {
+        let runner = format!(
+            r#"
+const fs = require("fs");
+const bytes = fs.readFileSync({:?});
+const logs = [];
+(async () => {{
+  let mem = null;
+  const {{ instance }} = await WebAssembly.instantiate(bytes, {{
+    env: {{
+      u_host_log(ptr, len) {{
+        const view = new Uint8Array(mem.buffer, ptr, len);
+        logs.push(new TextDecoder().decode(view));
+      }}
+    }}
+  }});
+  mem = instance.exports.memory;
+  const rc = instance.exports.u_main ? instance.exports.u_main() : instance.exports.main();
+  console.log("RC=" + rc);
+  console.log(logs.join("\n"));
+}})();
+"#,
+            wasm_path.to_string_lossy().to_string()
+        );
+        let run_out = Command::new("node")
+            .arg("-e")
+            .arg(runner)
+            .output()
+            .expect("failed to run node for wasm32 advanced tuples");
+        assert!(
+            run_out.status.success(),
+            "node wasm32 advanced tuples failed:\n{}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout)
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string();
+        assert_eq!(stdout, "RC=0\n15\n6\npair=(0, 7) v=7");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
 
 
 

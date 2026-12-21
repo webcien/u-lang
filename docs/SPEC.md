@@ -27,6 +27,7 @@ This document specifies the implemented syntax, type system, ownership and borro
 - **Integer literals (`i32` / `i64`):** Decimal (`42`, `1_000_000`), hexadecimal (`0xFF_00`), and binary (`0b1010_0101`) with optional `_` separators.
 - **Floating-point literals (`f64`):** Decimal digits with fractional part (`3.14`, `1_000.5`).
 - **String literals (`str`):** Double-quoted UTF-8 strings (`"hello\n"`) supporting escapes `\n`, `\r`, `\t`, `\0`, `\\`, and `\"`.
+- **Format strings / F-strings (`String`):** Prefixed with `f"..."`, supporting `{expr}` interpolation (including direct tuple formatting `f"{t}"`) and literal brace escapes `{{` and `}}`. Produces an owned `String` with deterministic cleanup of intermediate temporaries (zero leaks).
 - **Boolean & null literals:** `true`, `false`, `null` (alias `nil`).
 
 ### 2.3 Keywords
@@ -74,7 +75,13 @@ This document specifies the implemented syntax, type system, ownership and borro
   };
   ```
 - **First-class functions & closures:** Function types `fn(A, B) -> R` accept top-level functions or inline closures (`|| 42`, `|x: i32| x + 1`, `|x: i32| -> i32 { ... }`). Closures capture outer `Copy` bindings by value in a zero-heap inline environment (`E0410` on non-`Copy` capture) and can be returned, curried, stored in structs/`Vec<fn(...)>`, and invoked directly (`make_adder(10)(5)`).
-- **Pattern matching & `if let`:** Matches enum variants (`Enum::Variant(binding)`), literal values (`i32`, `i64`, `bool`, `str`), and `_` wildcards (`E0320` on non-exhaustive `match`).
+- **Pattern matching & `if let`:** Matches enum variants (`Enum::Variant(binding)`), literal values (`i32`, `i64`, `bool`, `str`), tuple patterns (`(0, x)`, `(a, _)`, `((a, b), c)`), identifier bindings inside tuple patterns, and `_` wildcards (`E0320` on non-exhaustive `match`).
+- **F-Strings (`f"..."`):** Interpolated string literals evaluate embedded `{expr}` expressions (primitives, `str`/`String`, and native tuples directly via `f"{t}"`), escape literal braces with `{{` / `}}`, return an owned `String`, and deterministically drop any intermediate owned temporaries generated during formatting.
+- **Native Tuples:** Heterogeneous fixed-size product types `(T1, T2, ...)` and 1-tuples `(T,)` with trailing comma.
+  - Element indexing with `.0`, `.1`, and chained nested indexing `.0.1`.
+  - Flat and nested destructuring in `let` bindings (`let (a, b) = t;`, `let ((a, b), _) = nested;`) and function parameters (`fn f((a, b): (i32, i32)) -> i32`).
+  - Supported directly in `match` and `if let` patterns.
+  - `Copy` if and only if all element types are `Copy`; otherwise `Move` with automatic field-by-field drop.
 - **Loops:** `while cond { ... }`, `for i in start..end { ... }` (exclusive upper bound), and `for item in vec { ... }` (collection iteration), with `break` and `continue`.
 - **Error propagation (`?`):** Suffix `?` on `Option<T>` or `Result<T, E>` unwraps `Some`/`Ok` or returns `None`/`Err` from the enclosing function.
 - **Cross-module visibility (`pub`):** `pub` exports functions, constants, structs/types, enums, traits, and actors across modules; accessing a non-`pub` item from another module is a compile-time error (`E0325`).
@@ -165,6 +172,31 @@ import my_pkg.client;     // Dependency declared in ul.toml
 | `std.json` | JSON encoding and field-extraction helpers (`json_string`, `json_int`, etc.) |
 | `std.net` | Portable TCP networking (`TcpListener`, `TcpStream`) over Winsock2 / POSIX sockets |
 | `std.http` | Pure-U HTTP/1.1 request/response parsing, status constants, and client/server helpers |
+
+### 5.3 Standard Library Additions (Olas A & B + Combinators)
+
+- **`std.collections` (generic `Vec` combinators):**
+  - `vec_map<T: Copy, U>(v: &Vec<T>, f: fn(T) -> U) -> Vec<U>`
+  - `vec_filter<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Vec<T>`
+  - `vec_fold<T: Copy, A>(v: &Vec<T>, init: A, f: fn(A, T) -> A) -> A`
+  - `vec_any<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool`
+  - `vec_all<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool`
+  - `vec_count<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> i64`
+  - `vec_find_first<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Option<T>`
+  - `vec_zip<T: Copy, U: Copy>(a: &Vec<T>, b: &Vec<U>) -> Vec<(T, U)>`
+  - `vec_enumerate<T: Copy>(v: &Vec<T>) -> Vec<(i64, T)>`
+  - `vec_flat_map<T: Copy, U: Copy>(v: &Vec<T>, f: fn(T) -> Vec<U>) -> Vec<U>`
+  - `vec_sort_by<T: Copy>(v: &mut Vec<T>, less: fn(T, T) -> bool)`
+- **`std.math`:**
+  - `gcd(a: i64, b: i64) -> i64`, `lcm(a: i64, b: i64) -> i64`
+  - `pow_i64(base: i64, exp: i32) -> i64`, `clamp_i64(x: i64, lo: i64, hi: i64) -> i64`
+  - `is_even(n: i32) -> bool`, `is_odd(n: i32) -> bool`
+  - `is_even_i64(n: i64) -> bool`, `is_odd_i64(n: i64) -> bool`
+- **`std.str`:**
+  - `float_to_string(v: f64) -> String` (built-in wrapped by `f64_to_string`)
+  - `str_parse_float(s: &String) -> Result<f64, String>`
+  - `str_replace_all(s: &String, from: &String, to: &String) -> String`
+  - `str_to_uppercase(s: &String) -> String`, `str_to_lowercase(s: &String) -> String`
 
 ---
 

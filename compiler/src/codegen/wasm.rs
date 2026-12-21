@@ -2177,31 +2177,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 self.flush_pre_stmts();
                 self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &tup_ty), rhs));
                 self.emit_line(&format!("(void){};", tmp));
-                for (i, ((name, _mutable), elem_ty)) in
-                    bindings.iter().zip(elem_tys.iter()).enumerate()
-                {
-                    if name == "_" {
-                        if self.type_info.type_needs_drop(elem_ty) {
-                            let dcall = self.emit_drop_call(&format!("&{}.f{}", tmp, i), elem_ty);
-                            self.emit_line(&dcall);
-                        }
-                    } else {
-                        let cname = c_ident(name);
-                        let field_expr = format!("{}.f{}", tmp, i);
-                        self.emit_line(&format!(
-                            "{} = {};",
-                            self.param_to_c(&cname, elem_ty),
-                            field_expr
-                        ));
-                        self.emit_line(&format!("(void){};", cname));
-                        if self.type_info.type_needs_drop(elem_ty) {
-                            self.emit_line(&format!(
-                                "bool __drop_{0} = true; (void)__drop_{0};",
-                                cname
-                            ));
-                        }
-                    }
-                }
+                self.emit_let_tuple_pattern(bindings, &elem_tys, &tmp);
             }
             StmtKind::Assign { target, value } => {
                 if let Some((var_name, var_ty)) =
@@ -2385,6 +2361,45 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 self.emit_line("}");
                                 emitted_else = true;
                             }
+                            MatchPattern::Ident(_) => {
+                                if emitted_if {
+                                    self.emit_line("} else {");
+                                } else {
+                                    self.emit_line("{");
+                                }
+                                self.indent += 1;
+                                let mut arm_drops = Vec::new();
+                                let mut bind_lines = Vec::new();
+                                self.emit_match_pattern_bindings(
+                                    &arm.pattern,
+                                    &mtmp,
+                                    &scr_ty,
+                                    &mut arm_drops,
+                                    &mut bind_lines,
+                                );
+                                for line in bind_lines {
+                                    self.emit_line(&line);
+                                }
+                                for s in &arm.body {
+                                    self.emit_stmt(s);
+                                }
+                                let block_drops = self
+                                    .drop_plan
+                                    .block_exit_drops
+                                    .get(&(arm.id, 0))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if !block_drops.is_empty() {
+                                    self.emit_drops(&block_drops);
+                                }
+                                self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                                if drop_owned_scr {
+                                    self.emit_line(&format!("u_string_drop(&{});", mtmp));
+                                }
+                                self.indent -= 1;
+                                self.emit_line("}");
+                                emitted_else = true;
+                            }
                             MatchPattern::Literal(lit) => {
                                 let cond = emit_literal_match_cond_wasm(&mtmp, &scr_ty, lit);
                                 if !emitted_if {
@@ -2407,7 +2422,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 }
                                 self.indent -= 1;
                             }
-                            MatchPattern::Variant { .. } => {}
+                            MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => {}
                         }
                     }
                     if emitted_if && !emitted_else {
@@ -2420,6 +2435,89 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                         } else {
                             self.emit_line("}");
                         }
+                    }
+                    self.indent -= 1;
+                    self.emit_line("}");
+                    return;
+                }
+
+                if matches!(scr_ty, Type::Tuple(_)) {
+                    let scr_is_place = is_place_expr(scrutinee);
+                    let scr_val = self.emit_expr(scrutinee);
+                    self.flush_pre_stmts();
+                    let mtmp = self.next_tmp("match");
+                    let scr_moved = matches!(scrutinee.kind, ExprKind::Ident(_))
+                        && self.drop_plan.moved_ident_exprs.contains_key(&scrutinee.id);
+                    let drop_tuple_scr =
+                        (!scr_is_place || scr_moved) && self.type_info.type_needs_drop(&scr_ty);
+                    self.emit_line("{");
+                    self.indent += 1;
+                    self.emit_line(&format!(
+                        "{} = {};",
+                        self.param_to_c(&mtmp, &scr_ty),
+                        scr_val
+                    ));
+                    self.emit_line(&format!("(void){};", mtmp));
+                    let mut emitted_if = false;
+                    let mut emitted_else = false;
+                    for arm in arms {
+                        if emitted_else {
+                            break;
+                        }
+                        let cond = self.emit_match_pattern_cond(&arm.pattern, &mtmp, &scr_ty);
+                        let is_catch_all = cond == "true";
+                        if is_catch_all {
+                            if emitted_if {
+                                self.emit_line("} else {");
+                            } else {
+                                self.emit_line("{");
+                            }
+                            emitted_else = true;
+                        } else if !emitted_if {
+                            self.emit_line(&format!("if ({}) {{", cond));
+                            emitted_if = true;
+                        } else {
+                            self.emit_line(&format!("}} else if ({}) {{", cond));
+                        }
+                        self.indent += 1;
+                        let mut arm_drops = Vec::new();
+                        let mut bind_lines = Vec::new();
+                        self.emit_match_pattern_bindings(
+                            &arm.pattern,
+                            &mtmp,
+                            &scr_ty,
+                            &mut arm_drops,
+                            &mut bind_lines,
+                        );
+                        for line in bind_lines {
+                            self.emit_line(&line);
+                        }
+                        for s in &arm.body {
+                            self.emit_stmt(s);
+                        }
+                        let block_drops = self
+                            .drop_plan
+                            .block_exit_drops
+                            .get(&(arm.id, 0))
+                            .cloned()
+                            .unwrap_or_default();
+                        if !block_drops.is_empty() {
+                            self.emit_drops(&block_drops);
+                        }
+                        self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                        if is_catch_all {
+                            self.indent -= 1;
+                            self.emit_line("}");
+                        } else {
+                            self.indent -= 1;
+                        }
+                    }
+                    if emitted_if && !emitted_else {
+                        self.emit_line("}");
+                    }
+                    if drop_tuple_scr {
+                        let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                        self.emit_line(&dcall);
                     }
                     self.indent -= 1;
                     self.emit_line("}");
@@ -2461,13 +2559,32 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
 
                 let has_wildcard = arms
                     .iter()
-                    .any(|a| matches!(a.pattern, MatchPattern::Wildcard));
+                    .any(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)));
                 for arm in arms {
                     let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                     match &arm.pattern {
                         MatchPattern::Wildcard => {
                             self.emit_line("default: {");
                             self.indent += 1;
+                            if !is_ref && enum_needs_drop {
+                                self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                        }
+                        MatchPattern::Ident(_) => {
+                            self.emit_line("default: {");
+                            self.indent += 1;
+                            let mut arm_drops = Vec::new();
+                            let mut bind_lines = Vec::new();
+                            self.emit_match_pattern_bindings(
+                                &arm.pattern,
+                                &mtmp,
+                                &scr_ty,
+                                &mut arm_drops,
+                                &mut bind_lines,
+                            );
+                            for line in bind_lines {
+                                self.emit_line(&line);
+                            }
                             if !is_ref && enum_needs_drop {
                                 self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
                             }
@@ -2509,7 +2626,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
                             }
                         }
-                        MatchPattern::Literal(_) => {}
+                        MatchPattern::Literal(_) | MatchPattern::Tuple(_) => {}
                     }
 
                     for s in &arm.body {
@@ -3018,66 +3135,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 .cloned()
                                 .unwrap_or(Type::I32);
                             let val = self.emit_expr(e);
-                            match ty {
-                                Type::I32 | Type::I64 => {
-                                    let piece = self.next_tmp("fp");
-                                    self.pre_stmts.push(format!(
-                                        "u_string_t {} = u_int_to_string((int64_t)({}));",
-                                        piece, val
-                                    ));
-                                    self.pre_stmts.push(format!(
-                                        "u_string_append_str(&{}, &{});",
-                                        acc, piece
-                                    ));
-                                    self.pre_stmts.push(format!("u_string_drop(&{});", piece));
-                                }
-                                Type::F64 => {
-                                    let piece = self.next_tmp("fp");
-                                    self.pre_stmts.push(format!(
-                                        "u_string_t {} = u_float_to_string((double)({}));",
-                                        piece, val
-                                    ));
-                                    self.pre_stmts.push(format!(
-                                        "u_string_append_str(&{}, &{});",
-                                        acc, piece
-                                    ));
-                                    self.pre_stmts.push(format!("u_string_drop(&{});", piece));
-                                }
-                                Type::Bool => {
-                                    self.pre_stmts.push(format!(
-                                        "u_string_append_cstr(&{}, ({}) ? \"true\" : \"false\");",
-                                        acc, val
-                                    ));
-                                }
-                                Type::Str => {
-                                    self.pre_stmts.push(format!(
-                                        "u_string_append_cstr(&{}, {});",
-                                        acc, val
-                                    ));
-                                }
-                                Type::OwnedStr => {
-                                    if is_place_expr(e) {
-                                        self.pre_stmts.push(format!(
-                                            "u_string_append_str(&{}, &({}));",
-                                            acc, val
-                                        ));
-                                    } else {
-                                        let piece = self.next_tmp("fp");
-                                        self.pre_stmts
-                                            .push(format!("u_string_t {} = {};", piece, val));
-                                        self.pre_stmts.push(format!(
-                                            "u_string_append_str(&{}, &{});",
-                                            acc, piece
-                                        ));
-                                        self.pre_stmts.push(format!("u_string_drop(&{});", piece));
-                                    }
-                                }
-                                Type::Ref { ref inner, .. } if **inner == Type::OwnedStr => {
-                                    self.pre_stmts
-                                        .push(format!("u_string_append_str(&{}, {});", acc, val));
-                                }
-                                _ => {}
-                            }
+                            self.emit_format_expr_into_buf(&val, &ty, &acc, is_place_expr(e));
                         }
                     }
                 }
@@ -3314,6 +3372,70 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 self.pre_stmts.push("    }".to_string());
                                 emitted_else = true;
                             }
+                            MatchPattern::Ident(_) => {
+                                if emitted_if {
+                                    self.pre_stmts.push("    } else {".to_string());
+                                } else {
+                                    self.pre_stmts.push("    {".to_string());
+                                }
+                                let mut arm_drops = Vec::new();
+                                let mut bind_lines = Vec::new();
+                                self.emit_match_pattern_bindings(
+                                    &arm.pattern,
+                                    &mtmp,
+                                    &scr_ty,
+                                    &mut arm_drops,
+                                    &mut bind_lines,
+                                );
+                                for line in bind_lines {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                let saved = std::mem::take(&mut self.pre_stmts);
+                                let arm_val = self.emit_expr(&arm.value);
+                                let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                                for line in inner_pre {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                if is_void {
+                                    self.pre_stmts.push(format!("        {};", arm_val));
+                                } else {
+                                    self.pre_stmts
+                                        .push(format!("        {} = {};", res_var, arm_val));
+                                }
+                                let block_drops = self
+                                    .drop_plan
+                                    .block_exit_drops
+                                    .get(&(arm.id, 0))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                for (var_name, ty) in &block_drops {
+                                    if self.type_info.type_needs_drop(ty)
+                                        && !self.current_actor_state.contains(var_name)
+                                    {
+                                        let cname = c_ident(var_name);
+                                        let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                                        self.pre_stmts.push(format!(
+                                            "        if (__drop_{}) {{ {} }}",
+                                            cname, dcall
+                                        ));
+                                    }
+                                }
+                                for (cname, ty) in &arm_drops {
+                                    if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                        let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                                        self.pre_stmts.push(format!(
+                                            "        if (__drop_{0}) {{ {1} __drop_{0} = false; }}",
+                                            cname, dcall
+                                        ));
+                                    }
+                                }
+                                if drop_owned_scr {
+                                    self.pre_stmts
+                                        .push(format!("        u_string_drop(&{});", mtmp));
+                                }
+                                self.pre_stmts.push("    }".to_string());
+                                emitted_else = true;
+                            }
                             MatchPattern::Literal(lit) => {
                                 let cond = emit_literal_match_cond_wasm(&mtmp, &scr_ty, lit);
                                 if !emitted_if {
@@ -3356,7 +3478,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                     }
                                 }
                             }
-                            MatchPattern::Variant { .. } => {}
+                            MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => {}
                         }
                     }
                     if emitted_if && !emitted_else {
@@ -3370,6 +3492,127 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 .to_string(),
                         );
                         self.pre_stmts.push("    }".to_string());
+                    }
+                    self.pre_stmts.push("}".to_string());
+                    return if is_void {
+                        "((void)0)".to_string()
+                    } else {
+                        res_var
+                    };
+                }
+
+                if matches!(scr_ty, Type::Tuple(_)) {
+                    let scr_is_place = is_place_expr(scrutinee);
+                    let scr_val = self.emit_expr(scrutinee);
+                    let mtmp = self.next_tmp("mscr");
+                    let res_var = self.next_tmp("mres");
+                    let is_void = res_ty == Type::Void;
+                    let scr_moved = matches!(scrutinee.kind, ExprKind::Ident(_))
+                        && self.drop_plan.moved_ident_exprs.contains_key(&scrutinee.id);
+                    let drop_tuple_scr =
+                        (!scr_is_place || scr_moved) && self.type_info.type_needs_drop(&scr_ty);
+                    if !is_void {
+                        self.pre_stmts
+                            .push(format!("{};", self.param_to_c(&res_var, &res_ty)));
+                    }
+                    self.pre_stmts.push("{".to_string());
+                    self.pre_stmts.push(format!(
+                        "    {} = {};",
+                        self.param_to_c(&mtmp, &scr_ty),
+                        scr_val
+                    ));
+                    self.pre_stmts.push(format!("    (void){};", mtmp));
+                    let mut emitted_if = false;
+                    let mut emitted_else = false;
+                    for arm in arms {
+                        if emitted_else {
+                            break;
+                        }
+                        let cond = self.emit_match_pattern_cond(&arm.pattern, &mtmp, &scr_ty);
+                        let is_catch_all = cond == "true";
+                        if is_catch_all {
+                            if emitted_if {
+                                self.pre_stmts.push("    } else {".to_string());
+                            } else {
+                                self.pre_stmts.push("    {".to_string());
+                            }
+                            emitted_else = true;
+                        } else if !emitted_if {
+                            self.pre_stmts.push(format!("    if ({}) {{", cond));
+                            emitted_if = true;
+                        } else {
+                            self.pre_stmts.push(format!("    }} else if ({}) {{", cond));
+                        }
+                        let mut arm_drops = Vec::new();
+                        let mut bind_lines = Vec::new();
+                        self.emit_match_pattern_bindings(
+                            &arm.pattern,
+                            &mtmp,
+                            &scr_ty,
+                            &mut arm_drops,
+                            &mut bind_lines,
+                        );
+                        for line in bind_lines {
+                            self.pre_stmts.push(format!("        {}", line));
+                        }
+                        let saved = std::mem::take(&mut self.pre_stmts);
+                        let arm_val = self.emit_expr(&arm.value);
+                        let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                        for line in inner_pre {
+                            self.pre_stmts.push(format!("        {}", line));
+                        }
+                        if is_void {
+                            self.pre_stmts.push(format!("        {};", arm_val));
+                        } else {
+                            self.pre_stmts
+                                .push(format!("        {} = {};", res_var, arm_val));
+                        }
+                        let block_drops = self
+                            .drop_plan
+                            .block_exit_drops
+                            .get(&(arm.id, 0))
+                            .cloned()
+                            .unwrap_or_default();
+                        for (var_name, ty) in &block_drops {
+                            if self.type_info.type_needs_drop(ty)
+                                && !self.current_actor_state.contains(var_name)
+                            {
+                                let cname = c_ident(var_name);
+                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                                self.pre_stmts.push(format!(
+                                    "        if (__drop_{}) {{ {} }}",
+                                    cname, dcall
+                                ));
+                            }
+                        }
+                        for (cname, ty) in &arm_drops {
+                            if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                                self.pre_stmts.push(format!(
+                                    "        if (__drop_{0}) {{ {1} __drop_{0} = false; }}",
+                                    cname, dcall
+                                ));
+                            }
+                        }
+                        if is_catch_all {
+                            self.pre_stmts.push("    }".to_string());
+                        }
+                    }
+                    if emitted_if && !emitted_else {
+                        self.pre_stmts.push("    } else {".to_string());
+                        if drop_tuple_scr {
+                            let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                            self.pre_stmts.push(format!("        {}", dcall));
+                        }
+                        self.pre_stmts.push(
+                            "        u_wasm_trap(\"u runtime panic: unmatched tuple pattern\");"
+                                .to_string(),
+                        );
+                        self.pre_stmts.push("    }".to_string());
+                    }
+                    if drop_tuple_scr {
+                        let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                        self.pre_stmts.push(format!("    {}", dcall));
                     }
                     self.pre_stmts.push("}".to_string());
                     return if is_void {
@@ -3416,13 +3659,32 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     .unwrap_or(false);
                 let has_wildcard = arms
                     .iter()
-                    .any(|a| matches!(a.pattern, MatchPattern::Wildcard));
+                    .any(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)));
 
                 for arm in arms {
                     let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                     match &arm.pattern {
                         MatchPattern::Wildcard => {
                             self.pre_stmts.push("        default: {".to_string());
+                            if !is_ref && enum_needs_drop {
+                                self.pre_stmts
+                                    .push(format!("            u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                        }
+                        MatchPattern::Ident(_) => {
+                            self.pre_stmts.push("        default: {".to_string());
+                            let mut arm_drops = Vec::new();
+                            let mut bind_lines = Vec::new();
+                            self.emit_match_pattern_bindings(
+                                &arm.pattern,
+                                &mtmp,
+                                &scr_ty,
+                                &mut arm_drops,
+                                &mut bind_lines,
+                            );
+                            for line in bind_lines {
+                                self.pre_stmts.push(format!("            {}", line));
+                            }
                             if !is_ref && enum_needs_drop {
                                 self.pre_stmts
                                     .push(format!("            u_drop_{}(&{});", enum_name, mtmp));
@@ -3468,7 +3730,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                     .push(format!("            u_drop_{}(&{});", enum_name, mtmp));
                             }
                         }
-                        MatchPattern::Literal(_) => {}
+                        MatchPattern::Literal(_) | MatchPattern::Tuple(_) => {}
                     }
 
                     // Isolate nested pre_stmts emitted inside this arm expression!
@@ -4120,6 +4382,233 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
         }
     }
 
+    fn emit_let_tuple_pattern(&mut self, pats: &[TuplePattern], elem_tys: &[Type], src_expr: &str) {
+        for (i, (pat, elem_ty)) in pats.iter().zip(elem_tys.iter()).enumerate() {
+            let field_expr = format!("{}.f{}", src_expr, i);
+            match pat {
+                TuplePattern::Wildcard => {
+                    if self.type_info.type_needs_drop(elem_ty) {
+                        let dcall = self.emit_drop_call(&format!("&{}", field_expr), elem_ty);
+                        self.emit_line(&dcall);
+                    }
+                }
+                TuplePattern::Ident { name, .. } => {
+                    let cname = c_ident(name);
+                    self.emit_line(&format!(
+                        "{} = {};",
+                        self.param_to_c(&cname, elem_ty),
+                        field_expr
+                    ));
+                    self.emit_line(&format!("(void){};", cname));
+                    if self.type_info.type_needs_drop(elem_ty) {
+                        self.emit_line(&format!(
+                            "bool __drop_{0} = true; (void)__drop_{0};",
+                            cname
+                        ));
+                    }
+                }
+                TuplePattern::Tuple(inner) => {
+                    let inner_tys: Vec<Type> = match elem_ty {
+                        Type::Tuple(es) => es.clone(),
+                        _ => vec![Type::I32; inner.len()],
+                    };
+                    self.emit_let_tuple_pattern(inner, &inner_tys, &field_expr);
+                }
+            }
+        }
+    }
+
+    fn emit_match_pattern_cond(&self, pat: &MatchPattern, scrut_expr: &str, ty: &Type) -> String {
+        match pat {
+            MatchPattern::Wildcard | MatchPattern::Ident(_) => "true".to_string(),
+            MatchPattern::Literal(lit) => {
+                let raw = emit_literal_match_cond_wasm(scrut_expr, ty, lit);
+                strip_outer_parens(&raw).to_string()
+            }
+            MatchPattern::Tuple(pats) => {
+                let elem_tys: Vec<Type> = match ty {
+                    Type::Tuple(es) => es.clone(),
+                    _ => Vec::new(),
+                };
+                let mut conds = Vec::new();
+                for (i, (p, ety)) in pats.iter().zip(elem_tys.iter()).enumerate() {
+                    let c = self.emit_match_pattern_cond(p, &format!("{}.f{}", scrut_expr, i), ety);
+                    if c != "true" {
+                        conds.push(c);
+                    }
+                }
+                if conds.is_empty() {
+                    "true".to_string()
+                } else if conds.len() == 1 {
+                    conds.pop().unwrap()
+                } else {
+                    conds
+                        .into_iter()
+                        .map(|c| format!("({})", c))
+                        .collect::<Vec<_>>()
+                        .join(" && ")
+                }
+            }
+            MatchPattern::Variant { .. } => "false".to_string(),
+        }
+    }
+
+    fn emit_match_pattern_bindings(
+        &mut self,
+        pat: &MatchPattern,
+        scrut_expr: &str,
+        ty: &Type,
+        arm_drops: &mut Vec<(String, Type)>,
+        out: &mut Vec<String>,
+    ) {
+        match pat {
+            MatchPattern::Ident(name) => {
+                if name == "_" {
+                    return;
+                }
+                let cname = c_ident(name);
+                if self.type_info.type_needs_drop(ty) {
+                    let clone_expr = self.emit_clone_from_ptr(&format!("&({})", scrut_expr), ty);
+                    out.push(format!("{} = {};", self.param_to_c(&cname, ty), clone_expr));
+                    out.push(format!("(void){};", cname));
+                    out.push(format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+                    arm_drops.push((cname, ty.clone()));
+                } else {
+                    out.push(format!("{} = {};", self.param_to_c(&cname, ty), scrut_expr));
+                    out.push(format!("(void){};", cname));
+                }
+            }
+            MatchPattern::Tuple(pats) => {
+                let elem_tys: Vec<Type> = match ty {
+                    Type::Tuple(es) => es.clone(),
+                    _ => Vec::new(),
+                };
+                for (i, (p, ety)) in pats.iter().zip(elem_tys.iter()).enumerate() {
+                    self.emit_match_pattern_bindings(
+                        p,
+                        &format!("{}.f{}", scrut_expr, i),
+                        ety,
+                        arm_drops,
+                        out,
+                    );
+                }
+            }
+            MatchPattern::Wildcard | MatchPattern::Literal(_) | MatchPattern::Variant { .. } => {}
+        }
+    }
+
+    fn emit_arm_pattern_drops(
+        &mut self,
+        arm_drops: &[(String, Type)],
+        block_drops: &[(String, Type)],
+    ) {
+        for (cname, ty) in arm_drops {
+            if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+                self.emit_line(&format!(
+                    "if (__drop_{0}) {{ {1} __drop_{0} = false; }}",
+                    cname, dcall
+                ));
+            }
+        }
+    }
+
+    fn emit_format_expr_into_buf(
+        &mut self,
+        expr_code: &str,
+        ty: &Type,
+        buf_var: &str,
+        is_place: bool,
+    ) {
+        match ty {
+            Type::I32 | Type::I64 => {
+                let piece = self.next_tmp("fp");
+                self.pre_stmts.push(format!(
+                    "u_string_t {} = u_int_to_string((int64_t)({}));",
+                    piece, expr_code
+                ));
+                self.pre_stmts
+                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
+                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+            }
+            Type::F64 => {
+                let piece = self.next_tmp("fp");
+                self.pre_stmts.push(format!(
+                    "u_string_t {} = u_float_to_string((double)({}));",
+                    piece, expr_code
+                ));
+                self.pre_stmts
+                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
+                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+            }
+            Type::Bool => {
+                self.pre_stmts.push(format!(
+                    "u_string_append_cstr(&{}, ({}) ? \"true\" : \"false\");",
+                    buf_var, expr_code
+                ));
+            }
+            Type::Str => {
+                self.pre_stmts
+                    .push(format!("u_string_append_cstr(&{}, {});", buf_var, expr_code));
+            }
+            Type::OwnedStr => {
+                if is_place {
+                    self.pre_stmts.push(format!(
+                        "u_string_append_str(&{}, &({}));",
+                        buf_var, expr_code
+                    ));
+                } else {
+                    let piece = self.next_tmp("fp");
+                    self.pre_stmts
+                        .push(format!("u_string_t {} = {};", piece, expr_code));
+                    self.pre_stmts
+                        .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
+                    self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                }
+            }
+            Type::Ref { inner, .. } if **inner == Type::OwnedStr => {
+                self.pre_stmts
+                    .push(format!("u_string_append_str(&{}, {});", buf_var, expr_code));
+            }
+            Type::Tuple(elems) => {
+                let (base, drop_tmp) = if is_place {
+                    (expr_code.to_string(), None)
+                } else {
+                    let tmp = self.next_tmp("ftup");
+                    self.pre_stmts
+                        .push(format!("{} = {};", self.param_to_c(&tmp, ty), expr_code));
+                    let dt = if self.type_info.type_needs_drop(ty) {
+                        Some(tmp.clone())
+                    } else {
+                        None
+                    };
+                    (tmp, dt)
+                };
+                self.pre_stmts
+                    .push(format!("u_string_append_cstr(&{}, \"(\");", buf_var));
+                for (i, elem_ty) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.pre_stmts
+                            .push(format!("u_string_append_cstr(&{}, \", \");", buf_var));
+                    }
+                    let field_expr = format!("({}).f{}", base, i);
+                    self.emit_format_expr_into_buf(&field_expr, elem_ty, buf_var, true);
+                }
+                if elems.len() == 1 {
+                    self.pre_stmts
+                        .push(format!("u_string_append_cstr(&{}, \",\");", buf_var));
+                }
+                self.pre_stmts
+                    .push(format!("u_string_append_cstr(&{}, \")\");", buf_var));
+                if let Some(tmp) = drop_tmp {
+                    let dcall = self.emit_drop_call(&format!("&{}", tmp), ty);
+                    self.pre_stmts.push(dcall);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // ==================== Type Mapping Helpers ====================
 
     fn type_to_c(&self, ty: &Type) -> String {
@@ -4228,6 +4717,34 @@ fn mangle_type(ty: &Type) -> String {
             elems.len(),
             elems.iter().map(mangle_type).collect::<Vec<_>>().join("_")
         ),
+    }
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+            return s;
+        };
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner;
+        } else {
+            return s;
+        }
     }
 }
 
