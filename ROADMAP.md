@@ -46,7 +46,7 @@ All 14 core modules are implemented in `stdlib/`:
 ### Runtime & Backends (✅ Implemented)
 
 - **Native C99 backend**: ISO C99 code generation compiled to static/native binaries (Linux, Windows, macOS)
-- **Experimental LLVM IR backend**: textual LLVM IR emitter (`--emit-llvm`, `.ll`) — 25 `; unsupported:` lowering sites remain; `llc` CI verification runs with `continue-on-error: true`
+- **LLVM IR backend**: textual LLVM IR emitter (`--emit-llvm`, `.ll`) with lowering for functions, control flow, `const` folding, structs, tuples, enums/`match`, `FormatString`, `Index` (read/assign), `for-each`, `?`, `UnaryOp::Deref`, `SelfValue`, heap/`String`, closures, `dyn Trait`, `actor`/`spawn`, `await`, `ui` init stub, and builtins (`box_new`/`vec_new`/`hashmap_new`/`int_to_string`/`float_to_string`/`drop`). Verified 10/10 examples compiling to native `.o` with **Clang 23.1.7**; strict `llc -filetype=obj` check enabled in CI
 - **WebAssembly backend**: freestanding `wasm32` target via `zig cc` with coalescing free-list allocator and `__builtin_wasm_memory_grow`
 - **Actor runtime**: FIFO actor mailboxes, actor scheduling, and cancellation/timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`) plus U-Lang builtins (`actor_cancel`, `actor_is_cancelled`)
 - **Async & concurrency**: stackless async state machines and cooperative thread pool
@@ -93,7 +93,7 @@ All 14 core modules are implemented in `stdlib/`:
 | **Runtime** | FIFO actor mailboxes, cancellation & timeouts (C runtime API) | ✅ Complete |
 | **Runtime** | Stackless async state machines & cooperative thread pool | ✅ Complete |
 | **Runtime** | Native GUI DSL backends | ✅ Complete |
-| **Runtime** | Textual LLVM IR backend (`--emit-llvm`, `.ll`) | ⚠️ Experimental (25 `; unsupported:` sites; `llc` CI step is `continue-on-error: true`) |
+| **Runtime** | Textual LLVM IR backend (`--emit-llvm`, `.ll`) | ✅ Complete (10/10 examples verified with Clang 23.1.7; strict `llc -filetype=obj` CI check enabled) |
 | **Runtime** | Formal v1.0 ABI stability specification ([docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)) | ✅ Complete |
 | **Tooling** | `ul.toml` / `ul.lock` + `u-registry` | ✅ Complete |
 | **Tooling** | `u-lsp` (tuple `.0`/`.1` completions), `u-dap` (tuple/enum pretty formatting), VS Code extension | ✅ Complete |
@@ -116,7 +116,7 @@ All 14 core modules are implemented in `stdlib/`:
 
 ### Long-Term (Targets & Final v1.0.0 Release)
 - Real hardware/SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets (follow checklist in [docs/MOBILE_AND_WASM_GUIDE.md](docs/MOBILE_AND_WASM_GUIDE.md))
-- Complete remaining 25 `; unsupported:` LLVM IR lowering sites to graduate `--emit-llvm` from **Experimental**
+- Hosted public package registry service & publishing portal (`packages.u-lang.dev`) (pending)
 - Final `v1.0.0` release (ABI stability specification completed in [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md))
 
 ---

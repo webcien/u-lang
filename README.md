@@ -6,7 +6,7 @@
 
 **U** is a lightweight, statically typed systems programming language that compiles to portable ISO C99, with a Rust-style CFG borrow/ownership checker and automatic deterministic `drop`/`free` memory management.
 
-> **Status (`1.0.0-rc.1`):** Release Candidate 1. The core compiler (`u_compiler` + `ul`), standard library (`stdlib/` — 14 modules including `std.net`, `std.http`, and `std.json`), native tuples, f-strings, `macro_rules!`, traits with default methods / associated types / `&dyn Trait` fat pointers, partial field moves, interprocedural lifetimes, stackless `async`/`await` state machines + bounded cooperative thread pool, thread-safe FIFO actor mailboxes + cancellation/timeouts, freestanding WASM32 backend with coalescing free-list allocator, native GUI runtime (Win32, dynamic Linux Wayland + X11, dynamic macOS Cocoa, headless PPM, reactive `stateSlot`/`syncSlot`), experimental textual LLVM IR emitter (`--emit-llvm`), formal ABI stability specification ([docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)), SemVer + `ul.lock` + TLS HTTPS package manager, `u-lsp`, `u-dap` (GDB/MI + LLDB-MI + `evaluate`), `ul doc`/`ul repl`/`ul profile`, VS Code extension, hardened `u-registry`, and Android/iOS mobile templates are implemented and verified. See [VERSION.md](VERSION.md) and [ROADMAP.md](ROADMAP.md) for remaining `v1.0.0` hardware/SDK validation and LLVM IR blockers.
+> **Status (`1.0.0-rc.1`):** Release Candidate 1. The core compiler (`u_compiler` + `ul`), standard library (`stdlib/` — 14 modules including `std.net`, `std.http`, and `std.json`), native tuples, f-strings, `macro_rules!`, traits with default methods / associated types / `&dyn Trait` fat pointers, partial field moves, interprocedural lifetimes, stackless `async`/`await` state machines + bounded cooperative thread pool, thread-safe FIFO actor mailboxes + cancellation/timeouts, freestanding WASM32 backend with coalescing free-list allocator, native GUI runtime (Win32, dynamic Linux Wayland + X11, dynamic macOS Cocoa, headless PPM, reactive `stateSlot`/`syncSlot`), textual LLVM IR emitter (`--emit-llvm`, 10/10 examples verified with Clang 23.1.7 + strict `llc` CI check), formal ABI stability specification ([docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)), SemVer + `ul.lock` + TLS HTTPS package manager, `u-lsp`, `u-dap` (GDB/MI + LLDB-MI + `evaluate`), `ul doc`/`ul repl`/`ul profile`, VS Code extension, hardened `u-registry`, and Android/iOS mobile templates are implemented and verified. See [VERSION.md](VERSION.md) and [ROADMAP.md](ROADMAP.md) for pending `v1.0.0` hardware/SDK validation and hosted `packages.u-lang.dev`.
 
 ---
 
@@ -132,7 +132,7 @@ u-lang/
 ├── compiler/            # `u_compiler` library + `ul` CLI + native/GUI/WASM E2E tests
 │   ├── src/             # lexer, ast, parser, module_loader, monomorphize,
 │   │                    # type_checker, ownership_checker, concurrency_checker,
-│   │                    # optimizer, codegen/{c,gui,wasm}.rs, formatter, linter, package_manager
+│   │                    # optimizer, codegen/{c,gui,llvm,wasm}.rs, formatter, linter, package_manager
 │   └── tests/e2e.rs     # Native execution, leak-check, GUI PPM & WASM test suite
 ├── stdlib/              # Real U standard library (14 modules: collections, core, env, fs,
 │                        # http, io, json, math, net, option, process, result, str, time)
@@ -151,7 +151,6 @@ u-lang/
 ## Roadmap (Future Enhancements)
 
 - Real hardware / SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets
-- Complete remaining experimental LLVM IR lowering sites (`--emit-llvm`)
 - Hosted public package registry service & publishing portal (`packages.u-lang.dev`)
 
 See [ROADMAP.md](ROADMAP.md) and [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md) for full details.
