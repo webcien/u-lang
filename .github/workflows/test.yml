@@ -151,8 +151,7 @@ jobs:
             -c runtime/actor_runtime.c -o /tmp/actor_runtime_aarch64_android.o
           rm -f /tmp/actor_runtime_aarch64_android.o
 
-  # Lightweight LLVM IR verification using clang/llc.
-  # The llc verification step uses continue-on-error while full LLVM IR lowering continues maturing.
+  # LLVM IR verification using clang/llc.
   llvm-ir-verify:
     name: LLVM IR Verification (clang/llc)
     runs-on: ubuntu-latest
@@ -192,3 +191,92 @@ jobs:
         run: |
           llc -filetype=obj /tmp/arithmetic.ll -o /tmp/arithmetic.o
           rm -f /tmp/arithmetic.ll /tmp/arithmetic.o
+
+  # Emulated RISC-V64 Linux execution via QEMU user-mode.
+  riscv64-qemu-verify:
+    name: RISC-V64 Emulation (qemu-riscv64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Setup Zig toolchain
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install QEMU user-mode emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
+      - name: Cross-compile and execute examples under qemu-riscv64 (with -DU_CHECK_LEAKS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for ex in hello arithmetic tuples_demo; do
+            cargo run -p u --bin ul -- build --no-link "examples/${ex}.ul" -o "/tmp/${ex}.c"
+            zig cc -target riscv64-linux-musl -static -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS \
+              "/tmp/${ex}.c" -o "/tmp/${ex}_rv64"
+            echo "=== Running ${ex} on qemu-riscv64 ==="
+            qemu-riscv64 "/tmp/${ex}_rv64"
+            rm -f "/tmp/${ex}.c" "/tmp/${ex}_rv64"
+          done
+
+  # iOS Simulator SDK compile/link check on macOS runner (no physical iPhone required).
+  ios-simulator-verify:
+    name: iOS Simulator Build (arm64-apple-ios-simulator)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Compile and link examples for iOS Simulator SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          echo "Using iOS Simulator SDK: ${SDK_PATH}"
+          for ex in hello arithmetic tuples_demo; do
+            cargo run -p u --bin ul -- build --no-link "examples/${ex}.ul" -o "/tmp/${ex}.c"
+            clang -target arm64-apple-ios15.0-simulator -isysroot "${SDK_PATH}" \
+              -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS \
+              -c "/tmp/${ex}.c" -o "/tmp/${ex}_ios_sim.o"
+            rm -f "/tmp/${ex}.c" "/tmp/${ex}_ios_sim.o"
+          done
+          clang -target arm64-apple-ios15.0-simulator -isysroot "${SDK_PATH}" \
+            -std=c99 -O2 -Wall -Wextra -Werror -pthread \
+            -c runtime/actor_runtime.c -o /tmp/actor_runtime_ios_sim.o
+          rm -f /tmp/actor_runtime_ios_sim.o
