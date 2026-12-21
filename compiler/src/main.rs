@@ -1052,6 +1052,111 @@ fn find_gui_runtime_dir() -> Option<PathBuf> {
     None
 }
 
+fn is_link_flag(flag: &str) -> bool {
+    flag.starts_with("-l")
+        || flag.starts_with("-L")
+        || flag.starts_with("-Wl,")
+        || flag == "-pthread"
+        || flag == "-shared"
+        || flag == "-nostdlib"
+}
+
+fn partition_c_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut compile_flags = Vec::new();
+    let mut link_flags = Vec::new();
+    for flag in flags {
+        if is_link_flag(flag) {
+            link_flags.push(flag.clone());
+        } else {
+            compile_flags.push(flag.clone());
+        }
+    }
+    (compile_flags, link_flags)
+}
+
+fn run_c_command(mut cmd: Command, context: &str) -> Result<(), String> {
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke C compiler ({}): {}", context, e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "C compiler failed ({}):\n{}{}",
+            context, stdout, stderr
+        ));
+    }
+    Ok(())
+}
+
+fn compile_c_units_parallel(
+    cc_exe: &Path,
+    prefix_args: &[String],
+    compile_flags: &[String],
+    c_files: &[PathBuf],
+    obj_dir: &Path,
+    link_flags: &[String],
+    out_path: &Path,
+) -> Result<(), String> {
+    if c_files.len() <= 1 {
+        let mut cmd = Command::new(cc_exe);
+        cmd.args(prefix_args)
+            .args(compile_flags)
+            .args(c_files)
+            .args(link_flags)
+            .arg("-o")
+            .arg(out_path);
+        return run_c_command(cmd, "compile+link");
+    }
+
+    let obj_paths: Vec<PathBuf> = c_files
+        .iter()
+        .enumerate()
+        .map(|(idx, _)| obj_dir.join(format!("{}.o", idx)))
+        .collect();
+
+    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = c_files
+            .iter()
+            .zip(obj_paths.iter())
+            .map(|(src, obj)| {
+                scope.spawn(move || {
+                    let mut cmd = Command::new(cc_exe);
+                    cmd.args(prefix_args)
+                        .args(compile_flags)
+                        .arg("-c")
+                        .arg(src)
+                        .arg("-o")
+                        .arg(obj);
+                    let label = format!("compile {}", src.display());
+                    run_c_command(cmd, &label)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("C compilation thread panicked".to_string()))
+            })
+            .collect()
+    });
+
+    let errors: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+
+    let mut link_cmd = Command::new(cc_exe);
+    link_cmd
+        .args(prefix_args)
+        .args(&obj_paths)
+        .args(link_flags)
+        .arg("-o")
+        .arg(out_path);
+    run_c_command(link_cmd, "link")
+}
+
 fn invoke_c_compiler(
     c_file: &Path,
     bin_out: &Path,
@@ -1072,75 +1177,128 @@ fn invoke_c_compiler(
         target
     };
     let toolchain = find_c_toolchain(effective_target)?;
-    let mut cmd = match &toolchain {
+    let (cc_exe, prefix_args) = match &toolchain {
         CToolchain::Zig(zig) => {
-            let mut c = Command::new(zig);
-            c.arg("cc");
+            let mut prefix = vec!["cc".to_string()];
             if let Some(t) = effective_target {
                 if t.starts_with('-') {
                     return Err(format!("invalid target triple '{}'", t));
                 }
-                c.arg("-target").arg(t);
+                prefix.push("-target".to_string());
+                prefix.push(t.to_string());
             }
-            c
+            (zig.as_path(), prefix)
         }
-        CToolchain::NativeCc(cc) => Command::new(cc),
+        CToolchain::NativeCc(cc) => (cc.as_path(), Vec::new()),
     };
 
     let opt_flag = format!("-O{}", opt_level.min(3));
-    cmd.arg("-std=c99")
-        .arg(&opt_flag)
-        .arg("-Wall")
-        .arg("-Wextra");
+    let mut flags = vec![
+        "-std=c99".to_string(),
+        opt_flag,
+        "-Wall".to_string(),
+        "-Wextra".to_string(),
+    ];
     if debug_info && !is_wasm_target {
-        cmd.arg("-g");
+        flags.push("-g".to_string());
     }
 
+    let mut c_files = vec![c_file.to_path_buf()];
+
     if is_wasm_target {
-        cmd.arg("-nostdlib")
-            .arg("-shared")
-            .arg("-Wl,--export-dynamic")
-            .arg(c_file)
-            .arg("-o")
-            .arg(bin_out);
+        flags.push("-nostdlib".to_string());
+        flags.push("-shared".to_string());
+        flags.push("-Wl,--export-dynamic".to_string());
     } else {
         if check_leaks {
-            cmd.arg("-DU_CHECK_LEAKS");
+            flags.push("-DU_CHECK_LEAKS".to_string());
         }
-        cmd.arg(c_file);
         if has_gui {
             let gui_dir = find_gui_runtime_dir().ok_or_else(|| {
                 "GUI runtime not found (expected runtime/gui/u_gui.h & u_gui_native.c; set UL_RUNTIME_DIR)"
                     .to_string()
             })?;
-            cmd.arg(format!("-I{}", gui_dir.display()));
-            cmd.arg(gui_dir.join("u_gui_native.c"));
+            flags.push(format!("-I{}", gui_dir.display()));
+            c_files.push(gui_dir.join("u_gui_native.c"));
             if is_windows_target {
-                cmd.arg("-lgdi32").arg("-luser32");
+                flags.push("-lgdi32".to_string());
+                flags.push("-luser32".to_string());
             } else {
-                cmd.arg("-ldl");
+                flags.push("-ldl".to_string());
             }
         }
         if (uses_async || uses_actors) && !is_windows_target {
-            cmd.arg("-pthread");
+            flags.push("-pthread".to_string());
         }
         if uses_net && is_windows_target {
-            cmd.arg("-lws2_32");
+            flags.push("-lws2_32".to_string());
         }
-        cmd.arg("-o").arg(bin_out);
     }
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke C compiler: {}", e))?;
+    let (compile_flags, link_flags) = partition_c_flags(&flags);
+    let obj_dir = c_file.parent().unwrap_or_else(|| Path::new("."));
+    compile_c_units_parallel(
+        cc_exe,
+        &prefix_args,
+        &compile_flags,
+        &c_files,
+        obj_dir,
+        &link_flags,
+        bin_out,
+    )
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(format!(
-            "C compiler failed:\n{}{}",
-            stdout, stderr
-        ));
+#[cfg(test)]
+mod tests {
+    use super::partition_c_flags;
+
+    #[test]
+    fn test_partition_c_flags_separates_compile_and_link() {
+        let flags: Vec<String> = vec![
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-g",
+            "-DU_CHECK_LEAKS",
+            "-Iruntime/gui",
+            "-lgdi32",
+            "-luser32",
+            "-L/usr/lib",
+            "-pthread",
+            "-Wl,--export-dynamic",
+            "-shared",
+            "-nostdlib",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let (compile_flags, link_flags) = partition_c_flags(&flags);
+
+        assert_eq!(
+            compile_flags,
+            vec![
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-g",
+                "-DU_CHECK_LEAKS",
+                "-Iruntime/gui",
+            ]
+        );
+        assert_eq!(
+            link_flags,
+            vec![
+                "-lgdi32",
+                "-luser32",
+                "-L/usr/lib",
+                "-pthread",
+                "-Wl,--export-dynamic",
+                "-shared",
+                "-nostdlib",
+            ]
+        );
     }
-    Ok(())
 }

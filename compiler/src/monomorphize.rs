@@ -1118,6 +1118,11 @@ impl Monomorphizer {
                     Type::Named(owner) | Type::ActorRef(owner) => {
                         self.method_returns.get(&(owner.clone(), method.clone())).cloned()
                     }
+                    Type::DynTrait(trait_name) => self
+                        .traits
+                        .get(trait_name)
+                        .and_then(|t| t.methods.iter().find(|m| &m.name == method))
+                        .map(|m| m.return_type.clone()),
                     _ => None,
                 }
             }
@@ -1852,6 +1857,7 @@ fn mangle_arg(ty: &Type) -> String {
         Type::Named(n) => n.clone(),
         Type::Generic { name, args } => mangle_instance(name, args),
         Type::ActorRef(n) => format!("Actor_{}", n),
+        Type::DynTrait(n) => format!("Dyn_{}", n),
         Type::Tuple(elems) => format!(
             "Tup{}_{}",
             elems.len(),

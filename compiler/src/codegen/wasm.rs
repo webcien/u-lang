@@ -66,12 +66,14 @@ impl<'a> WasmCGenerator<'a> {
         self.emit_collection_typedefs();
         self.emit_struct_bodies(program);
         self.emit_struct_helper_protos(program);
+        self.emit_dyn_trait_defs(program);
         self.emit_box_helpers();
         self.emit_vec_helpers();
         self.emit_hashmap_helpers();
         self.emit_struct_helpers(program);
         self.emit_actor_defs(program);
         self.emit_prototypes(program);
+        self.emit_dyn_trait_vtables(program);
         self.emit_closure_trampolines_and_defs(program);
         self.emit_implementations(program);
         self.out
@@ -1132,6 +1134,214 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
         }
     }
 
+    fn collect_dyn_traits(&self) -> std::collections::BTreeSet<String> {
+        fn visit(ty: &Type, out: &mut std::collections::BTreeSet<String>) {
+            match ty {
+                Type::DynTrait(name) => {
+                    out.insert(name.clone());
+                }
+                Type::Ref { inner, .. }
+                | Type::Box(inner)
+                | Type::Vec(inner)
+                | Type::Future(inner) => visit(inner, out),
+                Type::HashMap(k, v) => {
+                    visit(k, out);
+                    visit(v, out);
+                }
+                Type::Function { params, ret } => {
+                    for p in params {
+                        visit(p, out);
+                    }
+                    visit(ret, out);
+                }
+                Type::Tuple(elems) => {
+                    for e in elems {
+                        visit(e, out);
+                    }
+                }
+                Type::Generic { args, .. } => {
+                    for a in args {
+                        visit(a, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut traits = std::collections::BTreeSet::new();
+        for (_, trait_name, _) in self.type_info.dyn_coercions.values() {
+            traits.insert(trait_name.clone());
+        }
+        for ty in self.type_info.expr_types.values() {
+            visit(ty, &mut traits);
+        }
+        for ty in self.type_info.var_types.values() {
+            visit(ty, &mut traits);
+        }
+        for s in self.type_info.structs.values() {
+            for (_, ty) in &s.fields {
+                visit(ty, &mut traits);
+            }
+        }
+        for e in self.type_info.enums.values() {
+            for v in &e.variants {
+                if let Some(pty) = &v.payload {
+                    visit(pty, &mut traits);
+                }
+            }
+        }
+        for f in self.type_info.functions.values() {
+            for p in &f.params {
+                visit(p, &mut traits);
+            }
+            visit(&f.return_type, &mut traits);
+        }
+        for m in self.type_info.methods.values() {
+            for p in &m.params {
+                visit(&p.ty, &mut traits);
+            }
+            visit(&m.return_type, &mut traits);
+        }
+        for cl in self.type_info.closure_info.values() {
+            for p in &cl.params {
+                visit(&p.ty, &mut traits);
+            }
+            visit(&cl.return_type, &mut traits);
+            for (_, cty) in &cl.captures {
+                visit(cty, &mut traits);
+            }
+        }
+        traits
+    }
+
+    fn emit_dyn_trait_defs(&mut self, program: &Program) {
+        let dyn_traits = self.collect_dyn_traits();
+        if dyn_traits.is_empty() {
+            return;
+        }
+        for trait_name in &dyn_traits {
+            let Some(trait_decl) = program.declarations.iter().find_map(|d| match d {
+                Declaration::Trait(t) if t.name == *trait_name => Some(t),
+                _ => None,
+            }) else {
+                continue;
+            };
+            self.emit_line(&format!("typedef struct u_vtbl_{} {{", trait_name));
+            self.indent += 1;
+            let mut emitted_any = false;
+            for m in &trait_decl.methods {
+                if !m.params.iter().any(|p| p.is_self) {
+                    continue;
+                }
+                emitted_any = true;
+                let ret = self.type_to_c(&m.return_type);
+                let mut params = vec!["void* self".to_string()];
+                for p in &m.params {
+                    if p.is_self {
+                        continue;
+                    }
+                    params.push(self.param_to_c(&c_ident(&p.name), &p.ty));
+                }
+                self.emit_line(&format!(
+                    "{} (*{})({});",
+                    ret,
+                    m.name,
+                    params.join(", ")
+                ));
+            }
+            if !emitted_any {
+                self.emit_line("char _unused;");
+            }
+            self.indent -= 1;
+            self.emit_line(&format!("}} u_vtbl_{};", trait_name));
+            self.emit_line(&format!("typedef struct u_dyn_{} {{", trait_name));
+            self.indent += 1;
+            self.emit_line("void* data;");
+            self.emit_line(&format!("const u_vtbl_{}* vtable;", trait_name));
+            self.indent -= 1;
+            self.emit_line(&format!("}} u_dyn_{};", trait_name));
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_dyn_trait_vtables(&mut self, program: &Program) {
+        let dyn_traits = self.collect_dyn_traits();
+        if dyn_traits.is_empty() {
+            return;
+        }
+        for decl in &program.declarations {
+            let Declaration::Impl(imp) = decl else {
+                continue;
+            };
+            let Some(ref trait_name) = imp.trait_name else {
+                continue;
+            };
+            if !dyn_traits.contains(trait_name) {
+                continue;
+            }
+            let Some(trait_decl) = program.declarations.iter().find_map(|d| match d {
+                Declaration::Trait(t) if t.name == *trait_name => Some(t),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let concrete = &imp.target_type;
+            let mut entries = Vec::new();
+            for m in &trait_decl.methods {
+                if !m.params.iter().any(|p| p.is_self) {
+                    continue;
+                }
+                if !imp.methods.iter().any(|im| im.name == m.name) {
+                    continue;
+                }
+                let ret = self.type_to_c(&m.return_type);
+                let mut params = vec!["void* self".to_string()];
+                let mut call_args = vec![format!("(u_type_{}*)self", concrete)];
+                for p in &m.params {
+                    if p.is_self {
+                        continue;
+                    }
+                    let pname = c_ident(&p.name);
+                    params.push(self.param_to_c(&pname, &p.ty));
+                    call_args.push(pname);
+                }
+                let thunk_name = format!("u_vthunk_{}__{}__{}", trait_name, concrete, m.name);
+                self.emit_line(&format!(
+                    "U_UNUSED static {} {}({}) {{",
+                    ret,
+                    thunk_name,
+                    params.join(", ")
+                ));
+                self.indent += 1;
+                if matches!(m.return_type, Type::Void) {
+                    self.emit_line(&format!(
+                        "u_method_{}__{}({});",
+                        concrete,
+                        m.name,
+                        call_args.join(", ")
+                    ));
+                } else {
+                    self.emit_line(&format!(
+                        "return u_method_{}__{}({});",
+                        concrete,
+                        m.name,
+                        call_args.join(", ")
+                    ));
+                }
+                self.indent -= 1;
+                self.emit_line("}");
+                entries.push(format!(".{} = {}", m.name, thunk_name));
+            }
+            self.emit_line(&format!(
+                "U_UNUSED static const u_vtbl_{} u_vtbl_{}__{} = {{ {} }};",
+                trait_name,
+                trait_name,
+                concrete,
+                entries.join(", ")
+            ));
+        }
+        self.out.push('\n');
+    }
+
     fn emit_struct_helper_protos(&mut self, program: &Program) {
         for decl in &program.declarations {
             match decl {
@@ -1978,7 +2188,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 let cname = c_ident(&p.name);
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&p.ty) {
-                    self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+                    self.emit_drop_flag_decls(&p.name, &cname, &p.ty);
                 }
             }
 
@@ -2102,10 +2312,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 let cname = c_ident(&p.name);
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&p.ty) {
-                    self.emit_line(&format!(
-                        "bool __drop_{0} = true; (void)__drop_{0};",
-                        cname
-                    ));
+                    self.emit_drop_flag_decls(&p.name, &cname, &p.ty);
                 }
             }
         }
@@ -2144,10 +2351,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&ty) {
-                    self.emit_line(&format!(
-                        "bool __drop_{0} = true; (void)__drop_{0};",
-                        cname
-                    ));
+                    self.emit_drop_flag_decls(name, &cname, &ty);
                 }
             }
             StmtKind::LetTuple {
@@ -2188,10 +2392,11 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     let rhs = self.emit_expr(value);
                     self.flush_pre_stmts();
                     self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &var_ty), rhs));
-                    let drop_call = self.emit_drop_call(&format!("&{}", cname), &var_ty);
-                    self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, drop_call));
+                    for line in self.emit_var_drop_stmts(&var_name, &cname, &var_ty, false) {
+                        self.emit_line(&line);
+                    }
                     self.emit_line(&format!("{} = {};", cname, tmp));
-                    self.emit_line(&format!("__drop_{} = true;", cname));
+                    self.emit_drop_flag_resets(&var_name, &cname);
                 } else if let ExprKind::Index {
                     target: vec_expr,
                     index,
@@ -2259,13 +2464,45 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     self.flush_pre_stmts();
                     if is_owned_place_overwrite {
                         let ty = target_ty.unwrap();
+                        let partial_field_flag = match &target.kind {
+                            ExprKind::FieldAccess { receiver, field } => {
+                                if let ExprKind::Ident(var_name) = &receiver.kind {
+                                    self.drop_plan
+                                        .partial_moved_vars
+                                        .get(var_name)
+                                        .filter(|fs| fs.iter().any(|(k, _)| k == field))
+                                        .map(|_| self.field_drop_flag(var_name, field))
+                                } else {
+                                    None
+                                }
+                            }
+                            ExprKind::TupleIndex { receiver, index } => {
+                                if let ExprKind::Ident(var_name) = &receiver.kind {
+                                    let idx_key = index.to_string();
+                                    self.drop_plan
+                                        .partial_moved_vars
+                                        .get(var_name)
+                                        .filter(|fs| fs.iter().any(|(k, _)| *k == idx_key))
+                                        .map(|_| self.field_drop_flag(var_name, &idx_key))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
                         let tmp = self.next_tmp("rhs");
                         let dcall = self.emit_drop_call(&format!("&({})", lhs), &ty);
                         self.emit_line("{");
                         self.indent += 1;
                         self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &ty), rhs));
-                        self.emit_line(&dcall);
-                        self.emit_line(&format!("{} = {};", lhs, tmp));
+                        if let Some(flag) = partial_field_flag {
+                            self.emit_line(&format!("if ({}) {{ {} }}", flag, dcall));
+                            self.emit_line(&format!("{} = {};", lhs, tmp));
+                            self.emit_line(&format!("{} = true;", flag));
+                        } else {
+                            self.emit_line(&dcall);
+                            self.emit_line(&format!("{} = {};", lhs, tmp));
+                        }
                         self.indent -= 1;
                         self.emit_line("}");
                     } else {
@@ -2275,7 +2512,8 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 if self.type_info.type_needs_drop(ty)
                                     && !self.current_actor_state.contains(var_name)
                                 {
-                                    self.emit_line(&format!("__drop_{} = true;", c_ident(var_name)));
+                                    let cname = c_ident(var_name);
+                                    self.emit_drop_flag_resets(var_name, &cname);
                                 }
                             }
                         }
@@ -2613,10 +2851,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                         ));
                                         self.emit_line(&format!("(void){};", cb));
                                         if self.type_info.type_needs_drop(bty) {
-                                            self.emit_line(&format!(
-                                                "bool __drop_{0} = true; (void)__drop_{0};",
-                                                cb
-                                            ));
+                                            self.emit_drop_flag_decls(bname, &cb, bty);
                                         }
                                     }
                                 } else if !is_ref && enum_needs_drop {
@@ -3013,12 +3248,74 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
         }
     }
 
+    fn field_drop_flag(&self, var_name: &str, field_key: &str) -> String {
+        format!("__drop_{}_{}", c_ident(var_name), field_key)
+    }
+
+    fn emit_drop_flag_decls(&mut self, var_name: &str, cname: &str, ty: &Type) {
+        if self.type_info.type_needs_drop(ty) {
+            self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+            if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name).cloned() {
+                for (field_key, _) in fields {
+                    let flag = format!("__drop_{}_{}", cname, field_key);
+                    self.emit_line(&format!("bool {0} = true; (void){0};", flag));
+                }
+            }
+        }
+    }
+
+    fn emit_drop_flag_resets(&mut self, var_name: &str, cname: &str) {
+        self.emit_line(&format!("__drop_{} = true;", cname));
+        if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name).cloned() {
+            for (field_key, _) in fields {
+                self.emit_line(&format!("__drop_{}_{} = true;", cname, field_key));
+            }
+        }
+    }
+
+    fn emit_var_drop_stmts(
+        &self,
+        var_name: &str,
+        cname: &str,
+        ty: &Type,
+        reset_flag: bool,
+    ) -> Vec<String> {
+        if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name) {
+            let is_tuple = matches!(ty, Type::Tuple(_));
+            let mut stmts = Vec::with_capacity(fields.len());
+            for (field_key, field_ty) in fields {
+                let flag = format!("__drop_{}_{}", cname, field_key);
+                let accessor = if is_tuple {
+                    format!("&{}.f{}", cname, field_key)
+                } else {
+                    format!("&{}.{}", cname, c_ident(field_key))
+                };
+                let dcall = self.emit_drop_call(&accessor, field_ty);
+                if reset_flag {
+                    stmts.push(format!("if ({0}) {{ {1} {0} = false; }}", flag, dcall));
+                } else {
+                    stmts.push(format!("if ({}) {{ {} }}", flag, dcall));
+                }
+            }
+            stmts
+        } else {
+            let flag = format!("__drop_{}", cname);
+            let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
+            if reset_flag {
+                vec![format!("if ({0}) {{ {1} {0} = false; }}", flag, dcall)]
+            } else {
+                vec![format!("if ({}) {{ {} }}", flag, dcall)]
+            }
+        }
+    }
+
     fn emit_drops(&mut self, drops: &[(String, Type)]) {
         for (var_name, ty) in drops {
             if self.type_info.type_needs_drop(ty) && !self.current_actor_state.contains(var_name) {
                 let cname = c_ident(var_name);
-                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                self.emit_line(&format!("if (__drop_{}) {{ {} }}", cname, dcall));
+                for line in self.emit_var_drop_stmts(var_name, &cname, ty, false) {
+                    self.emit_line(&line);
+                }
             }
         }
     }
@@ -3055,11 +3352,18 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     recv_ty,
                     Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
                 ) || matches!(receiver.kind, ExprKind::SelfValue);
-                if is_ptr {
+                let access = if is_ptr {
                     format!("({})->{}", r, c_ident(field))
                 } else {
                     format!("({}).{}", r, c_ident(field))
+                };
+                if let Some((var_name, field_key)) =
+                    self.drop_plan.moved_field_exprs.get(&expr.id)
+                {
+                    let flag = self.field_drop_flag(var_name, field_key);
+                    return format!("({} = false, {})", flag, access);
                 }
+                access
             }
             ExprKind::TupleIndex { receiver, index } => {
                 let r = self.emit_expr(receiver);
@@ -3068,11 +3372,18 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     recv_ty,
                     Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
                 ) || matches!(receiver.kind, ExprKind::SelfValue);
-                if is_ptr {
+                let access = if is_ptr {
                     format!("({})->f{}", r, index)
                 } else {
                     format!("({}).f{}", r, index)
+                };
+                if let Some((var_name, field_key)) =
+                    self.drop_plan.moved_field_exprs.get(&expr.id)
+                {
+                    let flag = self.field_drop_flag(var_name, field_key);
+                    return format!("({} = false, {})", flag, access);
                 }
+                access
             }
             ExprKind::Index { target, index } => {
                 let elem_ty = self
@@ -3091,7 +3402,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
     }
 
     fn emit_expr(&mut self, expr: &Expression) -> String {
-        match &expr.kind {
+        let raw = match &expr.kind {
             ExprKind::Literal(lit) => match lit {
                 Literal::Int(n) => {
                     if matches!(self.type_info.expr_types.get(&expr.id), Some(Type::I64)) {
@@ -3250,9 +3561,9 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 && !self.current_actor_state.contains(var_name)
                             {
                                 let cname = c_ident(var_name);
-                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                                self.pre_stmts
-                                    .push(format!("    if (__drop_{}) {{ {} }}", cname, dcall));
+                                for line in self.emit_var_drop_stmts(var_name, &cname, ty, false) {
+                                    self.pre_stmts.push(format!("    {}", line));
+                                }
                             }
                         }
                         self.pre_stmts.push(format!(
@@ -3278,9 +3589,9 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 && !self.current_actor_state.contains(var_name)
                             {
                                 let cname = c_ident(var_name);
-                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                                self.pre_stmts
-                                    .push(format!("    if (__drop_{}) {{ {} }}", cname, dcall));
+                                for line in self.emit_var_drop_stmts(var_name, &cname, ty, false) {
+                                    self.pre_stmts.push(format!("    {}", line));
+                                }
                             }
                         }
                         self.pre_stmts
@@ -3360,12 +3671,11 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                             && !self.current_actor_state.contains(var_name)
                                         {
                                             let cname = c_ident(var_name);
-                                            let dcall =
-                                                self.emit_drop_call(&format!("&{}", cname), ty);
-                                            self.pre_stmts.push(format!(
-                                                "        if (__drop_{}) {{ {} }}",
-                                                cname, dcall
-                                            ));
+                                            for line in self
+                                                .emit_var_drop_stmts(var_name, &cname, ty, false)
+                                            {
+                                                self.pre_stmts.push(format!("        {}", line));
+                                            }
                                         }
                                     }
                                 }
@@ -3413,20 +3723,20 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                         && !self.current_actor_state.contains(var_name)
                                     {
                                         let cname = c_ident(var_name);
-                                        let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                                        self.pre_stmts.push(format!(
-                                            "        if (__drop_{}) {{ {} }}",
-                                            cname, dcall
-                                        ));
+                                        for line in
+                                            self.emit_var_drop_stmts(var_name, &cname, ty, false)
+                                        {
+                                            self.pre_stmts.push(format!("        {}", line));
+                                        }
                                     }
                                 }
                                 for (cname, ty) in &arm_drops {
                                     if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
-                                        let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                                        self.pre_stmts.push(format!(
-                                            "        if (__drop_{0}) {{ {1} __drop_{0} = false; }}",
-                                            cname, dcall
-                                        ));
+                                        for line in
+                                            self.emit_var_drop_stmts(cname, cname, ty, true)
+                                        {
+                                            self.pre_stmts.push(format!("        {}", line));
+                                        }
                                     }
                                 }
                                 if drop_owned_scr {
@@ -3468,12 +3778,11 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                             && !self.current_actor_state.contains(var_name)
                                         {
                                             let cname = c_ident(var_name);
-                                            let dcall =
-                                                self.emit_drop_call(&format!("&{}", cname), ty);
-                                            self.pre_stmts.push(format!(
-                                                "        if (__drop_{}) {{ {} }}",
-                                                cname, dcall
-                                            ));
+                                            for line in self
+                                                .emit_var_drop_stmts(var_name, &cname, ty, false)
+                                            {
+                                                self.pre_stmts.push(format!("        {}", line));
+                                            }
                                         }
                                     }
                                 }
@@ -3578,20 +3887,16 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 && !self.current_actor_state.contains(var_name)
                             {
                                 let cname = c_ident(var_name);
-                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                                self.pre_stmts.push(format!(
-                                    "        if (__drop_{}) {{ {} }}",
-                                    cname, dcall
-                                ));
+                                for line in self.emit_var_drop_stmts(var_name, &cname, ty, false) {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
                             }
                         }
                         for (cname, ty) in &arm_drops {
                             if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
-                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                                self.pre_stmts.push(format!(
-                                    "        if (__drop_{0}) {{ {1} __drop_{0} = false; }}",
-                                    cname, dcall
-                                ));
+                                for line in self.emit_var_drop_stmts(cname, cname, ty, true) {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
                             }
                         }
                         if is_catch_all {
@@ -3717,6 +4022,18 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                                 "            bool __drop_{0} = true; (void)__drop_{0};",
                                                 cb
                                             ));
+                                            if let Some(fields) =
+                                                self.drop_plan.partial_moved_vars.get(bname)
+                                            {
+                                                for (field_key, _) in fields {
+                                                    let flag =
+                                                        format!("__drop_{}_{}", cb, field_key);
+                                                    self.pre_stmts.push(format!(
+                                                        "            bool {0} = true; (void){0};",
+                                                        flag
+                                                    ));
+                                                }
+                                            }
                                         }
                                     }
                                 } else if !is_ref && enum_needs_drop {
@@ -3753,11 +4070,9 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                                 && !self.current_actor_state.contains(var_name)
                             {
                                 let cname = c_ident(var_name);
-                                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                                self.pre_stmts.push(format!(
-                                    "            if (__drop_{}) {{ {} }}",
-                                    cname, dcall
-                                ));
+                                for line in self.emit_var_drop_stmts(var_name, &cname, ty, false) {
+                                    self.pre_stmts.push(format!("            {}", line));
+                                }
                             }
                         }
                     }
@@ -3879,11 +4194,18 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     recv_ty,
                     Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
                 ) || matches!(receiver.kind, ExprKind::SelfValue);
-                if is_ptr {
+                let access = if is_ptr {
                     format!("({})->{}", r, c_ident(field))
                 } else {
                     format!("({}).{}", r, c_ident(field))
+                };
+                if let Some((var_name, field_key)) =
+                    self.drop_plan.moved_field_exprs.get(&expr.id)
+                {
+                    let flag = self.field_drop_flag(var_name, field_key);
+                    return format!("({} = false, {})", flag, access);
                 }
+                access
             }
             ExprKind::Tuple(elems) => {
                 let tup_ty = self
@@ -3911,11 +4233,18 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     recv_ty,
                     Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
                 ) || matches!(receiver.kind, ExprKind::SelfValue);
-                if is_ptr {
+                let access = if is_ptr {
                     format!("({})->f{}", r, index)
                 } else {
                     format!("({}).f{}", r, index)
+                };
+                if let Some((var_name, field_key)) =
+                    self.drop_plan.moved_field_exprs.get(&expr.id)
+                {
+                    let flag = self.field_drop_flag(var_name, field_key);
+                    return format!("({} = false, {})", flag, access);
                 }
+                access
             }
             ExprKind::Index { target, index } => {
                 let elem_ty = self
@@ -3999,6 +4328,15 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 method: _,
                 args,
             } => self.emit_method_call(expr.id, receiver, args),
+        };
+        if let Some((concrete, trait_name, _)) = self.type_info.dyn_coercions.get(&expr.id).cloned()
+        {
+            format!(
+                "((u_dyn_{0}){{ (void*)({1}), &u_vtbl_{0}__{2} }})",
+                trait_name, raw, concrete
+            )
+        } else {
+            raw
         }
     }
 
@@ -4317,6 +4655,26 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 }
                 format!("{}.call({})", fn_tmp, call_args.join(", "))
             }
+            Some(ResolvedMethod::DynTraitMethod {
+                trait_name,
+                method_name,
+                ..
+            }) => {
+                let recv = self.emit_expr(receiver);
+                let dyn_tmp = self.next_tmp("dyn");
+                self.pre_stmts
+                    .push(format!("u_dyn_{} {} = {};", trait_name, dyn_tmp, recv));
+                let mut call_args = vec![format!("{}.data", dyn_tmp)];
+                for a in args {
+                    call_args.push(self.emit_expr(a));
+                }
+                format!(
+                    "{}.vtable->{}({})",
+                    dyn_tmp,
+                    method_name,
+                    call_args.join(", ")
+                )
+            }
             None => "0".to_string(),
         }
     }
@@ -4401,10 +4759,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     ));
                     self.emit_line(&format!("(void){};", cname));
                     if self.type_info.type_needs_drop(elem_ty) {
-                        self.emit_line(&format!(
-                            "bool __drop_{0} = true; (void)__drop_{0};",
-                            cname
-                        ));
+                        self.emit_drop_flag_decls(name, &cname, elem_ty);
                     }
                 }
                 TuplePattern::Tuple(inner) => {
@@ -4472,6 +4827,12 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     out.push(format!("{} = {};", self.param_to_c(&cname, ty), clone_expr));
                     out.push(format!("(void){};", cname));
                     out.push(format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
+                    if let Some(fields) = self.drop_plan.partial_moved_vars.get(name) {
+                        for (field_key, _) in fields {
+                            let flag = format!("__drop_{}_{}", cname, field_key);
+                            out.push(format!("bool {0} = true; (void){0};", flag));
+                        }
+                    }
                     arm_drops.push((cname, ty.clone()));
                 } else {
                     out.push(format!("{} = {};", self.param_to_c(&cname, ty), scrut_expr));
@@ -4504,11 +4865,9 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
     ) {
         for (cname, ty) in arm_drops {
             if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
-                let dcall = self.emit_drop_call(&format!("&{}", cname), ty);
-                self.emit_line(&format!(
-                    "if (__drop_{0}) {{ {1} __drop_{0} = false; }}",
-                    cname, dcall
-                ));
+                for line in self.emit_var_drop_stmts(cname, cname, ty, true) {
+                    self.emit_line(&line);
+                }
             }
         }
     }
@@ -4625,6 +4984,14 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
             Type::Vec(inner) => format!("u_vec_{}", mangle_type(inner)),
             Type::HashMap(k, v) => format!("u_hm_{}_{}", mangle_type(k), mangle_type(v)),
             Type::Future(_) => "void*".to_string(),
+            Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::DynTrait(_)) => {
+                if let Type::DynTrait(tname) = inner.as_ref() {
+                    format!("u_dyn_{}", tname)
+                } else {
+                    unreachable!()
+                }
+            }
+            Type::DynTrait(tname) => format!("u_dyn_{}", tname),
             Type::Ref {
                 mutable: false,
                 inner,
@@ -4693,6 +5060,7 @@ fn mangle_type(ty: &Type) -> String {
         Type::Vec(inner) => format!("Vec_{}", mangle_type(inner)),
         Type::HashMap(k, v) => format!("HM_{}_{}", mangle_type(k), mangle_type(v)),
         Type::Future(inner) => format!("Future_{}", mangle_type(inner)),
+        Type::DynTrait(n) => format!("dyn_{}", n),
         Type::Ref {
             mutable: false,
             inner,

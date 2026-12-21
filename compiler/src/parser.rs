@@ -905,6 +905,14 @@ impl Parser {
     fn parse_type(&mut self) -> Result<Type, Diagnostic> {
         if self.match_kind(&TokenKind::Amp) {
             let mutable = self.match_kind(&TokenKind::Mut);
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "dyn") {
+                self.advance();
+                let (trait_name, _) = self.expect_ident("expected trait name after 'dyn'")?;
+                return Ok(Type::Ref {
+                    mutable,
+                    inner: Box::new(Type::DynTrait(trait_name)),
+                });
+            }
             let inner = self.parse_type()?;
             return Ok(Type::Ref {
                 mutable,
@@ -992,6 +1000,11 @@ impl Parser {
                 self.expect_generic_gt("expected '>' after Future inner type")?;
                 Ok(Type::Future(Box::new(inner)))
             }
+            "dyn" if matches!(self.peek().kind, TokenKind::Ident(_)) => Err(Diagnostic::error(
+                "E0101",
+                "trait object type 'dyn Trait' must be behind a reference ('&dyn Trait' or '&mut dyn Trait')",
+                Some(span),
+            )),
             other => {
                 if other.is_empty() {
                     return Err(Diagnostic::error("E0105", "empty type name", Some(span)));

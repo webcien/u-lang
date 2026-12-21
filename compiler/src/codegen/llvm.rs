@@ -147,7 +147,8 @@ impl<'a> LlvmGenerator<'a> {
             | Type::Generic { .. }
             | Type::ActorRef(_)
             | Type::Function { .. }
-            | Type::Tuple(_) => "ptr",
+            | Type::Tuple(_)
+            | Type::DynTrait(_) => "ptr",
         }
     }
 

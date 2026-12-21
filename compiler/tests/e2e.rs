@@ -3301,12 +3301,13 @@ fn e2e_tuples_errors() {
         "E0208",
     );
 
-    // Moving non-Copy element out of tuple via .0 -> E0409
+    // Moving non-Copy element out of a borrowed tuple via .0 -> E0409
     expect_error_code(
         r#"
         fn main() {
             let t = (string_from("hi"), 1);
-            let s = t.0;
+            let r = &t;
+            let s = r.0;
             print(&s);
         }
         "#,
@@ -3966,6 +3967,308 @@ fn e2e_associated_types_and_llvm_ir() {
     assert!(ir.contains("define i32 @main("), "missing @main in IR:\n{ir}");
     assert!(ir.contains("printf"), "missing @printf call in IR:\n{ir}");
 }
+
+#[test]
+fn e2e_partial_field_moves_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        type User {
+            name: String,
+            tag: String,
+            age: i32,
+        }
+
+        fn main() {
+            // 1. Direct partial move out of tuple (no double-free, sibling stays alive)
+            let pair = (string_from("first"), string_from("second"));
+            let a = pair.0;
+            print(&a);
+            print(&pair.1);
+
+            // 2. Direct partial move out of struct
+            let u = User {
+                name: string_from("Alice"),
+                tag: string_from("admin"),
+                age: 30,
+            };
+            let moved_name = u.name;
+            print(&moved_name);
+            print(&u.tag);
+            print(u.age);
+
+            // 3. Partial move + re-initialization of moved field
+            var mp = (string_from("old"), string_from("keep"));
+            let old = mp.0;
+            print(&old);
+            mp.0 = string_from("new");
+            print(&mp.0);
+            print(&mp.1);
+
+            // 4. Conditional partial move (untaken branch drops cleanly, taken branch no double-free)
+            let cond = true;
+            let cp = (string_from("maybe"), string_from("always"));
+            if cond {
+                let taken = cp.0;
+                print(&taken);
+            }
+            print(&cp.1);
+
+            let cond2 = false;
+            let cp2 = (string_from("not_moved"), string_from("always2"));
+            if cond2 {
+                let _skip = cp2.0;
+            }
+            print(&cp2.1);
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        [
+            "first",
+            "second",
+            "Alice",
+            "admin",
+            "30",
+            "old",
+            "new",
+            "keep",
+            "maybe",
+            "always",
+            "always2",
+        ]
+        .join("\n")
+    );
+}
+
+#[test]
+fn e2e_dyn_trait_dispatch_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        trait Greeter {
+            fn value(&self) -> i32;
+            fn doubled(&self) -> i32 {
+                return self.value() * 2;
+            }
+        }
+
+        trait Counter {
+            fn inc(&mut self, by: i32);
+            fn get(&self) -> i32;
+        }
+
+        type Dog { age: i32 }
+        type Cat { lives: i32 }
+
+        impl Greeter for Dog {
+            fn value(&self) -> i32 {
+                return self.age;
+            }
+        }
+
+        impl Greeter for Cat {
+            fn value(&self) -> i32 {
+                return self.lives;
+            }
+            fn doubled(&self) -> i32 {
+                return self.lives * 10;
+            }
+        }
+
+        impl Counter for Dog {
+            fn inc(&mut self, by: i32) {
+                self.age += by;
+            }
+            fn get(&self) -> i32 {
+                return self.age;
+            }
+        }
+
+        fn call_greeter(g: &dyn Greeter) -> i32 {
+            return g.value() + g.doubled();
+        }
+
+        fn bump_and_read(c: &mut dyn Counter, by: i32) -> i32 {
+            c.inc(by);
+            return c.get();
+        }
+
+        fn main() {
+            var d = Dog { age: 4 };
+            let c = Cat { lives: 9 };
+            print(call_greeter(&d));
+            print(call_greeter(&c));
+            print(bump_and_read(&mut d, 3));
+            print(call_greeter(&d));
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(out.trim(), "12\n99\n7\n21");
+
+    // Bare dyn Trait without & must fail to parse (E0101)
+    expect_error_code(
+        r#"
+        trait T { fn f(&self) -> i32; }
+        fn bad(x: dyn T) -> i32 { return 0; }
+        fn main() {}
+        "#,
+        "E0101",
+    );
+}
+
+#[test]
+fn e2e_wasm32_dyn_trait_and_partial_moves_execute() {
+    let src = r#"
+        trait Shape {
+            fn area(&self) -> i32;
+        }
+
+        type Rect { w: i32, h: i32 }
+        type Square { s: i32 }
+
+        impl Shape for Rect {
+            fn area(&self) -> i32 {
+                return self.w * self.h;
+            }
+        }
+
+        impl Shape for Square {
+            fn area(&self) -> i32 {
+                return self.s * self.s;
+            }
+        }
+
+        fn print_area(sh: &dyn Shape) {
+            print(sh.area());
+        }
+
+        fn main() {
+            let r = Rect { w: 3, h: 5 };
+            let sq = Square { s: 4 };
+            print_area(&r);
+            print_area(&sq);
+
+            let pair = (string_from("moved"), 99);
+            let s = pair.0;
+            print(&s);
+            print(pair.1);
+        }
+    "#;
+
+    let compiled =
+        u_compiler::compile_to_wasm_c(src, true).expect("WASM dyn Trait codegen failed");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let zig_exe = if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        Some(PathBuf::from("zig"))
+    } else {
+        let exe_name = if cfg!(windows) { "zig.exe" } else { "zig" };
+        std::fs::read_dir(repo_root.join("zig"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path().join(exe_name))
+                    .find(|p| p.is_file())
+            })
+    };
+
+    let Some(zig) = zig_exe else {
+        return;
+    };
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("u-e2e-wasm-dyn-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("dyn_partial.c");
+    let wasm_path = tmp_dir.join("dyn_partial.wasm");
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let status = Command::new(&zig)
+        .args([
+            "cc",
+            "-target",
+            "wasm32-freestanding",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-nostdlib",
+            "-shared",
+            "-Wl,--export-dynamic",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to invoke zig cc for wasm32 dyn Trait");
+    assert!(
+        status.status.success(),
+        "zig cc wasm32 dyn Trait failed:\nstderr:\n{}\n\ngenerated C:\n{}",
+        String::from_utf8_lossy(&status.stderr),
+        compiled.c_code
+    );
+
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_node {
+        let runner = format!(
+            r#"
+const fs = require("fs");
+const bytes = fs.readFileSync({:?});
+const logs = [];
+(async () => {{
+  let mem = null;
+  const {{ instance }} = await WebAssembly.instantiate(bytes, {{
+    env: {{
+      u_host_log(ptr, len) {{
+        const view = new Uint8Array(mem.buffer, ptr, len);
+        logs.push(new TextDecoder().decode(view));
+      }}
+    }}
+  }});
+  mem = instance.exports.memory;
+  const rc = instance.exports.u_main ? instance.exports.u_main() : instance.exports.main();
+  console.log("RC=" + rc);
+  console.log(logs.join("\n"));
+}})();
+"#,
+            wasm_path.to_string_lossy().to_string()
+        );
+        let run_out = Command::new("node")
+            .arg("-e")
+            .arg(runner)
+            .output()
+            .expect("failed to run node for wasm32 dyn Trait");
+        assert!(
+            run_out.status.success(),
+            "node wasm32 dyn Trait failed:\n{}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout)
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string();
+        assert_eq!(stdout, "RC=0\n15\n16\nmoved\n99");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 
 
 

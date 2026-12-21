@@ -125,6 +125,11 @@ pub enum ResolvedMethod {
         field_name: String,
         fn_type: Type,
     },
+    DynTraitMethod {
+        trait_name: String,
+        method_name: String,
+        self_is_mut: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +179,8 @@ pub struct TypeInfo {
     pub fn_value_idents: HashMap<NodeId, String>,
     /// `ExprKind::Call` `NodeId`s that invoke a local/parameter variable of `Type::Function`.
     pub indirect_calls: HashSet<NodeId>,
+    /// Expression NodeId -> (concrete_type_name, trait_name, is_mut) for `&Concrete -> &dyn Trait`.
+    pub dyn_coercions: HashMap<NodeId, (String, String, bool)>,
 }
 
 impl TypeInfo {
@@ -219,6 +226,7 @@ struct CaptureFrame {
 
 pub struct TypeChecker {
     info: TypeInfo,
+    trait_impls: HashSet<(String, String)>,
     const_vis: HashMap<String, (bool, usize)>,
     scopes: Vec<HashMap<String, LocalBinding>>,
     capture_frames: Vec<CaptureFrame>,
@@ -229,6 +237,7 @@ impl TypeChecker {
     pub fn new() -> Self {
         Self {
             info: TypeInfo::default(),
+            trait_impls: HashSet::new(),
             const_vis: HashMap::new(),
             scopes: Vec::new(),
             capture_frames: Vec::new(),
@@ -590,6 +599,8 @@ impl TypeChecker {
                         imp.module_id,
                         imp.span,
                     );
+                    self.trait_impls
+                        .insert((imp.target_type.clone(), trait_name.clone()));
                     let self_ty = if imp.target_type_args.is_empty() {
                         Type::Named(imp.target_type.clone())
                     } else {
@@ -835,6 +846,62 @@ impl TypeChecker {
                     self.validate_type(e, current_module_id, span);
                 }
             }
+            Type::DynTrait(name) => {
+                let trait_info = match self.info.traits.get(name).cloned() {
+                    Some(ti) => ti,
+                    None => {
+                        self.error("E0215", format!("unknown trait '{}'", name), span);
+                        return;
+                    }
+                };
+                self.check_visibility(
+                    name,
+                    trait_info.is_pub,
+                    trait_info.module_id,
+                    current_module_id,
+                    span,
+                );
+                for (mname, msig) in &trait_info.methods {
+                    let has_self = msig.params.first().map(|p| p.is_self).unwrap_or(false);
+                    if !has_self {
+                        self.error(
+                            "E0326",
+                            format!(
+                                "trait '{}' is not object-safe: method '{}' does not have a 'self' receiver",
+                                name, mname
+                            ),
+                            span,
+                        );
+                    }
+                    let non_self = if has_self {
+                        &msig.params[1..]
+                    } else {
+                        &msig.params[..]
+                    };
+                    for p in non_self {
+                        if type_mentions_self(&p.ty) {
+                            self.error(
+                                "E0326",
+                                format!(
+                                    "trait '{}' is not object-safe: method '{}' references 'Self' in parameter '{}'",
+                                    name, mname, p.name
+                                ),
+                                span,
+                            );
+                        }
+                    }
+                    if type_mentions_self(&msig.return_type) {
+                        self.error(
+                            "E0326",
+                            format!(
+                                "trait '{}' is not object-safe: method '{}' references 'Self' in return type",
+                                name, mname
+                            ),
+                            span,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1034,6 +1101,8 @@ impl TypeChecker {
                             ),
                             stmt.span,
                         );
+                    } else {
+                        self.record_dyn_coercion(value.id, ann, &val_ty);
                     }
                     ann.clone()
                 } else {
@@ -1105,6 +1174,8 @@ impl TypeChecker {
                         ),
                         stmt.span,
                     );
+                } else {
+                    self.record_dyn_coercion(value.id, &target_ty, &val_ty);
                 }
                 false
             }
@@ -1573,6 +1644,8 @@ impl TypeChecker {
                                 ),
                                 expr.span,
                             );
+                        } else {
+                            self.record_dyn_coercion(expr.id, &expected, &val_ty);
                         }
                     }
                 }
@@ -1878,6 +1951,8 @@ impl TypeChecker {
                                     ),
                                     fexpr.span,
                                 );
+                            } else {
+                                self.record_dyn_coercion(fexpr.id, expected_ty, &actual_ty);
                             }
                         }
                         None => {
@@ -1947,6 +2022,8 @@ impl TypeChecker {
                                     ),
                                     pexpr.span,
                                 );
+                            } else {
+                                self.record_dyn_coercion(pexpr.id, expected_ty, &actual_ty);
                             }
                         }
                         (Some(expected_ty), None) => {
@@ -2262,6 +2339,8 @@ impl TypeChecker {
                                         ),
                                         arg.span,
                                     );
+                                } else {
+                                    self.record_dyn_coercion(arg.id, expected_ty, &actual);
                                 }
                             }
                         }
@@ -3166,6 +3245,8 @@ impl TypeChecker {
                                     ),
                                     arg.span,
                                 );
+                            } else {
+                                self.record_dyn_coercion(arg.id, expected_ty, &actual);
                             }
                         }
                     }
@@ -3832,6 +3913,8 @@ impl TypeChecker {
                         ),
                         arg.span,
                     );
+                } else {
+                    self.record_dyn_coercion(arg.id, exp, &actual);
                 }
             }
         }
@@ -4072,6 +4155,108 @@ impl TypeChecker {
             return ret_ty;
         }
 
+        if let Type::Ref {
+            mutable: recv_mut,
+            inner,
+        } = &recv_ty
+        {
+            if let Type::DynTrait(trait_name) = inner.as_ref() {
+                let trait_info = match self.info.traits.get(trait_name).cloned() {
+                    Some(ti) => ti,
+                    None => {
+                        self.error(
+                            "E0215",
+                            format!("unknown trait '{}'", trait_name),
+                            span,
+                        );
+                        for a in args {
+                            self.check_expr(a, None, ctx);
+                        }
+                        return Type::I32;
+                    }
+                };
+                let sig = match trait_info.methods.get(method).cloned() {
+                    Some(s) => s,
+                    None => {
+                        self.error(
+                            "E0317",
+                            format!("trait '{}' has no method '{}'", trait_name, method),
+                            span,
+                        );
+                        for a in args {
+                            self.check_expr(a, None, ctx);
+                        }
+                        return Type::I32;
+                    }
+                };
+                let has_self = sig.params.first().map(|p| p.is_self).unwrap_or(false);
+                let self_is_mut = sig
+                    .params
+                    .first()
+                    .map(|p| p.is_self && matches!(p.ty, Type::Ref { mutable: true, .. }))
+                    .unwrap_or(false);
+                if self_is_mut && !*recv_mut {
+                    self.error(
+                        "E0308",
+                        format!(
+                            "cannot call mutable trait method '{}.{}' on immutable reference '&dyn {}'",
+                            trait_name, method, trait_name
+                        ),
+                        span,
+                    );
+                }
+                let expected_params = if has_self {
+                    &sig.params[1..]
+                } else {
+                    &sig.params[..]
+                };
+                if args.len() != expected_params.len() {
+                    self.error(
+                        "E0315",
+                        format!(
+                            "method '{}.{}' expects {} arguments, found {}",
+                            trait_name,
+                            method,
+                            expected_params.len(),
+                            args.len()
+                        ),
+                        span,
+                    );
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let exp = expected_params.get(i).map(|p| &p.ty);
+                    let actual = self.check_expr(arg, exp, ctx);
+                    if let Some(expected_ty) = exp {
+                        if !self.types_compatible(expected_ty, &actual) {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "argument {} to '{}.{}' has type {}, expected {}",
+                                    i + 1,
+                                    trait_name,
+                                    method,
+                                    actual,
+                                    expected_ty
+                                ),
+                                arg.span,
+                            );
+                        } else {
+                            self.record_dyn_coercion(arg.id, expected_ty, &actual);
+                        }
+                    }
+                }
+                self.info.method_resolutions.insert(
+                    node_id,
+                    ResolvedMethod::DynTraitMethod {
+                        trait_name: trait_name.clone(),
+                        method_name: method.to_string(),
+                        self_is_mut,
+                    },
+                );
+                return sig.return_type;
+            }
+        }
+
         let (owner_name, is_actor) = match &recv_ty {
             Type::Named(n) => (n.clone(), false),
             Type::Ref { inner, .. } | Type::Box(inner) => match inner.as_ref() {
@@ -4139,6 +4324,8 @@ impl TypeChecker {
                                                 ),
                                                 arg.span,
                                             );
+                                        } else {
+                                            self.record_dyn_coercion(arg.id, expected_ty, &actual);
                                         }
                                     }
                                 }
@@ -4210,6 +4397,8 @@ impl TypeChecker {
                         ),
                         arg.span,
                     );
+                } else {
+                    self.record_dyn_coercion(arg.id, expected_ty, &actual);
                 }
             }
         }
@@ -4253,9 +4442,64 @@ impl TypeChecker {
             },
         ) = (expected, actual)
         {
-            return e_in == a_in;
+            if e_in == a_in {
+                return true;
+            }
+        }
+        // Allow `&[mut] Concrete -> &[mut] dyn Trait` when `Concrete` implements `Trait`
+        if let (
+            Type::Ref {
+                mutable: e_mut,
+                inner: e_in,
+            },
+            Type::Ref {
+                mutable: a_mut,
+                inner: a_in,
+            },
+        ) = (expected, actual)
+        {
+            if let (Type::DynTrait(trait_name), Type::Named(concrete_name)) =
+                (e_in.as_ref(), a_in.as_ref())
+            {
+                if (!*e_mut || *a_mut)
+                    && self
+                        .trait_impls
+                        .contains(&(concrete_name.clone(), trait_name.clone()))
+                {
+                    return true;
+                }
+            }
         }
         false
+    }
+
+    fn record_dyn_coercion(&mut self, expr_id: NodeId, expected: &Type, actual: &Type) {
+        if let (
+            Type::Ref {
+                mutable: e_mut,
+                inner: e_in,
+            },
+            Type::Ref {
+                mutable: a_mut,
+                inner: a_in,
+            },
+        ) = (expected, actual)
+        {
+            if let (Type::DynTrait(trait_name), Type::Named(concrete_name)) =
+                (e_in.as_ref(), a_in.as_ref())
+            {
+                if (!*e_mut || *a_mut)
+                    && self
+                        .trait_impls
+                        .contains(&(concrete_name.clone(), trait_name.clone()))
+                {
+                    self.info.dyn_coercions.insert(
+                        expr_id,
+                        (concrete_name.clone(), trait_name.clone(), *e_mut),
+                    );
+                }
+            }
+        }
     }
 
     // ==================== Scope Helpers ====================
@@ -4467,6 +4711,23 @@ impl TypeChecker {
 
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic::error(code, msg, Some(span)));
+    }
+}
+
+fn type_mentions_self(ty: &Type) -> bool {
+    match ty {
+        Type::Named(n) => n == "Self",
+        Type::Ref { inner, .. }
+        | Type::Box(inner)
+        | Type::Vec(inner)
+        | Type::Future(inner) => type_mentions_self(inner),
+        Type::HashMap(k, v) => type_mentions_self(k) || type_mentions_self(v),
+        Type::Tuple(elems) => elems.iter().any(type_mentions_self),
+        Type::Function { params, ret } => {
+            params.iter().any(type_mentions_self) || type_mentions_self(ret)
+        }
+        Type::Generic { args, .. } => args.iter().any(type_mentions_self),
+        _ => false,
     }
 }
 

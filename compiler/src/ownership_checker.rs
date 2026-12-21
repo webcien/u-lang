@@ -27,6 +27,13 @@ pub struct DropPlan {
     /// Function/statement block exit drops:
     /// Key = `(owner_node_id, branch_slot)` where slot 0 = body/then, slot 1 = else.
     pub block_exit_drops: HashMap<(NodeId, u8), Vec<(String, Type)>>,
+    /// Direct field/tuple-index move expr NodeId -> (root_var_name, field_key).
+    /// For structs: field_key = field name (e.g. "name").
+    /// For tuples: field_key = index string (e.g. "0", "1").
+    pub moved_field_exprs: HashMap<NodeId, (String, String)>,
+    /// Variables that undergo at least one partial move -> droppable field keys & types
+    /// in reverse declaration order (drop order).
+    pub partial_moved_vars: HashMap<String, Vec<(String, Type)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +56,9 @@ struct VarState {
     mutable: bool,
     decl_depth: usize,
     is_param: bool,
+    is_actor_state: bool,
     init: InitState,
+    moved_fields: HashMap<String, InitState>,
     borrows: Vec<BorrowEntry>,
     /// If this variable holds a reference, the `(target_var, target_decl_depth)` it borrows from.
     borrows_from: Option<(String, usize)>,
@@ -123,6 +132,18 @@ impl FlowState {
         is_param: bool,
         borrows_from: Option<(String, usize)>,
     ) {
+        self.bind_with_actor(name, ty, mutable, is_param, false, borrows_from);
+    }
+
+    fn bind_with_actor(
+        &mut self,
+        name: String,
+        ty: Type,
+        mutable: bool,
+        is_param: bool,
+        is_actor_state: bool,
+        borrows_from: Option<(String, usize)>,
+    ) {
         let depth = self.scopes.len();
         if let Some(frame) = self.scopes.last_mut() {
             if !frame.vars.contains_key(&name) {
@@ -135,7 +156,9 @@ impl FlowState {
                     mutable,
                     decl_depth: depth,
                     is_param,
+                    is_actor_state,
                     init: InitState::Owned,
+                    moved_fields: HashMap::new(),
                     borrows: Vec::new(),
                     borrows_from,
                 },
@@ -202,6 +225,29 @@ impl FlowState {
             for (name, self_var) in self.scopes[i].vars.iter_mut() {
                 if let Some(other_var) = other.scopes[i].vars.get(name) {
                     self_var.init = join_init(&self_var.init, &other_var.init);
+                    // Merge moved_fields across branches (missing key = InitState::Owned)
+                    let all_keys: HashSet<String> = self_var
+                        .moved_fields
+                        .keys()
+                        .chain(other_var.moved_fields.keys())
+                        .cloned()
+                        .collect();
+                    let mut merged_fields = HashMap::new();
+                    for key in all_keys {
+                        let a = self_var
+                            .moved_fields
+                            .get(&key)
+                            .unwrap_or(&InitState::Owned);
+                        let b = other_var
+                            .moved_fields
+                            .get(&key)
+                            .unwrap_or(&InitState::Owned);
+                        let joined = join_init(a, b);
+                        if !matches!(joined, InitState::Owned) {
+                            merged_fields.insert(key, joined);
+                        }
+                    }
+                    self_var.moved_fields = merged_fields;
                     // Merge any surviving borrows
                     for ob in &other_var.borrows {
                         if !self_var.borrows.contains(ob) {
@@ -278,7 +324,7 @@ impl<'a> OwnershipChecker<'a> {
         if let Some(aname) = actor_name {
             if let Some(ai) = self.type_info.actors.get(aname) {
                 for (sname, sty, smutable) in &ai.state_vars {
-                    state.bind(sname.clone(), sty.clone(), *smutable, true, None);
+                    state.bind_with_actor(sname.clone(), sty.clone(), *smutable, true, true, None);
                 }
             }
         }
@@ -472,6 +518,7 @@ impl<'a> OwnershipChecker<'a> {
                             // Re-initialization restores Owned state!
                             if let Some(vmut) = state.lookup_mut(var_name) {
                                 vmut.init = InitState::Owned;
+                                vmut.moved_fields.clear();
                                 vmut.borrows_from = rhs_borrow;
                             }
                         }
@@ -483,11 +530,26 @@ impl<'a> OwnershipChecker<'a> {
                         self.check_expr(operand, false, state, record_plan);
                         state.release_temp_borrows();
                     }
-                    ExprKind::FieldAccess { receiver, .. } => {
-                        self.check_place_write(receiver, stmt.span, state);
+                    ExprKind::FieldAccess { receiver, field } => {
+                        if let ExprKind::Ident(var_name) = &receiver.kind {
+                            self.check_place_write_field(var_name, stmt.span, state);
+                            if let Some(vmut) = state.lookup_mut(var_name) {
+                                vmut.moved_fields.remove(field);
+                            }
+                        } else {
+                            self.check_place_write(receiver, stmt.span, state);
+                        }
                     }
-                    ExprKind::TupleIndex { receiver, .. } => {
-                        self.check_place_write(receiver, stmt.span, state);
+                    ExprKind::TupleIndex { receiver, index } => {
+                        if let ExprKind::Ident(var_name) = &receiver.kind {
+                            let field_key = index.to_string();
+                            self.check_place_write_field(var_name, stmt.span, state);
+                            if let Some(vmut) = state.lookup_mut(var_name) {
+                                vmut.moved_fields.remove(&field_key);
+                            }
+                        } else {
+                            self.check_place_write(receiver, stmt.span, state);
+                        }
                     }
                     ExprKind::Index {
                         target: vec_expr,
@@ -801,8 +863,10 @@ impl<'a> OwnershipChecker<'a> {
     ) -> Option<(String, usize)> {
         if let ExprKind::Borrow { mutable, operand } = &expr.kind {
             if let Some((target_name, target_depth)) = self.place_root_var(operand, state) {
-                self.register_borrow(
+                let fk = Self::direct_field_key(operand);
+                self.register_borrow_with_field(
                     &target_name,
+                    fk.as_deref(),
                     Some(binding_name.to_string()),
                     *mutable,
                     expr.span,
@@ -828,6 +892,22 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
+    fn direct_field_key(expr: &Expression) -> Option<String> {
+        match &expr.kind {
+            ExprKind::FieldAccess { receiver, field }
+                if matches!(receiver.kind, ExprKind::Ident(_)) =>
+            {
+                Some(field.clone())
+            }
+            ExprKind::TupleIndex { receiver, index }
+                if matches!(receiver.kind, ExprKind::Ident(_)) =>
+            {
+                Some(index.to_string())
+            }
+            _ => None,
+        }
+    }
+
     fn place_root_var(&self, expr: &Expression, state: &FlowState) -> Option<(String, usize)> {
         match &expr.kind {
             ExprKind::Ident(name) => state.lookup(name).map(|v| (name.clone(), v.decl_depth)),
@@ -835,6 +915,23 @@ impl<'a> OwnershipChecker<'a> {
             ExprKind::TupleIndex { receiver, .. } => self.place_root_var(receiver, state),
             ExprKind::Index { target, .. } => self.place_root_var(target, state),
             _ => None,
+        }
+    }
+
+    fn check_place_write_field(&mut self, name: &str, span: Span, state: &mut FlowState) {
+        if let Some(vs) = state.lookup(name).cloned() {
+            self.ensure_whole_owned(name, &vs, span);
+            if let Some(borrow) = vs.borrows.first() {
+                self.error_with_hint(
+                    "E0405",
+                    format!("cannot mutate '{}' while it is borrowed", name),
+                    span,
+                    format!(
+                        "active borrow started at line {}; finish using the borrow before mutating '{}'",
+                        borrow.span.line, name
+                    ),
+                );
+            }
         }
     }
 
@@ -865,11 +962,28 @@ impl<'a> OwnershipChecker<'a> {
         span: Span,
         state: &mut FlowState,
     ) {
+        self.register_borrow_with_field(target_name, None, borrower, mutable, span, state);
+    }
+
+    fn register_borrow_with_field(
+        &mut self,
+        target_name: &str,
+        field_key: Option<&str>,
+        borrower: Option<String>,
+        mutable: bool,
+        span: Span,
+        state: &mut FlowState,
+    ) {
         let vs = match state.lookup(target_name).cloned() {
             Some(v) => v,
             None => return,
         };
-        self.ensure_owned(target_name, &vs, span);
+        if let Some(fk) = field_key {
+            self.ensure_whole_owned(target_name, &vs, span);
+            self.ensure_field_owned(target_name, fk, &vs, span);
+        } else {
+            self.ensure_owned(target_name, &vs, span);
+        }
 
         if mutable {
             if !vs.mutable {
@@ -923,7 +1037,7 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
-    fn ensure_owned(&mut self, name: &str, vs: &VarState, span: Span) -> bool {
+    fn ensure_whole_owned(&mut self, name: &str, vs: &VarState, span: Span) -> bool {
         match &vs.init {
             InitState::Owned => true,
             InitState::Moved { at, reason } => {
@@ -955,6 +1069,215 @@ impl<'a> OwnershipChecker<'a> {
                 false
             }
         }
+    }
+
+    fn ensure_field_owned(
+        &mut self,
+        name: &str,
+        field_key: &str,
+        vs: &VarState,
+        span: Span,
+    ) -> bool {
+        if !self.ensure_whole_owned(name, vs, span) {
+            return false;
+        }
+        match vs.moved_fields.get(field_key) {
+            None | Some(InitState::Owned) => true,
+            Some(InitState::Moved { at, reason }) => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E0401",
+                        format!("use of moved value '{}.{}'", name, field_key),
+                        Some(span),
+                    )
+                    .with_hint(format!(
+                        "field was moved at line {} ({}); re-initialize '{}.{}' or use '.clone()'",
+                        at.line, reason, name, field_key
+                    )),
+                );
+                false
+            }
+            Some(InitState::MaybeMoved { at, reason }) => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E0402",
+                        format!("use of possibly-moved value '{}.{}'", name, field_key),
+                        Some(span),
+                    )
+                    .with_hint(format!(
+                        "field may have been moved at line {} ({}); re-initialize '{}.{}' before using it",
+                        at.line, reason, name, field_key
+                    )),
+                );
+                false
+            }
+        }
+    }
+
+    fn ensure_owned(&mut self, name: &str, vs: &VarState, span: Span) -> bool {
+        if !self.ensure_whole_owned(name, vs, span) {
+            return false;
+        }
+        if !vs.moved_fields.is_empty() {
+            let mut moved_keys: Vec<(&String, &InitState)> = vs.moved_fields.iter().collect();
+            moved_keys.sort_by_key(|(k, _)| *k);
+            let has_definite_move = moved_keys
+                .iter()
+                .any(|(_, s)| matches!(s, InitState::Moved { .. }));
+            let (code, msg_prefix, first_at) = if has_definite_move {
+                let at = moved_keys
+                    .iter()
+                    .find_map(|(_, s)| match s {
+                        InitState::Moved { at, .. } => Some(*at),
+                        _ => None,
+                    })
+                    .unwrap_or(span);
+                ("E0401", "use of partially moved value", at)
+            } else {
+                let at = moved_keys
+                    .iter()
+                    .find_map(|(_, s)| match s {
+                        InitState::MaybeMoved { at, .. } => Some(*at),
+                        _ => None,
+                    })
+                    .unwrap_or(span);
+                ("E0402", "use of possibly partially moved value", at)
+            };
+            let field_list: Vec<&str> = moved_keys.iter().map(|(k, _)| k.as_str()).collect();
+            let fields_str = field_list.join(", ");
+            self.diagnostics.push(
+                Diagnostic::error(code, format!("{} '{}'", msg_prefix, name), Some(span))
+                    .with_hint(format!(
+                        "field(s) {} moved at line {}; re-initialize them before using '{}' as a whole",
+                        fields_str, first_at.line, name
+                    )),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn check_field_or_tuple_access(
+        &mut self,
+        expr: &Expression,
+        receiver: &Expression,
+        field_key: String,
+        is_tuple: bool,
+        consuming: bool,
+        state: &mut FlowState,
+        record_plan: bool,
+    ) {
+        let field_ty = self.type_info.expr_types.get(&expr.id).cloned();
+        let needs_move = consuming && field_ty.as_ref().map(|t| !t.is_copy()).unwrap_or(false);
+
+        if needs_move {
+            let fty = field_ty.unwrap();
+            if let ExprKind::Ident(var_name) = &receiver.kind {
+                if let Some(vs) = state.lookup(var_name).cloned() {
+                    let droppable_fields_rev: Option<Vec<(String, Type)>> = if !vs.is_actor_state {
+                        match &vs.ty {
+                            Type::Named(struct_name) => {
+                                self.type_info.structs.get(struct_name).map(|sinfo| {
+                                    sinfo
+                                        .fields
+                                        .iter()
+                                        .rev()
+                                        .filter(|(_, ty)| self.type_info.type_needs_drop(ty))
+                                        .cloned()
+                                        .collect()
+                                })
+                            }
+                            Type::Tuple(elems) => Some(
+                                elems
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .filter(|(_, ty)| self.type_info.type_needs_drop(ty))
+                                    .map(|(i, ty)| (i.to_string(), ty.clone()))
+                                    .collect(),
+                            ),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(droppable_fields) = droppable_fields_rev {
+                        if matches!(vs.init, InitState::Owned) && vs.borrows.is_empty() {
+                            if !self.ensure_field_owned(var_name, &field_key, &vs, expr.span) {
+                                return;
+                            }
+                            if let Some(vmut) = state.lookup_mut(var_name) {
+                                vmut.moved_fields.insert(
+                                    field_key.clone(),
+                                    InitState::Moved {
+                                        at: expr.span,
+                                        reason: "partial move".to_string(),
+                                    },
+                                );
+                            }
+                            if record_plan {
+                                self.plan
+                                    .moved_field_exprs
+                                    .insert(expr.id, (var_name.clone(), field_key));
+                                self.plan
+                                    .partial_moved_vars
+                                    .insert(var_name.clone(), droppable_fields);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if is_tuple {
+                self.error_with_hint(
+                    "E0409",
+                    format!(
+                        "cannot partially move non-Copy tuple element of type '{}'; use '.clone()' or borrow '&'",
+                        fty
+                    ),
+                    expr.span,
+                    "destructure the tuple with 'let (a, _) = tuple;', or use '.clone()' / borrow '&tuple.0'",
+                );
+            } else {
+                self.error_with_hint(
+                    "E0409",
+                    format!(
+                        "cannot partially move non-Copy field of type '{}'; use '.clone()' or borrow '&'",
+                        fty
+                    ),
+                    expr.span,
+                    "use '.clone()' to get an owned copy or borrow the field with '&s.field'",
+                );
+            }
+        }
+
+        // Reading a field / tuple element (or after a disallowed partial move):
+        // allow reading an unmoved sibling field even when another field is moved.
+        if let ExprKind::Ident(var_name) = &receiver.kind {
+            if let Some(vs) = state.lookup(var_name).cloned() {
+                if !self.ensure_field_owned(var_name, &field_key, &vs, expr.span) {
+                    return;
+                }
+                if let Some(borrow) = vs.borrows.iter().find(|b| b.mutable) {
+                    self.error_with_hint(
+                        "E0403",
+                        format!(
+                            "cannot read '{}' while it is mutably borrowed",
+                            var_name
+                        ),
+                        receiver.span,
+                        format!(
+                            "active mutable borrow started at line {}; end the previous borrow before reading '{}', or use '.clone()'",
+                            borrow.span.line, var_name
+                        ),
+                    );
+                }
+                return;
+            }
+        }
+        self.check_expr(receiver, false, state, record_plan);
     }
 
     /// Checks expression ownership. If `consuming` is true and the expression is a non-Copy `Ident`,
@@ -1026,7 +1349,15 @@ impl<'a> OwnershipChecker<'a> {
             }
             ExprKind::Borrow { mutable, operand } => {
                 if let Some((target_name, _)) = self.place_root_var(operand, state) {
-                    self.register_borrow(&target_name, None, *mutable, expr.span, state);
+                    let fk = Self::direct_field_key(operand);
+                    self.register_borrow_with_field(
+                        &target_name,
+                        fk.as_deref(),
+                        None,
+                        *mutable,
+                        expr.span,
+                        state,
+                    );
                 } else {
                     self.check_expr(operand, false, state, record_plan);
                 }
@@ -1145,41 +1476,27 @@ impl<'a> OwnershipChecker<'a> {
                     self.check_expr(p, true, state, record_plan);
                 }
             }
-            ExprKind::FieldAccess { receiver, .. } => {
-                if consuming {
-                    if let Some(fty) = self.type_info.expr_types.get(&expr.id) {
-                        if !fty.is_copy() {
-                            self.error_with_hint(
-                                "E0409",
-                                format!(
-                                    "cannot partially move non-Copy field of type '{}'; use '.clone()' or borrow '&'",
-                                    fty
-                                ),
-                                expr.span,
-                                "use '.clone()' to get an owned copy or borrow the field with '&s.field'",
-                            );
-                        }
-                    }
-                }
-                self.check_expr(receiver, false, state, record_plan);
+            ExprKind::FieldAccess { receiver, field } => {
+                self.check_field_or_tuple_access(
+                    expr,
+                    receiver,
+                    field.clone(),
+                    false,
+                    consuming,
+                    state,
+                    record_plan,
+                );
             }
-            ExprKind::TupleIndex { receiver, .. } => {
-                if consuming {
-                    if let Some(ety) = self.type_info.expr_types.get(&expr.id) {
-                        if !ety.is_copy() {
-                            self.error_with_hint(
-                                "E0409",
-                                format!(
-                                    "cannot partially move non-Copy tuple element of type '{}'; use '.clone()' or borrow '&'",
-                                    ety
-                                ),
-                                expr.span,
-                                "destructure the tuple with 'let (a, _) = tuple;', or use '.clone()' / borrow '&tuple.0'",
-                            );
-                        }
-                    }
-                }
-                self.check_expr(receiver, false, state, record_plan);
+            ExprKind::TupleIndex { receiver, index } => {
+                self.check_field_or_tuple_access(
+                    expr,
+                    receiver,
+                    index.to_string(),
+                    true,
+                    consuming,
+                    state,
+                    record_plan,
+                );
             }
             ExprKind::Index { target, index } => {
                 if consuming {
@@ -1476,7 +1793,8 @@ mod tests {
         let src = r#"
             fn main() {
                 let t = (string_from("a"), 1);
-                let s = t.0;
+                let r = &t;
+                let s = r.0;
                 print(s);
             }
         "#;
@@ -1487,6 +1805,62 @@ mod tests {
             "expected destructuring hint, got: {:?}",
             diag.hint
         );
+    }
+
+    #[test]
+    fn test_partial_field_move_allowed_and_double_move_rejected() {
+        // Moving one tuple field and reading an unmoved sibling is allowed.
+        let ok_src = r#"
+            fn main() {
+                let t = (string_from("a"), 1);
+                let s = t.0;
+                print(t.1);
+                print(s);
+            }
+        "#;
+        assert!(run_ownership(ok_src).is_ok());
+
+        // Moving the same field twice is rejected with E0401.
+        let double_move_src = r#"
+            fn main() {
+                let t = (string_from("a"), 1);
+                let s1 = t.0;
+                let s2 = t.0;
+                print(s1);
+                print(s2);
+            }
+        "#;
+        let err = run_ownership(double_move_src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401"));
+
+        // Using the whole tuple after a partial move is rejected with E0401.
+        let whole_use_src = r#"
+            fn main() {
+                let t = (string_from("a"), 1);
+                let s = t.0;
+                let t2 = t;
+                print(t2.1);
+                print(s);
+            }
+        "#;
+        let err = run_ownership(whole_use_src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401"));
+
+        // Conditionally moving a field and moving it again afterwards is rejected with E0402.
+        let cond_move_src = r#"
+            fn main() {
+                let t = (string_from("a"), 1);
+                let cond = true;
+                if cond {
+                    let s = t.0;
+                    print(s);
+                }
+                let s2 = t.0;
+                print(s2);
+            }
+        "#;
+        let err = run_ownership(cond_move_src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0402"));
     }
 
     #[test]

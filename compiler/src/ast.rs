@@ -90,6 +90,8 @@ pub enum Type {
     },
     /// Native tuple type `(T1, T2, ...)`.
     Tuple(Vec<Type>),
+    /// Trait object type (`dyn Trait`), used behind `&` / `&mut` as a fat pointer.
+    DynTrait(String),
 }
 
 impl Type {
@@ -115,7 +117,8 @@ impl Type {
             | Type::HashMap(_, _)
             | Type::Future(_)
             | Type::Named(_)
-            | Type::Generic { .. } => false,
+            | Type::Generic { .. }
+            | Type::DynTrait(_) => false,
         }
     }
 
@@ -163,6 +166,7 @@ impl fmt::Display for Type {
                     write!(f, "({})", ps.join(", "))
                 }
             }
+            Type::DynTrait(name) => write!(f, "dyn {}", name),
         }
     }
 }
