@@ -1,4 +1,4 @@
-// demo_v1.2_simple.ul — Simple Interactive UI Demo in U-Lang 0.2.0-alpha
+// demo_v1.2_simple.ul — Simple Interactive UI Demo in U-Lang 1.0.0-rc.1
 // Demonstrates a concise native GUI with input, buttons, and callbacks.
 
 fn add_todo() {

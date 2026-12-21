@@ -1,7 +1,7 @@
-// skia_hello.ul — Native GUI graphics demo in U-Lang 0.2.0-alpha
+// native_ui_hello.ul — Native GUI graphics demo in U-Lang 1.0.0-rc.1
 // Uses U-Lang's built-in declarative UI runtime (replaces legacy Skia FFI).
 
-ui skia_hello {
+ui native_ui_hello {
     Container {
         title: "U-Lang Native Graphics Demo",
         width: 800,

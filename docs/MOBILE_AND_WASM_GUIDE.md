@@ -1,6 +1,6 @@
 # Mobile & WebAssembly Guide
 
-**Version:** `0.2.0-alpha`
+**Version:** `1.0.0-rc.1`
 
 This guide covers compiling U-Lang to freestanding WebAssembly (`wasm32-freestanding`) and embedding compiled U-Lang code into Android and iOS apps using the repository's `mobile/` templates.
 
@@ -26,23 +26,30 @@ zig cc -target wasm32-freestanding -std=c99 -O2 -Wall -Wextra -nostdlib -shared 
 
 ### Freestanding Runtime & Host ABI
 
-The generated `.wasm` binary embeds a self-contained **1 MiB, 8-byte-aligned linear bump+reset heap allocator** plus freestanding memory, string, and integer/float formatting helpers.
+The generated `.wasm` binary embeds a self-contained **coalescing 8-byte-aligned free-list allocator** backed by a **1 MiB initial pool** that grows dynamically on demand via `__builtin_wasm_memory_grow`, plus freestanding memory, string, and integer/float formatting helpers.
 
 - **Required Host Import:**
   - `env.u_host_log(ptr: i32, len: i32)` — receives a `(ptr, len)` UTF-8 byte slice inside linear `memory` whenever U code calls `print(...)`.
 - **Module Exports:**
   - `u_main() -> i32` — program entry point returning the exit code.
-  - `u_alloc(size: i32) -> i32` — allocate `size` bytes from linear heap.
-  - `u_dealloc(ptr: i32)` — deallocation hook (no-op in bump mode).
-  - `u_heap_reset()` — resets the linear bump pointer to `0` between host invocations.
+  - `u_alloc(size: i32) -> i32` — allocate `size` bytes (8-byte aligned) from the coalescing free-list heap, growing linear memory via `__builtin_wasm_memory_grow` if needed.
+  - `u_dealloc(ptr: i32)` — return a block to the free list and coalesce adjacent free blocks.
+  - `u_heap_reset()` — resets the heap allocator state between host invocations.
   - `memory` — WebAssembly linear memory.
 
-### Language Parity & Scope
+### `wasm32-freestanding` vs Native C99 Parity & Limitations
 
-The freestanding WASM backend implements full `pre_stmts` lowering parity with the native C99 backend:
+The freestanding WASM backend implements `pre_stmts` lowering parity with the native C99 backend for sequential, pure, and heap-allocated U programs, with explicit freestanding runtime boundaries:
 
-- **Supported:** Functions, first-class `fn(...)` types and inline closures, `?` error propagation, enum & literal `match` statements/expressions, value-producing `if` and block expressions, `for i in a..b`, `for x in vec`, generics, traits, `Box<T>`, `Vec<T>`, `HashMap<K, V>`, owned `String` + freestanding `str_*` helpers, `const`, bitwise operators, compound assignments, and deterministic drop elaboration.
-- **Host-native only (not available in `wasm32-freestanding`):** OS-bound stdlib modules (`std.fs`, `std.net`, `std.http`, `std.process`, `std.env`, `std.time`), OS-threaded `async`/actors, and native desktop GUI windows.
+| Capability | Native C99 | `wasm32-freestanding` | Notes |
+|---|---|---|---|
+| Core language, closures, generics, traits, ADT/`match`, `?`, tuples, `macro_rules!` | Supported | Supported | Shares `pre_stmts` lowering semantics |
+| Heap types (`Box<T>`, `Vec<T>`, `HashMap<K, V>`, `String`) & drop elaboration | `malloc`/`free` | Coalescing 8-byte-aligned free-list allocator | 1 MiB initial pool + `__builtin_wasm_memory_grow` |
+| Printing (`print(...)`) | `stdout` (`libc`) | Host import `env.u_host_log(ptr, len)` | Host decodes UTF-8 slice from linear `memory` |
+| Module ABI / lifecycle | `main()` | Exports `u_main`, `u_alloc`, `u_dealloc`, `u_heap_reset` | Plus exported linear `memory` |
+| `async`/`await` cooperative thread pool & actors | Supported | **Not supported** | No OS threads, pthreads, or scheduler on freestanding WASM32 |
+| OS-bound stdlib (`std.fs`, `std.net`, `std.http`, `std.process`, `std.env`, `std.time`) | Supported | **Not supported** | No libc/syscall layer in freestanding mode |
+| Native desktop GUI DSL (`runtime/gui/`) | Supported | **Not supported** | Targets Windows, Linux Wayland/X11, macOS Cocoa, and headless PPM |
 
 ### Running in the Browser or Node.js
 
@@ -128,8 +135,66 @@ cd mobile/ios
 
 ---
 
+## Real Hardware / SDK Validation Checklist (`v1.0.0-rc.1` -> `v1.0.0`)
+
+Before tagging final `v1.0.0`, run each smoke test on real hardware or the official SDK emulator/device and record results in the release notes.
+
+### 1. Android NDK (`arm64-v8a`)
+- [ ] Cross-compile `libuapp.so` with the Android NDK:
+  ```bash
+  ANDROID_NDK_HOME=/path/to/android-ndk ANDROID_ABIS="arm64-v8a" API_LEVEL=24 \
+    ./mobile/android/build.sh examples/hello.ul
+  ```
+- [ ] Build the debug APK and install on an `arm64-v8a` device/emulator:
+  ```bash
+  (cd mobile/android && gradle assembleDebug)
+  adb install -r mobile/android/app/build/outputs/apk/debug/app-debug.apk
+  adb logcat -s ULang:*
+  ```
+- [ ] Confirm `nativeStart()` completes off the UI thread, logs start/exit code `0`, and rotating the device does not re-run `main`.
+
+### 2. iOS (`arm64` simulator & device)
+- [ ] On macOS with Xcode installed, stage `CUApp` and build `UApp.xcframework`:
+  ```bash
+  MIN_IOS_VERSION=14.0 ./mobile/ios/build.sh examples/hello.ul
+  xcodebuild -version && ls -la mobile/ios/build/UApp.xcframework
+  ```
+- [ ] Build and run `UApp` on an `arm64` iOS Simulator:
+  ```bash
+  xcodebuild -scheme UApp -destination 'platform=iOS Simulator,arch=arm64' build
+  ```
+- [ ] Sign, deploy, and launch on a physical `arm64` iOS device; confirm `u_ios_start()` completes off the main thread and updates the status `UILabel`.
+
+### 3. ARM64 Linux (`aarch64-linux-musl`)
+- [ ] Cross-compile a standalone static binary:
+  ```bash
+  ul build examples/hello.ul --target aarch64-linux-musl -o /tmp/hello-arm64
+  file /tmp/hello-arm64
+  ```
+- [ ] Execute on real `aarch64` Linux hardware (or `qemu-aarch64` as pre-flight):
+  ```bash
+  scp /tmp/hello-arm64 user@arm64-host:/tmp/hello-arm64
+  ssh user@arm64-host '/tmp/hello-arm64'
+  ```
+- [ ] Verify exit code `0`, expected stdout, and clean leak check (`-DU_CHECK_LEAKS`) on a collection/actor sample.
+
+### 4. RISC-V64 Linux (`riscv64-linux-musl`)
+- [ ] Cross-compile a standalone static binary:
+  ```bash
+  ul build examples/hello.ul --target riscv64-linux-musl -o /tmp/hello-riscv64
+  file /tmp/hello-riscv64
+  ```
+- [ ] Execute on real `riscv64` Linux hardware (or `qemu-riscv64` as pre-flight):
+  ```bash
+  scp /tmp/hello-riscv64 user@riscv64-host:/tmp/hello-riscv64
+  ssh user@riscv64-host '/tmp/hello-riscv64'
+  ```
+- [ ] Verify exit code `0`, expected stdout, and clean leak check (`-DU_CHECK_LEAKS`) on a collection/actor sample.
+
+---
+
 ## Related Documentation
 
-- [SPEC.md](SPEC.md) — U-Lang `0.2.0-alpha` language specification
+- [SPEC.md](SPEC.md) — U-Lang language specification
 - [WINDOWS_NATIVE_COMPILER.md](WINDOWS_NATIVE_COMPILER.md) — Host toolchain setup and `ul` CLI usage
 - [FFI_AND_GUI_GUIDE.md](FFI_AND_GUI_GUIDE.md) — C FFI and Native Desktop GUI DSL reference

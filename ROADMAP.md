@@ -103,7 +103,8 @@ All 14 core modules are implemented in `stdlib/`:
 | **Compiler** | Incremental build cache (`target/u-cache/`, `--no-cache`) & parallel C TU compilation | ✅ Complete |
 | **Platforms** | Linux, Windows, macOS, WASM32 | ✅ Complete |
 | **Platforms** | Cross-target CI (`wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-linux-android`) | ✅ Complete |
-| **Platforms** | Real hardware/SDK validation for mobile (Android/iOS), ARM Linux & RISC-V | Pending (v1.0.0 blocker) |
+| **Platforms** | Real hardware/SDK validation for mobile (Android/iOS), ARM Linux & RISC-V | Pending (v1.0.0 blocker — checklist in [docs/MOBILE_AND_WASM_GUIDE.md](docs/MOBILE_AND_WASM_GUIDE.md)) |
+| **Docs & Hygiene** | `wasm32-freestanding` limitations documented, hardware/SDK validation checklist, stale sub-crate lockfiles removed, legacy example names cleaned up | ✅ Complete |
 
 ---
 
@@ -114,7 +115,7 @@ All 14 core modules are implemented in `stdlib/`:
 - Automated VS Code `.vsix` release artifact publishing
 
 ### Long-Term (Targets & Final v1.0.0 Release)
-- Real hardware/SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets
+- Real hardware/SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets (follow checklist in [docs/MOBILE_AND_WASM_GUIDE.md](docs/MOBILE_AND_WASM_GUIDE.md))
 - Complete remaining 25 `; unsupported:` LLVM IR lowering sites to graduate `--emit-llvm` from **Experimental**
 - Final `v1.0.0` release (ABI stability specification completed in [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md))
 

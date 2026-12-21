@@ -1,4 +1,4 @@
-// demo_v1.2.ul — Complete Native GUI Application Demo in U-Lang 0.2.0-alpha
+// demo_v1.2.ul — Complete Native GUI Application Demo in U-Lang 1.0.0-rc.1
 // Showcases declarative UI layout, callbacks, and memory-safe helper functions.
 
 fn process_data() -> i32 {
@@ -39,7 +39,7 @@ ui main_window {
                     background: "#3264C8",
                     padding: 20,
                     child: Text {
-                        content: "U-Lang 0.2.0-alpha Demo",
+                        content: "U-Lang 1.0.0-rc.1 Demo",
                         fontSize: 24,
                         color: "#FFFFFF"
                     }

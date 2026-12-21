@@ -20,6 +20,7 @@ Synchronized workspace version to `1.0.0-rc.1` across `Cargo.toml`, `editors/vsc
 - **Tooling, Specs & Verification:** `ul doc` (Markdown/HTML), `ul repl`, `ul profile`, `u-lsp` tuple `.0`/`.1` completions, `u-dap` tuple/enum pretty formatting, VS Code `.vsix` packaging script (`npm run package` via `npx --yes @vscode/vsce package --no-dependencies`), deterministic lexer/parser fuzzing, cross-feature regression suite, and formal ABI spec (`docs/ABI_STABILITY.md`).
 
 ### Changed
+- **Documentation & Repository Hygiene (P2):** Documented `wasm32-freestanding` vs Native C99 parity and limitations in `docs/MOBILE_AND_WASM_GUIDE.md` (no `async`/`await` thread pool or actors; coalescing 8-byte-aligned free-list allocator with 1 MiB initial pool + `__builtin_wasm_memory_grow`; `env.u_host_log(ptr, len)` import; `u_main`/`u_alloc`/`u_dealloc`/`u_heap_reset` exports), added the `v1.0.0-rc.1` -> `v1.0.0` real hardware/SDK validation checklist (Android NDK `arm64-v8a`, iOS `arm64` simulator & device, `aarch64-linux-musl`, `riscv64-linux-musl`), removed stale sub-crate lockfiles, and cleaned up legacy example names.
 - **Release History Hygiene:** Archived the pre-reset `2025-12-17 [1.0.0]` prototype entry below `[0.2.0-alpha]` to preserve chronological SemVer history.
 
 ## [0.2.0-alpha] - 2026-12-18
