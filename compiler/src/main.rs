@@ -10,6 +10,7 @@ use u_compiler::package_manager::{Package, PackageManager};
 use u_compiler::CompileOptions;
 
 mod build_cache;
+mod doc_gen;
 
 #[derive(ClapParser)]
 #[command(name = "ul", version = env!("CARGO_PKG_VERSION"))]
@@ -149,6 +150,37 @@ enum Commands {
         file: PathBuf,
     },
 
+    /// Generate Markdown or HTML documentation from `.ul` source files
+    Doc {
+        /// Input `.ul` file or directory of `.ul` files
+        input: PathBuf,
+
+        /// Output file or directory (prints to stdout when omitted)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Output format (`md` or `html`)
+        #[arg(long, default_value = "md")]
+        format: String,
+    },
+
+    /// Start an interactive U-Lang REPL
+    Repl,
+
+    /// Profile build time, binary size, and runtime execution of a `.ul` file
+    Profile {
+        /// Input `.ul` source file
+        input: PathBuf,
+
+        /// Number of execution runs to measure
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+
+        /// Disable AST constant-folding and C compiler optimizations
+        #[arg(long)]
+        no_opt: bool,
+    },
+
     /// Manage U packages
     Pkg {
         #[command(subcommand)]
@@ -239,6 +271,13 @@ fn main() -> ExitCode {
         } => cmd_check(&file, &features, no_default_features),
         Commands::Fmt { file, write } => cmd_fmt(&file, write),
         Commands::Lint { file } => cmd_lint(&file),
+        Commands::Doc { input, out, format } => cmd_doc(&input, out.as_deref(), &format),
+        Commands::Repl => cmd_repl(),
+        Commands::Profile {
+            input,
+            runs,
+            no_opt,
+        } => cmd_profile(&input, runs, no_opt),
         Commands::Pkg { subcommand } => cmd_pkg(subcommand),
     };
 
@@ -916,6 +955,468 @@ fn cmd_lint(file: &Path) -> Result<ExitCode, String> {
         eprint!("{}", bag.format_all(&display, Some(&source)));
         Ok(ExitCode::FAILURE)
     }
+}
+
+fn collect_ul_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {}", dir.display(), e))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to read entry in '{}': {}", dir.display(), e))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ul_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("ul") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_doc(input: &Path, out: Option<&Path>, format: &str) -> Result<ExitCode, String> {
+    let (doc_format, ext) = match format.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => (doc_gen::DocFormat::Markdown, "md"),
+        "html" | "htm" => (doc_gen::DocFormat::Html, "html"),
+        other => {
+            return Err(format!(
+                "unsupported doc format '{}' (expected 'md' or 'html')",
+                other
+            ));
+        }
+    };
+
+    if input.is_dir() {
+        let mut files = Vec::new();
+        collect_ul_files(input, &mut files)?;
+        files.sort();
+        if files.is_empty() {
+            return Err(format!("no .ul files found in '{}'", input.display()));
+        }
+
+        if let Some(out_dir) = out {
+            std::fs::create_dir_all(out_dir).map_err(|e| {
+                format!(
+                    "failed to create output directory '{}': {}",
+                    out_dir.display(),
+                    e
+                )
+            })?;
+        }
+
+        for file in &files {
+            let source = std::fs::read_to_string(file)
+                .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+            let display = file.display().to_string();
+            let module_name = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("module");
+            let rendered = match doc_gen::generate_docs(&source, module_name, doc_format) {
+                Ok(doc) => doc,
+                Err(diags) => {
+                    for d in &diags {
+                        eprint!("{}", d.format_with_source(&display, Some(&source)));
+                    }
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
+
+            if let Some(out_dir) = out {
+                let rel = file.strip_prefix(input).unwrap_or(file.as_path());
+                let dest = out_dir.join(rel).with_extension(ext);
+                if let Some(parent) = dest.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!(
+                                "failed to create output directory '{}': {}",
+                                parent.display(),
+                                e
+                            )
+                        })?;
+                    }
+                }
+                std::fs::write(&dest, &rendered)
+                    .map_err(|e| format!("failed to write '{}': {}", dest.display(), e))?;
+                println!("Generated docs: {}", dest.display());
+            } else {
+                println!("{}", rendered);
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    } else {
+        let source = std::fs::read_to_string(input)
+            .map_err(|e| format!("failed to read '{}': {}", input.display(), e))?;
+        let display = input.display().to_string();
+        let module_name = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module");
+        let rendered = match doc_gen::generate_docs(&source, module_name, doc_format) {
+            Ok(doc) => doc,
+            Err(diags) => {
+                for d in &diags {
+                    eprint!("{}", d.format_with_source(&display, Some(&source)));
+                }
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+
+        if let Some(out_path) = out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "failed to create output directory '{}': {}",
+                            parent.display(),
+                            e
+                        )
+                    })?;
+                }
+            }
+            std::fs::write(out_path, &rendered)
+                .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+            println!("Generated docs: {}", out_path.display());
+        } else {
+            print!("{}", rendered);
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn is_repl_declaration(line: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "fn ",
+        "pub fn ",
+        "async fn ",
+        "pub async fn ",
+        "type ",
+        "pub type ",
+        "struct ",
+        "pub struct ",
+        "enum ",
+        "pub enum ",
+        "trait ",
+        "pub trait ",
+        "impl ",
+        "const ",
+        "pub const ",
+        "import ",
+        "macro_rules!",
+    ];
+    PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
+fn looks_like_repl_expr(line: &str) -> bool {
+    if line.ends_with(';') || line.ends_with('}') {
+        return false;
+    }
+    const STMT_PREFIXES: &[&str] = &[
+        "let ",
+        "var ",
+        "if ",
+        "while ",
+        "for ",
+        "match ",
+        "return ",
+        "break",
+        "continue",
+        "unsafe ",
+        "print(",
+        "println(",
+    ];
+    !STMT_PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
+fn build_repl_source(decls: &[String], stmts: &[String], extra_stmt: Option<&str>) -> String {
+    let mut src = String::new();
+    for d in decls {
+        src.push_str(d);
+        src.push('\n');
+    }
+    src.push_str("fn main() {\n");
+    for s in stmts {
+        src.push_str("    ");
+        src.push_str(s);
+        src.push('\n');
+    }
+    if let Some(extra) = extra_stmt {
+        src.push_str("    ");
+        src.push_str(extra);
+        src.push('\n');
+    }
+    src.push_str("}\n");
+    src
+}
+
+fn run_repl_source(source: &str) -> Result<(), String> {
+    let options = CompileOptions::default();
+    let compiled = u_compiler::compile_to_c_with_options(source, None, &options).map_err(|diags| {
+        let mut msg = String::new();
+        for d in &diags {
+            msg.push_str(&d.format_with_source("<repl>", Some(source)));
+        }
+        msg
+    })?;
+
+    let tmp_dir = create_temp_build_dir()?;
+    let tmp_c = tmp_dir.join("repl.c");
+    let bin_name = if cfg!(windows) { "repl.exe" } else { "repl" };
+    let bin_path = tmp_dir.join(bin_name);
+    std::fs::write(&tmp_c, &compiled.c_code)
+        .map_err(|e| format!("failed to write temporary REPL C file: {}", e))?;
+
+    let cc_res = invoke_c_compiler(
+        &tmp_c,
+        &bin_path,
+        None,
+        0,
+        false,
+        false,
+        compiled.has_gui,
+        compiled.uses_async,
+        compiled.uses_actors,
+        compiled.uses_net,
+        false,
+        cfg!(windows),
+    );
+    if let Err(e) = cc_res {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+
+    let status_res = Command::new(&bin_path).status();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let status = status_res.map_err(|e| format!("failed to execute REPL binary: {}", e))?;
+    if !status.success() {
+        if let Some(code) = status.code() {
+            eprintln!("(exited with status {})", code);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_repl() -> Result<ExitCode, String> {
+    use std::io::{self, BufRead, Write};
+
+    println!("U-Lang REPL — type :help for commands, :quit to exit");
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut decls: Vec<String> = Vec::new();
+    let mut stmts: Vec<String> = Vec::new();
+
+    loop {
+        print!("ul> ");
+        let _ = stdout.flush();
+        let mut line = String::new();
+        let bytes = stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read from stdin: {}", e))?;
+        if bytes == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        match trimmed {
+            ":quit" | ":exit" => break,
+            ":help" => {
+                println!("REPL commands:");
+                println!("  :help         Show this help message");
+                println!("  :show         Show accumulated declarations and statements");
+                println!("  :clear        Clear accumulated state");
+                println!("  :quit, :exit  Exit the REPL");
+                continue;
+            }
+            ":clear" => {
+                decls.clear();
+                stmts.clear();
+                println!("Cleared REPL state.");
+                continue;
+            }
+            ":show" => {
+                if decls.is_empty() && stmts.is_empty() {
+                    println!("(empty)");
+                } else {
+                    if !decls.is_empty() {
+                        println!("// declarations");
+                        for d in &decls {
+                            println!("{}", d);
+                        }
+                    }
+                    if !stmts.is_empty() {
+                        println!("// statements");
+                        for s in &stmts {
+                            println!("{}", s);
+                        }
+                    }
+                }
+                continue;
+            }
+            other if other.starts_with(':') => {
+                eprintln!("unknown REPL command '{}' (try :help)", other);
+                continue;
+            }
+            _ => {}
+        }
+
+        if is_repl_declaration(trimmed) {
+            decls.push(trimmed.to_string());
+            let source = build_repl_source(&decls, &stmts, None);
+            if let Err(err) = u_compiler::check_source(&source) {
+                decls.pop();
+                for d in &err {
+                    eprint!("{}", d.format_with_source("<repl>", Some(&source)));
+                }
+            }
+            continue;
+        }
+
+        if looks_like_repl_expr(trimmed) {
+            let wrapped = format!("print({});", trimmed);
+            let wrapped_src = build_repl_source(&decls, &stmts, Some(&wrapped));
+            if u_compiler::check_source(&wrapped_src).is_ok() {
+                if let Err(err) = run_repl_source(&wrapped_src) {
+                    eprint!("{}", err);
+                }
+                continue;
+            }
+        }
+
+        let stmt_src = build_repl_source(&decls, &stmts, Some(trimmed));
+        match run_repl_source(&stmt_src) {
+            Ok(()) => stmts.push(trimmed.to_string()),
+            Err(err) => eprint!("{}", err),
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile(input: &Path, runs: usize, no_opt: bool) -> Result<ExitCode, String> {
+    use std::time::Instant;
+
+    let runs = runs.max(1);
+    let source = std::fs::read_to_string(input)
+        .map_err(|e| format!("failed to read '{}': {}", input.display(), e))?;
+    let display = input.display().to_string();
+    let ctx = resolve_project_context(input, &[], false, None)?;
+    let optimize = !no_opt;
+    let opt_level = if no_opt { 0 } else { 2 };
+
+    let options = CompileOptions {
+        enabled_features: ctx.enabled_features,
+        target_os: u_compiler::ast::default_target_os().to_string(),
+        optimize,
+    };
+
+    let t_fe = Instant::now();
+    let compiled = match ctx.package_roots {
+        Some(roots) => {
+            u_compiler::compile_to_c_with_package_roots(&source, input.parent(), &options, roots)
+        }
+        None => u_compiler::compile_to_c_with_options(&source, input.parent(), &options),
+    };
+    let compiled = match compiled {
+        Ok(c) => c,
+        Err(diags) => {
+            for d in &diags {
+                eprint!("{}", d.format_with_source(&display, Some(&source)));
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let codegen_ms = t_fe.elapsed().as_secs_f64() * 1000.0;
+
+    let tmp_dir = create_temp_build_dir()?;
+    let tmp_c = tmp_dir.join("profile.c");
+    let bin_name = if cfg!(windows) {
+        "profile.exe"
+    } else {
+        "profile"
+    };
+    let bin_path = tmp_dir.join(bin_name);
+    std::fs::write(&tmp_c, &compiled.c_code)
+        .map_err(|e| format!("failed to write temporary C file: {}", e))?;
+
+    let t_cc = Instant::now();
+    let cc_res = invoke_c_compiler(
+        &tmp_c,
+        &bin_path,
+        None,
+        opt_level,
+        false,
+        false,
+        compiled.has_gui,
+        compiled.uses_async,
+        compiled.uses_actors,
+        compiled.uses_net,
+        false,
+        cfg!(windows),
+    );
+    let cc_ms = t_cc.elapsed().as_secs_f64() * 1000.0;
+    if let Err(e) = cc_res {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+
+    let bin_size = std::fs::metadata(&bin_path).map(|m| m.len()).unwrap_or(0);
+
+    let mut run_times_ms = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t_run = Instant::now();
+        let status = Command::new(&bin_path)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                format!("failed to execute '{}': {}", bin_path.display(), e)
+            })?;
+        let elapsed_ms = t_run.elapsed().as_secs_f64() * 1000.0;
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "program exited with non-zero status {:?} during profiling",
+                status.code()
+            ));
+        }
+        run_times_ms.push(elapsed_ms);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let min_ms = run_times_ms
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let max_ms = run_times_ms
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let avg_ms = run_times_ms.iter().sum::<f64>() / run_times_ms.len() as f64;
+
+    println!(
+        "Profile: {} (opt: {}, runs: {})",
+        display,
+        if optimize { "on" } else { "off" },
+        runs
+    );
+    println!("  Front-end + codegen  : {:.2} ms", codegen_ms);
+    println!("  C compile + link     : {:.2} ms", cc_ms);
+    println!("  Total build time     : {:.2} ms", codegen_ms + cc_ms);
+    println!(
+        "  Binary size          : {} bytes ({:.2} KB)",
+        bin_size,
+        bin_size as f64 / 1024.0
+    );
+    println!(
+        "  Runtime (min/avg/max): {:.2} / {:.2} / {:.2} ms",
+        min_ms, avg_ms, max_ms
+    );
+
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_pkg(subcommand: PkgCommands) -> Result<ExitCode, String> {

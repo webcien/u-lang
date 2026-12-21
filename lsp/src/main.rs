@@ -224,6 +224,9 @@ impl ULanguageServer {
                 if is_stdlib_import_context(prefix) {
                     return stdlib_import_completions();
                 }
+                if let Some(tuple_items) = tuple_index_completions(text, pos, prefix) {
+                    return tuple_items;
+                }
             }
         }
 
@@ -1870,6 +1873,154 @@ fn stdlib_import_completions() -> Vec<CompletionItem> {
         .collect()
 }
 
+fn extract_dot_receiver_ident(line_prefix: &str) -> Option<&str> {
+    let dot_idx = line_prefix.rfind('.')?;
+    let after_dot = &line_prefix[dot_idx + 1..];
+    if !after_dot.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let before_dot = &line_prefix[..dot_idx];
+    if before_dot.ends_with('.') {
+        return None;
+    }
+    let ident_start = before_dot
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+        .last()
+        .map(|(idx, _)| idx)?;
+    let ident = &before_dot[ident_start..];
+    let first = ident.chars().next()?;
+    if first.is_ascii_digit() || !is_valid_u_identifier(ident) {
+        return None;
+    }
+    Some(ident)
+}
+
+fn parse_lenient_for_completion(text: &str, pos: Position) -> Option<Program> {
+    if let Some(prog) = parse_lenient(text) {
+        return Some(prog);
+    }
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_idx = pos.line as usize;
+    if line_idx >= lines.len() {
+        return None;
+    }
+
+    // Attempt 1: remove the trailing `.` (and any partial digits) right before the cursor.
+    if let Some(prefix) = line_prefix_at_utf16_position(text, pos) {
+        if let Some(dot_col) = prefix.rfind('.') {
+            let line = lines[line_idx];
+            let line_start = text
+                .split('\n')
+                .take(line_idx)
+                .map(|l| l.len() + 1)
+                .sum::<usize>();
+            let dot_abs = line_start + dot_col;
+            let cursor_abs = line_start + prefix.len().min(line.len());
+            if dot_abs < cursor_abs && cursor_abs <= text.len() {
+                let mut patched = String::with_capacity(text.len());
+                patched.push_str(&text[..dot_abs]);
+                patched.push_str(&text[cursor_abs..]);
+                if let Some(prog) = parse_lenient(&patched) {
+                    return Some(prog);
+                }
+            }
+        }
+    }
+
+    // Attempt 2: blank out the cursor line while preserving line count and earlier bindings.
+    let mut patched_lines = lines;
+    patched_lines[line_idx] = "";
+    let patched = patched_lines.join("\n");
+    if let Some(prog) = parse_lenient(&patched) {
+        return Some(prog);
+    }
+
+    // Attempt 3: blank out any incomplete lines ending with `.`.
+    for line in &mut patched_lines {
+        if line.trim_end().ends_with('.') {
+            *line = "";
+        }
+    }
+    parse_lenient(&patched_lines.join("\n"))
+}
+
+fn iter_functions_with_params<'a>(
+    prog: &'a Program,
+) -> Vec<(&'a [u_compiler::ast::Param], &'a [Statement], Span)> {
+    let mut out = Vec::new();
+    for decl in &prog.declarations {
+        match decl {
+            Declaration::Function(f) => out.push((f.params.as_slice(), f.body.as_slice(), f.span)),
+            Declaration::Impl(imp) => {
+                for m in &imp.methods {
+                    out.push((m.params.as_slice(), m.body.as_slice(), m.span));
+                }
+            }
+            Declaration::Actor(a) => {
+                for m in &a.methods {
+                    out.push((m.params.as_slice(), m.body.as_slice(), m.span));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn tuple_index_completions(
+    text: &str,
+    pos: Position,
+    line_prefix: &str,
+) -> Option<Vec<CompletionItem>> {
+    let ident = extract_dot_receiver_ident(line_prefix)?;
+    let prog = parse_lenient_for_completion(text, pos)?;
+    let funcs = iter_functions_with_params(&prog);
+    if funcs.is_empty() {
+        return None;
+    }
+
+    let cursor_offset = utf16_pos_to_byte_offset(text, pos).unwrap_or(0);
+    // Prefer the most recent function starting at or before the cursor.
+    let mut ordered: Vec<usize> = (0..funcs.len()).collect();
+    ordered.sort_by_key(|&i| {
+        let span = funcs[i].2;
+        if span.start <= cursor_offset {
+            (0usize, usize::MAX - span.start)
+        } else {
+            (1usize, span.start)
+        }
+    });
+
+    for idx in ordered {
+        let (params, body, _span) = funcs[idx];
+        let mut env = HashMap::new();
+        for p in params {
+            env.insert(p.name.clone(), p.ty.clone());
+        }
+        let mut bindings = Vec::new();
+        collect_local_bindings(body, &mut env, &mut bindings);
+
+        if let Some(Type::Tuple(elems)) = env.get(ident) {
+            let items = elems
+                .iter()
+                .enumerate()
+                .map(|(i, elem_ty)| CompletionItem {
+                    label: i.to_string(),
+                    kind: Some(CompletionItemKind::FIELD),
+                    detail: Some(format!("tuple field {}: {}", i, elem_ty)),
+                    ..Default::default()
+                })
+                .collect();
+            return Some(items);
+        }
+    }
+
+    None
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
     log::info!("Starting U Language Server v{}", env!("CARGO_PKG_VERSION"));
@@ -2393,5 +2544,58 @@ mod tests {
                 doc
             );
         }
+    }
+
+    #[test]
+    fn test_tuple_index_completions() {
+        let src = concat!(
+            "fn demo(pair: (i32, bool)) {\n",
+            "    let annotated: (i32, String) = (1, string_from(\"hi\"));\n",
+            "    let (nested, _) = ((10, 20), true);\n",
+            "    annotated.\n",
+            "    pair.\n",
+            "    nested.\n",
+            "}\n",
+        );
+        let uri = Url::parse("file:///test_tuple_comp.ul").unwrap();
+        let mut server = ULanguageServer::new();
+        server.documents.insert(uri.clone(), src.to_string());
+
+        let complete_after = |line: u32, col: u32| {
+            server.compute_completions(&CompletionParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(line, col),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+                context: None,
+            })
+        };
+
+        // Line 3: `    annotated.`
+        let ann_items = complete_after(3, 14);
+        assert_eq!(ann_items.len(), 2, "expected 2 tuple completions: {:?}", ann_items);
+        assert_eq!(ann_items[0].label, "0");
+        assert_eq!(ann_items[0].kind, Some(CompletionItemKind::FIELD));
+        assert_eq!(ann_items[0].detail.as_deref(), Some("tuple field 0: i32"));
+        assert_eq!(ann_items[1].label, "1");
+        assert_eq!(ann_items[1].kind, Some(CompletionItemKind::FIELD));
+        assert_eq!(
+            ann_items[1].detail.as_deref(),
+            Some("tuple field 1: String")
+        );
+
+        // Line 4: `    pair.` (from function param)
+        let param_items = complete_after(4, 9);
+        assert_eq!(param_items.len(), 2);
+        assert_eq!(param_items[0].detail.as_deref(), Some("tuple field 0: i32"));
+        assert_eq!(param_items[1].detail.as_deref(), Some("tuple field 1: bool"));
+
+        // Line 5: `    nested.` (from `let (nested, _) = ((10, 20), true);`)
+        let nested_items = complete_after(5, 11);
+        assert_eq!(nested_items.len(), 2);
+        assert_eq!(nested_items[0].detail.as_deref(), Some("tuple field 0: i32"));
+        assert_eq!(nested_items[1].detail.as_deref(), Some("tuple field 1: i32"));
     }
 }

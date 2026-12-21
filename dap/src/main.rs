@@ -1067,6 +1067,117 @@ fn parse_mi_stack_frames(result_line: &str) -> Vec<DapStackFrame> {
     frames
 }
 
+fn split_c_struct_fields(inner: &str) -> Option<Vec<(&str, &str)>> {
+    let mut fields = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in inner.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                let seg = inner[start..idx].trim();
+                if !seg.is_empty() {
+                    let (k, v) = seg.split_once('=')?;
+                    fields.push((k.trim(), v.trim()));
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if depth != 0 || in_string {
+        return None;
+    }
+
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        let (k, v) = tail.split_once('=')?;
+        fields.push((k.trim(), v.trim()));
+    }
+
+    Some(fields)
+}
+
+fn is_tuple_field_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('f') else {
+        return false;
+    };
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Pretty-print generated C99 U-Lang runtime values (tuples and tagged enums) from GDB/MI output.
+fn format_u_debug_value(raw: &str, c_type: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return raw.to_string();
+    };
+    let Some(fields) = split_c_struct_fields(inner) else {
+        return raw.to_string();
+    };
+    if fields.is_empty() {
+        return raw.to_string();
+    }
+
+    let norm_type = c_type
+        .map(str::trim)
+        .map(|t| t.strip_prefix("struct ").unwrap_or(t).trim());
+    let is_tuple_type = norm_type.is_some_and(|t| t.starts_with("u_tup_"));
+    let is_enum_type = norm_type.is_some_and(|t| t.starts_with("u_enum_"));
+
+    if is_tuple_type || fields.iter().all(|(k, _)| is_tuple_field_name(k)) {
+        let formatted: Vec<String> = fields
+            .iter()
+            .map(|(_, v)| format_u_debug_value(v, None))
+            .collect();
+        return format!("({})", formatted.join(", "));
+    }
+
+    if is_enum_type || fields.iter().any(|(k, _)| *k == "tag") {
+        let enum_name = norm_type
+            .and_then(|t| t.strip_prefix("u_enum_"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("enum");
+        let tag_val = fields
+            .iter()
+            .find(|(k, _)| *k == "tag")
+            .map(|(_, v)| *v)
+            .unwrap_or("?");
+        let rest: Vec<String> = fields
+            .iter()
+            .filter(|(k, _)| *k != "tag")
+            .map(|(k, v)| format!("{}={}", k, format_u_debug_value(v, None)))
+            .collect();
+        return if rest.is_empty() {
+            format!("{}(tag={})", enum_name, tag_val)
+        } else {
+            format!("{}(tag={}, {})", enum_name, tag_val, rest.join(", "))
+        };
+    }
+
+    raw.to_string()
+}
+
 fn parse_mi_variables(result_line: &str) -> Vec<DapVariable> {
     let slice = result_line
         .find("locals=[")
@@ -1081,8 +1192,10 @@ fn parse_mi_variables(result_line: &str) -> Vec<DapVariable> {
     let mut vars = Vec::new();
     for tuple in mi_extract_tuples(slice) {
         if let Some(name) = mi_extract_field(tuple, "name") {
-            let value = mi_extract_field(tuple, "value").unwrap_or_else(|| "<unavailable>".to_string());
+            let raw_value =
+                mi_extract_field(tuple, "value").unwrap_or_else(|| "<unavailable>".to_string());
             let var_type = mi_extract_field(tuple, "type");
+            let value = format_u_debug_value(&raw_value, var_type.as_deref());
             vars.push(DapVariable {
                 name,
                 value,
@@ -1096,8 +1209,10 @@ fn parse_mi_variables(result_line: &str) -> Vec<DapVariable> {
 
 fn parse_mi_evaluate_value(result_line: &str) -> Result<String, String> {
     if result_line.starts_with("^done") {
-        mi_extract_field(result_line, "value")
-            .ok_or_else(|| "Missing 'value' field in MI evaluate response".to_string())
+        let raw_value = mi_extract_field(result_line, "value")
+            .ok_or_else(|| "Missing 'value' field in MI evaluate response".to_string())?;
+        let c_type = mi_extract_field(result_line, "type");
+        Ok(format_u_debug_value(&raw_value, c_type.as_deref()))
     } else if result_line.starts_with("^error") {
         let msg = mi_extract_field(result_line, "msg")
             .unwrap_or_else(|| "Expression evaluation failed".to_string());
@@ -2573,5 +2688,50 @@ fn main() {
             .as_str()
             .unwrap_or("")
             .contains("debug session"));
+    }
+
+    #[test]
+    fn test_format_u_debug_value_tuple_and_enum() {
+        // Tuple values (typed and structural)
+        assert_eq!(
+            format_u_debug_value("{f0 = 10, f1 = 20}", Some("u_tup_i32_i32")),
+            "(10, 20)"
+        );
+        assert_eq!(format_u_debug_value("{f0 = 10, f1 = 20}", None), "(10, 20)");
+        assert_eq!(
+            format_u_debug_value("{f0 = {f0 = 1, f1 = 2}, f1 = \"a, b\"}", None),
+            "((1, 2), \"a, b\")"
+        );
+
+        // Tagged enum values (typed and structural)
+        assert_eq!(
+            format_u_debug_value("{tag = 0, data = {Some = 42}}", Some("u_enum_Option_i32")),
+            "Option_i32(tag=0, data={Some = 42})"
+        );
+        assert_eq!(
+            format_u_debug_value("{tag = 1}", Some("struct u_enum_Option_i32")),
+            "Option_i32(tag=1)"
+        );
+        assert_eq!(
+            format_u_debug_value("{tag = 2, val = 99}", None),
+            "enum(tag=2, val=99)"
+        );
+
+        // Unrelated values are passed through unchanged
+        assert_eq!(format_u_debug_value("42", Some("int32_t")), "42");
+        assert_eq!(
+            format_u_debug_value("{x = 1, y = 2}", Some("Point")),
+            "{x = 1, y = 2}"
+        );
+
+        // Wired into MI variables and evaluate parsers
+        let vars_line = r#"^done,locals=[{name="pair",type="u_tup_i32_i32",value="{f0 = 10, f1 = 20}"},{name="opt",type="u_enum_Option_i32",value="{tag = 0, data = {Some = 7}}"}]"#;
+        let vars = parse_mi_variables(vars_line);
+        assert_eq!(vars[0].value, "(10, 20)");
+        assert_eq!(vars[1].value, "Option_i32(tag=0, data={Some = 7})");
+        assert_eq!(
+            parse_mi_evaluate_value(r#"^done,value="{f0 = 3, f1 = 4}""#),
+            Ok("(3, 4)".to_string())
+        );
     }
 }
