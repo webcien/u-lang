@@ -1,0 +1,81 @@
+// functional_closures.ul — Higher-order collection utilities & closures in U-Lang
+// Demonstrates first-class closures, closure factories, generic std.collections
+// higher-order helpers, std.option, and std.math utilities with zero memory leaks.
+
+import std.collections;
+import std.math;
+import std.option;
+
+fn make_affine(scale: i32, offset: i32) -> fn(i32) -> i32 {
+    return |x: i32| x * scale + offset;
+}
+
+fn make_at_least(min_val: i32) -> fn(i32) -> bool {
+    return |x: i32| x >= min_val;
+}
+
+fn main() {
+    var nums = vec_new<i32>();
+    nums.push(3);
+    nums.push(6);
+    nums.push(10);
+    nums.push(15);
+    nums.push(21);
+    nums.push(28);
+
+    // 1. vec_map with a closure returned from a factory function
+    let affine = make_affine(2, 1);
+    let mapped = vec_map(&nums, affine);
+    print(mapped.len());
+    print(mapped[0]);
+    print(mapped[5]);
+
+    // 2. vec_map producing owned Strings (verifies zero leaks for non-Copy U)
+    let labels = vec_map(&nums, |x: i32| int_to_string(x as i64));
+    print(&labels[0]);
+    print(&labels[5]);
+
+    // 3. vec_filter with a capturing closure and with a std.math function value
+    let threshold = 10;
+    let filtered = vec_filter(&nums, |x: i32| x >= threshold);
+    print(filtered.len());
+    print(filtered[0]);
+    print(filtered[3]);
+
+    let evens = vec_filter(&nums, is_even);
+    print(evens.len());
+
+    // 4. vec_fold with a capturing closure
+    let bonus = 1;
+    let total = vec_fold(&filtered, 0, |acc: i32, x: i32| acc + x + bonus);
+    print(total);
+
+    // 5. vec_any, vec_all, vec_count with capturing closures & closure factory
+    let has_large = vec_any(&nums, make_at_least(25));
+    let all_positive = vec_all(&nums, |x: i32| x > 0);
+    let divisor = 3;
+    let mult_of_three = vec_count(&nums, |x: i32| (x % divisor) == 0);
+    print(has_large);
+    print(all_positive);
+    print(mult_of_three);
+
+    // 6. vec_find_first returning Option<i32>
+    let target = 12;
+    let first_gt = vec_find_first(&nums, |x: i32| x > target);
+    match first_gt {
+        Option::Some(v) => { print(v); }
+        Option::None => { print(-1); }
+    }
+
+    let missing = vec_find_first(&nums, |x: i32| x > 100);
+    print(option_unwrap_or(missing, -1));
+
+    // 7. std.math i64 & parity utilities
+    print(gcd(48, 18));
+    print(lcm(12, 18));
+    print(pow_i64(2, 10));
+    print(clamp_i64(250, 0, 100));
+    print(is_odd(15));
+    print(is_even_i64(100));
+    print(is_odd_i64(99));
+}

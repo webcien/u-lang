@@ -61,3 +61,28 @@ pub fn str_parse_int(s: &String) -> Result<i64, String> {
     let p = string_from("invalid integer: ");
     return Result<i64, String>::Err(string_concat(&p, s));
 }
+
+pub fn f64_to_string(v: f64) -> String {
+    return float_to_string(v);
+}
+
+pub fn str_parse_float(s: &String) -> Result<f64, String> {
+    let v = str_parse_f64(s);
+    if io_last_ok() {
+        return Result<f64, String>::Ok(v);
+    }
+    let p = string_from("invalid float: ");
+    return Result<f64, String>::Err(string_concat(&p, s));
+}
+
+pub fn str_replace_all(s: &String, from: &String, to: &String) -> String {
+    return str_replace(s, from, to);
+}
+
+pub fn str_to_uppercase(s: &String) -> String {
+    return str_to_upper(s);
+}
+
+pub fn str_to_lowercase(s: &String) -> String {
+    return str_to_lower(s);
+}

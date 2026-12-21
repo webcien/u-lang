@@ -337,6 +337,24 @@ impl<'a> OwnershipChecker<'a> {
                 state.bind(name.clone(), ty, *mutable, false, borrows_from);
                 false
             }
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                self.check_expr(value, true, state, record_plan);
+                state.release_temp_borrows();
+                let elem_tys = match self.type_info.expr_types.get(&value.id).or(ty.as_ref()) {
+                    Some(Type::Tuple(elems)) => elems.clone(),
+                    _ => Vec::new(),
+                };
+                for ((name, mutable), elem_ty) in bindings.iter().zip(elem_tys.into_iter()) {
+                    if name != "_" {
+                        state.bind(name.clone(), elem_ty, *mutable, false, None);
+                    }
+                }
+                false
+            }
             StmtKind::Assign { target, value } => {
                 // Evaluate RHS first
                 let rhs_borrow = self.extract_borrow_source(value, state);
@@ -400,6 +418,9 @@ impl<'a> OwnershipChecker<'a> {
                         state.release_temp_borrows();
                     }
                     ExprKind::FieldAccess { receiver, .. } => {
+                        self.check_place_write(receiver, stmt.span, state);
+                    }
+                    ExprKind::TupleIndex { receiver, .. } => {
                         self.check_place_write(receiver, stmt.span, state);
                     }
                     ExprKind::Index {
@@ -749,6 +770,7 @@ impl<'a> OwnershipChecker<'a> {
         match &expr.kind {
             ExprKind::Ident(name) => state.lookup(name).map(|v| (name.clone(), v.decl_depth)),
             ExprKind::FieldAccess { receiver, .. } => self.place_root_var(receiver, state),
+            ExprKind::TupleIndex { receiver, .. } => self.place_root_var(receiver, state),
             ExprKind::Index { target, .. } => self.place_root_var(target, state),
             _ => None,
         }
@@ -868,6 +890,14 @@ impl<'a> OwnershipChecker<'a> {
     ) {
         match &expr.kind {
             ExprKind::Literal(_) | ExprKind::SelfValue | ExprKind::Spawn { .. } => {}
+            ExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let FormatPart::Expr(e) = part {
+                        self.check_expr(e, false, state, record_plan);
+                        state.release_temp_borrows();
+                    }
+                }
+            }
             ExprKind::Ident(name) => {
                 let vs = match state.lookup(name).cloned() {
                     Some(v) => v,
@@ -1030,6 +1060,11 @@ impl<'a> OwnershipChecker<'a> {
                     self.check_expr(fexpr, true, state, record_plan);
                 }
             }
+            ExprKind::Tuple(elems) => {
+                for elem in elems {
+                    self.check_expr(elem, true, state, record_plan);
+                }
+            }
             ExprKind::EnumInit { payload, .. } => {
                 if let Some(p) = payload {
                     self.check_expr(p, true, state, record_plan);
@@ -1044,6 +1079,23 @@ impl<'a> OwnershipChecker<'a> {
                                 format!(
                                     "cannot partially move non-Copy field of type '{}'; use '.clone()' or borrow '&'",
                                     fty
+                                ),
+                                expr.span,
+                            );
+                        }
+                    }
+                }
+                self.check_expr(receiver, false, state, record_plan);
+            }
+            ExprKind::TupleIndex { receiver, .. } => {
+                if consuming {
+                    if let Some(ety) = self.type_info.expr_types.get(&expr.id) {
+                        if !ety.is_copy() {
+                            self.error(
+                                "E0409",
+                                format!(
+                                    "cannot partially move non-Copy tuple element of type '{}'; use '.clone()' or borrow '&'",
+                                    ety
                                 ),
                                 expr.span,
                             );

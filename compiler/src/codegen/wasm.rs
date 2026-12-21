@@ -24,6 +24,8 @@ pub struct WasmCGenerator<'a> {
     map_types_seen: HashSet<String>,
     fn_types: Vec<(Vec<Type>, Type)>,
     fn_types_seen: HashSet<String>,
+    tuple_types: Vec<Vec<Type>>,
+    tuple_types_seen: HashSet<String>,
     pre_stmts: Vec<String>,
     current_actor_state: HashSet<String>,
     current_fn_return: Type,
@@ -46,6 +48,8 @@ impl<'a> WasmCGenerator<'a> {
             map_types_seen: HashSet::new(),
             fn_types: Vec::new(),
             fn_types_seen: HashSet::new(),
+            tuple_types: Vec::new(),
+            tuple_types_seen: HashSet::new(),
             pre_stmts: Vec::new(),
             current_actor_state: HashSet::new(),
             current_fn_return: Type::Void,
@@ -151,6 +155,15 @@ impl<'a> WasmCGenerator<'a> {
                 let key = mangle_type(ty);
                 if self.fn_types_seen.insert(key) {
                     self.fn_types.push((params.clone(), (**ret).clone()));
+                }
+            }
+            Type::Tuple(elems) => {
+                for elem in elems {
+                    self.register_generic_recursive(elem);
+                }
+                let key = mangle_type(ty);
+                if self.tuple_types_seen.insert(key) {
+                    self.tuple_types.push(elems.clone());
                 }
             }
             _ => {}
@@ -451,6 +464,27 @@ U_UNUSED static inline void u_string_drop(u_string_t* s) {
     }
 }
 
+U_UNUSED static inline void u_string_append_str(u_string_t* acc, const u_string_t* piece) {
+    if (!acc || !piece || !piece->data || piece->len == 0u) return;
+    u_string_t next = u_string_concat(acc, piece);
+    u_string_drop(acc);
+    *acc = next;
+}
+
+U_UNUSED static inline void u_string_append_cstr(u_string_t* acc, const char* s) {
+    if (!acc || !s) return;
+    size_t slen = u_strlen(s);
+    if (slen == 0u) return;
+    size_t alen = acc->data ? acc->len : 0u;
+    char* buf = (char*)u_alloc(alen + slen + 1u);
+    if (alen > 0u) u_memcpy(buf, acc->data, alen);
+    u_memcpy(buf + alen, s, slen);
+    buf[alen + slen] = '\0';
+    u_string_drop(acc);
+    acc->data = buf;
+    acc->len = alen + slen;
+}
+
 U_UNUSED static inline void u_print_string(const u_string_t* s) {
     if (s && s->data) {
         u_host_log(s->data, (uint32_t)s->len);
@@ -464,6 +498,121 @@ U_UNUSED static inline u_string_t u_int_to_string(int64_t n) {
     char buf[32];
     u_i64_to_buf(n, buf, sizeof(buf));
     return u_string_from(buf);
+}
+
+U_UNUSED static inline u_string_t u_float_to_string(double v) {
+    if (v != v) {
+        return u_string_from("NaN");
+    }
+    char buf[64];
+    size_t pos = 0u;
+    if (v < 0.0) {
+        buf[pos++] = '-';
+        v = -v;
+    }
+    if (v > 9007199254740992.0) {
+        return u_string_from(pos > 0u ? "-inf" : "inf");
+    }
+    uint64_t int_part = (uint64_t)v;
+    double frac = v - (double)int_part;
+    uint64_t scaled = (uint64_t)(frac * 1000000.0 + 0.5);
+    if (scaled >= 1000000u) {
+        int_part += 1u;
+        scaled -= 1000000u;
+    }
+    char digits[24];
+    size_t dlen = 0u;
+    if (int_part == 0u) {
+        digits[dlen++] = '0';
+    } else {
+        while (int_part > 0u) {
+            digits[dlen++] = (char)('0' + (int_part % 10u));
+            int_part /= 10u;
+        }
+    }
+    while (dlen > 0u) {
+        buf[pos++] = digits[--dlen];
+    }
+    if (scaled > 0u) {
+        buf[pos++] = '.';
+        char fbuf[6];
+        for (size_t i = 6u; i > 0u; i--) {
+            fbuf[i - 1u] = (char)('0' + (scaled % 10u));
+            scaled /= 10u;
+        }
+        size_t flen = 6u;
+        while (flen > 0u && fbuf[flen - 1u] == '0') {
+            flen--;
+        }
+        for (size_t i = 0u; i < flen; i++) {
+            buf[pos++] = fbuf[i];
+        }
+    }
+    buf[pos] = '\0';
+    return u_string_from(buf);
+}
+
+U_UNUSED static inline u_string_t u_str_replace(const u_string_t* s, const u_string_t* from, const u_string_t* to) {
+    if (!s || !s->data) return u_string_from("");
+    if (!from || !from->data || from->len == 0u) return u_string_clone(s);
+    const char* to_data = (to && to->data) ? to->data : "";
+    size_t to_len = (to && to->data) ? to->len : 0u;
+    size_t count = 0u;
+    for (size_t i = 0u; i + from->len <= s->len; ) {
+        if (u_memcmp(s->data + i, from->data, from->len) == 0) {
+            count++;
+            i += from->len;
+        } else {
+            i++;
+        }
+    }
+    if (count == 0u) return u_string_clone(s);
+    size_t out_len = s->len - count * from->len + count * to_len;
+    char* buf = (char*)u_alloc(out_len + 1u);
+    size_t src = 0u;
+    size_t dst = 0u;
+    while (src < s->len) {
+        if (src + from->len <= s->len && u_memcmp(s->data + src, from->data, from->len) == 0) {
+            if (to_len > 0u) u_memcpy(buf + dst, to_data, to_len);
+            dst += to_len;
+            src += from->len;
+        } else {
+            buf[dst++] = s->data[src++];
+        }
+    }
+    buf[out_len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = out_len;
+    return out;
+}
+
+U_UNUSED static inline u_string_t u_str_to_upper(const u_string_t* s) {
+    if (!s || !s->data || s->len == 0u) return u_string_from("");
+    char* buf = (char*)u_alloc(s->len + 1u);
+    for (size_t i = 0u; i < s->len; i++) {
+        char c = s->data[i];
+        buf[i] = (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
+    }
+    buf[s->len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = s->len;
+    return out;
+}
+
+U_UNUSED static inline u_string_t u_str_to_lower(const u_string_t* s) {
+    if (!s || !s->data || s->len == 0u) return u_string_from("");
+    char* buf = (char*)u_alloc(s->len + 1u);
+    for (size_t i = 0u; i < s->len; i++) {
+        char c = s->data[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+    buf[s->len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = s->len;
+    return out;
 }
 
 U_UNUSED static inline u_string_t u_str_slice(const u_string_t* s, int64_t start, int64_t end) {
@@ -577,6 +726,85 @@ U_UNUSED static inline int64_t u_str_parse_i64(const u_string_t* s) {
     return (int64_t)acc;
 }
 
+U_UNUSED static inline double u_str_parse_f64(const u_string_t* s) {
+    u__io_last_ok = false;
+    u_string_t trimmed = u_str_trim(s);
+    if (trimmed.len == 0u || !trimmed.data) {
+        u_string_drop(&trimmed);
+        return 0.0;
+    }
+    size_t i = 0u;
+    bool neg = false;
+    if (trimmed.data[i] == '-') {
+        neg = true;
+        i++;
+    } else if (trimmed.data[i] == '+') {
+        i++;
+    }
+    double val = 0.0;
+    bool has_digits = false;
+    while (i < trimmed.len && trimmed.data[i] >= '0' && trimmed.data[i] <= '9') {
+        has_digits = true;
+        val = val * 10.0 + (double)(trimmed.data[i] - '0');
+        i++;
+    }
+    if (i < trimmed.len && trimmed.data[i] == '.') {
+        i++;
+        double scale = 0.1;
+        while (i < trimmed.len && trimmed.data[i] >= '0' && trimmed.data[i] <= '9') {
+            has_digits = true;
+            val += (double)(trimmed.data[i] - '0') * scale;
+            scale *= 0.1;
+            i++;
+        }
+    }
+    if (!has_digits) {
+        u_string_drop(&trimmed);
+        return 0.0;
+    }
+    if (i < trimmed.len && (trimmed.data[i] == 'e' || trimmed.data[i] == 'E')) {
+        i++;
+        bool exp_neg = false;
+        if (i < trimmed.len && trimmed.data[i] == '-') {
+            exp_neg = true;
+            i++;
+        } else if (i < trimmed.len && trimmed.data[i] == '+') {
+            i++;
+        }
+        if (i >= trimmed.len || trimmed.data[i] < '0' || trimmed.data[i] > '9') {
+            u_string_drop(&trimmed);
+            return 0.0;
+        }
+        int32_t exp_val = 0;
+        while (i < trimmed.len && trimmed.data[i] >= '0' && trimmed.data[i] <= '9') {
+            if (exp_val < 1000) {
+                exp_val = exp_val * 10 + (int32_t)(trimmed.data[i] - '0');
+            }
+            i++;
+        }
+        if (exp_val > 308) {
+            u_string_drop(&trimmed);
+            return 0.0;
+        }
+        double factor = 1.0;
+        double base = exp_neg ? 0.1 : 10.0;
+        int32_t e = exp_val;
+        while (e > 0) {
+            if (e & 1) factor *= base;
+            base *= base;
+            e >>= 1;
+        }
+        val *= factor;
+    }
+    if (i != trimmed.len) {
+        u_string_drop(&trimmed);
+        return 0.0;
+    }
+    u_string_drop(&trimmed);
+    u__io_last_ok = true;
+    return neg ? -val : val;
+}
+
 /* Hash & equality helpers for freestanding HashMap<K, V> */
 U_UNUSED static inline uint64_t u_hash_string(const u_string_t* s) {
     uint64_t h = 14695981039346656037ULL;
@@ -672,6 +900,11 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
     }
 
     fn emit_collection_typedefs(&mut self) {
+        let tuple_types = self.tuple_types.clone();
+        for elems in &tuple_types {
+            let m = mangle_type(&Type::Tuple(elems.clone()));
+            self.emit_line(&format!("typedef struct u_tup_{0} u_tup_{0};", m));
+        }
         let vec_types = self.vec_types.clone();
         for elem in &vec_types {
             let m = mangle_type(elem);
@@ -735,23 +968,51 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
         if !self.vec_types.is_empty()
             || !self.map_types.is_empty()
             || !self.fn_types.is_empty()
+            || !self.tuple_types.is_empty()
         {
             self.out.push('\n');
         }
     }
 
     fn emit_struct_bodies(&mut self, program: &Program) {
-        let mut type_decls: HashMap<String, &Declaration> = HashMap::new();
+        enum BodyItem<'a> {
+            Struct(&'a StructDecl),
+            Enum(&'a EnumDecl),
+            Tuple(Vec<Type>),
+        }
+
+        fn collect_by_value_body_deps(ty: &Type, out: &mut Vec<String>) {
+            match ty {
+                Type::Named(n) => out.push(format!("n:{}", n)),
+                Type::Tuple(_) => out.push(format!("t:{}", mangle_type(ty))),
+                Type::Vec(inner) => collect_by_value_body_deps(inner, out),
+                Type::HashMap(k, v) => {
+                    collect_by_value_body_deps(k, out);
+                    collect_by_value_body_deps(v, out);
+                }
+                Type::Box(_) | Type::Ref { .. } => {}
+                _ => {}
+            }
+        }
+
+        let mut type_decls: HashMap<String, BodyItem> = HashMap::new();
         let mut decl_order: Vec<String> = Vec::new();
+        for elems in &self.tuple_types {
+            let key = format!("t:{}", mangle_type(&Type::Tuple(elems.clone())));
+            type_decls.insert(key.clone(), BodyItem::Tuple(elems.clone()));
+            decl_order.push(key);
+        }
         for decl in &program.declarations {
             match decl {
                 Declaration::Struct(s) => {
-                    type_decls.insert(s.name.clone(), decl);
-                    decl_order.push(s.name.clone());
+                    let key = format!("n:{}", s.name);
+                    type_decls.insert(key.clone(), BodyItem::Struct(s));
+                    decl_order.push(key);
                 }
                 Declaration::Enum(e) => {
-                    type_decls.insert(e.name.clone(), decl);
-                    decl_order.push(e.name.clone());
+                    let key = format!("n:{}", e.name);
+                    type_decls.insert(key.clone(), BodyItem::Enum(e));
+                    decl_order.push(key);
                 }
                 _ => {}
             }
@@ -762,49 +1023,53 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
         let mut sorted: Vec<String> = Vec::new();
 
         fn visit_type_deps(
-            name: &str,
-            type_decls: &HashMap<String, &Declaration>,
+            key: &str,
+            type_decls: &HashMap<String, BodyItem>,
             emitted: &mut HashSet<String>,
             visiting: &mut HashSet<String>,
             sorted: &mut Vec<String>,
         ) {
-            if emitted.contains(name) || !visiting.insert(name.to_string()) {
+            if emitted.contains(key) || !visiting.insert(key.to_string()) {
                 return;
             }
-            if let Some(decl) = type_decls.get(name) {
+            if let Some(item) = type_decls.get(key) {
                 let mut deps = Vec::new();
-                match decl {
-                    Declaration::Struct(s) => {
+                match item {
+                    BodyItem::Struct(s) => {
                         for f in &s.fields {
-                            collect_by_value_named_deps(&f.ty, &mut deps);
+                            collect_by_value_body_deps(&f.ty, &mut deps);
                         }
                     }
-                    Declaration::Enum(e) => {
+                    BodyItem::Enum(e) => {
                         for v in &e.variants {
                             if let Some(pty) = &v.payload {
-                                collect_by_value_named_deps(pty, &mut deps);
+                                collect_by_value_body_deps(pty, &mut deps);
                             }
                         }
                     }
-                    _ => {}
+                    BodyItem::Tuple(elems) => {
+                        for elem in elems {
+                            collect_by_value_body_deps(elem, &mut deps);
+                        }
+                    }
                 }
                 for dep in deps {
                     visit_type_deps(&dep, type_decls, emitted, visiting, sorted);
                 }
             }
-            visiting.remove(name);
-            emitted.insert(name.to_string());
-            sorted.push(name.to_string());
+            visiting.remove(key);
+            emitted.insert(key.to_string());
+            sorted.push(key.to_string());
         }
 
-        for name in decl_order {
-            visit_type_deps(&name, &type_decls, &mut emitted, &mut visiting, &mut sorted);
+        for key in decl_order {
+            visit_type_deps(&key, &type_decls, &mut emitted, &mut visiting, &mut sorted);
         }
 
-        for name in sorted {
-            if let Some(decl) = type_decls.get(&name) {
-                match decl {
-                    Declaration::Struct(s) => {
+        for key in sorted {
+            if let Some(item) = type_decls.get(&key) {
+                match item {
+                    BodyItem::Struct(s) => {
                         self.emit_line(&format!("struct u_type_{} {{", s.name));
                         self.indent += 1;
                         if s.fields.is_empty() {
@@ -821,7 +1086,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                         self.emit_line("};");
                         self.out.push('\n');
                     }
-                    Declaration::Enum(e) => {
+                    BodyItem::Enum(e) => {
                         self.emit_line(&format!("struct u_type_{} {{", e.name));
                         self.indent += 1;
                         self.emit_line("int32_t tag;");
@@ -844,7 +1109,24 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                         self.emit_line("};");
                         self.out.push('\n');
                     }
-                    _ => {}
+                    BodyItem::Tuple(elems) => {
+                        let m = mangle_type(&Type::Tuple(elems.clone()));
+                        self.emit_line(&format!("struct u_tup_{} {{", m));
+                        self.indent += 1;
+                        if elems.is_empty() {
+                            self.emit_line("char _empty;");
+                        } else {
+                            for (i, elem) in elems.iter().enumerate() {
+                                self.emit_line(&format!(
+                                    "{};",
+                                    self.param_to_c(&format!("f{}", i), elem)
+                                ));
+                            }
+                        }
+                        self.indent -= 1;
+                        self.emit_line("};");
+                        self.out.push('\n');
+                    }
                 }
             }
         }
@@ -875,6 +1157,18 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 }
                 _ => {}
             }
+        }
+        let tuple_types = self.tuple_types.clone();
+        for elems in &tuple_types {
+            let m = mangle_type(&Type::Tuple(elems.clone()));
+            self.emit_line(&format!(
+                "U_UNUSED static inline u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src);",
+                m
+            ));
+            self.emit_line(&format!(
+                "U_UNUSED static inline void u_tup_drop_{0}(u_tup_{0}* t);",
+                m
+            ));
         }
     }
 
@@ -1457,6 +1751,42 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 _ => {}
             }
         }
+        let tuple_types = self.tuple_types.clone();
+        for elems in &tuple_types {
+            let m = mangle_type(&Type::Tuple(elems.clone()));
+            self.emit_line(&format!(
+                "U_UNUSED static inline u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src) {{",
+                m
+            ));
+            self.indent += 1;
+            self.emit_line(&format!("u_tup_{} dst;", m));
+            if elems.is_empty() {
+                self.emit_line("dst._empty = src->_empty;");
+            } else {
+                for (i, elem) in elems.iter().enumerate() {
+                    let rhs = self.emit_clone_from_ptr(&format!("&src->f{}", i), elem);
+                    self.emit_line(&format!("dst.f{} = {};", i, rhs));
+                }
+            }
+            self.emit_line("return dst;");
+            self.indent -= 1;
+            self.emit_line("}");
+
+            self.emit_line(&format!(
+                "U_UNUSED static inline void u_tup_drop_{0}(u_tup_{0}* t) {{",
+                m
+            ));
+            self.indent += 1;
+            self.emit_line("(void)t;");
+            for (i, elem) in elems.iter().enumerate().rev() {
+                if self.type_info.type_needs_drop(elem) {
+                    let call = self.emit_drop_call(&format!("&t->f{}", i), elem);
+                    self.emit_line(&call);
+                }
+            }
+            self.indent -= 1;
+            self.emit_line("}\n");
+        }
     }
 
     fn emit_actor_defs(&mut self, program: &Program) {
@@ -1820,6 +2150,59 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     ));
                 }
             }
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                let tup_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&value.id)
+                    .cloned()
+                    .or_else(|| ty.clone())
+                    .unwrap_or_else(|| Type::Tuple(vec![Type::I32; bindings.len()]));
+                let elem_tys: Vec<Type> = match &tup_ty {
+                    Type::Tuple(elems) => elems.clone(),
+                    _ => ty
+                        .as_ref()
+                        .and_then(|t| match t {
+                            Type::Tuple(elems) => Some(elems.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| vec![Type::I32; bindings.len()]),
+                };
+                let tmp = self.next_tmp("tup");
+                let rhs = self.emit_expr(value);
+                self.flush_pre_stmts();
+                self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &tup_ty), rhs));
+                self.emit_line(&format!("(void){};", tmp));
+                for (i, ((name, _mutable), elem_ty)) in
+                    bindings.iter().zip(elem_tys.iter()).enumerate()
+                {
+                    if name == "_" {
+                        if self.type_info.type_needs_drop(elem_ty) {
+                            let dcall = self.emit_drop_call(&format!("&{}.f{}", tmp, i), elem_ty);
+                            self.emit_line(&dcall);
+                        }
+                    } else {
+                        let cname = c_ident(name);
+                        let field_expr = format!("{}.f{}", tmp, i);
+                        self.emit_line(&format!(
+                            "{} = {};",
+                            self.param_to_c(&cname, elem_ty),
+                            field_expr
+                        ));
+                        self.emit_line(&format!("(void){};", cname));
+                        if self.type_info.type_needs_drop(elem_ty) {
+                            self.emit_line(&format!(
+                                "bool __drop_{0} = true; (void)__drop_{0};",
+                                cname
+                            ));
+                        }
+                    }
+                }
+            }
             StmtKind::Assign { target, value } => {
                 if let Some((var_name, var_ty)) =
                     self.drop_plan.overwrite_drops.get(&stmt.id).cloned()
@@ -1879,16 +2262,45 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                         ));
                     }
                 } else {
+                    let target_ty = self.type_info.expr_types.get(&target.id).cloned();
+                    let is_owned_place_overwrite = target_ty
+                        .as_ref()
+                        .map(|t| self.type_info.type_needs_drop(t))
+                        .unwrap_or(false)
+                        && match &target.kind {
+                            ExprKind::Ident(var_name) => {
+                                self.current_actor_state.contains(var_name)
+                            }
+                            ExprKind::FieldAccess { .. }
+                            | ExprKind::TupleIndex { .. }
+                            | ExprKind::Unary {
+                                op: UnaryOp::Deref, ..
+                            } => true,
+                            _ => false,
+                        };
                     let lhs = self.emit_lvalue(target);
                     let rhs = self.emit_expr(value);
                     self.flush_pre_stmts();
-                    self.emit_line(&format!("{} = {};", lhs, rhs));
-                    if let ExprKind::Ident(var_name) = &target.kind {
-                        if let Some(ty) = self.type_info.expr_types.get(&target.id) {
-                            if self.type_info.type_needs_drop(ty)
-                                && !self.current_actor_state.contains(var_name)
-                            {
-                                self.emit_line(&format!("__drop_{} = true;", c_ident(var_name)));
+                    if is_owned_place_overwrite {
+                        let ty = target_ty.unwrap();
+                        let tmp = self.next_tmp("rhs");
+                        let dcall = self.emit_drop_call(&format!("&({})", lhs), &ty);
+                        self.emit_line("{");
+                        self.indent += 1;
+                        self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &ty), rhs));
+                        self.emit_line(&dcall);
+                        self.emit_line(&format!("{} = {};", lhs, tmp));
+                        self.indent -= 1;
+                        self.emit_line("}");
+                    } else {
+                        self.emit_line(&format!("{} = {};", lhs, rhs));
+                        if let ExprKind::Ident(var_name) = &target.kind {
+                            if let Some(ty) = target_ty.as_ref() {
+                                if self.type_info.type_needs_drop(ty)
+                                    && !self.current_actor_state.contains(var_name)
+                                {
+                                    self.emit_line(&format!("__drop_{} = true;", c_ident(var_name)));
+                                }
                             }
                         }
                     }
@@ -2532,6 +2944,19 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     format!("({}).{}", r, c_ident(field))
                 }
             }
+            ExprKind::TupleIndex { receiver, index } => {
+                let r = self.emit_expr(receiver);
+                let recv_ty = self.type_info.expr_types.get(&receiver.id);
+                let is_ptr = matches!(
+                    recv_ty,
+                    Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
+                ) || matches!(receiver.kind, ExprKind::SelfValue);
+                if is_ptr {
+                    format!("({})->f{}", r, index)
+                } else {
+                    format!("({}).f{}", r, index)
+                }
+            }
             ExprKind::Index { target, index } => {
                 let elem_ty = self
                     .type_info
@@ -2570,6 +2995,94 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 Literal::Str(s) => format!("\"{}\"", escape_c_string(s)),
                 Literal::Null => "NULL".to_string(),
             },
+            ExprKind::FormatString { parts } => {
+                let acc = self.next_tmp("fstr");
+                self.pre_stmts
+                    .push(format!("u_string_t {} = u_string_from(\"\");", acc));
+                for part in parts {
+                    match part {
+                        FormatPart::Literal(s) => {
+                            if !s.is_empty() {
+                                self.pre_stmts.push(format!(
+                                    "u_string_append_cstr(&{}, \"{}\");",
+                                    acc,
+                                    escape_c_string(s)
+                                ));
+                            }
+                        }
+                        FormatPart::Expr(e) => {
+                            let ty = self
+                                .type_info
+                                .expr_types
+                                .get(&e.id)
+                                .cloned()
+                                .unwrap_or(Type::I32);
+                            let val = self.emit_expr(e);
+                            match ty {
+                                Type::I32 | Type::I64 => {
+                                    let piece = self.next_tmp("fp");
+                                    self.pre_stmts.push(format!(
+                                        "u_string_t {} = u_int_to_string((int64_t)({}));",
+                                        piece, val
+                                    ));
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_str(&{}, &{});",
+                                        acc, piece
+                                    ));
+                                    self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                                }
+                                Type::F64 => {
+                                    let piece = self.next_tmp("fp");
+                                    self.pre_stmts.push(format!(
+                                        "u_string_t {} = u_float_to_string((double)({}));",
+                                        piece, val
+                                    ));
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_str(&{}, &{});",
+                                        acc, piece
+                                    ));
+                                    self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                                }
+                                Type::Bool => {
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_cstr(&{}, ({}) ? \"true\" : \"false\");",
+                                        acc, val
+                                    ));
+                                }
+                                Type::Str => {
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_cstr(&{}, {});",
+                                        acc, val
+                                    ));
+                                }
+                                Type::OwnedStr => {
+                                    if is_place_expr(e) {
+                                        self.pre_stmts.push(format!(
+                                            "u_string_append_str(&{}, &({}));",
+                                            acc, val
+                                        ));
+                                    } else {
+                                        let piece = self.next_tmp("fp");
+                                        self.pre_stmts
+                                            .push(format!("u_string_t {} = {};", piece, val));
+                                        self.pre_stmts.push(format!(
+                                            "u_string_append_str(&{}, &{});",
+                                            acc, piece
+                                        ));
+                                        self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                                    }
+                                }
+                                Type::Ref { ref inner, .. } if **inner == Type::OwnedStr => {
+                                    self.pre_stmts
+                                        .push(format!("u_string_append_str(&{}, {});", acc, val));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                acc
+            }
             ExprKind::SelfValue => "self".to_string(),
             ExprKind::Ident(name) => {
                 if let Some(fn_name) = self.type_info.fn_value_idents.get(&expr.id) {
@@ -3110,6 +3623,38 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     format!("({}).{}", r, c_ident(field))
                 }
             }
+            ExprKind::Tuple(elems) => {
+                let tup_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or_else(|| Type::Tuple(vec![Type::I32; elems.len()]));
+                let m = mangle_type(&tup_ty);
+                if elems.is_empty() {
+                    format!("(u_tup_{}){{ ._empty = 0 }}", m)
+                } else {
+                    let parts: Vec<String> = elems
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| format!(".f{} = {}", i, self.emit_expr(e)))
+                        .collect();
+                    format!("(u_tup_{}){{ {} }}", m, parts.join(", "))
+                }
+            }
+            ExprKind::TupleIndex { receiver, index } => {
+                let r = self.emit_expr(receiver);
+                let recv_ty = self.type_info.expr_types.get(&receiver.id);
+                let is_ptr = matches!(
+                    recv_ty,
+                    Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
+                ) || matches!(receiver.kind, ExprKind::SelfValue);
+                if is_ptr {
+                    format!("({})->f{}", r, index)
+                } else {
+                    format!("({}).f{}", r, index)
+                }
+            }
             ExprKind::Index { target, index } => {
                 let elem_ty = self
                     .type_info
@@ -3279,6 +3824,18 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
             ),
             "io_last_ok" => "u_io_last_ok()".to_string(),
             "int_to_string" => format!("u_int_to_string((int64_t)({}))", self.emit_expr(&args[0])),
+            "float_to_string" => {
+                format!("u_float_to_string((double)({}))", self.emit_expr(&args[0]))
+            }
+            "str_replace" => format!(
+                "u_str_replace({}, {}, {})",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1]),
+                self.emit_expr(&args[2])
+            ),
+            "str_to_upper" => format!("u_str_to_upper({})", self.emit_expr(&args[0])),
+            "str_to_lower" => format!("u_str_to_lower({})", self.emit_expr(&args[0])),
+            "str_parse_f64" => format!("u_str_parse_f64({})", self.emit_expr(&args[0])),
             "str_slice" => format!(
                 "u_str_slice({}, (int64_t)({}), (int64_t)({}))",
                 self.emit_expr(&args[0]),
@@ -3524,6 +4081,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 val_expr
             ),
             Type::Named(name) => format!("u_clone_{}(&({}))", name, val_expr),
+            Type::Tuple(_) => format!("u_tup_clone_{}(&({}))", mangle_type(ty), val_expr),
             _ => val_expr.to_string(),
         }
     }
@@ -3540,6 +4098,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 ptr_expr
             ),
             Type::Named(name) => format!("u_clone_{}({})", name, ptr_expr),
+            Type::Tuple(_) => format!("u_tup_clone_{}({})", mangle_type(ty), ptr_expr),
             _ => format!("(*({}))", ptr_expr),
         }
     }
@@ -3556,6 +4115,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 ptr_expr
             ),
             Type::Named(name) => format!("u_drop_{}({});", name, ptr_expr),
+            Type::Tuple(_) => format!("u_tup_drop_{}({});", mangle_type(ty), ptr_expr),
             _ => format!("(void)({});", ptr_expr),
         }
     }
@@ -3588,6 +4148,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
             Type::Generic { name, .. } => format!("u_type_{}", name),
             Type::ActorRef(name) => format!("u_actor_{}*", name),
             Type::Function { .. } => format!("u_fn_{}", mangle_type(ty)),
+            Type::Tuple(_) => format!("u_tup_{}", mangle_type(ty)),
         }
     }
 
@@ -3601,19 +4162,6 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
         }
         self.out.push_str(line);
         self.out.push('\n');
-    }
-}
-
-fn collect_by_value_named_deps(ty: &Type, out: &mut Vec<String>) {
-    match ty {
-        Type::Named(n) => out.push(n.clone()),
-        Type::Vec(inner) => collect_by_value_named_deps(inner, out),
-        Type::HashMap(k, v) => {
-            collect_by_value_named_deps(k, out);
-            collect_by_value_named_deps(v, out);
-        }
-        Type::Box(_) | Type::Ref { .. } => {}
-        _ => {}
     }
 }
 
@@ -3632,6 +4180,7 @@ fn is_place_expr(expr: &Expression) -> bool {
         expr.kind,
         ExprKind::Ident(_)
             | ExprKind::FieldAccess { .. }
+            | ExprKind::TupleIndex { .. }
             | ExprKind::Index { .. }
             | ExprKind::Unary {
                 op: UnaryOp::Deref,
@@ -3674,6 +4223,11 @@ fn mangle_type(ty: &Type) -> String {
             };
             format!("fn{}_{}__to__{}", params.len(), ps.join("_"), mangle_type(ret))
         }
+        Type::Tuple(elems) => format!(
+            "Tuple_{}_{}",
+            elems.len(),
+            elems.iter().map(mangle_type).collect::<Vec<_>>().join("_")
+        ),
     }
 }
 
@@ -4127,5 +4681,43 @@ mod tests {
         assert!(c.contains("u_tramp_double"));
         assert!(c.contains("u_closure_"));
         assert!(c.contains("u_fn_fn1_i32__to__i32"));
+    }
+
+    #[test]
+    fn test_wasm_codegen_format_strings_and_extended_str_builtins() {
+        let c = compile_wasm_c(
+            r#"
+            fn main() {
+                let name = string_from("Wasm");
+                let n = 41;
+                let pi = 3.14;
+                let ok = true;
+                let msg = f"Hello {name}, score={n + 1}, pi={pi}, ok={ok}, {{lit}}, up={str_to_upper(&name)}";
+                let low = str_to_lower(&name);
+                let from = string_from("Wasm");
+                let to = string_from("U-Lang");
+                let rep = str_replace(&msg, &from, &to);
+                let fs = float_to_string(2.5);
+                let parsed = str_parse_f64(&fs);
+                let parsed_ok = io_last_ok();
+                print(&name);
+                print(&msg);
+                print(&low);
+                print(&rep);
+                print(parsed);
+                print(parsed_ok);
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(!c.contains("strtod("));
+        assert!(c.contains("__u_fstr_"));
+        assert!(c.contains("u_string_append_cstr("));
+        assert!(c.contains("u_string_append_str("));
+        assert!(c.contains("u_float_to_string("));
+        assert!(c.contains("u_str_parse_f64("));
+        assert!(c.contains("u_str_replace("));
+        assert!(c.contains("u_str_to_upper("));
+        assert!(c.contains("u_str_to_lower("));
     }
 }

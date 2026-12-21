@@ -124,4 +124,33 @@ mod tests {
         assert!(once.contains("        Option::Some(v) => v as i64,"));
         assert!(once.contains("    return Result<i64, String>::Ok(out);"));
     }
+
+    #[test]
+    fn test_formatter_fstrings_and_idempotency() {
+        let src = "fn greet(name: str, a: i32, b: i32) -> String {\nlet msg = f\"hello {name}, sum = {a + b}\";\nlet esc = f\"{{literal}} {a} // not comment\";\nif true {\nreturn msg;\n}\nreturn esc;\n}\n";
+        let fmt = Formatter::new(FormatterConfig::default());
+        let once = fmt.format(src);
+        let twice = fmt.format(&once);
+        assert_eq!(once, twice, "formatter must be idempotent for f-strings");
+        assert!(once.contains("    let msg = f\"hello {name}, sum = {a + b}\";"));
+        assert!(once.contains("    let esc = f\"{{literal}} {a} // not comment\";"));
+        assert!(once.contains("        return msg;"));
+        assert!(once.contains("    return esc;"));
+    }
+
+    #[test]
+    fn test_formatter_tuples_and_idempotency() {
+        let src = "fn make(x: i32, y: String) -> (i32, String) {\nlet single_ty: (i32,) = (x,);\nlet nested: ((i32, i32), i32) = ((1, 2), 3);\nlet deep = nested.0.1;\nlet (a, b) = (x, y);\nlet (mut c, _) = (single_ty.0, deep);\nlet mut (d, e): (i32, i32) = (1, 2);\nreturn (a + c + d + e, b);\n}\n";
+        let fmt = Formatter::new(FormatterConfig::default());
+        let once = fmt.format(src);
+        let twice = fmt.format(&once);
+        assert_eq!(once, twice, "formatter must be idempotent for tuples");
+        assert!(once.contains("fn make(x: i32, y: String) -> (i32, String) {"));
+        assert!(once.contains("    let single_ty: (i32,) = (x,);"));
+        assert!(once.contains("    let deep = nested.0.1;"));
+        assert!(once.contains("    let (a, b) = (x, y);"));
+        assert!(once.contains("    let (mut c, _) = (single_ty.0, deep);"));
+        assert!(once.contains("    let mut (d, e): (i32, i32) = (1, 2);"));
+        assert!(once.contains("    return (a + c + d + e, b);"));
+    }
 }

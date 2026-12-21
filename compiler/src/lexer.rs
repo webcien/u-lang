@@ -44,6 +44,7 @@ pub enum TokenKind {
     Int(i64),
     Float(f64),
     Str(String),
+    FStr(String),
 
     // Operators
     Plus,       // +
@@ -107,6 +108,7 @@ pub struct Lexer<'a> {
     pos: usize,
     line: usize,
     column: usize,
+    after_dot: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -117,6 +119,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line: 1,
             column: 1,
+            after_dot: false,
         }
     }
 
@@ -348,6 +351,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             '"' => self.lex_string(start_pos, start_line, start_col)?,
+            'f' if self.peek_char() == Some('"') => {
+                self.advance_char(); // consume opening '"'
+                self.lex_fstring(start_pos, start_line, start_col)?
+            }
             c if c.is_ascii_digit() => self.lex_number(start_pos, start_line, start_col, c)?,
             c if is_ident_start(c) => self.lex_ident(start_pos),
             other => {
@@ -358,6 +365,8 @@ impl<'a> Lexer<'a> {
                 ));
             }
         };
+
+        self.after_dot = matches!(kind, TokenKind::Dot);
 
         Ok(Token {
             kind,
@@ -371,12 +380,32 @@ impl<'a> Lexer<'a> {
         start_line: usize,
         start_col: usize,
     ) -> Result<TokenKind, Diagnostic> {
+        let value = self.lex_string_body(start_pos, start_line, start_col)?;
+        Ok(TokenKind::Str(value))
+    }
+
+    fn lex_fstring(
+        &mut self,
+        start_pos: usize,
+        start_line: usize,
+        start_col: usize,
+    ) -> Result<TokenKind, Diagnostic> {
+        let value = self.lex_string_body(start_pos, start_line, start_col)?;
+        Ok(TokenKind::FStr(value))
+    }
+
+    fn lex_string_body(
+        &mut self,
+        start_pos: usize,
+        start_line: usize,
+        start_col: usize,
+    ) -> Result<String, Diagnostic> {
         let mut value = String::new();
         while let Some(c) = self.peek_char() {
             match c {
                 '"' => {
                     self.advance_char();
-                    return Ok(TokenKind::Str(value));
+                    return Ok(value);
                 }
                 '\\' => {
                     self.advance_char();
@@ -489,9 +518,11 @@ impl<'a> Lexer<'a> {
             self.advance_char();
         }
 
-        // Check for float decimal point (must be followed by a digit, not `..` or method call)
+        // Check for float decimal point (must be followed by a digit, not `..`, method call, or tuple index chain)
         let mut is_float = false;
-        if self.peek_char() == Some('.') && matches!(self.peek_second_char(), Some(c) if c.is_ascii_digit())
+        if !self.after_dot
+            && self.peek_char() == Some('.')
+            && matches!(self.peek_second_char(), Some(c) if c.is_ascii_digit())
         {
             is_float = true;
             self.advance_char();

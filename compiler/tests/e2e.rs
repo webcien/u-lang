@@ -2990,6 +2990,482 @@ fn main() {
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
+#[test]
+fn e2e_format_strings_and_extended_str_builtins_zero_leaks() {
+    let src = r#"
+import std.str;
+
+fn main() {
+    var name = string_from("Alice");
+    let n = 41;
+    let big: i64 = 1000000;
+    let pi = 3.14;
+    let ok = true;
+    let raw = "literal";
+
+    let greeting = f"Hello {name}, score={n + 1}, pi={pi}, ok={ok}, {{escaped}}";
+    // `name` must remain usable (borrowed, not moved!) after format string interpolation
+    let rval = f"upper={str_to_upper(&name)}";
+    let refs = f"ref={&name}, mutref={&mut name}, big={big}, raw={raw}, nested={string_from(\"hi\")}";
+    let empty_f = f"";
+    let json = "{\"ok\":true}";
+
+    print(&greeting);
+    print(&rval);
+    print(&refs);
+    print(string_len(&empty_f));
+    print(json);
+    print(&name);
+
+    // Extended float & string stdlib/built-ins
+    let fstr = float_to_string(2.5);
+    let fstr_std = f64_to_string(12.25);
+    print(&fstr);
+    print(&fstr_std);
+
+    let good_f = string_from("  -3.5  ");
+    match str_parse_float(&good_f) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(&e); }
+    }
+
+    let bad_f = string_from("not_a_float");
+    match str_parse_float(&bad_f) {
+        Ok(v) => { print(v); }
+        Err(e) => { print(&e); }
+    }
+
+    let sentence = string_from("foo bar foo baz foo");
+    let from = string_from("foo");
+    let to = string_from("qux");
+    let replaced = str_replace_all(&sentence, &from, &to);
+    let up = str_to_uppercase(&replaced);
+    let low = str_to_lowercase(&up);
+    print(&replaced);
+    print(&up);
+    print(&low);
+}
+"#;
+
+    let (code, stdout) = compile_and_run(src);
+    assert_eq!(code, 0);
+    assert_eq!(
+        stdout,
+        concat!(
+            "Hello Alice, score=42, pi=3.14, ok=true, {escaped}\n",
+            "upper=ALICE\n",
+            "ref=Alice, mutref=Alice, big=1000000, raw=literal, nested=hi\n",
+            "0\n",
+            "{\"ok\":true}\n",
+            "Alice\n",
+            "2.5\n",
+            "12.25\n",
+            "-3.5\n",
+            "invalid float: not_a_float\n",
+            "qux bar qux baz qux\n",
+            "QUX BAR QUX BAZ QUX\n",
+            "qux bar qux baz qux\n",
+        )
+    );
+
+    // Unsupported type inside f"{...}" (struct) -> E0301
+    expect_error_code(
+        r#"
+        type Point { x: i32, y: i32 }
+        fn main() {
+            let p = Point { x: 1, y: 2 };
+            let s = f"point={p}";
+            print(&s);
+        }
+        "#,
+        "E0301",
+    );
+
+    // Unsupported type inside f"{...}" (void) -> E0301
+    expect_error_code(
+        r#"
+        fn noop() {}
+        fn main() {
+            let s = f"v={noop()}";
+            print(&s);
+        }
+        "#,
+        "E0301",
+    );
+
+    // Unclosed '{' -> E0109
+    expect_error_code(
+        r#"
+        fn main() {
+            let x = 1;
+            let s = f"bad {x";
+            print(&s);
+        }
+        "#,
+        "E0109",
+    );
+
+    // Unmatched '}' -> E0109
+    expect_error_code(
+        r#"
+        fn main() {
+            let s = f"bad }";
+            print(&s);
+        }
+        "#,
+        "E0109",
+    );
+
+    // Empty '{}' -> E0109
+    expect_error_code(
+        r#"
+        fn main() {
+            let s = f"empty {}";
+            print(&s);
+        }
+        "#,
+        "E0109",
+    );
+}
+
+#[test]
+fn e2e_tuples_basic_destructuring_nested_and_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        type Point {
+            x: i32,
+            y: i32,
+        }
+
+        type BoxedPair {
+            label: String,
+            coords: (i32, i32),
+        }
+
+        fn swap_pair(p: (i32, i32)) -> (i32, i32) {
+            let (a, b) = p;
+            return (b, a);
+        }
+
+        fn make_user(id: i32, name: String) -> (i32, String, bool) {
+            return (id, name, id > 0);
+        }
+
+        fn identity<T>(x: T) -> T {
+            return x;
+        }
+
+        fn main() {
+            // Basic tuple literal and .0 / .1 access
+            let p = (10, 20);
+            print(p.0);
+            print(p.1);
+
+            // Float literal still works properly alongside .0.1
+            let pi_approx = 0.5;
+            print(pi_approx);
+
+            // 1-tuple with trailing comma
+            let single = (42,);
+            print(single.0);
+
+            // Mutable element assignment and compound assign
+            var mp = (1, 2);
+            mp.0 += 4;
+            mp.1 = mp.0 * 3;
+            print(mp.0);
+            print(mp.1);
+
+            // Function taking and returning tuple + destructuring
+            let (sx, sy) = swap_pair(p);
+            print(f"swap=({sx}, {sy})");
+
+            // Nested tuples and chained .0.1 access
+            let nested = ((100, 200), (300, 400));
+            print(nested.0.0);
+            print(nested.0.1);
+            print(nested.1.0);
+            print(nested.1.1);
+
+            // Struct inside tuple & tuple inside struct
+            let bp = BoxedPair {
+                label: string_from("origin"),
+                coords: (7, 9),
+            };
+            let pt = Point { x: 3, y: 4 };
+            let combo = (pt, bp);
+            print(combo.0.x);
+            print(combo.1.coords.1);
+
+            // Type-annotated destructuring with wildcard _ discard of owned String
+            let (uid, _, active): (i32, String, bool) = make_user(5, string_from("discard_me"));
+            print(uid);
+            print(active);
+
+            // Destructuring with all wildcards on owned String & Vec (zero leaks)
+            var v = vec_new<i32>();
+            v.push(1);
+            v.push(2);
+            let (_, _) = (string_from("temp"), v);
+
+            // Generic function with tuple type
+            let gt = identity((11, string_from("gen")));
+            let (ga, gb) = gt;
+            print(f"{ga}:{gb}");
+
+            // Destructuring with per-binding mut
+            let (mut ma, mb) = (3, 4);
+            ma += mb;
+            print(ma);
+
+            // Destructuring with leading mut
+            let mut (mx, my) = (5, 6);
+            mx += 1;
+            my += 2;
+            print(mx);
+            print(my);
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        [
+            "10",
+            "20",
+            "0.5",
+            "42",
+            "5",
+            "15",
+            "swap=(20, 10)",
+            "100",
+            "200",
+            "300",
+            "400",
+            "3",
+            "9",
+            "5",
+            "true",
+            "11:gen",
+            "7",
+            "6",
+            "8",
+        ]
+        .join("\n")
+    );
+}
+
+#[test]
+fn e2e_tuples_errors() {
+    // Out-of-bounds tuple index -> E0312
+    expect_error_code(
+        r#"
+        fn main() {
+            let t = (1, 2);
+            print(t.2);
+        }
+        "#,
+        "E0312",
+    );
+
+    // Non-tuple indexed with .0 -> E0312
+    expect_error_code(
+        r#"
+        fn main() {
+            let x = 10;
+            print(x.0);
+        }
+        "#,
+        "E0312",
+    );
+
+    // Arity mismatch in destructuring -> E0301
+    expect_error_code(
+        r#"
+        fn main() {
+            let (a, b, c) = (1, 2);
+            print(a + b + c);
+        }
+        "#,
+        "E0301",
+    );
+
+    // Duplicate binding name in destructuring -> E0208
+    expect_error_code(
+        r#"
+        fn main() {
+            let (a, a) = (1, 2);
+            print(a);
+        }
+        "#,
+        "E0208",
+    );
+
+    // Moving non-Copy element out of tuple via .0 -> E0409
+    expect_error_code(
+        r#"
+        fn main() {
+            let t = (string_from("hi"), 1);
+            let s = t.0;
+            print(&s);
+        }
+        "#,
+        "E0409",
+    );
+
+    // Void element inside tuple literal -> E0301
+    expect_error_code(
+        r#"
+        fn noop() {}
+        fn main() {
+            let t = (1, noop());
+            print(t.0);
+        }
+        "#,
+        "E0301",
+    );
+}
+
+#[test]
+fn e2e_wasm32_tuples_execute() {
+    let src = r#"
+        fn pair_sum_diff(a: i32, b: i32) -> (i32, i32) {
+            return (a + b, a - b);
+        }
+
+        fn main() {
+            let (sum, diff) = pair_sum_diff(12, 5);
+            print(sum);
+            print(diff);
+
+            let nested = ((1, 2), (3, string_from("ok")));
+            print(nested.0.1);
+            let (_, kept) = (string_from("drop_me"), nested.1.0);
+            print(kept);
+            print(&nested.1.1);
+        }
+    "#;
+
+    let compiled = u_compiler::compile_to_wasm_c(src, true).expect("WASM tuple C codegen failed");
+    assert!(!compiled.c_code.contains("#include <stdio.h>"));
+    assert!(!compiled.c_code.contains("#include <stdlib.h>"));
+    assert!(!compiled.c_code.contains("#include <string.h>"));
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let zig_exe = if Command::new("zig")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        Some(PathBuf::from("zig"))
+    } else {
+        let exe_name = if cfg!(windows) { "zig.exe" } else { "zig" };
+        std::fs::read_dir(repo_root.join("zig"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.path().join(exe_name))
+                    .find(|p| p.is_file())
+            })
+    };
+
+    let Some(zig) = zig_exe else {
+        return;
+    };
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("u-e2e-wasm-tup-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let c_path = tmp_dir.join("tuples.c");
+    let wasm_path = tmp_dir.join("tuples.wasm");
+    std::fs::write(&c_path, &compiled.c_code).unwrap();
+
+    let status = Command::new(&zig)
+        .args([
+            "cc",
+            "-target",
+            "wasm32-freestanding",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-nostdlib",
+            "-shared",
+            "-Wl,--export-dynamic",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to invoke zig cc for wasm32 tuples");
+    assert!(
+        status.status.success(),
+        "zig cc wasm32 tuples failed:\nstderr:\n{}\n\ngenerated C:\n{}",
+        String::from_utf8_lossy(&status.stderr),
+        compiled.c_code
+    );
+
+    let wasm_bytes = std::fs::read(&wasm_path).unwrap();
+    assert!(wasm_bytes.starts_with(b"\0asm"));
+    assert!(wasm_bytes.len() > 100);
+
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_node {
+        let runner = format!(
+            r#"
+const fs = require("fs");
+const bytes = fs.readFileSync({:?});
+const logs = [];
+(async () => {{
+  let mem = null;
+  const {{ instance }} = await WebAssembly.instantiate(bytes, {{
+    env: {{
+      u_host_log(ptr, len) {{
+        const view = new Uint8Array(mem.buffer, ptr, len);
+        logs.push(new TextDecoder().decode(view));
+      }}
+    }}
+  }});
+  mem = instance.exports.memory;
+  const rc = instance.exports.u_main ? instance.exports.u_main() : instance.exports.main();
+  console.log("RC=" + rc);
+  console.log(logs.join("\n"));
+}})();
+"#,
+            wasm_path.to_string_lossy().to_string()
+        );
+        let run_out = Command::new("node")
+            .arg("-e")
+            .arg(runner)
+            .output()
+            .expect("failed to run node for wasm32 tuples");
+        assert!(
+            run_out.status.success(),
+            "node wasm32 tuples failed:\n{}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout)
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string();
+        assert_eq!(stdout, "RC=0\n17\n7\n2\n3\nok");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
 
 
 

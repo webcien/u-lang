@@ -23,7 +23,10 @@ use lsp_types::{
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use u_compiler::ast::{Declaration, ImportDecl, Program};
+use u_compiler::ast::{
+    Declaration, ExprKind, Expression, FormatPart, ImportDecl, Literal, Program, Statement,
+    StmtKind, Type,
+};
 use u_compiler::diagnostics::{Diagnostic as CompilerDiag, Severity, Span};
 use u_compiler::formatter::{Formatter, FormatterConfig};
 use u_compiler::lexer::{Lexer, TokenKind};
@@ -262,6 +265,15 @@ impl ULanguageServer {
             ("hashmap_new", "fn hashmap_new<K, V>() -> HashMap<K, V>"),
             ("drop", "fn drop(value: T)"),
             ("int_to_string", "fn int_to_string(n: i64) -> String"),
+            ("float_to_string", "fn float_to_string(v: f64) -> String"),
+            ("str_parse_f64", "fn str_parse_f64(s: &String) -> f64"),
+            ("str_parse_float", "fn str_parse_float(s: &String) -> Result<f64, String>"),
+            ("str_replace", "fn str_replace(s: &String, from: &String, to: &String) -> String"),
+            ("str_replace_all", "fn str_replace_all(s: &String, from: &String, to: &String) -> String"),
+            ("str_to_upper", "fn str_to_upper(s: &String) -> String"),
+            ("str_to_uppercase", "fn str_to_uppercase(s: &String) -> String"),
+            ("str_to_lower", "fn str_to_lower(s: &String) -> String"),
+            ("str_to_lowercase", "fn str_to_lowercase(s: &String) -> String"),
             ("str_slice", "fn str_slice(s: &String, start: i64, end: i64) -> String"),
             ("str_contains", "fn str_contains(haystack: &String, needle: &String) -> bool"),
             ("str_starts_with", "fn str_starts_with(s: &String, prefix: &String) -> bool"),
@@ -395,18 +407,24 @@ impl ULanguageServer {
         else {
             return Ok(None);
         };
-        let Ok(tokens) = Lexer::new(text).tokenize() else {
+        if target_name == "_" {
+            return Ok(None);
+        }
+        let Some(idents) = collect_renameable_ident_tokens(text) else {
             return Ok(None);
         };
 
-        let edits: Vec<TextEdit> = tokens
+        let edits: Vec<TextEdit> = idents
             .into_iter()
-            .filter_map(|tok| match tok.kind {
-                TokenKind::Ident(n) if n == target_name => Some(TextEdit {
-                    range: span_to_lsp_range(text, tok.span),
-                    new_text: params.new_name.clone(),
-                }),
-                _ => None,
+            .filter_map(|(name, span)| {
+                if name == target_name {
+                    Some(TextEdit {
+                        range: span_to_lsp_range(text, span),
+                        new_text: params.new_name.clone(),
+                    })
+                } else {
+                    None
+                }
             })
             .collect();
 
@@ -723,6 +741,9 @@ fn resolve_import_for_lsp(
 }
 
 fn find_decl_span(prog: &Program, word: &str) -> Option<Span> {
+    if word == "_" {
+        return None;
+    }
     for decl in &prog.declarations {
         let matched_span = match decl {
             Declaration::Const(c) if c.name == word => Some(c.span),
@@ -737,7 +758,383 @@ fn find_decl_span(prog: &Program, word: &str) -> Option<Span> {
             return matched_span;
         }
     }
+    // Check local bindings (including `let (a, b) = ...` tuple destructuring).
+    for body in iter_function_bodies(prog) {
+        let mut env = HashMap::new();
+        let mut bindings = Vec::new();
+        collect_local_bindings(body, &mut env, &mut bindings);
+        if let Some(b) = bindings.into_iter().find(|b| b.name == word) {
+            return Some(b.span);
+        }
+    }
     None
+}
+
+struct LocalBinding {
+    name: String,
+    ty: Option<Type>,
+    mutable: bool,
+    is_tuple_destructure: bool,
+    span: Span,
+}
+
+fn iter_function_bodies(prog: &Program) -> Vec<&[Statement]> {
+    let mut bodies = Vec::new();
+    for decl in &prog.declarations {
+        match decl {
+            Declaration::Function(f) => bodies.push(f.body.as_slice()),
+            Declaration::Impl(imp) => {
+                for m in &imp.methods {
+                    bodies.push(m.body.as_slice());
+                }
+            }
+            Declaration::Actor(a) => {
+                for m in &a.methods {
+                    bodies.push(m.body.as_slice());
+                }
+            }
+            _ => {}
+        }
+    }
+    bodies
+}
+
+fn infer_expr_type(expr: &Expression, env: &HashMap<String, Type>) -> Option<Type> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(_)) => Some(Type::I32),
+        ExprKind::Literal(Literal::Float(_)) => Some(Type::F64),
+        ExprKind::Literal(Literal::Bool(_)) => Some(Type::Bool),
+        ExprKind::Literal(Literal::Str(_)) => Some(Type::Str),
+        ExprKind::Literal(Literal::Null) => Some(Type::Ptr),
+        ExprKind::FormatString { .. } => Some(Type::OwnedStr),
+        ExprKind::Ident(name) => env.get(name).cloned(),
+        ExprKind::Cast { ty, .. } => Some(ty.clone()),
+        ExprKind::Tuple(elems) => {
+            let elem_tys: Option<Vec<Type>> =
+                elems.iter().map(|e| infer_expr_type(e, env)).collect();
+            elem_tys.map(Type::Tuple)
+        }
+        ExprKind::TupleIndex { receiver, index } => {
+            if let Some(Type::Tuple(elems)) = infer_expr_type(receiver, env) {
+                elems.get(*index).cloned()
+            } else {
+                None
+            }
+        }
+        ExprKind::If { then_expr, .. } => infer_expr_type(then_expr, env),
+        ExprKind::Block { tail, .. } => infer_expr_type(tail, env),
+        _ => None,
+    }
+}
+
+fn infer_tuple_elem_type(
+    elem_idx: usize,
+    annotated: Option<&Type>,
+    value: &Expression,
+    env: &HashMap<String, Type>,
+) -> Option<Type> {
+    if let Some(Type::Tuple(elems)) = annotated {
+        if let Some(t) = elems.get(elem_idx) {
+            return Some(t.clone());
+        }
+    }
+    if let Some(Type::Tuple(elems)) = infer_expr_type(value, env) {
+        return elems.get(elem_idx).cloned();
+    }
+    None
+}
+
+fn collect_local_bindings_in_expr(
+    expr: &Expression,
+    env: &mut HashMap<String, Type>,
+    out: &mut Vec<LocalBinding>,
+) {
+    match &expr.kind {
+        ExprKind::Tuple(elems) => {
+            for e in elems {
+                collect_local_bindings_in_expr(e, env, out);
+            }
+        }
+        ExprKind::TupleIndex { receiver, .. } => {
+            collect_local_bindings_in_expr(receiver, env, out);
+        }
+        ExprKind::FormatString { parts } => {
+            for part in parts {
+                if let FormatPart::Expr(e) = part {
+                    collect_local_bindings_in_expr(e, env, out);
+                }
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_local_bindings_in_expr(left, env, out);
+            collect_local_bindings_in_expr(right, env, out);
+        }
+        ExprKind::Unary { operand, .. } | ExprKind::Borrow { operand, .. } => {
+            collect_local_bindings_in_expr(operand, env, out);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                collect_local_bindings_in_expr(a, env, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_local_bindings_in_expr(callee, env, out);
+            for a in args {
+                collect_local_bindings_in_expr(a, env, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => {
+            collect_local_bindings_in_expr(body, env, out);
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_local_bindings_in_expr(receiver, env, out);
+            for a in args {
+                collect_local_bindings_in_expr(a, env, out);
+            }
+        }
+        ExprKind::FieldAccess { receiver, .. } => {
+            collect_local_bindings_in_expr(receiver, env, out);
+        }
+        ExprKind::Index { target, index } => {
+            collect_local_bindings_in_expr(target, env, out);
+            collect_local_bindings_in_expr(index, env, out);
+        }
+        ExprKind::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                collect_local_bindings_in_expr(v, env, out);
+            }
+        }
+        ExprKind::EnumInit {
+            payload: Some(p), ..
+        } => {
+            collect_local_bindings_in_expr(p, env, out);
+        }
+        ExprKind::Await(inner) | ExprKind::Try(inner) => {
+            collect_local_bindings_in_expr(inner, env, out);
+        }
+        ExprKind::Cast { expr: inner, .. } => {
+            collect_local_bindings_in_expr(inner, env, out);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_local_bindings_in_expr(scrutinee, env, out);
+            for arm in arms {
+                collect_local_bindings_in_expr(&arm.value, env, out);
+            }
+        }
+        ExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_local_bindings_in_expr(condition, env, out);
+            collect_local_bindings_in_expr(then_expr, env, out);
+            collect_local_bindings_in_expr(else_expr, env, out);
+        }
+        ExprKind::Block { stmts, tail } => {
+            collect_local_bindings(stmts, env, out);
+            collect_local_bindings_in_expr(tail, env, out);
+        }
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::SelfValue
+        | ExprKind::Spawn { .. }
+        | ExprKind::EnumInit { payload: None, .. } => {}
+    }
+}
+
+fn collect_local_bindings(
+    stmts: &[Statement],
+    env: &mut HashMap<String, Type>,
+    out: &mut Vec<LocalBinding>,
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } => {
+                collect_local_bindings_in_expr(value, env, out);
+                if name != "_" {
+                    let resolved = ty.clone().or_else(|| infer_expr_type(value, env));
+                    if let Some(ref t) = resolved {
+                        env.insert(name.clone(), t.clone());
+                    }
+                    out.push(LocalBinding {
+                        name: name.clone(),
+                        ty: resolved,
+                        mutable: *mutable,
+                        is_tuple_destructure: false,
+                        span: stmt.span,
+                    });
+                }
+            }
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                collect_local_bindings_in_expr(value, env, out);
+                for (idx, (bname, bmut)) in bindings.iter().enumerate() {
+                    if bname == "_" {
+                        continue;
+                    }
+                    let elem_ty = infer_tuple_elem_type(idx, ty.as_ref(), value, env);
+                    if let Some(ref t) = elem_ty {
+                        env.insert(bname.clone(), t.clone());
+                    }
+                    out.push(LocalBinding {
+                        name: bname.clone(),
+                        ty: elem_ty,
+                        mutable: *bmut,
+                        is_tuple_destructure: true,
+                        span: stmt.span,
+                    });
+                }
+            }
+            StmtKind::Assign { target, value } => {
+                collect_local_bindings_in_expr(target, env, out);
+                collect_local_bindings_in_expr(value, env, out);
+            }
+            StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                collect_local_bindings_in_expr(condition, env, out);
+                collect_local_bindings(then_branch, env, out);
+                if let Some(eb) = else_branch {
+                    collect_local_bindings(eb, env, out);
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                collect_local_bindings_in_expr(scrutinee, env, out);
+                for arm in arms {
+                    collect_local_bindings(&arm.body, env, out);
+                }
+            }
+            StmtKind::While { condition, body } => {
+                collect_local_bindings_in_expr(condition, env, out);
+                collect_local_bindings(body, env, out);
+            }
+            StmtKind::ForRange {
+                start, end, body, ..
+            } => {
+                collect_local_bindings_in_expr(start, env, out);
+                collect_local_bindings_in_expr(end, env, out);
+                collect_local_bindings(body, env, out);
+            }
+            StmtKind::ForEach { iterable, body, .. } => {
+                collect_local_bindings_in_expr(iterable, env, out);
+                collect_local_bindings(body, env, out);
+            }
+            StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => {
+                collect_local_bindings_in_expr(expr, env, out);
+            }
+            StmtKind::Unsafe(inner) => {
+                collect_local_bindings(inner, env, out);
+            }
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn collect_expr_ident_refs(expr: &Expression, out: &mut Vec<(String, Span)>) {
+    match &expr.kind {
+        ExprKind::Ident(name) => out.push((name.clone(), expr.span)),
+        ExprKind::Tuple(elems) => {
+            for e in elems {
+                collect_expr_ident_refs(e, out);
+            }
+        }
+        ExprKind::TupleIndex { receiver, .. } => collect_expr_ident_refs(receiver, out),
+        ExprKind::FormatString { parts } => {
+            for part in parts {
+                if let FormatPart::Expr(e) = part {
+                    collect_expr_ident_refs(e, out);
+                }
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_ident_refs(left, out);
+            collect_expr_ident_refs(right, out);
+        }
+        ExprKind::Unary { operand, .. } | ExprKind::Borrow { operand, .. } => {
+            collect_expr_ident_refs(operand, out);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                collect_expr_ident_refs(a, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_expr_ident_refs(callee, out);
+            for a in args {
+                collect_expr_ident_refs(a, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => collect_expr_ident_refs(body, out),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_ident_refs(receiver, out);
+            for a in args {
+                collect_expr_ident_refs(a, out);
+            }
+        }
+        ExprKind::FieldAccess { receiver, .. } => collect_expr_ident_refs(receiver, out),
+        ExprKind::Index { target, index } => {
+            collect_expr_ident_refs(target, out);
+            collect_expr_ident_refs(index, out);
+        }
+        ExprKind::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_ident_refs(v, out);
+            }
+        }
+        ExprKind::EnumInit {
+            payload: Some(p), ..
+        } => collect_expr_ident_refs(p, out),
+        ExprKind::Await(inner) | ExprKind::Try(inner) => collect_expr_ident_refs(inner, out),
+        ExprKind::Cast { expr: inner, .. } => collect_expr_ident_refs(inner, out),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_ident_refs(scrutinee, out);
+            for arm in arms {
+                collect_expr_ident_refs(&arm.value, out);
+            }
+        }
+        ExprKind::If {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_ident_refs(condition, out);
+            collect_expr_ident_refs(then_expr, out);
+            collect_expr_ident_refs(else_expr, out);
+        }
+        ExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                match &s.kind {
+                    StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+                        collect_expr_ident_refs(value, out);
+                    }
+                    StmtKind::Assign { target, value } => {
+                        collect_expr_ident_refs(target, out);
+                        collect_expr_ident_refs(value, out);
+                    }
+                    StmtKind::Expr(e) | StmtKind::Return(Some(e)) => {
+                        collect_expr_ident_refs(e, out);
+                    }
+                    _ => {}
+                }
+            }
+            collect_expr_ident_refs(tail, out);
+        }
+        ExprKind::Literal(_)
+        | ExprKind::SelfValue
+        | ExprKind::Spawn { .. }
+        | ExprKind::EnumInit { payload: None, .. } => {}
+    }
 }
 
 fn push_program_completions(
@@ -883,6 +1280,20 @@ fn hover_in_program(prog: &Program, word: &str) -> Option<String> {
             _ => {}
         }
     }
+    if word != "_" {
+        for body in iter_function_bodies(prog) {
+            let mut env = HashMap::new();
+            let mut bindings = Vec::new();
+            collect_local_bindings(body, &mut env, &mut bindings);
+            if let Some(b) = bindings.into_iter().find(|b| b.name == word) {
+                let kw = if b.mutable { "var" } else { "let" };
+                return match b.ty {
+                    Some(t) => Some(format!("```u\n{} {}: {}\n```", kw, b.name, t)),
+                    None => Some(format!("```u\n{} {}\n```", kw, b.name)),
+                };
+            }
+        }
+    }
     None
 }
 
@@ -908,6 +1319,15 @@ fn hover_for_word(text: &str, word: &str) -> Option<String> {
         "str" => "Borrowed string slice (`Copy`).",
         "ptr" => "Raw C pointer for `unsafe` FFI (`Copy`).",
         "drop" => "`fn drop(value: T)` — explicitly consumes and frees an owned value.",
+        "float_to_string" => "`fn float_to_string(v: f64) -> String` — converts an `f64` value to an owned `String`.",
+        "str_parse_f64" => "`fn str_parse_f64(s: &String) -> f64` — parses a `String` as `f64` (check `io_last_ok()`).",
+        "str_parse_float" => "`fn str_parse_float(s: &String) -> Result<f64, String>` — parses a `String` as `f64` returning a `Result` (`std.str`).",
+        "str_replace" => "`fn str_replace(s: &String, from: &String, to: &String) -> String` — replaces all occurrences of `from` with `to`.",
+        "str_replace_all" => "`fn str_replace_all(s: &String, from: &String, to: &String) -> String` — replaces all occurrences of `from` with `to` (`std.str`).",
+        "str_to_upper" => "`fn str_to_upper(s: &String) -> String` — converts an ASCII string to uppercase.",
+        "str_to_uppercase" => "`fn str_to_uppercase(s: &String) -> String` — converts an ASCII string to uppercase (`std.str`).",
+        "str_to_lower" => "`fn str_to_lower(s: &String) -> String` — converts an ASCII string to lowercase.",
+        "str_to_lowercase" => "`fn str_to_lowercase(s: &String) -> String` — converts an ASCII string to lowercase (`std.str`).",
         "async" => "Marks a function as asynchronous; calling an `async fn` spawns concurrent work and returns `Future<T>`.",
         "await" => "Consumes a `Future<T>`, waits for the async task to complete, and yields `T`.",
         "const" => "Declares a compile-time constant item (`const NAME: Type = expr;`).",
@@ -943,6 +1363,31 @@ fn collect_document_symbols(text: &str, prog: &Program) -> Vec<DocumentSymbol> {
             }
             Declaration::Function(f) => {
                 let range = span_to_lsp_range(text, f.span);
+                let mut env = HashMap::new();
+                let mut bindings = Vec::new();
+                collect_local_bindings(&f.body, &mut env, &mut bindings);
+                let children: Vec<DocumentSymbol> = bindings
+                    .into_iter()
+                    .filter(|b| b.is_tuple_destructure && b.name != "_")
+                    .map(|b| {
+                        let b_range = span_to_lsp_range(text, b.span);
+                        let kw = if b.mutable { "var" } else { "let" };
+                        let detail = match b.ty {
+                            Some(t) => Some(format!("{} {}: {}", kw, b.name, t)),
+                            None => Some(format!("{} {}", kw, b.name)),
+                        };
+                        DocumentSymbol {
+                            name: b.name,
+                            detail,
+                            kind: SymbolKind::VARIABLE,
+                            tags: None,
+                            deprecated: None,
+                            range: b_range,
+                            selection_range: b_range,
+                            children: None,
+                        }
+                    })
+                    .collect();
                 syms.push(DocumentSymbol {
                     name: f.name.clone(),
                     detail: Some(format_fn_sig(f)),
@@ -951,7 +1396,11 @@ fn collect_document_symbols(text: &str, prog: &Program) -> Vec<DocumentSymbol> {
                     deprecated: None,
                     range,
                     selection_range: range,
-                    children: None,
+                    children: if children.is_empty() {
+                        None
+                    } else {
+                        Some(children)
+                    },
                 });
             }
             Declaration::Struct(s) => {
@@ -1058,22 +1507,119 @@ fn utf16_pos_to_byte_offset(text: &str, pos: Position) -> Option<usize> {
     }
 }
 
-fn ident_token_at_position(text: &str, pos: Position) -> Option<(String, Span)> {
-    let byte_offset = utf16_pos_to_byte_offset(text, pos)?;
-    let tokens = Lexer::new(text).tokenize().ok()?;
+fn extract_fstr_ident_tokens(text: &str, fstr_span: Span) -> Vec<(String, Span)> {
+    let mut out = Vec::new();
+    let Some(raw) = text.get(fstr_span.start..fstr_span.end) else {
+        return out;
+    };
+    if !raw.starts_with("f\"") || !raw.ends_with('"') || raw.len() < 3 {
+        return out;
+    }
+    let body_start = fstr_span.start + 2;
+    let body_end = fstr_span.end - 1;
+    let body = &text[body_start..body_end];
+    let bytes = body.as_bytes();
+    let mut i = 0;
 
-    for tok in &tokens {
-        if let TokenKind::Ident(ref name) = tok.kind {
-            if byte_offset >= tok.span.start && byte_offset < tok.span.end {
-                return Some((name.clone(), tok.span));
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
             }
+            let expr_start = i + 1;
+            i += 1;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            while i < bytes.len() && depth > 0 {
+                let c = bytes[i];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match c {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let expr_end = i;
+                                let abs_start = body_start + expr_start;
+                                let inner = &body[expr_start..expr_end];
+                                if let Ok(inner_tokens) = Lexer::new(inner).tokenize() {
+                                    for tok in inner_tokens {
+                                        if let TokenKind::Ident(name) = tok.kind {
+                                            if name != "_" {
+                                                let s = abs_start + tok.span.start;
+                                                let e = abs_start + tok.span.end;
+                                                out.push((
+                                                    name,
+                                                    Span::new(s, e, fstr_span.line, fstr_span.column),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn collect_renameable_ident_tokens(text: &str) -> Option<Vec<(String, Span)>> {
+    let tokens = Lexer::new(text).tokenize().ok()?;
+    let mut out = Vec::new();
+    for tok in tokens {
+        match tok.kind {
+            TokenKind::Ident(name) => {
+                if name != "_" {
+                    out.push((name, tok.span));
+                }
+            }
+            TokenKind::FStr(_) => {
+                out.extend(extract_fstr_ident_tokens(text, tok.span));
+            }
+            _ => {}
         }
     }
-    for tok in &tokens {
-        if let TokenKind::Ident(ref name) = tok.kind {
-            if byte_offset == tok.span.end {
-                return Some((name.clone(), tok.span));
-            }
+    Some(out)
+}
+
+fn ident_token_at_position(text: &str, pos: Position) -> Option<(String, Span)> {
+    let byte_offset = utf16_pos_to_byte_offset(text, pos)?;
+    let idents = collect_renameable_ident_tokens(text)?;
+
+    for (name, span) in &idents {
+        if byte_offset >= span.start && byte_offset < span.end {
+            return Some((name.clone(), *span));
+        }
+    }
+    for (name, span) in &idents {
+        if byte_offset == span.end {
+            return Some((name.clone(), *span));
         }
     }
     None
@@ -1633,6 +2179,136 @@ mod tests {
                 "hover for '{}' did not contain '{}': {}",
                 word,
                 expected_substr,
+                doc
+            );
+        }
+    }
+
+    #[test]
+    fn test_tuple_destructuring_symbols_hover_and_index() {
+        let src = concat!(
+            "fn main() {\n",
+            "    let t = (42, true);\n",
+            "    let (a, _) = t;\n",
+            "    let b = t.0;\n",
+            "    let (x, y): (i64, bool) = (1, false);\n",
+            "    print(a);\n",
+            "    print(b);\n",
+            "    print(x);\n",
+            "    print(y);\n",
+            "}\n",
+        );
+        let prog = parse_lenient(src).unwrap();
+        let syms = collect_document_symbols(src, &prog);
+        assert_eq!(syms.len(), 1);
+        let children = syms[0].children.as_ref().expect("tuple binding children");
+        let names: Vec<&str> = children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "x", "y"]);
+        assert!(!names.contains(&"_"));
+
+        let hover_a = hover_for_word(src, "a").expect("hover for tuple binding a");
+        assert!(hover_a.contains("let a: i32"), "got: {}", hover_a);
+
+        let hover_b = hover_for_word(src, "b").expect("hover for tuple index b");
+        assert!(hover_b.contains("let b: i32"), "got: {}", hover_b);
+
+        let hover_x = hover_for_word(src, "x").expect("hover for annotated binding x");
+        assert!(hover_x.contains("let x: i64"), "got: {}", hover_x);
+
+        assert!(hover_for_word(src, "_").is_none());
+        assert!(find_decl_span(&prog, "a").is_some());
+        assert!(find_decl_span(&prog, "_").is_none());
+    }
+
+    #[test]
+    fn test_fstring_rename_and_new_str_builtins_hover() {
+        let src = concat!(
+            "fn greet(name: str) {\n",
+            "    let pair = (name, 1);\n",
+            "    let (label, _) = pair;\n",
+            "    print(f\"name: {label}\");\n",
+            "}\n",
+        );
+        let uri = Url::parse("file:///test_fstr_rename.ul").unwrap();
+        let mut server = ULanguageServer::new();
+        server.documents.insert(uri.clone(), src.to_string());
+
+        // Rename `label` inside f-string interpolation `{label}`
+        let interp_offset = src.find("{label}").unwrap() + 1;
+        let interp_pos = byte_offset_to_utf16_pos(src, interp_offset + 1);
+        let prep = server.compute_prepare_rename(&TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: interp_pos,
+        });
+        assert!(matches!(prep, Some(PrepareRenameResponse::Range(_))));
+
+        // Literal text inside f-string must NOT be renameable
+        let lit_offset = src.find("f\"name:").unwrap() + 3;
+        let lit_pos = byte_offset_to_utf16_pos(src, lit_offset);
+        assert!(server
+            .compute_prepare_rename(&TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: lit_pos,
+            })
+            .is_none());
+
+        // Wildcard `_` in tuple destructuring must NOT be renameable
+        let wc_offset = src.find(", _)").unwrap() + 2;
+        let wc_pos = byte_offset_to_utf16_pos(src, wc_offset);
+        assert!(server
+            .compute_prepare_rename(&TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: wc_pos,
+            })
+            .is_none());
+
+        let edit = server
+            .compute_rename(&RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: interp_pos,
+                },
+                new_name: "title".to_string(),
+                work_done_progress_params: Default::default(),
+            })
+            .expect("rename should succeed")
+            .expect("workspace edit expected");
+
+        let edits = edit.changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(edits.len(), 2);
+
+        let mut byte_edits: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                let s = utf16_pos_to_byte_offset(src, e.range.start).unwrap();
+                let end = utf16_pos_to_byte_offset(src, e.range.end).unwrap();
+                (s, end, e.new_text.as_str())
+            })
+            .collect();
+        byte_edits.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut updated = src.to_string();
+        for (start, end, replacement) in byte_edits {
+            updated.replace_range(start..end, replacement);
+        }
+        assert!(updated.contains("let (title, _) = pair;"));
+        assert!(updated.contains("print(f\"name: {title}\");"));
+
+        // Verify Ola A string builtin hovers
+        for (name, expected) in [
+            ("float_to_string", "f64"),
+            ("str_parse_float", "Result<f64, String>"),
+            ("str_replace_all", "String"),
+            ("str_to_uppercase", "uppercase"),
+            ("str_to_lowercase", "lowercase"),
+        ] {
+            let doc = hover_for_word(src, name)
+                .unwrap_or_else(|| panic!("expected hover for '{}'", name));
+            assert!(
+                doc.contains(expected),
+                "hover for '{}' missing '{}': {}",
+                name,
+                expected,
                 doc
             );
         }

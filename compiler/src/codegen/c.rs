@@ -21,6 +21,8 @@ pub struct CGenerator<'a> {
     future_types_seen: HashSet<String>,
     fn_types: Vec<(Vec<Type>, Type)>,
     fn_types_seen: HashSet<String>,
+    tuple_types: Vec<Vec<Type>>,
+    tuple_types_seen: HashSet<String>,
     uses_async: bool,
     uses_actors: bool,
     uses_sys_time: bool,
@@ -53,6 +55,8 @@ impl<'a> CGenerator<'a> {
             future_types_seen: HashSet::new(),
             fn_types: Vec::new(),
             fn_types_seen: HashSet::new(),
+            tuple_types: Vec::new(),
+            tuple_types_seen: HashSet::new(),
             uses_async: false,
             uses_actors: false,
             uses_sys_time: false,
@@ -206,6 +210,15 @@ impl<'a> CGenerator<'a> {
                     self.fn_types.push((params.clone(), (**ret).clone()));
                 }
             }
+            Type::Tuple(elems) => {
+                for elem in elems {
+                    self.register_generic_recursive(elem);
+                }
+                let key = mangle_type(ty);
+                if self.tuple_types_seen.insert(key) {
+                    self.tuple_types.push(elems.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -329,6 +342,27 @@ static inline void u_string_drop(u_string_t* s) {
     }
 }
 
+static inline void u_string_append_str(u_string_t* acc, const u_string_t* piece) {
+    if (!acc || !piece || !piece->data || piece->len == 0) return;
+    u_string_t next = u_string_concat(acc, piece);
+    u_string_drop(acc);
+    *acc = next;
+}
+
+static inline void u_string_append_cstr(u_string_t* acc, const char* s) {
+    if (!acc || !s) return;
+    size_t slen = strlen(s);
+    if (slen == 0) return;
+    size_t alen = acc->data ? acc->len : 0;
+    char* buf = (char*)u_alloc(alen + slen + 1);
+    if (alen > 0) memcpy(buf, acc->data, alen);
+    memcpy(buf + alen, s, slen);
+    buf[alen + slen] = '\0';
+    u_string_drop(acc);
+    acc->data = buf;
+    acc->len = alen + slen;
+}
+
 static inline uint64_t u_hash_string(const u_string_t* s) {
     uint64_t h = 14695981039346656037ULL;
     if (s && s->data) {
@@ -366,6 +400,75 @@ static inline u_string_t u_int_to_string(int64_t n) {
     char buf[32];
     snprintf(buf, sizeof(buf), "%lld", (long long)n);
     return u_string_from(buf);
+}
+
+static inline u_string_t u_float_to_string(double v) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%g", v);
+    return u_string_from(buf);
+}
+
+static inline u_string_t u_str_replace(const u_string_t* s, const u_string_t* from, const u_string_t* to) {
+    if (!s || !s->data) return u_string_from("");
+    if (!from || !from->data || from->len == 0) return u_string_clone(s);
+    const char* to_data = (to && to->data) ? to->data : "";
+    size_t to_len = (to && to->data) ? to->len : 0;
+    size_t count = 0;
+    for (size_t i = 0; i + from->len <= s->len; ) {
+        if (memcmp(s->data + i, from->data, from->len) == 0) {
+            count++;
+            i += from->len;
+        } else {
+            i++;
+        }
+    }
+    if (count == 0) return u_string_clone(s);
+    size_t out_len = s->len - count * from->len + count * to_len;
+    char* buf = (char*)u_alloc(out_len + 1);
+    size_t src = 0;
+    size_t dst = 0;
+    while (src < s->len) {
+        if (src + from->len <= s->len && memcmp(s->data + src, from->data, from->len) == 0) {
+            if (to_len > 0) memcpy(buf + dst, to_data, to_len);
+            dst += to_len;
+            src += from->len;
+        } else {
+            buf[dst++] = s->data[src++];
+        }
+    }
+    buf[out_len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = out_len;
+    return out;
+}
+
+static inline u_string_t u_str_to_upper(const u_string_t* s) {
+    if (!s || !s->data || s->len == 0) return u_string_from("");
+    char* buf = (char*)u_alloc(s->len + 1);
+    for (size_t i = 0; i < s->len; i++) {
+        char c = s->data[i];
+        buf[i] = (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
+    }
+    buf[s->len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = s->len;
+    return out;
+}
+
+static inline u_string_t u_str_to_lower(const u_string_t* s) {
+    if (!s || !s->data || s->len == 0) return u_string_from("");
+    char* buf = (char*)u_alloc(s->len + 1);
+    for (size_t i = 0; i < s->len; i++) {
+        char c = s->data[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+    buf[s->len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = s->len;
+    return out;
 }
 
 static inline u_string_t u_str_slice(const u_string_t* s, int64_t start, int64_t end) {
@@ -532,6 +635,22 @@ static inline int64_t u_str_parse_i64(const u_string_t* s) {
     u_string_drop(&trimmed);
     u__io_last_ok = ok;
     return ok ? (int64_t)v : 0;
+}
+
+static inline double u_str_parse_f64(const u_string_t* s) {
+    u__io_last_ok = false;
+    u_string_t trimmed = u_str_trim(s);
+    if (trimmed.len == 0) {
+        u_string_drop(&trimmed);
+        return 0.0;
+    }
+    errno = 0;
+    char* endp = NULL;
+    double v = strtod(trimmed.data, &endp);
+    bool ok = (errno == 0 && endp != trimmed.data && *endp == '\0');
+    u_string_drop(&trimmed);
+    u__io_last_ok = ok;
+    return ok ? v : 0.0;
 }
 
 static inline int32_t u_proc_exec(const u_string_t* cmd) {
@@ -1217,6 +1336,11 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
     fn emit_collection_typedefs(&mut self) {
         // Forward-declare all collection and function-value structs so mutually referencing
         // signatures like `Vec<fn(i32) -> i32>` and `fn(Vec<i32>) -> i32` always compile in C99.
+        let tuple_types = self.tuple_types.clone();
+        for elems in &tuple_types {
+            let m = mangle_type(&Type::Tuple(elems.clone()));
+            self.emit_line(&format!("typedef struct u_tup_{0} u_tup_{0};", m));
+        }
         let future_types = self.future_types.clone();
         for inner in &future_types {
             let m = mangle_type(inner);
@@ -1287,25 +1411,53 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             || !self.map_types.is_empty()
             || !self.future_types.is_empty()
             || !self.fn_types.is_empty()
+            || !self.tuple_types.is_empty()
         {
             self.out.push('\n');
         }
     }
 
     fn emit_struct_bodies(&mut self, program: &Program) {
-        // Emit structs and enums in topological dependency order so by-value nested types are always complete in C99.
-        let mut type_decls: std::collections::HashMap<String, &Declaration> =
+        // Emit structs, enums, and tuples in topological dependency order so by-value nested types are always complete in C99.
+        enum BodyItem<'a> {
+            Struct(&'a StructDecl),
+            Enum(&'a EnumDecl),
+            Tuple(Vec<Type>),
+        }
+
+        fn collect_by_value_body_deps(ty: &Type, out: &mut Vec<String>) {
+            match ty {
+                Type::Named(n) => out.push(format!("n:{}", n)),
+                Type::Tuple(_) => out.push(format!("t:{}", mangle_type(ty))),
+                Type::Vec(inner) => collect_by_value_body_deps(inner, out),
+                Type::HashMap(k, v) => {
+                    collect_by_value_body_deps(k, out);
+                    collect_by_value_body_deps(v, out);
+                }
+                Type::Box(_) | Type::Ref { .. } => {}
+                _ => {}
+            }
+        }
+
+        let mut type_decls: std::collections::HashMap<String, BodyItem> =
             std::collections::HashMap::new();
         let mut decl_order: Vec<String> = Vec::new();
+        for elems in &self.tuple_types {
+            let key = format!("t:{}", mangle_type(&Type::Tuple(elems.clone())));
+            type_decls.insert(key.clone(), BodyItem::Tuple(elems.clone()));
+            decl_order.push(key);
+        }
         for decl in &program.declarations {
             match decl {
                 Declaration::Struct(s) => {
-                    type_decls.insert(s.name.clone(), decl);
-                    decl_order.push(s.name.clone());
+                    let key = format!("n:{}", s.name);
+                    type_decls.insert(key.clone(), BodyItem::Struct(s));
+                    decl_order.push(key);
                 }
                 Declaration::Enum(e) => {
-                    type_decls.insert(e.name.clone(), decl);
-                    decl_order.push(e.name.clone());
+                    let key = format!("n:{}", e.name);
+                    type_decls.insert(key.clone(), BodyItem::Enum(e));
+                    decl_order.push(key);
                 }
                 _ => {}
             }
@@ -1316,49 +1468,53 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
         let mut sorted: Vec<String> = Vec::new();
 
         fn visit_type_deps(
-            name: &str,
-            type_decls: &std::collections::HashMap<String, &Declaration>,
+            key: &str,
+            type_decls: &std::collections::HashMap<String, BodyItem>,
             emitted: &mut HashSet<String>,
             visiting: &mut HashSet<String>,
             sorted: &mut Vec<String>,
         ) {
-            if emitted.contains(name) || !visiting.insert(name.to_string()) {
+            if emitted.contains(key) || !visiting.insert(key.to_string()) {
                 return;
             }
-            if let Some(decl) = type_decls.get(name) {
+            if let Some(item) = type_decls.get(key) {
                 let mut deps = Vec::new();
-                match decl {
-                    Declaration::Struct(s) => {
+                match item {
+                    BodyItem::Struct(s) => {
                         for f in &s.fields {
-                            collect_by_value_named_deps(&f.ty, &mut deps);
+                            collect_by_value_body_deps(&f.ty, &mut deps);
                         }
                     }
-                    Declaration::Enum(e) => {
+                    BodyItem::Enum(e) => {
                         for v in &e.variants {
                             if let Some(pty) = &v.payload {
-                                collect_by_value_named_deps(pty, &mut deps);
+                                collect_by_value_body_deps(pty, &mut deps);
                             }
                         }
                     }
-                    _ => {}
+                    BodyItem::Tuple(elems) => {
+                        for elem in elems {
+                            collect_by_value_body_deps(elem, &mut deps);
+                        }
+                    }
                 }
                 for dep in deps {
                     visit_type_deps(&dep, type_decls, emitted, visiting, sorted);
                 }
             }
-            visiting.remove(name);
-            emitted.insert(name.to_string());
-            sorted.push(name.to_string());
+            visiting.remove(key);
+            emitted.insert(key.to_string());
+            sorted.push(key.to_string());
         }
 
-        for name in decl_order {
-            visit_type_deps(&name, &type_decls, &mut emitted, &mut visiting, &mut sorted);
+        for key in decl_order {
+            visit_type_deps(&key, &type_decls, &mut emitted, &mut visiting, &mut sorted);
         }
 
-        for name in sorted {
-            if let Some(decl) = type_decls.get(&name) {
-                match decl {
-                    Declaration::Struct(s) => {
+        for key in sorted {
+            if let Some(item) = type_decls.get(&key) {
+                match item {
+                    BodyItem::Struct(s) => {
                         self.emit_line(&format!("struct u_type_{} {{", s.name));
                         self.indent += 1;
                         if s.fields.is_empty() {
@@ -1375,7 +1531,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
                         self.emit_line("};");
                         self.out.push('\n');
                     }
-                    Declaration::Enum(e) => {
+                    BodyItem::Enum(e) => {
                         self.emit_line(&format!("struct u_type_{} {{", e.name));
                         self.indent += 1;
                         self.emit_line("int32_t tag;");
@@ -1398,7 +1554,24 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
                         self.emit_line("};");
                         self.out.push('\n');
                     }
-                    _ => {}
+                    BodyItem::Tuple(elems) => {
+                        let m = mangle_type(&Type::Tuple(elems.clone()));
+                        self.emit_line(&format!("struct u_tup_{} {{", m));
+                        self.indent += 1;
+                        if elems.is_empty() {
+                            self.emit_line("char _empty;");
+                        } else {
+                            for (i, elem) in elems.iter().enumerate() {
+                                self.emit_line(&format!(
+                                    "{};",
+                                    self.param_to_c(&format!("f{}", i), elem)
+                                ));
+                            }
+                        }
+                        self.indent -= 1;
+                        self.emit_line("};");
+                        self.out.push('\n');
+                    }
                 }
             }
         }
@@ -1429,6 +1602,18 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
                 }
                 _ => {}
             }
+        }
+        let tuple_types = self.tuple_types.clone();
+        for elems in &tuple_types {
+            let m = mangle_type(&Type::Tuple(elems.clone()));
+            self.emit_line(&format!(
+                "static inline u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src);",
+                m
+            ));
+            self.emit_line(&format!(
+                "static inline void u_tup_drop_{0}(u_tup_{0}* t);",
+                m
+            ));
         }
         let future_types = self.future_types.clone();
         for inner in future_types {
@@ -1980,6 +2165,42 @@ static inline u_vec_String u_env_args(void) {
                 }
                 _ => {}
             }
+        }
+        let tuple_types = self.tuple_types.clone();
+        for elems in &tuple_types {
+            let m = mangle_type(&Type::Tuple(elems.clone()));
+            self.emit_line(&format!(
+                "static inline u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src) {{",
+                m
+            ));
+            self.indent += 1;
+            self.emit_line(&format!("u_tup_{} dst;", m));
+            if elems.is_empty() {
+                self.emit_line("dst._empty = src->_empty;");
+            } else {
+                for (i, elem) in elems.iter().enumerate() {
+                    let rhs = self.emit_clone_from_ptr(&format!("&src->f{}", i), elem);
+                    self.emit_line(&format!("dst.f{} = {};", i, rhs));
+                }
+            }
+            self.emit_line("return dst;");
+            self.indent -= 1;
+            self.emit_line("}");
+
+            self.emit_line(&format!(
+                "static inline void u_tup_drop_{0}(u_tup_{0}* t) {{",
+                m
+            ));
+            self.indent += 1;
+            self.emit_line("(void)t;");
+            for (i, elem) in elems.iter().enumerate().rev() {
+                if self.type_info.type_needs_drop(elem) {
+                    let call = self.emit_drop_call(&format!("&t->f{}", i), elem);
+                    self.emit_line(&call);
+                }
+            }
+            self.indent -= 1;
+            self.emit_line("}\n");
         }
     }
 
@@ -2730,6 +2951,26 @@ static inline u_vec_String u_env_args(void) {
                     .cloned()
                     .unwrap_or(Type::I32);
                 top_locals.push((name.clone(), ty));
+            } else if let StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } = &stmt.kind
+            {
+                let elem_tys: Vec<Type> = match self
+                    .type_info
+                    .expr_types
+                    .get(&value.id)
+                    .or(ty.as_ref())
+                {
+                    Some(Type::Tuple(elems)) => elems.clone(),
+                    _ => Vec::new(),
+                };
+                for ((name, _), elem_ty) in bindings.iter().zip(elem_tys.iter()) {
+                    if name != "_" {
+                        top_locals.push((name.clone(), elem_ty.clone()));
+                    }
+                }
             }
         }
 
@@ -2936,6 +3177,66 @@ static inline u_vec_String u_env_args(void) {
                     }
                 }
             }
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                let tup_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&value.id)
+                    .cloned()
+                    .or_else(|| ty.clone())
+                    .unwrap_or_else(|| Type::Tuple(vec![Type::I32; bindings.len()]));
+                let elem_tys: Vec<Type> = match &tup_ty {
+                    Type::Tuple(elems) => elems.clone(),
+                    _ => ty
+                        .as_ref()
+                        .and_then(|t| match t {
+                            Type::Tuple(elems) => Some(elems.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| vec![Type::I32; bindings.len()]),
+                };
+                let tmp = self.next_tmp("tup");
+                let rhs = self.emit_expr(value);
+                self.flush_pre_stmts();
+                self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &tup_ty), rhs));
+                self.emit_line(&format!("(void){};", tmp));
+                for (i, ((name, _mutable), elem_ty)) in
+                    bindings.iter().zip(elem_tys.iter()).enumerate()
+                {
+                    if name == "_" {
+                        if self.type_info.type_needs_drop(elem_ty) {
+                            let dcall = self.emit_drop_call(&format!("&{}.f{}", tmp, i), elem_ty);
+                            self.emit_line(&dcall);
+                        }
+                    } else {
+                        let cname = c_ident(name);
+                        let field_expr = format!("{}.f{}", tmp, i);
+                        if self.current_sm_frame_vars.contains(name) {
+                            self.emit_line(&format!("__sm->{} = {};", cname, field_expr));
+                            if self.type_info.type_needs_drop(elem_ty) {
+                                self.emit_line(&format!("__sm->__drop_{} = true;", cname));
+                            }
+                        } else {
+                            self.emit_line(&format!(
+                                "{} = {};",
+                                self.param_to_c(&cname, elem_ty),
+                                field_expr
+                            ));
+                            self.emit_line(&format!("(void){};", cname));
+                            if self.type_info.type_needs_drop(elem_ty) {
+                                self.emit_line(&format!(
+                                    "bool __drop_{0} = true; (void)__drop_{0};",
+                                    cname
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             StmtKind::Assign { target, value } => {
                 if let Some((var_name, var_ty)) = self.drop_plan.overwrite_drops.get(&stmt.id).cloned()
                 {
@@ -3009,6 +3310,7 @@ static inline u_vec_String u_env_args(void) {
                                 self.current_actor_state.contains(var_name)
                             }
                             ExprKind::FieldAccess { .. }
+                            | ExprKind::TupleIndex { .. }
                             | ExprKind::Unary {
                                 op: UnaryOp::Deref, ..
                             } => true,
@@ -3710,6 +4012,19 @@ static inline u_vec_String u_env_args(void) {
                     format!("({}).{}", r, field)
                 }
             }
+            ExprKind::TupleIndex { receiver, index } => {
+                let r = self.emit_expr(receiver);
+                let recv_ty = self.type_info.expr_types.get(&receiver.id);
+                let is_ptr = matches!(
+                    recv_ty,
+                    Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
+                ) || matches!(receiver.kind, ExprKind::SelfValue);
+                if is_ptr {
+                    format!("({})->f{}", r, index)
+                } else {
+                    format!("({}).f{}", r, index)
+                }
+            }
             ExprKind::Index { target, index } => {
                 let elem_ty = self
                     .type_info
@@ -3748,6 +4063,94 @@ static inline u_vec_String u_env_args(void) {
                 Literal::Str(s) => format!("\"{}\"", escape_c_string(s)),
                 Literal::Null => "NULL".to_string(),
             },
+            ExprKind::FormatString { parts } => {
+                let acc = self.next_tmp("fstr");
+                self.pre_stmts
+                    .push(format!("u_string_t {} = u_string_from(\"\");", acc));
+                for part in parts {
+                    match part {
+                        FormatPart::Literal(s) => {
+                            if !s.is_empty() {
+                                self.pre_stmts.push(format!(
+                                    "u_string_append_cstr(&{}, \"{}\");",
+                                    acc,
+                                    escape_c_string(s)
+                                ));
+                            }
+                        }
+                        FormatPart::Expr(e) => {
+                            let ty = self
+                                .type_info
+                                .expr_types
+                                .get(&e.id)
+                                .cloned()
+                                .unwrap_or(Type::I32);
+                            let val = self.emit_expr(e);
+                            match ty {
+                                Type::I32 | Type::I64 => {
+                                    let piece = self.next_tmp("fp");
+                                    self.pre_stmts.push(format!(
+                                        "u_string_t {} = u_int_to_string((int64_t)({}));",
+                                        piece, val
+                                    ));
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_str(&{}, &{});",
+                                        acc, piece
+                                    ));
+                                    self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                                }
+                                Type::F64 => {
+                                    let piece = self.next_tmp("fp");
+                                    self.pre_stmts.push(format!(
+                                        "u_string_t {} = u_float_to_string((double)({}));",
+                                        piece, val
+                                    ));
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_str(&{}, &{});",
+                                        acc, piece
+                                    ));
+                                    self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                                }
+                                Type::Bool => {
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_cstr(&{}, ({}) ? \"true\" : \"false\");",
+                                        acc, val
+                                    ));
+                                }
+                                Type::Str => {
+                                    self.pre_stmts.push(format!(
+                                        "u_string_append_cstr(&{}, {});",
+                                        acc, val
+                                    ));
+                                }
+                                Type::OwnedStr => {
+                                    if is_place_expr(e) {
+                                        self.pre_stmts.push(format!(
+                                            "u_string_append_str(&{}, &({}));",
+                                            acc, val
+                                        ));
+                                    } else {
+                                        let piece = self.next_tmp("fp");
+                                        self.pre_stmts
+                                            .push(format!("u_string_t {} = {};", piece, val));
+                                        self.pre_stmts.push(format!(
+                                            "u_string_append_str(&{}, &{});",
+                                            acc, piece
+                                        ));
+                                        self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                                    }
+                                }
+                                Type::Ref { ref inner, .. } if **inner == Type::OwnedStr => {
+                                    self.pre_stmts
+                                        .push(format!("u_string_append_str(&{}, {});", acc, val));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                acc
+            }
             ExprKind::SelfValue => "self".to_string(),
             ExprKind::Ident(name) => {
                 if let Some(fn_name) = self.type_info.fn_value_idents.get(&expr.id) {
@@ -4306,6 +4709,38 @@ static inline u_vec_String u_env_args(void) {
                     format!("({}).{}", r, field)
                 }
             }
+            ExprKind::Tuple(elems) => {
+                let tup_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or_else(|| Type::Tuple(vec![Type::I32; elems.len()]));
+                let m = mangle_type(&tup_ty);
+                if elems.is_empty() {
+                    format!("(u_tup_{}){{ ._empty = 0 }}", m)
+                } else {
+                    let parts: Vec<String> = elems
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| format!(".f{} = {}", i, self.emit_expr(e)))
+                        .collect();
+                    format!("(u_tup_{}){{ {} }}", m, parts.join(", "))
+                }
+            }
+            ExprKind::TupleIndex { receiver, index } => {
+                let r = self.emit_expr(receiver);
+                let recv_ty = self.type_info.expr_types.get(&receiver.id);
+                let is_ptr = matches!(
+                    recv_ty,
+                    Some(Type::Ref { .. } | Type::Box(_) | Type::ActorRef(_))
+                ) || matches!(receiver.kind, ExprKind::SelfValue);
+                if is_ptr {
+                    format!("({})->f{}", r, index)
+                } else {
+                    format!("({}).f{}", r, index)
+                }
+            }
             ExprKind::Index { target, index } => {
                 let elem_ty = self
                     .type_info
@@ -4493,6 +4928,18 @@ static inline u_vec_String u_env_args(void) {
             "time_now_ms" => "u_time_now_ms()".to_string(),
             "time_sleep_ms" => format!("u_time_sleep_ms((int64_t)({}))", self.emit_expr(&args[0])),
             "int_to_string" => format!("u_int_to_string((int64_t)({}))", self.emit_expr(&args[0])),
+            "float_to_string" => {
+                format!("u_float_to_string((double)({}))", self.emit_expr(&args[0]))
+            }
+            "str_replace" => format!(
+                "u_str_replace({}, {}, {})",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1]),
+                self.emit_expr(&args[2])
+            ),
+            "str_to_upper" => format!("u_str_to_upper({})", self.emit_expr(&args[0])),
+            "str_to_lower" => format!("u_str_to_lower({})", self.emit_expr(&args[0])),
+            "str_parse_f64" => format!("u_str_parse_f64({})", self.emit_expr(&args[0])),
             "str_slice" => format!(
                 "u_str_slice({}, (int64_t)({}), (int64_t)({}))",
                 self.emit_expr(&args[0]),
@@ -4774,6 +5221,7 @@ static inline u_vec_String u_env_args(void) {
                 val_expr
             ),
             Type::Named(name) => format!("u_clone_{}(&({}))", name, val_expr),
+            Type::Tuple(_) => format!("u_tup_clone_{}(&({}))", mangle_type(ty), val_expr),
             _ => val_expr.to_string(),
         }
     }
@@ -4790,6 +5238,7 @@ static inline u_vec_String u_env_args(void) {
                 ptr_expr
             ),
             Type::Named(name) => format!("u_clone_{}({})", name, ptr_expr),
+            Type::Tuple(_) => format!("u_tup_clone_{}({})", mangle_type(ty), ptr_expr),
             _ => format!("(*({}))", ptr_expr),
         }
     }
@@ -4807,6 +5256,7 @@ static inline u_vec_String u_env_args(void) {
             ),
             Type::Future(inner) => format!("u_future_drop_{}({});", mangle_type(inner), ptr_expr),
             Type::Named(name) => format!("u_drop_{}({});", name, ptr_expr),
+            Type::Tuple(_) => format!("u_tup_drop_{}({});", mangle_type(ty), ptr_expr),
             _ => format!("(void)({});", ptr_expr),
         }
     }
@@ -4839,6 +5289,7 @@ static inline u_vec_String u_env_args(void) {
             Type::Generic { name, .. } => format!("u_type_{}", name),
             Type::ActorRef(name) => format!("u_actor_{}*", name),
             Type::Function { .. } => format!("u_fn_{}", mangle_type(ty)),
+            Type::Tuple(_) => format!("u_tup_{}", mangle_type(ty)),
         }
     }
 
@@ -4871,7 +5322,9 @@ fn program_uses_time(program: &Program) -> bool {
             ExprKind::MethodCall { receiver, args, .. } => {
                 expr_uses_time(receiver) || args.iter().any(expr_uses_time)
             }
-            ExprKind::FieldAccess { receiver, .. } => expr_uses_time(receiver),
+            ExprKind::FieldAccess { receiver, .. }
+            | ExprKind::TupleIndex { receiver, .. } => expr_uses_time(receiver),
+            ExprKind::Tuple(elems) => elems.iter().any(expr_uses_time),
             ExprKind::Index { target, index } => expr_uses_time(target) || expr_uses_time(index),
             ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_time(v)),
             ExprKind::EnumInit { payload, .. } => {
@@ -4890,13 +5343,19 @@ fn program_uses_time(program: &Program) -> bool {
                 expr_uses_time(callee) || args.iter().any(expr_uses_time)
             }
             ExprKind::Closure { body, .. } => expr_uses_time(body),
+            ExprKind::FormatString { parts } => parts.iter().any(|p| match p {
+                FormatPart::Literal(_) => false,
+                FormatPart::Expr(inner) => expr_uses_time(inner),
+            }),
             _ => false,
         }
     }
     fn stmts_use_time(stmts: &[Statement]) -> bool {
         for s in stmts {
             let hit = match &s.kind {
-                StmtKind::Let { value, .. } => expr_uses_time(value),
+                StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+                    expr_uses_time(value)
+                }
                 StmtKind::Assign { target, value } => {
                     expr_uses_time(target) || expr_uses_time(value)
                 }
@@ -4968,7 +5427,9 @@ pub fn program_uses_net(program: &Program) -> bool {
             ExprKind::MethodCall { receiver, args, .. } => {
                 expr_uses_net(receiver) || args.iter().any(expr_uses_net)
             }
-            ExprKind::FieldAccess { receiver, .. } => expr_uses_net(receiver),
+            ExprKind::FieldAccess { receiver, .. }
+            | ExprKind::TupleIndex { receiver, .. } => expr_uses_net(receiver),
+            ExprKind::Tuple(elems) => elems.iter().any(expr_uses_net),
             ExprKind::Index { target, index } => expr_uses_net(target) || expr_uses_net(index),
             ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_net(v)),
             ExprKind::EnumInit { payload, .. } => {
@@ -4987,13 +5448,19 @@ pub fn program_uses_net(program: &Program) -> bool {
                 expr_uses_net(callee) || args.iter().any(expr_uses_net)
             }
             ExprKind::Closure { body, .. } => expr_uses_net(body),
+            ExprKind::FormatString { parts } => parts.iter().any(|p| match p {
+                FormatPart::Literal(_) => false,
+                FormatPart::Expr(inner) => expr_uses_net(inner),
+            }),
             _ => false,
         }
     }
     fn stmts_use_net(stmts: &[Statement]) -> bool {
         for s in stmts {
             let hit = match &s.kind {
-                StmtKind::Let { value, .. } => expr_uses_net(value),
+                StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+                    expr_uses_net(value)
+                }
                 StmtKind::Assign { target, value } => {
                     expr_uses_net(target) || expr_uses_net(value)
                 }
@@ -5050,20 +5517,6 @@ pub fn program_uses_net(program: &Program) -> bool {
     false
 }
 
-fn collect_by_value_named_deps(ty: &Type, out: &mut Vec<String>) {
-    match ty {
-        Type::Named(n) => out.push(n.clone()),
-        Type::Vec(inner) => collect_by_value_named_deps(inner, out),
-        Type::HashMap(k, v) => {
-            collect_by_value_named_deps(k, out);
-            collect_by_value_named_deps(v, out);
-        }
-        // Pointers / references / Box only need forward typedefs
-        Type::Box(_) | Type::Ref { .. } => {}
-        _ => {}
-    }
-}
-
 /// Escape C99 reserved keywords so valid U identifiers like `default` or `union` compile cleanly.
 fn c_ident(name: &str) -> String {
     match name {
@@ -5080,6 +5533,7 @@ fn is_place_expr(expr: &Expression) -> bool {
         expr.kind,
         ExprKind::Ident(_)
             | ExprKind::FieldAccess { .. }
+            | ExprKind::TupleIndex { .. }
             | ExprKind::Index { .. }
             | ExprKind::Unary {
                 op: UnaryOp::Deref,
@@ -5116,6 +5570,11 @@ fn mangle_type(ty: &Type) -> String {
             };
             format!("fn{}_{}__to__{}", params.len(), ps.join("_"), mangle_type(ret))
         }
+        Type::Tuple(elems) => format!(
+            "Tuple_{}_{}",
+            elems.len(),
+            elems.iter().map(mangle_type).collect::<Vec<_>>().join("_")
+        ),
     }
 }
 
@@ -5145,7 +5604,9 @@ pub(crate) fn collect_closures_in_program<'a>(program: &'a Program, out: &mut Ve
 fn collect_closures_in_stmts<'a>(stmts: &'a [Statement], out: &mut Vec<&'a Expression>) {
     for s in stmts {
         match &s.kind {
-            StmtKind::Let { value, .. } => collect_closures_in_expr(value, out),
+            StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+                collect_closures_in_expr(value, out)
+            }
             StmtKind::Assign { target, value } => {
                 collect_closures_in_expr(target, out);
                 collect_closures_in_expr(value, out);
@@ -5226,7 +5687,13 @@ fn collect_closures_in_expr<'a>(expr: &'a Expression, out: &mut Vec<&'a Expressi
         | ExprKind::Await(operand)
         | ExprKind::Try(operand)
         | ExprKind::Cast { expr: operand, .. } => collect_closures_in_expr(operand, out),
-        ExprKind::FieldAccess { receiver, .. } => collect_closures_in_expr(receiver, out),
+        ExprKind::FieldAccess { receiver, .. }
+        | ExprKind::TupleIndex { receiver, .. } => collect_closures_in_expr(receiver, out),
+        ExprKind::Tuple(elems) => {
+            for e in elems {
+                collect_closures_in_expr(e, out);
+            }
+        }
         ExprKind::Index { target, index } => {
             collect_closures_in_expr(target, out);
             collect_closures_in_expr(index, out);
@@ -5259,6 +5726,13 @@ fn collect_closures_in_expr<'a>(expr: &'a Expression, out: &mut Vec<&'a Expressi
         ExprKind::Block { stmts, tail } => {
             collect_closures_in_stmts(stmts, out);
             collect_closures_in_expr(tail, out);
+        }
+        ExprKind::FormatString { parts } => {
+            for p in parts {
+                if let FormatPart::Expr(inner) = p {
+                    collect_closures_in_expr(inner, out);
+                }
+            }
         }
         ExprKind::Literal(_)
         | ExprKind::Ident(_)
@@ -5441,7 +5915,7 @@ fn can_lower_async_state_machine(f: &FunctionDecl) -> bool {
             return false;
         }
         match &stmt.kind {
-            StmtKind::Let { value, .. } => {
+            StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
                 if !expr_awaits_are_eager(value) {
                     return false;
                 }
@@ -5500,6 +5974,16 @@ fn collect_unique_var_names_stmts(stmts: &[Statement], seen: &mut HashSet<String
             StmtKind::Let { name, value, .. } => {
                 if !seen.insert(name.clone()) {
                     return false;
+                }
+                if !collect_unique_var_names_expr(value, seen) {
+                    return false;
+                }
+            }
+            StmtKind::LetTuple { bindings, value, .. } => {
+                for (name, _) in bindings {
+                    if name != "_" && !seen.insert(name.clone()) {
+                        return false;
+                    }
                 }
                 if !collect_unique_var_names_expr(value, seen) {
                     return false;
@@ -5612,7 +6096,11 @@ fn collect_unique_var_names_expr(expr: &Expression, seen: &mut HashSet<String>) 
         | ExprKind::Await(operand)
         | ExprKind::Try(operand)
         | ExprKind::Cast { expr: operand, .. } => collect_unique_var_names_expr(operand, seen),
-        ExprKind::FieldAccess { receiver, .. } => collect_unique_var_names_expr(receiver, seen),
+        ExprKind::FieldAccess { receiver, .. }
+        | ExprKind::TupleIndex { receiver, .. } => collect_unique_var_names_expr(receiver, seen),
+        ExprKind::Tuple(elems) => elems
+            .iter()
+            .all(|e| collect_unique_var_names_expr(e, seen)),
         ExprKind::Index { target, index } => {
             collect_unique_var_names_expr(target, seen)
                 && collect_unique_var_names_expr(index, seen)
@@ -5664,6 +6152,10 @@ fn collect_unique_var_names_expr(expr: &Expression, seen: &mut HashSet<String>) 
             collect_unique_var_names_stmts(stmts, seen)
                 && collect_unique_var_names_expr(tail, seen)
         }
+        ExprKind::FormatString { parts } => parts.iter().all(|p| match p {
+            FormatPart::Literal(_) => true,
+            FormatPart::Expr(inner) => collect_unique_var_names_expr(inner, seen),
+        }),
         ExprKind::Closure { .. }
         | ExprKind::Literal(_)
         | ExprKind::Ident(_)
@@ -5680,7 +6172,9 @@ fn expr_contains_try(expr: &Expression) -> bool {
         | ExprKind::Borrow { operand, .. }
         | ExprKind::Await(operand)
         | ExprKind::Cast { expr: operand, .. } => expr_contains_try(operand),
-        ExprKind::FieldAccess { receiver, .. } => expr_contains_try(receiver),
+        ExprKind::FieldAccess { receiver, .. }
+        | ExprKind::TupleIndex { receiver, .. } => expr_contains_try(receiver),
+        ExprKind::Tuple(elems) => elems.iter().any(expr_contains_try),
         ExprKind::Index { target, index } => expr_contains_try(target) || expr_contains_try(index),
         ExprKind::Call { args, .. } => args.iter().any(expr_contains_try),
         ExprKind::CallExpr { callee, args } => {
@@ -5706,6 +6200,10 @@ fn expr_contains_try(expr: &Expression) -> bool {
         ExprKind::Block { stmts, tail } => {
             stmts.iter().any(stmt_contains_try) || expr_contains_try(tail)
         }
+        ExprKind::FormatString { parts } => parts.iter().any(|p| match p {
+            FormatPart::Literal(_) => false,
+            FormatPart::Expr(inner) => expr_contains_try(inner),
+        }),
         ExprKind::Closure { .. }
         | ExprKind::Literal(_)
         | ExprKind::Ident(_)
@@ -5716,7 +6214,7 @@ fn expr_contains_try(expr: &Expression) -> bool {
 
 fn stmt_contains_try(stmt: &Statement) -> bool {
     match &stmt.kind {
-        StmtKind::Let { value, .. } => expr_contains_try(value),
+        StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => expr_contains_try(value),
         StmtKind::Assign { target, value } => expr_contains_try(target) || expr_contains_try(value),
         StmtKind::If {
             condition,
@@ -5759,7 +6257,9 @@ fn expr_contains_await(expr: &Expression) -> bool {
         | ExprKind::Borrow { operand, .. }
         | ExprKind::Try(operand)
         | ExprKind::Cast { expr: operand, .. } => expr_contains_await(operand),
-        ExprKind::FieldAccess { receiver, .. } => expr_contains_await(receiver),
+        ExprKind::FieldAccess { receiver, .. }
+        | ExprKind::TupleIndex { receiver, .. } => expr_contains_await(receiver),
+        ExprKind::Tuple(elems) => elems.iter().any(expr_contains_await),
         ExprKind::Index { target, index } => {
             expr_contains_await(target) || expr_contains_await(index)
         }
@@ -5790,6 +6290,10 @@ fn expr_contains_await(expr: &Expression) -> bool {
             stmts.iter().any(stmt_contains_await_or_return) || expr_contains_await(tail)
         }
         ExprKind::Closure { body, .. } => expr_contains_await(body),
+        ExprKind::FormatString { parts } => parts.iter().any(|p| match p {
+            FormatPart::Literal(_) => false,
+            FormatPart::Expr(inner) => expr_contains_await(inner),
+        }),
         ExprKind::Literal(_)
         | ExprKind::Ident(_)
         | ExprKind::SelfValue
@@ -5800,7 +6304,9 @@ fn expr_contains_await(expr: &Expression) -> bool {
 fn stmt_contains_await_or_return(stmt: &Statement) -> bool {
     match &stmt.kind {
         StmtKind::Return(_) => true,
-        StmtKind::Let { value, .. } => expr_contains_await(value),
+        StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+            expr_contains_await(value)
+        }
         StmtKind::Assign { target, value } => {
             expr_contains_await(target) || expr_contains_await(value)
         }
@@ -5854,7 +6360,9 @@ fn expr_awaits_are_eager(expr: &Expression) -> bool {
         ExprKind::Unary { operand, .. }
         | ExprKind::Borrow { operand, .. }
         | ExprKind::Cast { expr: operand, .. } => expr_awaits_are_eager(operand),
-        ExprKind::FieldAccess { receiver, .. } => expr_awaits_are_eager(receiver),
+        ExprKind::FieldAccess { receiver, .. }
+        | ExprKind::TupleIndex { receiver, .. } => expr_awaits_are_eager(receiver),
+        ExprKind::Tuple(elems) => elems.iter().all(expr_awaits_are_eager),
         ExprKind::Index { target, index } => {
             expr_awaits_are_eager(target) && expr_awaits_are_eager(index)
         }
@@ -5876,6 +6384,10 @@ fn expr_awaits_are_eager(expr: &Expression) -> bool {
         | ExprKind::Block { .. }
         | ExprKind::Closure { .. } => !expr_contains_await(expr),
         ExprKind::Try(_) => false,
+        ExprKind::FormatString { parts } => parts.iter().all(|p| match p {
+            FormatPart::Literal(_) => true,
+            FormatPart::Expr(inner) => expr_awaits_are_eager(inner),
+        }),
         ExprKind::Literal(_)
         | ExprKind::Ident(_)
         | ExprKind::SelfValue
@@ -5885,7 +6397,9 @@ fn expr_awaits_are_eager(expr: &Expression) -> bool {
 
 fn collect_stmt_awaits<'a>(stmt: &'a Statement, out: &mut Vec<&'a Expression>) {
     match &stmt.kind {
-        StmtKind::Let { value, .. } => collect_expr_awaits(value, out),
+        StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+            collect_expr_awaits(value, out)
+        }
         StmtKind::Assign { value, .. } => collect_expr_awaits(value, out),
         StmtKind::Expr(e) => collect_expr_awaits(e, out),
         StmtKind::Return(Some(e)) => collect_expr_awaits(e, out),
@@ -5906,7 +6420,13 @@ fn collect_expr_awaits<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) 
         ExprKind::Unary { operand, .. }
         | ExprKind::Borrow { operand, .. }
         | ExprKind::Cast { expr: operand, .. } => collect_expr_awaits(operand, out),
-        ExprKind::FieldAccess { receiver, .. } => collect_expr_awaits(receiver, out),
+        ExprKind::FieldAccess { receiver, .. }
+        | ExprKind::TupleIndex { receiver, .. } => collect_expr_awaits(receiver, out),
+        ExprKind::Tuple(elems) => {
+            for e in elems {
+                collect_expr_awaits(e, out);
+            }
+        }
         ExprKind::Index { target, index } => {
             collect_expr_awaits(target, out);
             collect_expr_awaits(index, out);
@@ -5936,6 +6456,13 @@ fn collect_expr_awaits<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) 
         ExprKind::EnumInit { payload, .. } => {
             if let Some(p) = payload {
                 collect_expr_awaits(p, out);
+            }
+        }
+        ExprKind::FormatString { parts } => {
+            for p in parts {
+                if let FormatPart::Expr(inner) = p {
+                    collect_expr_awaits(inner, out);
+                }
             }
         }
         _ => {}

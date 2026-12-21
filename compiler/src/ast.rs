@@ -88,6 +88,8 @@ pub enum Type {
         params: Vec<Type>,
         ret: Box<Type>,
     },
+    /// Native tuple type `(T1, T2, ...)`.
+    Tuple(Vec<Type>),
 }
 
 impl Type {
@@ -104,6 +106,7 @@ impl Type {
             | Type::Ptr
             | Type::ActorRef(_)
             | Type::Function { .. } => true,
+            Type::Tuple(elems) => elems.iter().all(|t| t.is_copy()),
             Type::Ref { mutable: false, .. } => true,
             Type::Ref { mutable: true, .. }
             | Type::OwnedStr
@@ -151,6 +154,14 @@ impl fmt::Display for Type {
             Type::Function { params, ret } => {
                 let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 write!(f, "fn({}) -> {}", ps.join(", "), ret)
+            }
+            Type::Tuple(elems) => {
+                let ps: Vec<String> = elems.iter().map(|e| e.to_string()).collect();
+                if elems.len() == 1 {
+                    write!(f, "({},)", ps[0])
+                } else {
+                    write!(f, "({})", ps.join(", "))
+                }
             }
         }
     }
@@ -363,6 +374,11 @@ pub enum StmtKind {
         ty: Option<Type>,
         value: Expression,
     },
+    LetTuple {
+        bindings: Vec<(String, bool)>,
+        ty: Option<Type>,
+        value: Expression,
+    },
     Assign {
         target: Expression,
         value: Expression,
@@ -436,8 +452,17 @@ pub struct Expression {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum FormatPart {
+    Literal(String),
+    Expr(Expression),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     Literal(Literal),
+    FormatString {
+        parts: Vec<FormatPart>,
+    },
     Ident(String),
     SelfValue,
     StructInit {
@@ -486,6 +511,11 @@ pub enum ExprKind {
     FieldAccess {
         receiver: Box<Expression>,
         field: String,
+    },
+    Tuple(Vec<Expression>),
+    TupleIndex {
+        receiver: Box<Expression>,
+        index: usize,
     },
     Index {
         target: Box<Expression>,

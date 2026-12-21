@@ -1,0 +1,68 @@
+// tuples_demo.ul — Native tuples showcase in U-Lang
+// Demonstrates tuple literals, 1-tuples, indexing, chained access, functions
+// returning tuples, destructuring with mut/type annotations/zero-leak `_`,
+// structs inside tuples, tuples inside structs, and f-strings.
+
+type Point {
+    x: i32,
+    y: i32,
+}
+
+type LabeledCoords {
+    label: String,
+    coords: (i32, i32),
+}
+
+fn div_mod(a: i32, b: i32) -> (i32, i32) {
+    return (a / b, a % b);
+}
+
+fn swap(p: (i32, i32)) -> (i32, i32) {
+    let (a, b) = p;
+    return (b, a);
+}
+
+fn make_entry(id: i32, note: String) -> (i32, String, bool) {
+    return (id, note, id > 0);
+}
+
+fn main() {
+    // 1. Tuple creation and indexing
+    let pair = (10, 20);
+    print(f"pair=({pair.0}, {pair.1})");
+
+    // 1-tuple with trailing comma
+    let single = (42,);
+    print(f"single={single.0}");
+
+    // 2. Nested tuples and chained .0.1 access
+    let nested = ((100, 200), (300, 400));
+    print(f"nested.0.1={nested.0.1}");
+    print(f"nested.1.0={nested.1.0}");
+
+    // 3. Returning tuples from functions and destructuring
+    let (q, r) = div_mod(17, 5);
+    print(f"div_mod(17, 5)=({q}, {r})");
+
+    let (sx, sy) = swap(pair);
+    print(f"swap=({sx}, {sy})");
+
+    // 4. Destructuring with per-binding mut
+    let (mut counter, step) = (3, 4);
+    counter += step;
+    print(f"counter={counter}");
+
+    // 5. Type-annotated destructuring with zero-leak wildcard discard `_`
+    let (id, _, active): (i32, String, bool) = make_entry(7, string_from("discarded"));
+    print(f"entry id={id}, active={active}");
+
+    // 6. Struct inside tuple & tuple inside struct
+    let pt = Point { x: 3, y: 4 };
+    let lc = LabeledCoords {
+        label: string_from("origin"),
+        coords: (8, 9),
+    };
+    let combo = (pt, lc);
+    print(f"point=({combo.0.x}, {combo.0.y})");
+    print(f"label={combo.1.label}, coords=({combo.1.coords.0}, {combo.1.coords.1})");
+}

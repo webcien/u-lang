@@ -834,6 +834,25 @@ impl Parser {
                 inner: Box::new(inner),
             });
         }
+        if self.match_kind(&TokenKind::LParen) {
+            if self.match_kind(&TokenKind::RParen) {
+                return Ok(Type::Void);
+            }
+            let first = self.parse_type()?;
+            if self.match_kind(&TokenKind::Comma) {
+                let mut elems = vec![first];
+                while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+                    elems.push(self.parse_type()?);
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "expected ')' after tuple type")?;
+                return Ok(Type::Tuple(elems));
+            }
+            self.expect(&TokenKind::RParen, "expected ')' after grouped type")?;
+            return Ok(first);
+        }
         if self.match_kind(&TokenKind::Fn) {
             self.expect(&TokenKind::LParen, "expected '(' in fn type")?;
             let mut params = Vec::new();
@@ -1059,6 +1078,51 @@ impl Parser {
         let start = self.advance().span;
         if !mutable && self.match_kind(&TokenKind::Mut) {
             mutable = true; // also accept `let mut x = ...;`
+        }
+        if self.match_kind(&TokenKind::LParen) {
+            let mut bindings = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+                let elem_mut = if self.match_kind(&TokenKind::Mut) {
+                    true
+                } else {
+                    mutable
+                };
+                let (bname, _) =
+                    self.expect_ident("expected binding name or '_' in tuple destructuring")?;
+                bindings.push((bname, elem_mut));
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(
+                &TokenKind::RParen,
+                "expected ')' after tuple destructuring bindings",
+            )?;
+            let ty = if self.match_kind(&TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect(
+                &TokenKind::Eq,
+                "expected '=' in tuple destructuring declaration",
+            )?;
+            let value = self.parse_expression()?;
+            let end = self
+                .expect(
+                    &TokenKind::Semicolon,
+                    "expected ';' after tuple destructuring declaration",
+                )?
+                .span;
+            return Ok(Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::LetTuple {
+                    bindings,
+                    ty,
+                    value,
+                },
+                span: start.merge(end),
+            });
         }
         let (name, _) = self.expect_ident("expected variable name")?;
         let ty = if self.match_kind(&TokenKind::Colon) {
@@ -1460,11 +1524,30 @@ impl Parser {
     fn clone_expr_fresh_ids(&mut self, expr: &Expression) -> Expression {
         let kind = match &expr.kind {
             ExprKind::Literal(l) => ExprKind::Literal(l.clone()),
+            ExprKind::FormatString { parts } => ExprKind::FormatString {
+                parts: parts
+                    .iter()
+                    .map(|p| match p {
+                        FormatPart::Literal(s) => FormatPart::Literal(s.clone()),
+                        FormatPart::Expr(e) => FormatPart::Expr(self.clone_expr_fresh_ids(e)),
+                    })
+                    .collect(),
+            },
             ExprKind::Ident(s) => ExprKind::Ident(s.clone()),
             ExprKind::SelfValue => ExprKind::SelfValue,
             ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess {
                 receiver: Box::new(self.clone_expr_fresh_ids(receiver)),
                 field: field.clone(),
+            },
+            ExprKind::Tuple(elems) => ExprKind::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.clone_expr_fresh_ids(e))
+                    .collect(),
+            ),
+            ExprKind::TupleIndex { receiver, index } => ExprKind::TupleIndex {
+                receiver: Box::new(self.clone_expr_fresh_ids(receiver)),
+                index: *index,
             },
             ExprKind::Index { target, index } => ExprKind::Index {
                 target: Box::new(self.clone_expr_fresh_ids(target)),
@@ -1806,32 +1889,53 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         loop {
             if self.match_kind(&TokenKind::Dot) {
-                let (member, member_span) = self.expect_ident("expected field or method name after '.'")?;
-                if self.match_kind(&TokenKind::LParen) {
-                    let args = self.parse_arg_list()?;
-                    let end = self
-                        .expect(&TokenKind::RParen, "expected ')' after method arguments")?
-                        .span;
-                    let span = expr.span.merge(end);
+                if let TokenKind::Int(n) = self.peek().kind {
+                    let idx_span = self.advance().span;
+                    if n < 0 {
+                        return Err(Diagnostic::error(
+                            "E0101",
+                            format!("tuple index must be non-negative, got {}", n),
+                            Some(idx_span),
+                        ));
+                    }
+                    let span = expr.span.merge(idx_span);
                     expr = Expression {
                         id: self.alloc_id(),
-                        kind: ExprKind::MethodCall {
+                        kind: ExprKind::TupleIndex {
                             receiver: Box::new(expr),
-                            method: member,
-                            args,
+                            index: n as usize,
                         },
                         span,
                     };
                 } else {
-                    let span = expr.span.merge(member_span);
-                    expr = Expression {
-                        id: self.alloc_id(),
-                        kind: ExprKind::FieldAccess {
-                            receiver: Box::new(expr),
-                            field: member,
-                        },
-                        span,
-                    };
+                    let (member, member_span) =
+                        self.expect_ident("expected field, method name, or tuple index after '.'")?;
+                    if self.match_kind(&TokenKind::LParen) {
+                        let args = self.parse_arg_list()?;
+                        let end = self
+                            .expect(&TokenKind::RParen, "expected ')' after method arguments")?
+                            .span;
+                        let span = expr.span.merge(end);
+                        expr = Expression {
+                            id: self.alloc_id(),
+                            kind: ExprKind::MethodCall {
+                                receiver: Box::new(expr),
+                                method: member,
+                                args,
+                            },
+                            span,
+                        };
+                    } else {
+                        let span = expr.span.merge(member_span);
+                        expr = Expression {
+                            id: self.alloc_id(),
+                            kind: ExprKind::FieldAccess {
+                                receiver: Box::new(expr),
+                                field: member,
+                            },
+                            span,
+                        };
+                    }
                 }
             } else if self.match_kind(&TokenKind::LBracket) {
                 let prev = self.allow_struct_literal;
@@ -1921,6 +2025,10 @@ impl Parser {
                     kind: ExprKind::Literal(Literal::Str(s)),
                     span: tok.span,
                 })
+            }
+            TokenKind::FStr(raw) => {
+                self.advance();
+                self.parse_format_string(&raw, tok.span)
             }
             TokenKind::Null => {
                 self.advance();
@@ -2027,13 +2135,41 @@ impl Parser {
             }
             TokenKind::If => self.parse_if_expr(),
             TokenKind::LParen => {
-                self.advance();
+                let start = self.advance().span;
                 let prev = self.allow_struct_literal;
                 self.allow_struct_literal = true;
-                let inner = self.parse_expression()?;
-                self.allow_struct_literal = prev;
-                self.expect(&TokenKind::RParen, "expected ')' after grouped expression")?;
-                Ok(inner)
+                if self.check(&TokenKind::RParen) {
+                    self.allow_struct_literal = prev;
+                    let rp = self.advance().span;
+                    return Err(Diagnostic::error(
+                        "E0107",
+                        "empty tuple '()' is not supported as a value expression",
+                        Some(start.merge(rp)),
+                    ));
+                }
+                let first = self.parse_expression()?;
+                if self.match_kind(&TokenKind::Comma) {
+                    let mut elems = vec![first];
+                    while !self.check(&TokenKind::RParen) && !self.is_at_end() {
+                        elems.push(self.parse_expression()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.allow_struct_literal = prev;
+                    let end = self
+                        .expect(&TokenKind::RParen, "expected ')' after tuple expression")?
+                        .span;
+                    Ok(Expression {
+                        id: self.alloc_id(),
+                        kind: ExprKind::Tuple(elems),
+                        span: start.merge(end),
+                    })
+                } else {
+                    self.allow_struct_literal = prev;
+                    self.expect(&TokenKind::RParen, "expected ')' after grouped expression")?;
+                    Ok(first)
+                }
             }
             TokenKind::Ident(name) => {
                 self.advance();
@@ -2104,6 +2240,130 @@ impl Parser {
                 Some(tok.span),
             )),
         }
+    }
+
+    fn parse_format_string(&mut self, raw: &str, span: Span) -> Result<Expression, Diagnostic> {
+        let mut parts = Vec::new();
+        let mut lit = String::new();
+        let mut chars = raw.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            match ch {
+                '{' => {
+                    if chars.peek() == Some(&'{') {
+                        chars.next();
+                        lit.push('{');
+                    } else {
+                        if !lit.is_empty() {
+                            parts.push(FormatPart::Literal(std::mem::take(&mut lit)));
+                        }
+                        let mut inner = String::new();
+                        let mut depth = 1usize;
+                        let mut in_str = false;
+                        let mut escaped = false;
+                        while let Some(c) = chars.next() {
+                            if in_str {
+                                inner.push(c);
+                                if escaped {
+                                    escaped = false;
+                                } else if c == '\\' {
+                                    escaped = true;
+                                } else if c == '"' {
+                                    in_str = false;
+                                }
+                            } else {
+                                match c {
+                                    '"' => {
+                                        in_str = true;
+                                        inner.push(c);
+                                    }
+                                    '{' => {
+                                        depth += 1;
+                                        inner.push(c);
+                                    }
+                                    '}' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                        inner.push(c);
+                                    }
+                                    other => inner.push(other),
+                                }
+                            }
+                        }
+                        if depth != 0 {
+                            return Err(Diagnostic::error(
+                                "E0109",
+                                "unclosed '{' in format string",
+                                Some(span),
+                            ));
+                        }
+                        if inner.trim().is_empty() {
+                            return Err(Diagnostic::error(
+                                "E0109",
+                                "empty interpolation '{}' in format string",
+                                Some(span),
+                            ));
+                        }
+                        let inner_tokens = crate::lexer::Lexer::new(&inner)
+                            .tokenize()
+                            .map_err(|e| {
+                                Diagnostic::error(
+                                    "E0109",
+                                    format!("invalid expression in format string: {}", e.message),
+                                    Some(span),
+                                )
+                            })?;
+                        let mut sub = Parser::with_start_id(inner_tokens, self.next_id);
+                        sub.enabled_features = self.enabled_features.clone();
+                        sub.target_os = self.target_os.clone();
+                        let expr = sub.parse_expression().map_err(|e| {
+                            Diagnostic::error(
+                                "E0109",
+                                format!("invalid expression in format string: {}", e.message),
+                                Some(span),
+                            )
+                        })?;
+                        if !sub.is_at_end() {
+                            return Err(Diagnostic::error(
+                                "E0109",
+                                format!(
+                                    "unexpected token {:?} in format string interpolation",
+                                    sub.peek().kind
+                                ),
+                                Some(span),
+                            ));
+                        }
+                        self.next_id = sub.next_node_id();
+                        parts.push(FormatPart::Expr(expr));
+                    }
+                }
+                '}' => {
+                    if chars.peek() == Some(&'}') {
+                        chars.next();
+                        lit.push('}');
+                    } else {
+                        return Err(Diagnostic::error(
+                            "E0109",
+                            "unmatched '}' in format string",
+                            Some(span),
+                        ));
+                    }
+                }
+                other => lit.push(other),
+            }
+        }
+
+        if !lit.is_empty() {
+            parts.push(FormatPart::Literal(lit));
+        }
+
+        Ok(Expression {
+            id: self.alloc_id(),
+            kind: ExprKind::FormatString { parts },
+            span,
+        })
     }
 
     fn parse_closure_after_params(

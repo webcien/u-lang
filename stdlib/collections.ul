@@ -1,5 +1,7 @@
 // U-Lang Standard Library: Collection helpers
 
+import std.option;
+
 pub fn vec_sum_i32(v: &Vec<i32>) -> i32 {
     var total = 0;
     let n = v.len();
@@ -34,4 +36,90 @@ pub fn vec_reverse_i32(v: &mut Vec<i32>) {
         lo = lo + 1;
         hi = hi - 1;
     }
+}
+
+pub fn vec_map<T: Copy, U>(v: &Vec<T>, f: fn(T) -> U) -> Vec<U> {
+    var out = vec_new<U>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        out.push(f(v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn vec_filter<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Vec<T> {
+    var out = vec_new<T>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        let item = v[i];
+        if pred(item) {
+            out.push(item);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub fn vec_fold<T: Copy, A>(v: &Vec<T>, init: A, f: fn(A, T) -> A) -> A {
+    var acc: A = init;
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        acc = f(acc, v[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn vec_any<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool {
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        if pred(v[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn vec_all<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool {
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        if !pred(v[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn vec_count<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> i64 {
+    var count: i64 = 0;
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        if pred(v[i]) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+pub fn vec_find_first<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Option<T> {
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        let item = v[i];
+        if pred(item) {
+            return Option<T>::Some(item);
+        }
+        i = i + 1;
+    }
+    return Option<T>::None;
 }

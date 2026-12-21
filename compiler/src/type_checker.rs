@@ -180,6 +180,7 @@ impl TypeInfo {
     pub fn type_needs_drop(&self, ty: &Type) -> bool {
         match ty {
             Type::OwnedStr | Type::Box(_) | Type::Vec(_) | Type::HashMap(_, _) | Type::Future(_) => true,
+            Type::Tuple(elems) => elems.iter().any(|t| self.type_needs_drop(t)),
             Type::Named(name) => self
                 .structs
                 .get(name)
@@ -737,6 +738,11 @@ impl TypeChecker {
                 }
                 self.validate_type(ret, current_module_id, span);
             }
+            Type::Tuple(elems) => {
+                for e in elems {
+                    self.validate_type(e, current_module_id, span);
+                }
+            }
             _ => {}
         }
     }
@@ -950,6 +956,82 @@ impl TypeChecker {
                 };
                 self.info.var_types.insert(stmt.id, final_ty.clone());
                 self.bind_local(name.clone(), final_ty, *mutable);
+                false
+            }
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                if let Some(ann) = ty {
+                    self.validate_type(ann, ctx.current_module_id, stmt.span);
+                }
+                let val_ty = self.check_expr(value, ty.as_ref(), ctx);
+                let final_ty = if let Some(ann) = ty {
+                    if !self.types_compatible(ann, &val_ty) {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "type mismatch in tuple destructuring: expected {}, found {}",
+                                ann, val_ty
+                            ),
+                            stmt.span,
+                        );
+                    }
+                    ann.clone()
+                } else {
+                    val_ty.clone()
+                };
+                match &final_ty {
+                    Type::Tuple(elems) => {
+                        if elems.len() != bindings.len() {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "tuple destructuring expects {} element(s), found tuple '{}' of length {}",
+                                    bindings.len(),
+                                    final_ty,
+                                    elems.len()
+                                ),
+                                stmt.span,
+                            );
+                        }
+                        let mut seen = HashSet::new();
+                        for ((name, mutable), elem_ty) in bindings.iter().zip(elems.iter()) {
+                            if name != "_" {
+                                if !seen.insert(name.as_str()) {
+                                    self.error(
+                                        "E0208",
+                                        format!("duplicate binding '{}' in tuple pattern", name),
+                                        stmt.span,
+                                    );
+                                }
+                                if *elem_ty == Type::Void {
+                                    self.error(
+                                        "E0303",
+                                        format!(
+                                            "cannot bind variable '{}' to a void expression",
+                                            name
+                                        ),
+                                        stmt.span,
+                                    );
+                                }
+                                self.bind_local(name.clone(), elem_ty.clone(), *mutable);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "cannot destructure non-tuple type '{}' in tuple let binding",
+                                val_ty
+                            ),
+                            stmt.span,
+                        );
+                    }
+                }
+                self.info.var_types.insert(stmt.id, final_ty);
                 false
             }
             StmtKind::Assign { target, value } => {
@@ -1456,6 +1538,16 @@ impl TypeChecker {
                 }
                 self.check_expr(target, None, ctx)
             }
+            ExprKind::TupleIndex { receiver, index } => {
+                if !self.place_is_mutable(receiver) {
+                    self.error(
+                        "E0308",
+                        format!("cannot mutate tuple element '.{}' of immutable value", index),
+                        target.span,
+                    );
+                }
+                self.check_expr(target, None, ctx)
+            }
             ExprKind::Index { target: vec_expr, .. } => {
                 if !self.place_is_mutable(vec_expr) {
                     self.error(
@@ -1488,6 +1580,7 @@ impl TypeChecker {
                 .map(|b| b.mutable || matches!(b.ty, Type::Ref { mutable: true, .. }))
                 .unwrap_or(true), // actor `self` inside actor method
             ExprKind::FieldAccess { receiver, .. } => self.place_is_mutable(receiver),
+            ExprKind::TupleIndex { receiver, .. } => self.place_is_mutable(receiver),
             ExprKind::Unary {
                 op: UnaryOp::Deref,
                 operand,
@@ -1519,6 +1612,36 @@ impl TypeChecker {
                 Literal::Str(_) => Type::Str,
                 Literal::Null => Type::Ptr,
             },
+            ExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let FormatPart::Expr(e) = part {
+                        let part_ty = self.check_expr(e, None, ctx);
+                        let supported = matches!(
+                            part_ty,
+                            Type::I32
+                                | Type::I64
+                                | Type::F64
+                                | Type::Bool
+                                | Type::Str
+                                | Type::OwnedStr
+                        ) || matches!(
+                            &part_ty,
+                            Type::Ref { inner, .. } if **inner == Type::OwnedStr
+                        );
+                        if !supported {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "cannot format expression of type '{}' in format string",
+                                    part_ty
+                                ),
+                                e.span,
+                            );
+                        }
+                    }
+                }
+                Type::OwnedStr
+            }
             ExprKind::Ident(name) => {
                 if let Some(binding) = self.resolve_local_with_capture(name, expr.span) {
                     binding.ty
@@ -2111,6 +2234,63 @@ impl TypeChecker {
                         self.error(
                             "E0312",
                             format!("type '{}' has no fields (cannot access '.{}')", other, field),
+                            expr.span,
+                        );
+                        Type::I32
+                    }
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                let exp_elems = match expected {
+                    Some(Type::Tuple(ee)) if ee.len() == elems.len() => Some(ee.as_slice()),
+                    _ => None,
+                };
+                let mut elem_types = Vec::with_capacity(elems.len());
+                for (i, elem) in elems.iter().enumerate() {
+                    let exp = exp_elems.and_then(|ee| ee.get(i));
+                    let elem_ty = self.check_expr(elem, exp, ctx);
+                    if elem_ty == Type::Void {
+                        self.error(
+                            "E0301",
+                            "tuple element cannot have type 'void'",
+                            elem.span,
+                        );
+                    }
+                    elem_types.push(elem_ty);
+                }
+                Type::Tuple(elem_types)
+            }
+            ExprKind::TupleIndex { receiver, index } => {
+                let recv_ty = self.check_expr(receiver, None, ctx);
+                let base_ty = match &recv_ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref(),
+                    other => other,
+                };
+                match base_ty {
+                    Type::Tuple(elems) => {
+                        if let Some(elem_ty) = elems.get(*index) {
+                            elem_ty.clone()
+                        } else {
+                            self.error(
+                                "E0312",
+                                format!(
+                                    "tuple index {} out of bounds for tuple '{}' of length {}",
+                                    index,
+                                    base_ty,
+                                    elems.len()
+                                ),
+                                expr.span,
+                            );
+                            Type::I32
+                        }
+                    }
+                    other => {
+                        self.error(
+                            "E0312",
+                            format!(
+                                "type '{}' is not a tuple (cannot access '.{}')",
+                                other, index
+                            ),
                             expr.span,
                         );
                         Type::I32
@@ -2933,7 +3113,7 @@ impl TypeChecker {
                 }
                 return Type::Void;
             }
-            "fs_read_raw" | "env_get_raw" | "str_trim" => {
+            "fs_read_raw" | "env_get_raw" | "str_trim" | "str_to_upper" | "str_to_lower" => {
                 let ref_str = Type::Ref {
                     mutable: false,
                     inner: Box::new(Type::OwnedStr),
@@ -3076,6 +3256,61 @@ impl TypeChecker {
                             format!("int_to_string() expects i32 or i64, found '{}'", t),
                             args[0].span,
                         );
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "float_to_string" => {
+                if args.len() != 1 {
+                    self.error("E0315", "float_to_string() expects 1 'f64' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::F64), ctx);
+                    if t != Type::F64 {
+                        self.error(
+                            "E0301",
+                            format!("float_to_string() expects 'f64', found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "str_parse_f64" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "str_parse_f64() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error(
+                            "E0301",
+                            format!("str_parse_f64() expects '&String', found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::F64;
+            }
+            "str_replace" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 3 {
+                    self.error("E0315", "str_replace() expects 3 '&String' arguments", span);
+                } else {
+                    for (i, a) in args.iter().enumerate() {
+                        let t = self.check_expr(a, Some(&ref_str), ctx);
+                        if !self.types_compatible(&ref_str, &t) {
+                            self.error(
+                                "E0301",
+                                format!("str_replace() arg {} expects '&String', found '{}'", i + 1, t),
+                                a.span,
+                            );
+                        }
                     }
                 }
                 return Type::OwnedStr;
@@ -3739,6 +3974,12 @@ impl TypeChecker {
         if expected == actual {
             return true;
         }
+        if let (Type::Tuple(a), Type::Tuple(b)) = (expected, actual) {
+            return a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(ea, eb)| self.types_compatible(ea, eb));
+        }
         // Allow `&mut T` to coerce to `&T` (shared reborrow, just like Rust)
         if let (
             Type::Ref {
@@ -3811,6 +4052,7 @@ fn capture_slot_bytes(ty: &Type) -> usize {
     match ty {
         Type::Function { .. } => 72,
         Type::Void => 0,
+        Type::Tuple(elems) => elems.iter().map(capture_slot_bytes).sum(),
         _ => 8,
     }
 }

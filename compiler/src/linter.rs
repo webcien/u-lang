@@ -2,6 +2,7 @@
 
 use crate::ast::*;
 use crate::diagnostics::{Diagnostic, DiagnosticBag, Span};
+use std::collections::HashSet;
 
 pub struct LinterConfig {
     pub check_naming_conventions: bool,
@@ -141,11 +142,44 @@ impl Linter {
     fn lint_stmts(&self, stmts: &[Statement], bag: &mut DiagnosticBag) {
         for stmt in stmts {
             match &stmt.kind {
+                StmtKind::Let { value, .. } => {
+                    self.lint_expr(value, bag);
+                }
+                StmtKind::LetTuple {
+                    bindings, value, ..
+                } => {
+                    let mut seen = HashSet::new();
+                    for (name, _) in bindings {
+                        if name == "_" {
+                            continue;
+                        }
+                        if self.config.check_naming_conventions && !is_snake_case(name) {
+                            bag.push(Diagnostic::warning(
+                                "W0204",
+                                format!("variable '{}' should use snake_case naming", name),
+                                Some(stmt.span),
+                            ));
+                        }
+                        if !seen.insert(name.as_str()) {
+                            bag.push(Diagnostic::warning(
+                                "W0205",
+                                format!("duplicate binding '{}' in tuple destructuring", name),
+                                Some(stmt.span),
+                            ));
+                        }
+                    }
+                    self.lint_expr(value, bag);
+                }
+                StmtKind::Assign { target, value } => {
+                    self.lint_expr(target, bag);
+                    self.lint_expr(value, bag);
+                }
                 StmtKind::If {
+                    condition,
                     then_branch,
                     else_branch,
-                    ..
                 } => {
+                    self.lint_expr(condition, bag);
                     if then_branch.is_empty() {
                         bag.push(Diagnostic::warning(
                             "W0006",
@@ -167,7 +201,8 @@ impl Linter {
                         }
                     }
                 }
-                StmtKind::While { body, .. } => {
+                StmtKind::While { condition, body } => {
+                    self.lint_expr(condition, bag);
                     if body.is_empty() {
                         bag.push(Diagnostic::warning(
                             "W0006",
@@ -178,7 +213,23 @@ impl Linter {
                         self.lint_stmts(body, bag);
                     }
                 }
-                StmtKind::ForRange { body, .. } | StmtKind::ForEach { body, .. } => {
+                StmtKind::ForRange {
+                    start, end, body, ..
+                } => {
+                    self.lint_expr(start, bag);
+                    self.lint_expr(end, bag);
+                    if body.is_empty() {
+                        bag.push(Diagnostic::warning(
+                            "W0006",
+                            "empty 'for' loop body",
+                            Some(stmt.span),
+                        ));
+                    } else {
+                        self.lint_stmts(body, bag);
+                    }
+                }
+                StmtKind::ForEach { iterable, body, .. } => {
+                    self.lint_expr(iterable, bag);
                     if body.is_empty() {
                         bag.push(Diagnostic::warning(
                             "W0006",
@@ -200,12 +251,103 @@ impl Linter {
                         self.lint_stmts(body, bag);
                     }
                 }
-                StmtKind::Match { arms, .. } => {
+                StmtKind::Match { scrutinee, arms } => {
+                    self.lint_expr(scrutinee, bag);
                     for arm in arms {
                         self.lint_stmts(&arm.body, bag);
                     }
                 }
-                _ => {}
+                StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => {
+                    self.lint_expr(expr, bag);
+                }
+                StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            }
+        }
+    }
+
+    fn lint_expr(&self, expr: &Expression, bag: &mut DiagnosticBag) {
+        match &expr.kind {
+            ExprKind::Literal(_)
+            | ExprKind::Ident(_)
+            | ExprKind::SelfValue
+            | ExprKind::Spawn { .. } => {}
+            ExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let FormatPart::Expr(e) = part {
+                        self.lint_expr(e, bag);
+                    }
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                for elem in elems {
+                    self.lint_expr(elem, bag);
+                }
+            }
+            ExprKind::TupleIndex { receiver, .. } | ExprKind::FieldAccess { receiver, .. } => {
+                self.lint_expr(receiver, bag);
+            }
+            ExprKind::StructInit { fields, .. } => {
+                for (_, value) in fields {
+                    self.lint_expr(value, bag);
+                }
+            }
+            ExprKind::EnumInit { payload, .. } => {
+                if let Some(p) = payload {
+                    self.lint_expr(p, bag);
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.lint_expr(left, bag);
+                self.lint_expr(right, bag);
+            }
+            ExprKind::Unary { operand, .. } | ExprKind::Borrow { operand, .. } => {
+                self.lint_expr(operand, bag);
+            }
+            ExprKind::Call { args, .. } => {
+                for arg in args {
+                    self.lint_expr(arg, bag);
+                }
+            }
+            ExprKind::CallExpr { callee, args } => {
+                self.lint_expr(callee, bag);
+                for arg in args {
+                    self.lint_expr(arg, bag);
+                }
+            }
+            ExprKind::Closure { body, .. } => {
+                self.lint_expr(body, bag);
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.lint_expr(receiver, bag);
+                for arg in args {
+                    self.lint_expr(arg, bag);
+                }
+            }
+            ExprKind::Index { target, index } => {
+                self.lint_expr(target, bag);
+                self.lint_expr(index, bag);
+            }
+            ExprKind::Await(inner) | ExprKind::Try(inner) | ExprKind::Cast { expr: inner, .. } => {
+                self.lint_expr(inner, bag);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.lint_expr(scrutinee, bag);
+                for arm in arms {
+                    self.lint_expr(&arm.value, bag);
+                }
+            }
+            ExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                self.lint_expr(condition, bag);
+                self.lint_expr(then_expr, bag);
+                self.lint_expr(else_expr, bag);
+            }
+            ExprKind::Block { stmts, tail } => {
+                self.lint_stmts(stmts, bag);
+                self.lint_expr(tail, bag);
             }
         }
     }
@@ -250,5 +392,47 @@ mod tests {
         let bag = Linter::new(LinterConfig::default()).lint(src, Some(&prog));
         assert!(bag.diagnostics().iter().any(|d| d.code == "W0006"));
         assert!(bag.diagnostics().iter().any(|d| d.code == "W0007"));
+    }
+
+    #[test]
+    fn test_linter_fstrings_and_tuples_clean() {
+        let src = "fn demo(name: str, a: i32, b: i32) -> i32 {\n    let nested = ((a, b), a + b);\n    let deep = nested.0.1;\n    let (x, _) = (a, b);\n    let (_, _) = (1, 2);\n    let msg = f\"hello {name}, sum = {x + deep}\";\n    let _ = msg;\n    return deep;\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let bag = Linter::new(LinterConfig::default()).lint(src, Some(&prog));
+        assert!(
+            bag.diagnostics().is_empty(),
+            "expected no warnings on clean f-string and tuple code, got: {:?}",
+            bag.diagnostics()
+        );
+    }
+
+    #[test]
+    fn test_linter_tuple_destructuring_bad_name_and_duplicate() {
+        let src = "fn demo() {\n    let (BadName, _) = (1, 2);\n    let (dup, dup) = (3, 4);\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let bag = Linter::new(LinterConfig::default()).lint(src, Some(&prog));
+        assert!(
+            bag.diagnostics()
+                .iter()
+                .any(|d| d.code == "W0204" && d.message.contains("BadName")),
+            "expected W0204 for BadName, got: {:?}",
+            bag.diagnostics()
+        );
+        assert!(
+            !bag.diagnostics()
+                .iter()
+                .any(|d| d.message.contains("'_'")),
+            "discard '_' must not trigger warnings, got: {:?}",
+            bag.diagnostics()
+        );
+        assert!(
+            bag.diagnostics()
+                .iter()
+                .any(|d| d.code == "W0205" && d.message.contains("dup")),
+            "expected W0205 for duplicate binding 'dup', got: {:?}",
+            bag.diagnostics()
+        );
     }
 }

@@ -80,6 +80,15 @@ impl Optimizer {
                 ty,
                 value: self.optimize_expr(value),
             },
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => StmtKind::LetTuple {
+                bindings,
+                ty,
+                value: self.optimize_expr(value),
+            },
             StmtKind::Assign { target, value } => StmtKind::Assign {
                 target: self.optimize_expr(target),
                 value: self.optimize_expr(value),
@@ -149,6 +158,15 @@ impl Optimizer {
     fn optimize_expr(&mut self, expr: Expression) -> Expression {
         let Expression { id, kind, span } = expr;
         let new_kind = match kind {
+            ExprKind::FormatString { parts } => ExprKind::FormatString {
+                parts: parts
+                    .into_iter()
+                    .map(|part| match part {
+                        FormatPart::Literal(s) => FormatPart::Literal(s),
+                        FormatPart::Expr(e) => FormatPart::Expr(self.optimize_expr(e)),
+                    })
+                    .collect(),
+            },
             ExprKind::Binary { left, op, right } => {
                 let l = self.optimize_expr(*left);
                 let r = self.optimize_expr(*right);
@@ -255,6 +273,13 @@ impl Optimizer {
                 receiver: Box::new(self.optimize_expr(*receiver)),
                 method,
                 args: args.into_iter().map(|a| self.optimize_expr(a)).collect(),
+            },
+            ExprKind::Tuple(elems) => {
+                ExprKind::Tuple(elems.into_iter().map(|e| self.optimize_expr(e)).collect())
+            }
+            ExprKind::TupleIndex { receiver, index } => ExprKind::TupleIndex {
+                receiver: Box::new(self.optimize_expr(*receiver)),
+                index,
             },
             ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess {
                 receiver: Box::new(self.optimize_expr(*receiver)),

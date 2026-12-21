@@ -661,6 +661,12 @@ impl Monomorphizer {
                 }
                 Ok(())
             }
+            (Type::Tuple(p_elems), Type::Tuple(c_elems)) if p_elems.len() == c_elems.len() => {
+                for (pe, ce) in p_elems.iter().zip(c_elems.iter()) {
+                    self.unify_type(pe, ce, param_names, bindings)?;
+                }
+                Ok(())
+            }
             (
                 Type::Function {
                     params: p_params,
@@ -695,6 +701,7 @@ impl Monomorphizer {
                 Literal::Str(_) => Type::Str,
                 Literal::Null => Type::Ptr,
             }),
+            ExprKind::FormatString { .. } => Some(Type::OwnedStr),
             ExprKind::Ident(n) => env
                 .lookup(n)
                 .cloned()
@@ -758,16 +765,34 @@ impl Monomorphizer {
                 };
                 block_env.enter();
                 for stmt in stmts {
-                    if let StmtKind::Let {
-                        name, ty, value, ..
-                    } = &stmt.kind
-                    {
-                        let bound = ty
-                            .clone()
-                            .or_else(|| self.infer_expr_type(value, &block_env));
-                        if let Some(t) = bound {
-                            block_env.bind(name.clone(), t);
+                    match &stmt.kind {
+                        StmtKind::Let {
+                            name, ty, value, ..
+                        } => {
+                            let bound = ty
+                                .clone()
+                                .or_else(|| self.infer_expr_type(value, &block_env));
+                            if let Some(t) = bound {
+                                block_env.bind(name.clone(), t);
+                            }
                         }
+                        StmtKind::LetTuple {
+                            bindings,
+                            ty,
+                            value,
+                        } => {
+                            let tup_ty = ty
+                                .clone()
+                                .or_else(|| self.infer_expr_type(value, &block_env));
+                            if let Some(Type::Tuple(elems)) = tup_ty {
+                                for ((name, _), elem_ty) in bindings.iter().zip(elems.into_iter()) {
+                                    if name != "_" {
+                                        block_env.bind(name.clone(), elem_ty);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 self.infer_expr_type(tail, &block_env)
@@ -817,6 +842,25 @@ impl Monomorphizer {
                 }
                 _ => self.infer_expr_type(left, env),
             },
+            ExprKind::Tuple(elems) => {
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                for e in elems {
+                    elem_tys.push(self.infer_expr_type(e, env)?);
+                }
+                Some(Type::Tuple(elem_tys))
+            }
+            ExprKind::TupleIndex { receiver, index } => {
+                let rty = self.infer_expr_type(receiver, env)?;
+                let base = match rty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => *inner,
+                    other => other,
+                };
+                if let Type::Tuple(elems) = base {
+                    elems.get(*index).cloned()
+                } else {
+                    None
+                }
+            }
             ExprKind::FieldAccess { receiver, field } => {
                 let rty = self.infer_expr_type(receiver, env)?;
                 let base = match rty {
@@ -852,9 +896,14 @@ impl Monomorphizer {
                 | "io_read_line"
                 | "env_get_raw"
                 | "int_to_string"
+                | "float_to_string"
                 | "str_slice"
                 | "str_trim"
+                | "str_replace"
+                | "str_to_upper"
+                | "str_to_lower"
                 | "net_tcp_read" => Some(Type::OwnedStr),
+                "str_parse_f64" => Some(Type::F64),
                 "str_split" | "env_args" => Some(Type::Vec(Box::new(Type::OwnedStr))),
                 "proc_exec" | "net_tcp_local_port" => Some(Type::I32),
                 "string_len"
@@ -1110,6 +1159,29 @@ impl Monomorphizer {
                     value: rw_val,
                 }
             }
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                let rw_ty = ty.map(|t| self.rewrite_type(t, subst, stmt.span));
+                let rw_val = self.rewrite_expr(value, subst, env, reallocate_ids);
+                let tup_ty = rw_ty
+                    .clone()
+                    .or_else(|| self.infer_expr_type(&rw_val, env));
+                if let Some(Type::Tuple(elems)) = tup_ty {
+                    for ((name, _), elem_ty) in bindings.iter().zip(elems.into_iter()) {
+                        if name != "_" {
+                            env.bind(name.clone(), elem_ty);
+                        }
+                    }
+                }
+                StmtKind::LetTuple {
+                    bindings,
+                    ty: rw_ty,
+                    value: rw_val,
+                }
+            }
             StmtKind::Assign { target, value } => StmtKind::Assign {
                 target: self.rewrite_expr(target, subst, env, reallocate_ids),
                 value: self.rewrite_expr(value, subst, env, reallocate_ids),
@@ -1312,6 +1384,17 @@ impl Monomorphizer {
         }
         let span = expr.span;
         expr.kind = match expr.kind {
+            ExprKind::FormatString { parts } => ExprKind::FormatString {
+                parts: parts
+                    .into_iter()
+                    .map(|part| match part {
+                        FormatPart::Literal(s) => FormatPart::Literal(s),
+                        FormatPart::Expr(e) => {
+                            FormatPart::Expr(self.rewrite_expr(e, subst, env, reallocate_ids))
+                        }
+                    })
+                    .collect(),
+            },
             ExprKind::StructInit {
                 name,
                 type_args,
@@ -1562,6 +1645,16 @@ impl Monomorphizer {
                     .map(|a| self.rewrite_expr(a, subst, env, reallocate_ids))
                     .collect(),
             },
+            ExprKind::Tuple(elems) => ExprKind::Tuple(
+                elems
+                    .into_iter()
+                    .map(|e| self.rewrite_expr(e, subst, env, reallocate_ids))
+                    .collect(),
+            ),
+            ExprKind::TupleIndex { receiver, index } => ExprKind::TupleIndex {
+                receiver: Box::new(self.rewrite_expr(*receiver, subst, env, reallocate_ids)),
+                index,
+            },
             ExprKind::FieldAccess { receiver, field } => ExprKind::FieldAccess {
                 receiver: Box::new(self.rewrite_expr(*receiver, subst, env, reallocate_ids)),
                 field,
@@ -1603,6 +1696,12 @@ impl Monomorphizer {
                 mutable,
                 inner: Box::new(self.rewrite_type(*inner, subst, span)),
             },
+            Type::Tuple(elems) => Type::Tuple(
+                elems
+                    .into_iter()
+                    .map(|e| self.rewrite_type(e, subst, span))
+                    .collect(),
+            ),
             Type::Function { params, ret } => Type::Function {
                 params: params
                     .into_iter()
@@ -1653,6 +1752,11 @@ fn mangle_arg(ty: &Type) -> String {
         Type::Named(n) => n.clone(),
         Type::Generic { name, args } => mangle_instance(name, args),
         Type::ActorRef(n) => format!("Actor_{}", n),
+        Type::Tuple(elems) => format!(
+            "Tup{}_{}",
+            elems.len(),
+            elems.iter().map(mangle_arg).collect::<Vec<_>>().join("_")
+        ),
         Type::Function { params, ret } => {
             let ps: Vec<String> = if params.is_empty() {
                 vec!["void".to_string()]

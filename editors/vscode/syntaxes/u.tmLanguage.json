@@ -79,6 +79,47 @@
     "strings": {
       "patterns": [
         {
+          "name": "string.quoted.double.interpolated.u",
+          "begin": "\\b(f)(\")",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.u" },
+            "2": { "name": "punctuation.definition.string.begin.u" }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.u" }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.u",
+              "match": "\\\\."
+            },
+            {
+              "name": "constant.character.escape.u",
+              "match": "\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.embedded.expression.u",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.interpolation.begin.u" }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": { "name": "punctuation.section.interpolation.end.u" }
+              },
+              "patterns": [
+                { "include": "#keywords" },
+                { "include": "#strings" },
+                { "include": "#numbers" },
+                { "include": "#functions" },
+                { "include": "#types" },
+                { "include": "#operators" }
+              ]
+            }
+          ]
+        },
+        {
           "name": "string.quoted.double.u",
           "begin": "\"",
           "end": "\"",
