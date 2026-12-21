@@ -235,7 +235,8 @@ impl ULanguageServer {
         for kw in [
             "fn", "async", "await", "let", "var", "const", "pub", "mut", "if", "else", "match",
             "while", "for", "in", "return", "break", "continue", "true", "false", "type", "struct",
-            "enum", "trait", "impl", "actor", "spawn", "extern", "unsafe", "import", "self",
+            "enum", "trait", "impl", "dyn", "macro_rules", "actor", "spawn", "extern", "unsafe",
+            "import", "self",
         ] {
             if seen.insert(kw.to_string()) {
                 items.push(CompletionItem {
@@ -281,6 +282,8 @@ impl ULanguageServer {
             ("str_contains", "fn str_contains(haystack: &String, needle: &String) -> bool"),
             ("str_starts_with", "fn str_starts_with(s: &String, prefix: &String) -> bool"),
             ("str_ends_with", "fn str_ends_with(s: &String, suffix: &String) -> bool"),
+            ("str_byte_at", "fn str_byte_at(s: &String, idx: i64) -> i64"),
+            ("str_utf8_len", "fn str_utf8_len(s: &String) -> i64"),
             ("time_now_ms", "fn time_now_ms() -> i64"),
             ("time_sleep_ms", "fn time_sleep_ms(ms: i64)"),
         ] {
@@ -1412,6 +1415,12 @@ fn hover_for_word(text: &str, word: &str) -> Option<String> {
         "str_to_uppercase" => "`fn str_to_uppercase(s: &String) -> String` — converts an ASCII string to uppercase (`std.str`).",
         "str_to_lower" => "`fn str_to_lower(s: &String) -> String` — converts an ASCII string to lowercase.",
         "str_to_lowercase" => "`fn str_to_lowercase(s: &String) -> String` — converts an ASCII string to lowercase (`std.str`).",
+        "str_byte_at" => "`fn str_byte_at(s: &String, idx: i64) -> i64` — returns the byte value at byte index `idx` (or `-1` if out of bounds).",
+        "str_utf8_len" => "`fn str_utf8_len(s: &String) -> i64` — returns the number of UTF-8 Unicode scalar values in `s`.",
+        "keys" => "`HashMap<K, V>.keys(&self) -> Vec<K>` — returns a `Vec` containing the keys of the map.",
+        "entries" => "`HashMap<K, V>.entries(&self) -> Vec<(K, V)>` — returns a `Vec` of `(key, value)` pairs from the map.",
+        "dyn" => "Contextual trait object modifier for dynamic dispatch (e.g. `&dyn Trait`, `&mut dyn Trait`).",
+        "macro_rules" => "Declares a declarative macro (`macro_rules! name { ($x:expr) => { ... }; }`). Fragment specifiers: `expr`, `ident`, `lit`, `ty`, `tt`.",
         "async" => "Marks a function as asynchronous; calling an `async fn` spawns concurrent work and returns `Future<T>`.",
         "await" => "Consumes a `Future<T>`, waits for the async task to complete, and yields `T`.",
         "const" => "Declares a compile-time constant item (`const NAME: Type = expr;`).",
@@ -2533,6 +2542,12 @@ mod tests {
             ("str_replace_all", "String"),
             ("str_to_uppercase", "uppercase"),
             ("str_to_lowercase", "lowercase"),
+            ("str_byte_at", "byte"),
+            ("str_utf8_len", "UTF-8"),
+            ("dyn", "trait object"),
+            ("macro_rules", "macro_rules!"),
+            ("keys", "HashMap"),
+            ("entries", "HashMap"),
         ] {
             let doc = hover_for_word(src, name)
                 .unwrap_or_else(|| panic!("expected hover for '{}'", name));

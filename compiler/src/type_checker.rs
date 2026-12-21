@@ -3415,6 +3415,52 @@ impl TypeChecker {
                 }
                 return Type::I64;
             }
+            "str_byte_at" => {
+                if args.len() != 2 {
+                    self.error("E0315", "str_byte_at() expects 2 arguments (&String, i64)", span);
+                } else {
+                    let ref_str = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::OwnedStr),
+                    };
+                    let t0 = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t0) {
+                        self.error(
+                            "E0301",
+                            format!("str_byte_at() expects '&String' as first argument, found '{}'", t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !self.types_compatible(&Type::I64, &t1) {
+                        self.error(
+                            "E0301",
+                            format!("str_byte_at() expects 'i64' index, found '{}'", t1),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::I32;
+            }
+            "str_utf8_len" => {
+                if args.len() != 1 {
+                    self.error("E0315", "str_utf8_len() expects 1 '&String' argument", span);
+                } else {
+                    let ref_str = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::OwnedStr),
+                    };
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.error(
+                            "E0301",
+                            format!("str_utf8_len() expects '&String', found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::I64;
+            }
             "string_eq" => {
                 if args.len() != 2 {
                     self.error("E0315", "string_eq() expects 2 '&String' arguments", span);
@@ -4126,6 +4172,24 @@ impl TypeChecker {
                         self.error("E0315", "HashMap::clear() expects 0 arguments", span);
                     }
                     (true, Type::Void)
+                }
+                "keys" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "HashMap::keys() expects 0 arguments", span);
+                    }
+                    (false, Type::Vec(Box::new(key_type.clone())))
+                }
+                "entries" => {
+                    if !args.is_empty() {
+                        self.error("E0315", "HashMap::entries() expects 0 arguments", span);
+                    }
+                    (
+                        false,
+                        Type::Vec(Box::new(Type::Tuple(vec![
+                            key_type.clone(),
+                            val_type.clone(),
+                        ]))),
+                    )
                 }
                 _ => {
                     self.error(

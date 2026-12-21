@@ -4,6 +4,7 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#attributes" },
+    { "include": "#macros" },
     { "include": "#keywords" },
     { "include": "#strings" },
     { "include": "#numbers" },
@@ -56,6 +57,35 @@
         }
       ]
     },
+    "macros": {
+      "patterns": [
+        {
+          "name": "meta.macro.definition.u",
+          "match": "\\b(macro_rules!)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.other.macro.u" },
+            "2": { "name": "entity.name.function.macro.u" }
+          }
+        },
+        {
+          "name": "keyword.other.macro.u",
+          "match": "\\bmacro_rules!"
+        },
+        {
+          "name": "meta.macro.fragment.u",
+          "match": "(\\$[a-zA-Z_][a-zA-Z0-9_]*)\\s*(:)\\s*(expr|ident|lit|ty|tt)\\b",
+          "captures": {
+            "1": { "name": "variable.parameter.macro.u" },
+            "2": { "name": "punctuation.separator.macro.u" },
+            "3": { "name": "storage.type.macro-fragment.u" }
+          }
+        },
+        {
+          "name": "variable.parameter.macro.u",
+          "match": "\\$[a-zA-Z_][a-zA-Z0-9_]*"
+        }
+      ]
+    },
     "keywords": {
       "patterns": [
         {
@@ -68,7 +98,7 @@
         },
         {
           "name": "keyword.other.modifier.u",
-          "match": "\\b(async|as|pub|priv|mut|send)\\b"
+          "match": "\\b(async|as|pub|priv|mut|send|dyn)\\b"
         },
         {
           "name": "constant.language.u",
@@ -155,7 +185,15 @@
         },
         {
           "name": "constant.numeric.float.u",
-          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*)?([eE][+-]?[0-9][0-9_]*)?\\b"
+          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*)?[eE][+-]?[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.float.u",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.u",
+          "match": "\\b[0-9][0-9_]*\\b"
         }
       ]
     },

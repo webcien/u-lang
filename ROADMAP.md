@@ -19,23 +19,25 @@ U-Lang is a modern systems programming language combining:
 
 ### Language & Compiler (✅ Implemented)
 
-- **Core types & control flow**: primitives (`i32`, `i64`, `f64`, `bool`, `String`, `char`), structs (`type`), `if`/`else`, `while`, `for`, `break`, `continue`, `const`, compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`), bitwise operators
-- **Native tuples**: `(T1, T2, ...)` literals, 1-tuples `(x,)`, `.0`/`.1` and chained `.0.1` indexing, mutable element assignment, generic tuple compatibility, `let (a, b) = ...` destructuring with per-binding `mut`, leading `mut`, type annotations, and zero-leak `_` discard
-- **Interpolated strings**: f-strings `f"..."`
+- **Core types & control flow**: primitives (`i32`, `i64`, `f64`, `bool`, `String`, `char`), scientific notation float literals (`1.0e-15`), structs (`type`), `if`/`else`, `while`, `for`, `break`, `continue`, `const`, compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`), bitwise operators
+- **Native tuples**: `(T1, T2, ...)` literals, 1-tuples `(x,)`, `.0`/`.1` and chained `.0.1` indexing, mutable element assignment, generic tuple compatibility, flat and nested `let` destructuring (`let (a, b) = ...`, `let ((a, b), _) = ...`), tuple destructuring in function parameters, tuple patterns in `match`/`if let`, and zero-leak `_` discard
+- **Interpolated strings**: f-strings `f"..."` (including direct tuple formatting `f"{t}"`)
 - **Functional programming**: closures and first-class functions (`fn(T) -> U`) with capture support and closure factories
-- **Generics & abstraction**: generic types/functions with monomorphization, traits & `impl` blocks
+- **Generics & traits**: generic types/functions with monomorphization, traits & `impl` blocks, default trait method implementations, associated types (`type Item;`, `Self::Item`), and trait objects (`&dyn Trait` / `&mut dyn Trait` fat pointers/vtables)
+- **Declarative macros**: `macro_rules!` with `expr`, `ident`, `lit`, `ty`, and `tt` fragment specifiers
 - **Algebraic data types & error handling**: enums, `match` expressions, `if let`, and the `?` try operator
 - **Conditional compilation**: `#[cfg(...)]` attributes and `[features]` gates
-- **Memory safety**: ownership & borrow checker with deterministic drops and `U_CHECK_LEAKS` verification
-- **Diagnostics**: structured compiler errors with source spans and suggestions
+- **Memory safety**: ownership & borrow checker with partial field moves (`let s = t.0;`, `let name = u.name;`) and per-field drop guards, deterministic LIFO drops, rich ownership diagnostics/hints, and `U_CHECK_LEAKS` verification
+- **Compiler performance**: incremental build cache (`target/u-cache/`, `--no-cache`) and parallel C TU compilation (`std::thread::scope`)
+- **Diagnostics & verification**: structured compiler errors with source spans and suggestions, deterministic lexer/parser fuzzing, and cross-feature regression suite
 
 ### Standard Library (✅ Implemented)
 
 All 14 core modules are implemented in `stdlib/`:
 - `core` — core helpers and runtime primitives
-- `collections` — `Vec<T>` utilities and generic higher-order combinators (`vec_map`, `vec_filter`, `vec_fold`, `vec_any`, `vec_all`, `vec_count`, `vec_find_first`, plus `i32` helpers)
-- `math` — integer arithmetic and parity utilities (`abs_i32`/`abs_i64`, `min_i32`, `max_i32`, `clamp_i32`/`clamp_i64`, `pow_i32`/`pow_i64`, `gcd_i32`/`gcd`, `lcm`, `is_even`/`is_odd`, `is_even_i64`/`is_odd_i64`)
-- `str` — string manipulation, splitting, trimming, parsing, and casing (`float_to_string`, `str_parse_float`, `str_parse_int`, `str_replace_all`, `str_to_uppercase`, `str_to_lowercase`, `str_split_by`, `str_trim_ws`, `str_join_with`, `str_repeat`, etc.)
+- `collections` — `Vec<T>` utilities, generic higher-order & tuple combinators (`vec_map`, `vec_filter`, `vec_fold`, `vec_any`, `vec_all`, `vec_count`, `vec_find_first`, `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`), and `HashMap` combinators (`keys()`, `entries()`, etc.)
+- `math` — integer arithmetic/parity utilities (`abs_i32`/`abs_i64`, `min_i32`, `max_i32`, `clamp_i32`/`clamp_i64`, `pow_i32`/`pow_i64`, `gcd_i32`/`gcd`, `lcm`, `is_even`/`is_odd`, `is_even_i64`/`is_odd_i64`) and `f64` math (`trig`, `sqrt`, `exp`, `ln`, `pow`)
+- `str` — string manipulation, splitting, trimming, parsing, casing, and UTF-8 helpers (`float_to_string`, `str_parse_float`, `str_parse_int`, `str_replace_all`, `str_to_uppercase`, `str_to_lowercase`, `str_split_by`, `str_trim_ws`, `str_join_with`, `str_repeat`, `str_utf8_len`, `str_byte_at`, etc.)
 - `option` & `result` — `Option<T>` and `Result<T, E>` helpers
 - `fs`, `io`, `env`, `time`, `process` — system I/O, filesystem, environment, timing, and subprocess APIs
 - `net`, `http`, `json` — TCP networking, HTTP server/client helpers, and JSON utilities
@@ -43,19 +45,22 @@ All 14 core modules are implemented in `stdlib/`:
 ### Runtime & Backends (✅ Implemented)
 
 - **Native C99 backend**: ISO C99 code generation compiled to static/native binaries (Linux, Windows, macOS)
-- **WebAssembly backend**: freestanding `wasm32` target via `zig cc`
-- **Actor runtime**: FIFO actor mailboxes and actor scheduling
+- **Optional LLVM IR backend**: textual LLVM IR emitter (`--emit-llvm`, `.ll`)
+- **WebAssembly backend**: freestanding `wasm32` target via `zig cc` with coalescing free-list allocator and `__builtin_wasm_memory_grow`
+- **Actor runtime**: FIFO actor mailboxes, actor scheduling, and cancellation/timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
 - **Async & concurrency**: stackless async state machines and cooperative thread pool
 - **Native GUI DSL**: GUI widget DSL with native platform backends
 - **C FFI**: interop with C libraries (e.g., `printf`, `malloc`)
+- **Cross-target CI**: automated CI workflow covering `wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, and `aarch64-linux-android`
 
 ### Tooling & Ecosystem (✅ Implemented)
 
 - **Package management**: `ul.toml` / `ul.lock` manifests and `u-registry`
-- **Language server**: `u-lsp`
-- **Debugger**: `u-dap` (Debug Adapter Protocol)
+- **Language server**: `u-lsp` (including tuple `.0`/`.1` completions)
+- **Debugger**: `u-dap` (Debug Adapter Protocol, including tuple/enum pretty formatting)
+- **Docs, REPL & profiling**: `ul doc` (Markdown/HTML), `ul repl`, and `ul profile`
 - **Code quality**: formatter and static linter
-- **Testing**: `ul test` harness and end-to-end compiler test suite
+- **Testing**: `ul test` harness, deterministic lexer/parser fuzzing, and cross-feature e2e regression suite
 - **Editor support**: VS Code extension
 
 ---
@@ -65,57 +70,57 @@ All 14 core modules are implemented in `stdlib/`:
 | Category | Feature | Status |
 |----------|---------|--------|
 | **Language** | Basic types, loops, conditionals, operators | ✅ Complete |
-| **Language** | `const`, compound assignment, bitwise ops | ✅ Complete |
-| **Language** | Tuples `(T1, T2, ...)`, `.0`/`.1`, `let (a, b)` & zero-leak `_` | ✅ Complete |
-| **Language** | Nested tuple destructuring & tuple pattern matching | Planned |
-| **Language** | f-strings `f"..."` | ✅ Complete |
+| **Language** | `const`, compound assignment, bitwise ops, scientific float literals | ✅ Complete |
+| **Language** | Tuples `(T1, T2, ...)`, `.0`/`.1`, flat & nested destructuring, `match`/`if let`, zero-leak `_` | ✅ Complete |
+| **Language** | f-strings `f"..."` (including direct tuple formatting) | ✅ Complete |
 | **Language** | Closures & first-class functions | ✅ Complete |
 | **Language** | Generics & monomorphization | ✅ Complete |
-| **Language** | Traits & `impl` | ✅ Complete |
-| **Language** | Associated types, default trait impls, `dyn Trait` | Planned |
+| **Language** | Traits, `impl`, default trait methods, associated types, `dyn Trait` | ✅ Complete |
 | **Language** | Enums, `match`, `if let`, `?` operator | ✅ Complete |
 | **Language** | `#[cfg]` & `[features]` | ✅ Complete |
-| **Language** | Ownership/borrow checker + `U_CHECK_LEAKS` | ✅ Complete |
-| **Language** | Macro system | Planned |
-| **Stdlib** | `core`, `option`, `result`, `math`, `str`, `collections` | ✅ Complete |
+| **Language** | Ownership/borrow checker, partial field moves, per-field drop guards, `U_CHECK_LEAKS` | ✅ Complete |
+| **Language** | Interprocedural lifetimes | Planned |
+| **Language** | Declarative macros (`macro_rules!`: `expr`/`ident`/`lit`/`ty`/`tt`) | ✅ Complete |
+| **Language** | Macro repetitions & hygiene | Planned |
+| **Stdlib** | `core`, `option`, `result`, `math` (`f64` trig/sqrt/exp/ln/pow), `str` (UTF-8 helpers), `collections` | ✅ Complete |
 | **Stdlib** | `fs`, `io`, `env`, `time`, `process`, `net`, `http`, `json` | ✅ Complete |
-| **Stdlib** | `vec_zip`, `vec_enumerate`, `HashMap` combinators | Planned |
+| **Stdlib** | `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`, `HashMap` combinators (`keys()`/`entries()`) | ✅ Complete |
+| **Stdlib** | U-Lang wrappers for actor cancellation & timeouts | Planned |
 | **Runtime** | ISO C99 native backend | ✅ Complete |
-| **Runtime** | WASM32 freestanding backend (`zig cc`) | ✅ Complete |
-| **Runtime** | WASM32 growable allocator | Planned |
-| **Runtime** | FIFO actor mailboxes & actor runtime | ✅ Complete |
+| **Runtime** | WASM32 freestanding backend (`zig cc`) & coalescing free-list growable allocator | ✅ Complete |
+| **Runtime** | WASM32 > 1 MiB stress test | Planned |
+| **Runtime** | FIFO actor mailboxes, cancellation & timeouts (C runtime API) | ✅ Complete |
 | **Runtime** | Stackless async state machines & cooperative thread pool | ✅ Complete |
 | **Runtime** | Native GUI DSL backends | ✅ Complete |
-| **Runtime** | Optional LLVM backend | Planned |
+| **Runtime** | Textual LLVM IR backend (`--emit-llvm`, `.ll`) | ✅ Complete |
+| **Runtime** | Full LLVM lowering (structs/enums/closures) + `llc` CI verification | Planned |
 | **Tooling** | `ul.toml` / `ul.lock` + `u-registry` | ✅ Complete |
-| **Tooling** | `u-lsp`, `u-dap`, VS Code extension | ✅ Complete |
-| **Tooling** | Formatter, linter, `ul test` harness | ✅ Complete |
-| **Tooling** | `ul doc`, interactive REPL | Planned |
-| **Compiler** | Incremental & parallel compilation | Planned |
+| **Tooling** | `u-lsp` (tuple `.0`/`.1` completions), `u-dap` (tuple/enum pretty formatting), VS Code extension | ✅ Complete |
+| **Tooling** | `ul doc` (Markdown/HTML), `ul repl`, `ul profile` | ✅ Complete |
+| **Tooling** | Formatter, linter, `ul test`, deterministic lexer/parser fuzzing & regression suite | ✅ Complete |
+| **Tooling** | VS Code `.vsix` release | Planned |
+| **Compiler** | Incremental build cache (`target/u-cache/`, `--no-cache`) & parallel C TU compilation | ✅ Complete |
 | **Platforms** | Linux, Windows, macOS, WASM32 | ✅ Complete |
-| **Platforms** | Android, iOS, ARM Linux, RISC-V CI maturity | Experimental / Planned |
+| **Platforms** | Cross-target CI (`wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-linux-android`) | ✅ Complete |
+| **Platforms** | Hardware validation for mobile, ARM Linux & RISC-V | Planned |
 
 ---
 
 ## Upcoming Roadmap
 
-### Near-Term (Language & Stdlib Depth)
-- Nested destructuring (e.g., `let ((a, b), c) = ...`) and pattern matching on tuples inside `match`
-- Additional collection combinators: `vec_zip`, `vec_enumerate`, and `HashMap` functional helpers
-- WASM32 growable heap allocator
-- Expanded documentation and runnable examples across language and stdlib features
+### Near-Term (Runtime & Stdlib Ergonomics)
+- U-Lang wrappers for actor cancellation & timeouts (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
+- WASM32 > 1 MiB heap stress test
+- VS Code `.vsix` packaged release
 
-### Mid-Term (Type System & Tooling)
-- Associated types, default trait method implementations, and trait objects (`dyn Trait`)
-- Macro system foundation
-- `ul doc` documentation generator
-- Interactive REPL
+### Mid-Term (Language & Backend Depth)
+- Macro repetitions and hygiene for `macro_rules!`
+- Interprocedural lifetime analysis
+- Full LLVM IR lowering for structs, enums, and closures + `llc` CI verification
 
-### Long-Term (Compiler Performance, Backends & Targets)
-- Incremental and parallel compilation
-- Optional LLVM backend alongside the ISO C99 backend
-- CI maturity for Android, iOS, ARM Linux, and RISC-V targets
-- ABI stability guarantee and v1.0 specification
+### Long-Term (Targets & v1.0 Stability)
+- Hardware validation for mobile (Android/iOS), ARM Linux, and RISC-V targets
+- ABI stability specification and v1.0 release
 
 ---
 

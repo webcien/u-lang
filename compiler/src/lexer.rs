@@ -533,6 +533,29 @@ impl<'a> Lexer<'a> {
             }
         }
 
+        // Check for scientific notation exponent (e.g., 1.0e-15, 2.5e3, 1E+6, 1e5)
+        if !self.after_dot && matches!(self.peek_char(), Some('e' | 'E')) {
+            is_float = true;
+            self.advance_char();
+            if matches!(self.peek_char(), Some('+' | '-')) {
+                self.advance_char();
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek_char(), Some(c) if c.is_ascii_digit() || c == '_') {
+                self.advance_char();
+            }
+            let has_digit = self.source[exp_start..self.pos]
+                .bytes()
+                .any(|b| b.is_ascii_digit());
+            if !has_digit {
+                return Err(Diagnostic::error(
+                    "E0001",
+                    "expected at least one digit in floating-point exponent",
+                    Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                ));
+            }
+        }
+
         let cleaned: String = self.source[start_pos..self.pos]
             .chars()
             .filter(|&c| c != '_')
@@ -667,5 +690,24 @@ mod tests {
         assert_eq!(tokens[6].kind, TokenKind::Str("extra".into()));
         assert_eq!(tokens[7].kind, TokenKind::RParen);
         assert_eq!(tokens[8].kind, TokenKind::RBracket);
+    }
+
+    #[test]
+    fn test_scientific_notation_floats() {
+        let src = "1.0e-15 2.5e3 1E+6 1e5 t.0.1";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Float(1.0e-15));
+        assert_eq!(tokens[1].kind, TokenKind::Float(2.5e3));
+        assert_eq!(tokens[2].kind, TokenKind::Float(1E+6));
+        assert_eq!(tokens[3].kind, TokenKind::Float(1e5));
+        assert_eq!(tokens[4].kind, TokenKind::Ident("t".into()));
+        assert_eq!(tokens[5].kind, TokenKind::Dot);
+        assert_eq!(tokens[6].kind, TokenKind::Int(0));
+        assert_eq!(tokens[7].kind, TokenKind::Dot);
+        assert_eq!(tokens[8].kind, TokenKind::Int(1));
+        assert_eq!(tokens[9].kind, TokenKind::Eof);
+
+        let err = Lexer::new("1e").tokenize().unwrap_err();
+        assert_eq!(err.code, "E0001");
     }
 }

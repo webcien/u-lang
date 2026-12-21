@@ -5,6 +5,16 @@ All notable changes to the U programming language will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-21
+
+### Added
+- **Language, Types & Macros:** Native tuples (`.0`/`.1`, flat & nested destructuring, function parameter & `match`/`if let` patterns, zero-leak `_` discard), direct tuple formatting in f-strings (`f"{t}"`), scientific notation float literals (`1.0e-15`), declarative `macro_rules!` (`expr`/`ident`/`lit`/`ty`/`tt` fragments), default trait method implementations, associated types (`type Item;`, `Self::Item`), and trait objects (`&dyn Trait` / `&mut dyn Trait` fat pointers & vtables).
+- **Ownership & Diagnostics:** Partial field moves (`let s = t.0;`, `let name = u.name;`) with per-field drop guards and richer ownership error hints.
+- **Standard Library (`stdlib/`):** Generic `Vec`/tuple combinators (`vec_map`, `vec_filter`, `vec_fold`, `vec_any`, `vec_all`, `vec_count`, `vec_find_first`, `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`), `HashMap` combinators including `keys()`/`entries()`, `std.math` `f64` functions (`trig`, `sqrt`, `exp`, `ln`, `pow`), and `std.str` UTF-8 helpers (`str_utf8_len`, `str_byte_at`).
+- **Compiler Performance & Backends:** Incremental build cache (`target/u-cache/`, `--no-cache`), parallel C TU compilation (`std::thread::scope`), optional textual LLVM IR emitter (`--emit-llvm`, `.ll`), and a WASM32 coalescing free-list allocator with `__builtin_wasm_memory_grow`.
+- **Actor Runtime & Cross-Target CI:** C runtime actor cancellation and timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`), plus cross-target CI workflow covering `wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, and `aarch64-linux-android`.
+- **Tooling & Verification:** `ul doc` (Markdown/HTML), `ul repl`, `ul profile`, `u-lsp` tuple `.0`/`.1` completions, `u-dap` tuple/enum pretty formatting, deterministic lexer/parser fuzzing, and cross-feature regression suite.
+
 ## [0.2.0-alpha] - 2026-12-18
 
 ### Ground-Up Core Compiler, Memory Safety, Tooling & Security Overhaul
@@ -191,25 +201,6 @@ N/A (initial release)
 ### License
 
 MIT License - Copyright (c) 2025 Webcien and U contributors
-
----
-
-## [Unreleased]
-
-### Planned for v1.1.0
-- Full Skia integration (replace POC wrapper)
-- Platform-specific event loops (X11, Wayland, Cocoa, Win32)
-- Expanded standard library
-- Package manager
-- Language server protocol (LSP) support
-- Syntax highlighting for popular editors
-
-### Planned for v2.0.0
-- Generics
-- Async/await
-- Advanced type system features
-- Garbage collection option
-- WebAssembly target
 
 ---
 

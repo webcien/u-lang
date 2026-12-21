@@ -25,7 +25,7 @@ This document specifies the implemented syntax, type system, ownership and borro
 
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`.
 - **Integer literals (`i32` / `i64`):** Decimal (`42`, `1_000_000`), hexadecimal (`0xFF_00`), and binary (`0b1010_0101`) with optional `_` separators.
-- **Floating-point literals (`f64`):** Decimal digits with fractional part (`3.14`, `1_000.5`).
+- **Floating-point literals (`f64`):** Decimal digits with fractional part (`3.14`, `1_000.5`) and scientific notation (`1.0e-15`, `6.022E23`).
 - **String literals (`str`):** Double-quoted UTF-8 strings (`"hello\n"`) supporting escapes `\n`, `\r`, `\t`, `\0`, `\\`, and `\"`.
 - **Format strings / F-strings (`String`):** Prefixed with `f"..."`, supporting `{expr}` interpolation (including direct tuple formatting `f"{t}"`) and literal brace escapes `{{` and `}}`. Produces an owned `String` with deterministic cleanup of intermediate temporaries (zero leaks).
 - **Boolean & null literals:** `true`, `false`, `null` (alias `nil`).
@@ -84,6 +84,7 @@ This document specifies the implemented syntax, type system, ownership and borro
   - `Copy` if and only if all element types are `Copy`; otherwise `Move` with automatic field-by-field drop.
 - **Loops:** `while cond { ... }`, `for i in start..end { ... }` (exclusive upper bound), and `for item in vec { ... }` (collection iteration), with `break` and `continue`.
 - **Error propagation (`?`):** Suffix `?` on `Option<T>` or `Result<T, E>` unwraps `Some`/`Ok` or returns `None`/`Err` from the enclosing function.
+- **Declarative Macros (`macro_rules!`):** Supports pattern-based expansion with fragment specifiers `expr`, `ident`, `lit`, `ty`, and `tt`.
 - **Cross-module visibility (`pub`):** `pub` exports functions, constants, structs/types, enums, traits, and actors across modules; accessing a non-`pub` item from another module is a compile-time error (`E0325`).
 
 ---
@@ -114,6 +115,9 @@ This document specifies the implemented syntax, type system, ownership and borro
   ```
 - **Traits & Implementations:**
   - `trait Display { fn format(&self) -> String; }`
+  - Default trait method implementations directly inside `trait` blocks.
+  - Associated types (`type Item;`, referenced as `Self::Item`).
+  - Trait objects (`&dyn Trait` / `&mut dyn Trait`) lowered as fat pointers with vtables.
   - Inherent blocks: `impl Point { pub fn norm(&self) -> f64 { ... } }`
   - Trait implementations: `impl Display for Point { ... }`
 - **Generics & Trait Bounds:**
@@ -127,7 +131,7 @@ This document specifies the implemented syntax, type system, ownership and borro
 
 The compiler performs a control-flow-graph (CFG) ownership and borrow-checking pass after type checking:
 
-1. **Single Owner & Move Tracking:** Moving a non-`Copy` value invalidates the source binding. Using a moved variable is a compile-time error (`E0401`).
+1. **Single Owner, Move Tracking & Partial Field Moves:** Moving a non-`Copy` value invalidates the source binding. Using a moved variable is a compile-time error (`E0401`). Moving an individual field out of a struct or tuple (`let s = t.0;`, `let name = u.name;`) performs a partial move tracked with per-field drop guards so remaining fields are dropped without double-frees or leaks.
 2. **Aliasing XOR Mutability:**
    - Any number of immutable borrows (`&T`) may coexist while the owner is not mutated.
    - An exclusive mutable borrow (`&mut T`) forbids any other active `&T` or `&mut T` borrow, as well as direct reads/writes to the owner.
@@ -197,6 +201,9 @@ import my_pkg.client;     // Dependency declared in ul.toml
   - `str_parse_float(s: &String) -> Result<f64, String>`
   - `str_replace_all(s: &String, from: &String, to: &String) -> String`
   - `str_to_uppercase(s: &String) -> String`, `str_to_lowercase(s: &String) -> String`
+  - UTF-8 helpers: `str_utf8_len` and `str_byte_at`
+- **`std.collections` (`HashMap` helpers):**
+  - `HashMap::keys()` and `HashMap::entries()` (plus functional combinators)
 
 ---
 
@@ -243,7 +250,8 @@ Calling any `extern "C"` function or performing unchecked raw pointer (`ptr`) op
 ### 7.1 ISO C99 Native (`codegen/c.rs`)
 
 - Translates the monomorphized, borrow-checked AST into self-contained ISO C99 that builds cleanly under `-std=c99 -Wall -Wextra -Werror`.
-- Supports `--release` (`-O3`), `--debug` (`-g` DWARF symbols), `--check-leaks` (`-DU_CHECK_LEAKS`), `--emit-c`, and `--no-link`.
+- Supports `--release` (`-O3`), `--debug` (`-g` DWARF symbols), `--check-leaks` (`-DU_CHECK_LEAKS`), `--emit-c`, `--emit-llvm` (optional textual LLVM IR `.ll`), `--no-cache` (bypass `target/u-cache/`), and `--no-link`.
+- Uses an incremental build cache (`target/u-cache/`) and parallel C translation-unit compilation (`std::thread::scope`).
 - Honors `[profile.dev]` and `[profile.release]` sections in `ul.toml`.
 
 ### 7.2 WebAssembly (`wasm32-freestanding`, `codegen/wasm.rs`)
@@ -259,6 +267,6 @@ Calling any `extern "C"` function or performing unchecked raw pointer (`ptr`) op
 
 ### 7.4 Ecosystem Tools
 
-- **`ul` CLI:** `build`, `run`, `test` (discovers `fn test_*()` with `-DU_CHECK_LEAKS`), `check`, `fmt`, `lint`, and `pkg` (`init`, `install`, `add`, `search`, `publish`, `update`).
-- **`u-lsp`:** Import-aware Language Server (diagnostics, hover, go-to-definition, completion, rename, formatting).
-- **`u-dap`:** Debug Adapter Protocol server (DWARF + GDB/MI2 & LLDB-MI) integrated with the VS Code extension (`editors/vscode/`).
+- **`ul` CLI:** `build`, `run`, `test` (discovers `fn test_*()` with `-DU_CHECK_LEAKS`), `check`, `fmt`, `lint`, `doc` (Markdown/HTML), `repl`, `profile`, and `pkg` (`init`, `install`, `add`, `search`, `publish`, `update`).
+- **`u-lsp`:** Import-aware Language Server (diagnostics, hover, go-to-definition, completion including tuple `.0`/`.1`, rename, formatting).
+- **`u-dap`:** Debug Adapter Protocol server (DWARF + GDB/MI2 & LLDB-MI, tuple/enum pretty formatting) integrated with the VS Code extension (`editors/vscode/`).

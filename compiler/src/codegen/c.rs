@@ -165,6 +165,24 @@ impl<'a> CGenerator<'a> {
                 all_types.push(cty.clone());
             }
         }
+        for res in self.type_info.method_resolutions.values() {
+            if let ResolvedMethod::HashMapMethod {
+                key_type,
+                val_type,
+                method_name,
+                ..
+            } = res
+            {
+                if method_name == "keys" {
+                    all_types.push(Type::Vec(Box::new(key_type.clone())));
+                } else if method_name == "entries" {
+                    all_types.push(Type::Vec(Box::new(Type::Tuple(vec![
+                        key_type.clone(),
+                        val_type.clone(),
+                    ]))));
+                }
+            }
+        }
         for ty in all_types {
             self.register_generic_recursive(&ty);
         }
@@ -327,6 +345,20 @@ static inline u_string_t u_string_concat(const u_string_t* a, const u_string_t* 
 
 static inline int64_t u_string_len(const u_string_t* s) {
     return (s && s->data) ? (int64_t)s->len : 0;
+}
+
+static inline int32_t u_str_byte_at(const u_string_t* s, int64_t idx) {
+    if (!s || !s->data || idx < 0 || (size_t)idx >= s->len) return -1;
+    return (int32_t)(uint8_t)s->data[idx];
+}
+
+static inline int64_t u_str_utf8_len(const u_string_t* s) {
+    if (!s || !s->data || s->len == 0) return 0;
+    int64_t count = 0;
+    for (size_t i = 0; i < s->len; i++) {
+        if (((uint8_t)s->data[i] & 0xC0u) != 0x80u) count++;
+    }
+    return count;
 }
 
 static inline bool u_string_eq(const u_string_t* a, const u_string_t* b) {
@@ -2249,6 +2281,71 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("return dst;");
             self.indent -= 1;
             self.emit_line("}\n");
+
+            let mk = mangle_type(&k);
+            if self.vec_types_seen.contains(&mk) {
+                self.emit_line(&format!(
+                    "static inline u_vec_{0} u_hm_keys_{1}(const u_hm_{1}* m) {{",
+                    mk, tag
+                ));
+                self.indent += 1;
+                self.emit_line(&format!("u_vec_{0} out = u_vec_new_{0}();", mk));
+                self.emit_line("if (!m) return out;");
+                self.emit_line("for (size_t i = 0; i < m->cap; i++) {");
+                self.indent += 1;
+                self.emit_line("if (m->slots[i].state == 1) {");
+                self.indent += 1;
+                let k_val = if k_drop {
+                    self.emit_clone_expr("m->slots[i].key", &k)
+                } else {
+                    "m->slots[i].key".to_string()
+                };
+                self.emit_line(&format!("u_vec_push_{}(&out, {});", mk, k_val));
+                self.indent -= 1;
+                self.emit_line("}");
+                self.indent -= 1;
+                self.emit_line("}");
+                self.emit_line("return out;");
+                self.indent -= 1;
+                self.emit_line("}\n");
+            }
+
+            let pair_ty = Type::Tuple(vec![k.clone(), v.clone()]);
+            let mp = mangle_type(&pair_ty);
+            if self.vec_types_seen.contains(&mp) && self.tuple_types_seen.contains(&mp) {
+                self.emit_line(&format!(
+                    "static inline u_vec_{0} u_hm_entries_{1}(const u_hm_{1}* m) {{",
+                    mp, tag
+                ));
+                self.indent += 1;
+                self.emit_line(&format!("u_vec_{0} out = u_vec_new_{0}();", mp));
+                self.emit_line("if (!m) return out;");
+                self.emit_line("for (size_t i = 0; i < m->cap; i++) {");
+                self.indent += 1;
+                self.emit_line("if (m->slots[i].state == 1) {");
+                self.indent += 1;
+                self.emit_line(&format!("u_tup_{} pair;", mp));
+                let k_val = if k_drop {
+                    self.emit_clone_expr("m->slots[i].key", &k)
+                } else {
+                    "m->slots[i].key".to_string()
+                };
+                let v_val = if v_drop {
+                    self.emit_clone_expr("m->slots[i].val", &v)
+                } else {
+                    "m->slots[i].val".to_string()
+                };
+                self.emit_line(&format!("pair.f0 = {};", k_val));
+                self.emit_line(&format!("pair.f1 = {};", v_val));
+                self.emit_line(&format!("u_vec_push_{}(&out, pair);", mp));
+                self.indent -= 1;
+                self.emit_line("}");
+                self.indent -= 1;
+                self.emit_line("}");
+                self.emit_line("return out;");
+                self.indent -= 1;
+                self.emit_line("}\n");
+            }
         }
     }
 
@@ -5525,6 +5622,12 @@ static inline u_vec_String u_env_args(void) {
                 self.emit_expr(&args[1])
             ),
             "string_len" => format!("u_string_len({})", self.emit_expr(&args[0])),
+            "str_byte_at" => format!(
+                "u_str_byte_at({}, (int64_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "str_utf8_len" => format!("u_str_utf8_len({})", self.emit_expr(&args[0])),
             "string_eq" => format!(
                 "u_string_eq({}, {})",
                 self.emit_expr(&args[0]),
@@ -5736,6 +5839,8 @@ static inline u_vec_String u_env_args(void) {
                     ),
                     "len" => format!("((int64_t)({})->len)", mptr),
                     "clear" => format!("u_hm_clear_{}({})", tag, mptr),
+                    "keys" => format!("u_hm_keys_{}({})", tag, mptr),
+                    "entries" => format!("u_hm_entries_{}({})", tag, mptr),
                     _ => "0".to_string(),
                 }
             }

@@ -4382,6 +4382,62 @@ fn e2e_stdlib_wave3_str_math_collections_zero_leaks() {
     );
 }
 
+#[test]
+fn e2e_scientific_floats_utf8_and_hashmap_iter_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        fn main() {
+            // 1. Scientific notation float literals
+            let tiny = 1.0e-15;
+            let big = 2.5e3;
+            let pos = 1E+3;
+            let simple = 1e2;
+            print(tiny > 0.0);
+            print(big);
+            print(pos);
+            print(simple);
+
+            // 2. UTF-8 builtins
+            let ascii = string_from("abc");
+            print(str_byte_at(&ascii, 0));
+            print(str_byte_at(&ascii, 2));
+            print(str_byte_at(&ascii, 10));
+            print(str_utf8_len(&ascii));
+
+            let utf8 = string_from("café");
+            print(string_len(&utf8));
+            print(str_utf8_len(&utf8));
+
+            // 3. HashMap::keys() and HashMap::entries() with owned String keys (zero leaks)
+            var m = hashmap_new<String, i32>();
+            m.insert(string_from("a"), 10);
+            m.insert(string_from("b"), 20);
+            m.insert(string_from("c"), 30);
+
+            let ks = m.keys();
+            print(ks.len());
+
+            let es = m.entries();
+            print(es.len());
+            var sum = 0;
+            var i: i64 = 0;
+            while i < es.len() {
+                sum = sum + es[i].1;
+                i = i + 1;
+            }
+            print(sum);
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        ["true", "2500", "1000", "100", "97", "99", "-1", "3", "5", "4", "3", "3", "60"]
+            .join("\n")
+    );
+}
+
+
 
 
 
