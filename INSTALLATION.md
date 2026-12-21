@@ -17,10 +17,10 @@ Complete instructions for installing and setting up U on your system.
 
 | Software | Version | Purpose |
 |----------|---------|---------|
-| **Rust** | 1.92.0+ | Compile the compiler |
-| **Zig** | 0.13.0+ | Link binaries |
+| **Rust** | 1.92.0+ | Compile the compiler and workspace tools |
+| **C99 Compiler** | GCC / Clang / `zig cc` | Compile generated C code |
+| **Zig** *(optional)* | 0.13.0+ | Cross-compilation and `wasm32-freestanding` targets |
 | **Git** | 2.30+ | Clone repository |
-| **GCC/Clang** | Any recent | Compile C code |
 
 ---
 
@@ -41,9 +41,11 @@ rustc --version  # Should be 1.92.0+
 cargo --version  # Should be 1.92.0+
 ```
 
-### Step 2: Install Zig
+### Step 2: Install a C99 Compiler (and Optional Zig)
 
-Download from [ziglang.org](https://ziglang.org/download/):
+Any C99-compatible compiler (`gcc`, `clang`, or `zig cc`) works for compiling U programs on your host platform. Install **Zig** only if you need cross-compilation or `wasm32-freestanding` builds.
+
+Download Zig from [ziglang.org](https://ziglang.org/download/):
 
 **Linux:**
 ```bash
@@ -82,23 +84,28 @@ zig version  # Should be 0.13.0+
 ### Step 3: Clone the Repository
 
 ```bash
-git clone https://github.com/webcien/u.git
-cd u
+git clone https://github.com/webcien/u-lang.git
+cd u-lang
 ```
 
-### Step 4: Build the Compiler
+### Step 4: Build the Workspace
+
+From the repository root:
 
 ```bash
-cd compiler
-cargo build --release
+cargo build --workspace --release
 ```
 
-This will take 10-15 minutes on first build.
+This builds the following binaries in `target/release/`:
+- `ul` — U compiler CLI
+- `u-lsp` — Language Server Protocol server
+- `u-dap` — Debug Adapter Protocol server
+- `u-registry` — Package registry server
 
 Verify build:
 
 ```bash
-./target/release/ul --version
+./target/release/ul --version  # u 1.0.0-rc.1
 ```
 
 ### Step 5: Add to PATH (Optional)
@@ -133,7 +140,7 @@ fn main() {
 EOF
 
 # Compile
-./compiler/target/release/ul build hello.ul
+./target/release/ul build hello.ul
 
 # Run
 ./hello
@@ -162,7 +169,7 @@ source $HOME/.cargo/env
 
 ### "command not found: zig"
 
-**Solution**: Zig is not installed or not in PATH.
+**Solution**: Zig is only required for cross-compilation and `wasm32-freestanding` targets. For native host builds, install `gcc` or `clang` instead, or add Zig to your `PATH`:
 
 ```bash
 # Download and extract Zig
@@ -172,7 +179,7 @@ export PATH="/path/to/zig:$PATH"
 
 ### "error: linker `zig` not found"
 
-**Solution**: Zig is not in PATH.
+**Solution**: If you are cross-compiling or targeting `wasm32-freestanding`, ensure Zig is installed and in your `PATH` (for native builds, any C99 compiler such as `gcc`, `clang`, or `zig cc` can be used):
 
 ```bash
 # Find zig
@@ -191,9 +198,8 @@ export PATH="/path/to/zig:$PATH"
 rustup update
 
 # Clean and rebuild
-cd compiler
 cargo clean
-cargo build --release
+cargo build --workspace --release
 ```
 
 ### "error: failed to run custom build command"
@@ -223,10 +229,9 @@ xcode-select --install
 To update to the latest version:
 
 ```bash
-cd u
+cd u-lang
 git pull origin master
-cd compiler
-cargo build --release
+cargo build --workspace --release
 ```
 
 ---
@@ -237,7 +242,7 @@ To remove U:
 
 ```bash
 # Remove repository
-rm -rf ~/u
+rm -rf ~/u-lang
 
 # Remove from PATH (if added)
 # Edit ~/.bashrc or ~/.zshrc and remove the PATH line
@@ -252,8 +257,8 @@ If you want to contribute to U:
 1. **Fork** the repository on GitHub
 2. **Clone** your fork:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/u.git
-   cd u
+   git clone https://github.com/YOUR_USERNAME/u-lang.git
+   cd u-lang
    ```
 3. **Create** a feature branch:
    ```bash
@@ -261,9 +266,8 @@ If you want to contribute to U:
    ```
 4. **Build** and test:
    ```bash
-   cd compiler
-   cargo build --release
-   cargo test --release
+   cargo build --workspace --release
+   cargo test --workspace --release
    ```
 5. **Format** and lint:
    ```bash
@@ -291,11 +295,11 @@ After installation:
 
 - **Documentation**: [docs/SPEC.md](docs/SPEC.md)
 - **FAQ**: [FAQ.md](FAQ.md)
-- **Issues**: [GitHub Issues](https://github.com/webcien/u/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/webcien/u/discussions)
+- **Issues**: [GitHub Issues](https://github.com/webcien/u-lang/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/webcien/u-lang/discussions)
 
 ---
 
 **U: Making systems programming safe, simple, and fun.**
 
-*Installation Guide — December 16, 2025*
+*Installation Guide (v1.0.0-rc.1) — December 21, 2026*

@@ -21,27 +21,18 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
-echo [1/3] Building U compiler...
-cd compiler
-cargo build --release
+echo [1/2] Building U workspace (compiler, LSP, DAP, registry)...
+cargo build --workspace --release
 if %ERRORLEVEL% NEQ 0 (
-    echo ERROR: Failed to build compiler
+    echo ERROR: Failed to build U workspace
     exit /b 1
 )
-cd ..
 
-echo [2/3] Building LSP server...
-cd lsp
-cargo build --release
-if %ERRORLEVEL% NEQ 0 (
-    echo ERROR: Failed to build LSP server
-    exit /b 1
-)
-cd ..
-
-echo [3/3] Setting up environment...
-set UL_COMPILER=%CD%\compiler\target\release\ul.exe
-set UL_LSP=%CD%\lsp\target\release\u-lsp.exe
+echo [2/2] Setting up environment...
+set UL_COMPILER=%CD%\target\release\ul.exe
+set UL_LSP=%CD%\target\release\u-lsp.exe
+set UL_DAP=%CD%\target\release\u-dap.exe
+set UL_REGISTRY=%CD%\target\release\u-registry.exe
 
 echo.
 echo ========================================
@@ -50,9 +41,11 @@ echo ========================================
 echo.
 echo Compiler: %UL_COMPILER%
 echo LSP Server: %UL_LSP%
+echo DAP Server: %UL_DAP%
+echo Registry: %UL_REGISTRY%
 echo.
 echo To use U Language, add to your PATH:
-echo   %CD%\compiler\target\release
+echo   %CD%\target\release
 echo.
 echo Or run directly:
 echo   %UL_COMPILER% build your_file.ul

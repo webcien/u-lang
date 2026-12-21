@@ -5,15 +5,22 @@ All notable changes to the U programming language will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 2026-12-21
+## [1.0.0-rc.1] - 2026-12-21
+
+### Release Candidate 1 (commits `59e551f`..`049907c` + P0 release prep)
+
+Synchronized workspace version to `1.0.0-rc.1` across `Cargo.toml`, `editors/vscode/package.json`, `.github/workflows/release.yml`, and project documentation, and formalized the v1.0 ABI stability specification in `docs/ABI_STABILITY.md`.
 
 ### Added
-- **Language, Types & Macros:** Native tuples (`.0`/`.1`, flat & nested destructuring, function parameter & `match`/`if let` patterns, zero-leak `_` discard), direct tuple formatting in f-strings (`f"{t}"`), scientific notation float literals (`1.0e-15`), declarative `macro_rules!` (`expr`/`ident`/`lit`/`ty`/`tt` fragments), default trait method implementations, associated types (`type Item;`, `Self::Item`), and trait objects (`&dyn Trait` / `&mut dyn Trait` fat pointers & vtables).
-- **Ownership & Diagnostics:** Partial field moves (`let s = t.0;`, `let name = u.name;`) with per-field drop guards and richer ownership error hints.
-- **Standard Library (`stdlib/`):** Generic `Vec`/tuple combinators (`vec_map`, `vec_filter`, `vec_fold`, `vec_any`, `vec_all`, `vec_count`, `vec_find_first`, `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`), `HashMap` combinators including `keys()`/`entries()`, `std.math` `f64` functions (`trig`, `sqrt`, `exp`, `ln`, `pow`), and `std.str` UTF-8 helpers (`str_utf8_len`, `str_byte_at`).
-- **Compiler Performance & Backends:** Incremental build cache (`target/u-cache/`, `--no-cache`), parallel C TU compilation (`std::thread::scope`), optional textual LLVM IR emitter (`--emit-llvm`, `.ll`), and a WASM32 coalescing free-list allocator with `__builtin_wasm_memory_grow`.
+- **Language, Types & Macros:** Native tuples (`.0`/`.1`, 1-tuples `(x,)`, flat & nested destructuring, function parameter & `match`/`if let` patterns, zero-leak `_` discard), direct tuple formatting in f-strings (`f"{t}"`), scientific notation float literals (`1.0e-15`), declarative `macro_rules!` (`expr`/`ident`/`lit`/`ty`/`tt` fragments, `$(...),*`/`+` repetitions, hygiene), default trait method implementations, associated types (`type Item;`, `Self::Item`), and trait objects (`&dyn Trait` / `&mut dyn Trait` fat pointers & `u_vtbl_*` vtables).
+- **Ownership, Lifetimes & Diagnostics:** Partial field moves (`let s = t.0;`, `let name = u.name;`) with per-field drop guards, interprocedural lifetime checks (`fn_ref_param_returns`, `E0407` across calls), and richer ownership error hints.
+- **Standard Library (`stdlib/`, 14 modules):** Generic `Vec`/tuple combinators (`vec_map`, `vec_filter`, `vec_fold`, `vec_any`, `vec_all`, `vec_count`, `vec_find_first`, `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`), `HashMap` combinators including `keys()`/`entries()`, `std.math` `f64` functions (`trig`, `sqrt`, `exp`, `ln`, `pow`), and `std.str` UTF-8 helpers (`str_utf8_len`, `str_byte_at`).
+- **Compiler Performance & Backends:** Incremental build cache (`target/u-cache/`, `--no-cache`), parallel C TU compilation (`std::thread::scope`), experimental textual LLVM IR emitter (`--emit-llvm`, `.ll`) with `llvm-ir-verify` CI job (`continue-on-error: true`; 25 `; unsupported:` lowering sites remaining), and a WASM32 coalescing free-list allocator with `__builtin_wasm_memory_grow`.
 - **Actor Runtime & Cross-Target CI:** C runtime actor cancellation and timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`), U-Lang actor cancellation builtins (`actor_cancel`, `actor_is_cancelled`), WASM32 > 1 MiB allocator stress test, plus cross-target CI workflow covering `wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, and `aarch64-linux-android`.
-- **Tooling & Verification:** `ul doc` (Markdown/HTML), `ul repl`, `ul profile`, `u-lsp` tuple `.0`/`.1` completions, `u-dap` tuple/enum pretty formatting, VS Code `.vsix` packaging script (`npm run package` via `npx --yes @vscode/vsce package --no-dependencies`), deterministic lexer/parser fuzzing, and cross-feature regression suite.
+- **Tooling, Specs & Verification:** `ul doc` (Markdown/HTML), `ul repl`, `ul profile`, `u-lsp` tuple `.0`/`.1` completions, `u-dap` tuple/enum pretty formatting, VS Code `.vsix` packaging script (`npm run package` via `npx --yes @vscode/vsce package --no-dependencies`), deterministic lexer/parser fuzzing, cross-feature regression suite, and formal ABI spec (`docs/ABI_STABILITY.md`).
+
+### Changed
+- **Release History Hygiene:** Archived the pre-reset `2025-12-17 [1.0.0]` prototype entry below `[0.2.0-alpha]` to preserve chronological SemVer history.
 
 ## [0.2.0-alpha] - 2026-12-18
 
@@ -64,9 +71,11 @@ Reset workspace versioning to an honest `0.2.0-alpha` across `u` (`u_compiler` +
 - **Security (`package_manager.rs`, `u-registry`):** Blocked client/server path traversal, fixed `git clone` option injection (`--`), blocked HTTP CRLF smuggling, added FIPS 180-4 SHA-256 verification, Bearer token auth with constant-time comparison, immutable published versions (`409`), body size caps (`413`), and socket timeouts.
 - **Repository Hygiene & CI:** Removed 526 tracked `lsp/target/` build artifacts, compiled junk binaries, fake `PNG_PLACEHOLDER` files, dead stub modules, and duplicate broken `std/` and `registry-deploy/`; fixed `.github/workflows/test.yml` for Linux + Windows with `RUSTFLAGS="-D warnings"`.
 
-## [1.0.0] - 2025-12-17
+## [1.0.0] - 2025-12-17 (Archived Pre-Reset Prototype)
 
-### 🎉 Initial Release
+> **Note:** This entry documents an earlier pre-reset prototype release prior to the `0.2.0-alpha` ground-up compiler reset and SemVer realignment. It is retained here strictly as a historical archive and does not supersede `[0.2.0-alpha]` or `[1.0.0-rc.1]`.
+
+### 🎉 Initial Prototype Release (Pre-Reset Archive)
 
 This is the first stable release of the U programming language, marking a significant milestone in the development of a modern, safe, and lightweight systems programming language with native GUI capabilities.
 

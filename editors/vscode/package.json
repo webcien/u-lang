@@ -2,7 +2,7 @@
   "name": "u-language",
   "displayName": "U Language",
   "description": "Language support for U Language — syntax highlighting, IntelliSense (tuples, f-strings, macro_rules!, dyn Trait), debugging, and ul doc/repl/profile workflows",
-  "version": "0.2.0",
+  "version": "1.0.0-rc.1",
   "publisher": "webcien",
   "engines": {
     "vscode": "^1.75.0"

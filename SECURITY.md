@@ -121,12 +121,18 @@ U includes access control mechanisms:
 
 U has minimal dependencies:
 
-### Compiler Dependencies
+### Compiler Dependencies (`compiler/Cargo.toml`)
 - **Rust standard library** — Core language features
-- **No external crates** — Compiler is self-contained
+- **clap** (`4.5`, feature: `derive`) — Command-line argument parsing
+- **serde** (`1.0`, feature: `derive`) — Serialization/deserialization framework
+- **serde_json** (`1.0`) — JSON support
+- **toml** (`0.8`) — Configuration/manifest parsing
+- **dirs** (`5.0`) — Platform-specific directory lookup
+- **ureq** (`2.10`, `default-features = false`, feature: `tls`) — HTTP client with TLS
 
 ### Runtime Dependencies
-- **Zig standard library** — Linking and runtime support
+- **C99 compiler** (`gcc`, `clang`, or `zig cc`) — Compiling generated C code
+- **Zig** *(optional)* — Cross-compilation and `wasm32-freestanding` targets
 - **libc** — C standard library (optional)
 
 All dependencies are regularly reviewed for security issues.
@@ -159,9 +165,9 @@ We follow responsible disclosure practices:
 
 Security updates are released as:
 
-- **Patch Releases**: For security fixes (v0.8.1, v0.8.2)
-- **Minor Releases**: For security features (v0.9)
-- **Major Releases**: For significant security improvements (v1.0)
+- **Patch Releases**: For security fixes (e.g., v1.0.x)
+- **Minor Releases**: For security features (e.g., v1.x.0)
+- **Major Releases**: For significant security improvements (e.g., v1.0.0-rc.1, v1.0.0)
 
 All security updates are clearly marked in release notes.
 
@@ -202,7 +208,7 @@ A: If you don't hear back within 48 hours, please follow up by email.
 
 ### Q: Is U secure for production use?
 
-A: U v0.8 is stable and production-ready. Always keep it updated and follow secure coding practices.
+A: U v1.0.0-rc.1 is a release candidate preparing for v1.0.0. Always keep it updated and follow secure coding practices.
 
 ---
 
@@ -219,10 +225,10 @@ A: U v0.8 is stable and production-ready. Always keep it updated and follow secu
 
 - **Security Issues**: security@u-lang.dev
 - **General Questions**: hello@u-lang.dev
-- **GitHub Issues**: [GitHub Issues](https://github.com/webcien/u/issues)
+- **GitHub Issues**: [GitHub Issues](https://github.com/webcien/u-lang/issues)
 
 ---
 
 **U: Making systems programming safe, simple, and fun.**
 
-*Security Policy — December 16, 2025*
+*Security Policy (v1.0.0-rc.1) — December 21, 2026*

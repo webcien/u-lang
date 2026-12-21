@@ -11,3 +11,27 @@ pub fn elapsed_ms(start_ms: i64) -> i64 {
 pub fn sleep_ms(ms: i64) {
     time_sleep_ms(ms);
 }
+
+pub fn seconds_to_ms(s: i64) -> i64 {
+    return s * 1000;
+}
+
+pub fn minutes_to_ms(m: i64) -> i64 {
+    return m * 60000;
+}
+
+pub fn hours_to_ms(h: i64) -> i64 {
+    return h * 3600000;
+}
+
+pub fn ms_to_seconds(ms: i64) -> i64 {
+    return ms / 1000;
+}
+
+pub fn deadline_ms(timeout_ms: i64) -> i64 {
+    return now_ms() + timeout_ms;
+}
+
+pub fn has_elapsed_ms(start_ms: i64, duration_ms: i64) -> bool {
+    return elapsed_ms(start_ms) >= duration_ms;
+}

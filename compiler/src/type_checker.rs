@@ -3670,6 +3670,46 @@ impl TypeChecker {
                 }
                 return Type::Bool;
             }
+            "actor_terminate" => {
+                if args.len() != 1 {
+                    self.error("E0315", "actor_terminate() expects 1 actor argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], None, ctx);
+                    if !matches!(t, Type::ActorRef(_)) {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "actor_terminate() expects an actor reference, found '{}'",
+                                t
+                            ),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "actor_is_terminated" => {
+                if args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        "actor_is_terminated() expects 1 actor argument",
+                        span,
+                    );
+                } else {
+                    let t = self.check_expr(&args[0], None, ctx);
+                    if !matches!(t, Type::ActorRef(_)) {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "actor_is_terminated() expects an actor reference, found '{}'",
+                                t
+                            ),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
             "int_to_string" => {
                 if args.len() != 1 {
                     self.error("E0315", "int_to_string() expects 1 integer argument", span);

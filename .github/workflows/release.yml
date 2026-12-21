@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release tag label (dry-run when manually dispatched)'
         required: false
-        default: 'v0.2.0-alpha'
+        default: 'v1.0.0-rc.1'
 
 jobs:
   build-binaries:
@@ -44,6 +44,9 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo build --release --workspace
 
+      - name: Run workspace tests
+        run: cargo test --workspace
+
       - name: Package release archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -51,7 +54,7 @@ jobs:
           PKG="u-lang-${{ matrix.target }}"
           mkdir -p "dist/${PKG}/bin"
           cp target/release/ul target/release/u-lsp target/release/u-dap target/release/u-registry "dist/${PKG}/bin/"
-          cp -r stdlib runtime LICENSE.txt README.md "dist/${PKG}/"
+          cp -r stdlib runtime docs LICENSE.txt README.md CHANGELOG.md "dist/${PKG}/"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
 
       - name: Package release archive (Windows)
@@ -61,8 +64,8 @@ jobs:
           $pkg = "u-lang-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist\$pkg\bin" | Out-Null
           Copy-Item target\release\ul.exe, target\release\u-lsp.exe, target\release\u-dap.exe, target\release\u-registry.exe "dist\$pkg\bin\"
-          Copy-Item -Recurse stdlib, runtime "dist\$pkg\"
-          Copy-Item LICENSE.txt, README.md "dist\$pkg\"
+          Copy-Item -Recurse stdlib, runtime, docs "dist\$pkg\"
+          Copy-Item LICENSE.txt, README.md, CHANGELOG.md "dist\$pkg\"
           Compress-Archive -Path "dist\$pkg" -DestinationPath "dist\$pkg.zip" -Force
 
       - name: Upload platform archive
@@ -89,7 +92,7 @@ jobs:
           npm ci
           npx tsc --noEmit
           npm run compile
-          npx --yes @vscode/vsce package --out u-language.vsix
+          npx --yes @vscode/vsce package --no-dependencies --out u-language.vsix
 
       - name: Upload VS Code .vsix artifact
         uses: actions/upload-artifact@v4

@@ -1,6 +1,6 @@
 # U-Lang Version & Real Status
 
-**Current Version:** `0.2.0-alpha` (unified Cargo workspace: `u` / `u_compiler`, `u-lsp`, `u-registry`, `u-dap`)
+**Current Version:** `1.0.0-rc.1` (synced with `Cargo.toml`, `editors/vscode/package.json`, and `.github/workflows/release.yml`; unified Cargo workspace: `u` / `u_compiler`, `u-lsp`, `u-registry`, `u-dap`)
 
 ## Implemented & Verified (All Core & Ecosystem Milestones)
 
@@ -18,10 +18,12 @@
 - **Native GUI Runtime & UI Codegen (`runtime/gui/`, `codegen/gui.rs`):** Win32 HWND/GDI + dynamic Linux **Wayland** (`dlopen("libwayland-client.so.0")` + `xdg-shell` + double-buffered POSIX SHM `XRGB8888`) + dynamic Linux **X11** (`dlopen("libX11.so.6")`) + dynamic macOS **Cocoa** (`dlopen` AppKit/CoreGraphics) with graceful `Wayland -> X11 -> Headless` fallback, reactive 32-slot state API (`u_gui_set_state_*`, `u_gui_draw_dynamic_text`, `u_gui_sync_textfield_to_state`) wired directly to UI DSL `Text { stateSlot: N }` and `TextField { syncSlot: N }`, software RGB24 framebuffer + P6 PPM headless renderer (`U_GUI_HEADLESS=1`), Container/Column/Row/`ScrollView` layout & clipping, `Text`/`Button`/interactive `TextField` (focus, keyboard input, caret), and callback wiring.
 - **VS Code Extension, DAP & Docs (`editors/vscode/`, `dap/`, `docs/`):** `u-dap` stdio DAP server (`-g -O0` DWARF + multi-debugger GDB/MI2 & LLDB-MI + DAP `"evaluate"` hover/watch support + direct fallback) wired directly into VS Code (`contributes.debuggers`, `contributes.breakpoints`, `u.dap.path`, F5 auto-launch, `u.testFile`/`u.lintFile` commands, `#[cfg(...)]` grammar & `0.2.0-alpha` snippets); fully audited `docs/` (`README.md`, `SPEC.md`, `UL_TOML_SPEC.md`, `WINDOWS_NATIVE_COMPILER.md`, `FFI_AND_GUI_GUIDE.md`, `MOBILE_AND_WASM_GUIDE.md`) with legacy v0.9/Skia files archived in `docs/archive/`.
 - **Mobile Templates & WASM32 (`mobile/`, `codegen/wasm.rs`):** Zero-libc freestanding WASM32 backend with full `pre_stmts` parity (closures, `?`, enum & literal `match`, `if`/block expressions, `for x in vec`, freestanding `str_*` helpers) verified in Node.js via `zig cc`; complete Android AGP 8/Gradle/CMake/JNI and iOS SwiftPM/`XCFramework` templates backed by idempotent `runtime/mobile_entry.c`.
-- **CI Gate, Releases & Examples (`.github/workflows/{test,release}.yml`):** Linux + Windows + macOS CI matrix enforcing `RUSTFLAGS="-D warnings"`, strict C99 `-Werror` runtime builds, VS Code TypeScript checks, JS syntax checks, automated multi-OS release packaging (`.tar.gz`/`.zip`/`.vsix`/`SHA256SUMS.txt`), and 126 automated tests across all 4 workspace crates (including `#[cfg(...)]` + `[features]` + `build.ul`, stackless `async` state-machine high-fanout, concurrent FIFO actor mailbox race-free tests, C99 `actor_runtime.c` stress test, first-class functions & closures, bitwise ops, literal `match`, block expressions, cross-module `pub` enforcement, `const`, compound assignments, `if let`, concurrent HTTP/1.1 + JSON showcase `examples/http_json_server.ul`, loopback TCP `examples/net_tcp_echo.ul`, `?` propagation, `for x in vec`, `as` casts, cross-file `u-lsp` + stdlib completions + rename, live HTTP `u-registry` tests, full-parity WASM32 Node.js execution, and static/runtime verification of all `examples/*.ul`).
+- **Formal ABI Stability Specification (`docs/ABI_STABILITY.md`):** Defines SemVer ABI rules, primitive/composite layouts (`struct`, `u_tup_{M}`, tagged `enum`), fat pointers (`&dyn Trait` / `u_vtbl_*`, inline-env closure `u_fn_{M}`), `extern "C"` FFI ownership contract, `wasm32-freestanding` host/guest ABI, and experimental surfaces.
+- **CI Gate, Releases & Examples (`.github/workflows/{test,release}.yml`):** Linux + Windows + macOS CI matrix enforcing `RUSTFLAGS="-D warnings"`, strict C99 `-Werror` runtime builds, cross-target CI (`wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-linux-android`), experimental `llvm-ir-verify` (`continue-on-error: true`), VS Code TypeScript checks, JS syntax checks, automated multi-OS release packaging (`.tar.gz`/`.zip`/`.vsix`/`SHA256SUMS.txt`), and automated tests across all 4 workspace crates.
 
-## Remaining Future Work (External / Release Infrastructure)
+## Remaining Blockers for Final `v1.0.0`
 
-- Push verified `master` commits to GitHub and verify the 3-OS GitHub Actions matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`)
-- Tag `v0.2.0-alpha` release to trigger `.github/workflows/release.yml` multi-OS packaging
-- Optional hosted deployment of `u-registry` (`packages.u-lang.dev`)
+- Real hardware / SDK validation for mobile (`aarch64-linux-android`, iOS), ARM Linux (`aarch64-linux-musl`), and RISC-V (`riscv64-linux-musl`) targets
+- Final LLVM IR lowering (25 `; unsupported:` sites currently remain; `--emit-llvm` is marked **Experimental** in `v1.0.0-rc.1`)
+- CI verification on `origin/master` across the full matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`, cross-targets, and `llvm-ir-verify`)
+- Tag `v1.0.0` release after RC validation to trigger `.github/workflows/release.yml` multi-OS packaging

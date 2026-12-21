@@ -1,9 +1,5 @@
-# install_windows.ps1 — U Language Installer for Windows
+﻿# install_windows.ps1 — U Language Installer for Windows
 # MIT License — Copyright (c) 2025 Webcien and U contributors
-
-param(
-    [switch]$WithSkia = $false
-)
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "U Language Installer for Windows" -ForegroundColor Cyan
@@ -19,7 +15,7 @@ if (-not $isAdmin) {
 }
 
 # Step 1: Check prerequisites
-Write-Host "[1/6] Checking prerequisites..." -ForegroundColor Yellow
+Write-Host "[1/4] Checking prerequisites..." -ForegroundColor Yellow
 
 $prerequisites = @{
     "Rust (cargo)" = "cargo"
@@ -53,7 +49,7 @@ if ($missing.Count -gt 0) {
 
 # Step 2: Clone repository (if not already cloned)
 Write-Host ""
-Write-Host "[2/6] Setting up repository..." -ForegroundColor Yellow
+Write-Host "[2/4] Setting up repository..." -ForegroundColor Yellow
 
 if (Test-Path "u-lang") {
     Write-Host "  Repository already exists" -ForegroundColor Green
@@ -65,44 +61,21 @@ if (Test-Path "u-lang") {
     Set-Location u-lang
 }
 
-# Step 3: Build compiler
+# Step 3: Build unified Cargo workspace
 Write-Host ""
-Write-Host "[3/6] Building U compiler..." -ForegroundColor Yellow
-Set-Location compiler
-cargo build --release
+Write-Host "[3/4] Building U workspace (compiler, LSP, DAP, registry)..." -ForegroundColor Yellow
+cargo build --workspace --release
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "ERROR: Failed to build compiler" -ForegroundColor Red
+    Write-Host "ERROR: Failed to build U workspace" -ForegroundColor Red
     exit 1
 }
-Set-Location ..
 
-# Step 4: Build LSP server
+# Step 4: Set up environment
 Write-Host ""
-Write-Host "[4/6] Building LSP server..." -ForegroundColor Yellow
-Set-Location lsp
-cargo build --release
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "ERROR: Failed to build LSP server" -ForegroundColor Red
-    exit 1
-}
-Set-Location ..
-
-# Step 5: Install Skia (optional)
-Write-Host ""
-Write-Host "[5/6] Setting up Skia..." -ForegroundColor Yellow
-if ($WithSkia) {
-    Write-Host "  Installing Skia..." -ForegroundColor Gray
-    & .\scripts\download_skia_windows.ps1
-} else {
-    Write-Host "  Skipping Skia installation (use -WithSkia to install)" -ForegroundColor Yellow
-}
-
-# Step 6: Set up environment
-Write-Host ""
-Write-Host "[6/6] Setting up environment..." -ForegroundColor Yellow
+Write-Host "[4/4] Setting up environment..." -ForegroundColor Yellow
 
 $UL_DIR = (Get-Location).Path
-$UL_BIN = Join-Path $UL_DIR "compiler\target\release"
+$UL_BIN = Join-Path $UL_DIR "target\release"
 
 # Add to user PATH
 $currentPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)
@@ -137,8 +110,14 @@ Write-Host "========================================" -ForegroundColor Green
 Write-Host ""
 Write-Host "U Language is installed at: $UL_DIR" -ForegroundColor White
 Write-Host ""
-Write-Host "Compiler: ul.exe" -ForegroundColor White
-Write-Host "LSP Server: u-lsp.exe" -ForegroundColor White
+Write-Host "Binaries (in $UL_BIN):" -ForegroundColor White
+Write-Host "  Compiler: ul.exe" -ForegroundColor White
+Write-Host "  LSP Server: u-lsp.exe" -ForegroundColor White
+Write-Host "  DAP Server: u-dap.exe" -ForegroundColor White
+Write-Host "  Registry: u-registry.exe" -ForegroundColor White
+Write-Host ""
+Write-Host "Stdlib:  $(Join-Path $UL_DIR 'stdlib')" -ForegroundColor White
+Write-Host "Runtime: $(Join-Path $UL_DIR 'runtime')" -ForegroundColor White
 Write-Host ""
 Write-Host "To start using U Language:" -ForegroundColor Yellow
 Write-Host "  1. Restart your terminal (to load new PATH)" -ForegroundColor White
@@ -147,11 +126,5 @@ Write-Host "  3. Try examples: cd examples\windows" -ForegroundColor White
 Write-Host ""
 Write-Host "Documentation: https://github.com/webcien/u-lang" -ForegroundColor Cyan
 Write-Host ""
-
-if (-not $WithSkia) {
-    Write-Host "NOTE: Skia was not installed. To install it later:" -ForegroundColor Yellow
-    Write-Host "  .\scripts\download_skia_windows.ps1" -ForegroundColor White
-    Write-Host ""
-}
 
 Write-Host "Happy coding with U Language! 🚀" -ForegroundColor Green

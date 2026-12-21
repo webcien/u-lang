@@ -1157,11 +1157,16 @@ typedef struct u_actor_msg {
     volatile bool done;
 } u_actor_msg_t;
 
+/* Note: c.rs intentionally emits an inline, self-contained actor runtime so
+ * generated programs compile as standalone single-file C99 output without
+ * external link dependencies. The standalone embeddable C runtime library
+ * lives separately in runtime/actor_runtime.{h,c}. */
 typedef struct {
     u_actor_msg_t* head;
     u_actor_msg_t* tail;
     bool scheduled;
     int cancelled;
+    int terminated;
 } u_actor_mbox_t;
 
 typedef struct u_actor_reg_node {
@@ -1257,6 +1262,27 @@ static inline U_MAYBE_UNUSED bool u_actor_is_cancelled(void* actor) {
     bool cancelled = (mbox->cancelled != 0);
     u_async_unlock();
     return cancelled;
+}
+
+static inline U_MAYBE_UNUSED void u_actor_terminate(void* actor) {
+    if (!actor) return;
+    u_async_pool_ensure_init();
+    u_actor_mbox_t* mbox = (u_actor_mbox_t*)actor;
+    u_async_lock();
+    mbox->cancelled = 1;
+    mbox->terminated = 1;
+    u_async_broadcast_done();
+    u_async_unlock();
+}
+
+static inline U_MAYBE_UNUSED bool u_actor_is_terminated(void* actor) {
+    if (!actor) return false;
+    u_async_pool_ensure_init();
+    u_actor_mbox_t* mbox = (u_actor_mbox_t*)actor;
+    u_async_lock();
+    bool terminated = (mbox->terminated != 0);
+    u_async_unlock();
+    return terminated;
 }
 
 static inline void u_actor_registry_register(void* actor, void (*drop_fn)(void* actor)) {
@@ -5672,6 +5698,13 @@ static inline u_vec_String u_env_args(void) {
             "actor_cancel" => format!("u_actor_cancel((void*)({}))", self.emit_expr(&args[0])),
             "actor_is_cancelled" => {
                 format!("u_actor_is_cancelled((void*)({}))", self.emit_expr(&args[0]))
+            }
+            "actor_terminate" => format!("u_actor_terminate((void*)({}))", self.emit_expr(&args[0])),
+            "actor_is_terminated" => {
+                format!(
+                    "u_actor_is_terminated((void*)({}))",
+                    self.emit_expr(&args[0])
+                )
             }
             "int_to_string" => format!("u_int_to_string((int64_t)({}))", self.emit_expr(&args[0])),
             "float_to_string" => {

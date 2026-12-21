@@ -34,6 +34,8 @@ pub struct LlvmGenerator<'a> {
     trait_method_order: HashMap<String, Vec<String>>,
     emitted_vtables: HashSet<(String, String)>,
     globals: Vec<String>,
+    consts: HashMap<String, (String, Type)>,
+    uses_snprintf: bool,
     string_literals: HashMap<String, (String, usize)>,
     str_counter: usize,
     closure_counter: usize,
@@ -63,6 +65,8 @@ impl<'a> LlvmGenerator<'a> {
             trait_method_order: HashMap::new(),
             emitted_vtables: HashSet::new(),
             globals: Vec::new(),
+            consts: HashMap::new(),
+            uses_snprintf: false,
             string_literals: HashMap::new(),
             str_counter: 0,
             closure_counter: 0,
@@ -87,6 +91,12 @@ impl<'a> LlvmGenerator<'a> {
         self.collect_type_decls();
 
         for decl in &program.declarations {
+            if let Declaration::Const(c) = decl {
+                self.gen_const(c);
+            }
+        }
+
+        for decl in &program.declarations {
             match decl {
                 Declaration::Function(f) => {
                     if f.type_params.is_empty() {
@@ -108,12 +118,8 @@ impl<'a> LlvmGenerator<'a> {
                         self.register_extern(efn);
                     }
                 }
-                Declaration::Const(c) => {
-                    let _ = writeln!(
-                        self.fn_buf,
-                        "; const {}: {} (inlined or unsupported)",
-                        c.name, c.ty
-                    );
+                Declaration::Const(_) => {
+                    // Emitted as @const.<Name> global constants in the pre-pass.
                 }
                 Declaration::Struct(_) | Declaration::Enum(_) | Declaration::Trait(_) => {
                     // Emitted as named LLVM struct/enum/vtable types in the header.
@@ -136,6 +142,9 @@ impl<'a> LlvmGenerator<'a> {
         out.push_str("declare void @free(ptr)\n");
         out.push_str("declare i64 @strlen(ptr)\n");
         out.push_str("declare ptr @memcpy(ptr, ptr, i64)\n");
+        if self.uses_snprintf {
+            out.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
+        }
         for ext in &self.extern_decls {
             out.push_str(ext);
             out.push('\n');
@@ -622,6 +631,44 @@ impl<'a> LlvmGenerator<'a> {
         }
     }
 
+    fn gen_const(&mut self, c: &ConstDecl) {
+        let safe = Self::sanitize_ident(&c.name);
+        let sym = format!("@const.{}", safe);
+        let emitted = match &c.value.kind {
+            ExprKind::Literal(Literal::Int(v)) => {
+                let ty = Self::llvm_type(&c.ty);
+                self.globals
+                    .push(format!("{} = private constant {} {}", sym, ty, v));
+                true
+            }
+            ExprKind::Literal(Literal::Float(v)) => {
+                let ty = Self::llvm_type(&c.ty);
+                let lit_val = Self::format_float(*v);
+                self.globals
+                    .push(format!("{} = private constant {} {}", sym, ty, lit_val));
+                true
+            }
+            ExprKind::Literal(Literal::Bool(b)) => {
+                let lit_val = if *b { "true" } else { "false" };
+                self.globals
+                    .push(format!("{} = private constant i1 {}", sym, lit_val));
+                true
+            }
+            ExprKind::Literal(Literal::Str(s)) => {
+                let (str_sym, _) = self.intern_string(s);
+                self.globals
+                    .push(format!("{} = private constant ptr {}", sym, str_sym));
+                true
+            }
+            _ => false,
+        };
+        if emitted {
+            self.consts.insert(c.name.clone(), (sym, c.ty.clone()));
+        } else {
+            let _ = writeln!(self.fn_buf, "; unsupported: const {}: {}", c.name, c.ty);
+        }
+    }
+
     fn gen_function(&mut self, f: &FunctionDecl, symbol_name: &str) {
         self.tmp_counter = 0;
         self.alloca_counter = 0;
@@ -743,6 +790,76 @@ impl<'a> LlvmGenerator<'a> {
                         }
                     } else {
                         self.emit_comment(format!("unsupported: assign to unknown '{}'", name));
+                    }
+                }
+                ExprKind::FieldAccess { receiver, field } => {
+                    let (val, val_ty) = self.gen_expr(value);
+                    let (recv_val, recv_ty) = self.gen_expr(receiver);
+                    if let Some(struct_name) =
+                        Self::extract_named_type(&recv_ty).map(|s| s.to_string())
+                    {
+                        let field_entry = self.type_info.structs.get(&struct_name).and_then(|s| {
+                            s.fields
+                                .iter()
+                                .position(|(n, _)| n == field)
+                                .map(|i| (i, s.fields[i].1.clone()))
+                        });
+                        if let Some((idx, field_ty)) = field_entry {
+                            if field_ty != Type::Void {
+                                let struct_llvm =
+                                    format!("%struct.{}", Self::sanitize_ident(&struct_name));
+                                let gep = self.next_tmp();
+                                self.emit_line(format!(
+                                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                    gep, struct_llvm, recv_val, idx
+                                ));
+                                let coerced = self.coerce_value(&val, &val_ty, &field_ty);
+                                self.emit_line(format!(
+                                    "store {} {}, ptr {}",
+                                    Self::llvm_type(&field_ty),
+                                    coerced,
+                                    gep
+                                ));
+                            }
+                        } else {
+                            self.emit_comment(format!(
+                                "unsupported: assign to unknown field '{}'",
+                                field
+                            ));
+                        }
+                    } else {
+                        self.emit_comment(format!("unsupported: assign to field '{}'", field));
+                    }
+                }
+                ExprKind::TupleIndex { receiver, index } => {
+                    let (val, val_ty) = self.gen_expr(value);
+                    let (recv_val, recv_ty) = self.gen_expr(receiver);
+                    let elem_tys = match Self::unwrap_ref_type(&recv_ty) {
+                        Type::Tuple(tys) => Some(tys.clone()),
+                        _ => None,
+                    };
+                    if let Some(elem_tys) = elem_tys {
+                        let tup_llvm = self.ensure_tuple_type(&elem_tys);
+                        let elem_ty = elem_tys.get(*index).cloned().unwrap_or(Type::I32);
+                        if elem_ty != Type::Void {
+                            let gep = self.next_tmp();
+                            self.emit_line(format!(
+                                "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                gep, tup_llvm, recv_val, index
+                            ));
+                            let coerced = self.coerce_value(&val, &val_ty, &elem_ty);
+                            self.emit_line(format!(
+                                "store {} {}, ptr {}",
+                                Self::llvm_type(&elem_ty),
+                                coerced,
+                                gep
+                            ));
+                        }
+                    } else {
+                        self.emit_comment(format!(
+                            "unsupported: assign to tuple index {}",
+                            index
+                        ));
                     }
                 }
                 _ => {
@@ -1007,6 +1124,18 @@ impl<'a> LlvmGenerator<'a> {
                         addr
                     ));
                     (tmp, ty)
+                } else if let Some((sym, ty)) = self.consts.get(name).cloned() {
+                    if ty == Type::Void {
+                        return ("".to_string(), Type::Void);
+                    }
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = load {}, ptr {}",
+                        tmp,
+                        Self::llvm_type(&ty),
+                        sym
+                    ));
+                    (tmp, ty)
                 } else {
                     let ty = self.expr_type(expr);
                     self.emit_comment(format!("unsupported: ident '{}'", name));
@@ -1094,7 +1223,7 @@ impl<'a> LlvmGenerator<'a> {
                     ("".to_string(), Type::Void)
                 }
             }
-            ExprKind::FormatString { .. } => self.unsupported_expr(expr, "format string"),
+            ExprKind::FormatString { parts } => self.gen_format_string(parts),
             ExprKind::SelfValue => {
                 if let Some((addr, ty)) = self.lookup_local("self") {
                     let tmp = self.next_tmp();
@@ -1182,7 +1311,7 @@ impl<'a> LlvmGenerator<'a> {
             }
             ExprKind::Tuple(elems) => self.gen_tuple(elems),
             ExprKind::TupleIndex { receiver, index } => self.gen_tuple_index(expr, receiver, *index),
-            ExprKind::Index { .. } => self.unsupported_expr(expr, "index"),
+            ExprKind::Index { target, index } => self.gen_index(expr, target, index),
             ExprKind::Spawn { actor_name } => {
                 self.unsupported_expr(expr, &format!("spawn {}", actor_name))
             }
@@ -2144,6 +2273,131 @@ impl<'a> LlvmGenerator<'a> {
         }
     }
 
+    fn gen_index(
+        &mut self,
+        expr: &Expression,
+        target: &Expression,
+        index: &Expression,
+    ) -> (String, Type) {
+        let (target_val, target_ty) = self.gen_expr(target);
+        let (idx_val, idx_ty) = self.gen_expr(index);
+        let idx_i64 = self.coerce_value(&idx_val, &idx_ty, &Type::I64);
+        let elem_ty = match Self::unwrap_ref_type(&target_ty) {
+            Type::Vec(inner) => (**inner).clone(),
+            _ => self.expr_type(expr),
+        };
+        let elem_llvm = Self::llvm_type(&elem_ty);
+        let gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i64 {}",
+            gep, elem_llvm, target_val, idx_i64
+        ));
+        if elem_ty == Type::Void {
+            ("".to_string(), Type::Void)
+        } else {
+            let tmp = self.next_tmp();
+            self.emit_line(format!("{} = load {}, ptr {}", tmp, elem_llvm, gep));
+            (tmp, elem_ty)
+        }
+    }
+
+    fn gen_format_string(&mut self, parts: &[FormatPart]) -> (String, Type) {
+        let has_expr = parts.iter().any(|p| matches!(p, FormatPart::Expr(_)));
+        if !has_expr {
+            let mut lit = String::new();
+            for p in parts {
+                if let FormatPart::Literal(s) = p {
+                    lit.push_str(s);
+                }
+            }
+            let (sym, len) = self.intern_string(&lit);
+            let buf = self.next_tmp();
+            self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, len));
+            self.emit_line(format!(
+                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
+                buf, sym, len
+            ));
+            return (buf, Type::OwnedStr);
+        }
+
+        let mut fmt_str = String::new();
+        let mut fmt_args = Vec::new();
+        for p in parts {
+            match p {
+                FormatPart::Literal(s) => {
+                    for ch in s.chars() {
+                        if ch == '%' {
+                            fmt_str.push_str("%%");
+                        } else {
+                            fmt_str.push(ch);
+                        }
+                    }
+                }
+                FormatPart::Expr(e) => {
+                    let (val, ty) = self.gen_expr(e);
+                    match ty {
+                        Type::Str | Type::OwnedStr => {
+                            fmt_str.push_str("%s");
+                            fmt_args.push(format!("ptr {}", val));
+                        }
+                        Type::I32 => {
+                            fmt_str.push_str("%d");
+                            fmt_args.push(format!("i32 {}", val));
+                        }
+                        Type::I64 => {
+                            fmt_str.push_str("%lld");
+                            fmt_args.push(format!("i64 {}", val));
+                        }
+                        Type::F64 => {
+                            fmt_str.push_str("%g");
+                            fmt_args.push(format!("double {}", val));
+                        }
+                        Type::Bool => {
+                            let (t_str, _) = self.intern_string("true");
+                            let (f_str, _) = self.intern_string("false");
+                            let sel = self.next_tmp();
+                            self.emit_line(format!(
+                                "{} = select i1 {}, ptr {}, ptr {}",
+                                sel, val, t_str, f_str
+                            ));
+                            fmt_str.push_str("%s");
+                            fmt_args.push(format!("ptr {}", sel));
+                        }
+                        _ => {
+                            fmt_str.push_str("%p");
+                            fmt_args.push(format!("ptr {}", val));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.uses_snprintf = true;
+        let (fmt_sym, _) = self.intern_string(&fmt_str);
+        let call_args = if fmt_args.is_empty() {
+            format!("ptr {}", fmt_sym)
+        } else {
+            format!("ptr {}, {}", fmt_sym, fmt_args.join(", "))
+        };
+        let needed_i32 = self.next_tmp();
+        self.emit_line(format!(
+            "{} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr null, i64 0, {})",
+            needed_i32, call_args
+        ));
+        let needed_i64 = self.next_tmp();
+        self.emit_line(format!("{} = sext i32 {} to i64", needed_i64, needed_i32));
+        let buf_size = self.next_tmp();
+        self.emit_line(format!("{} = add i64 {}, 1", buf_size, needed_i64));
+        let buf = self.next_tmp();
+        self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, buf_size));
+        let written = self.next_tmp();
+        self.emit_line(format!(
+            "{} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {}, i64 {}, {})",
+            written, buf, buf_size, call_args
+        ));
+        (buf, Type::OwnedStr)
+    }
+
     fn gen_string_from(&mut self, args: &[Expression]) -> (String, Type) {
         if let Some(arg) = args.first() {
             let (s_val, _) = self.gen_expr(arg);
@@ -2951,5 +3205,66 @@ fn main() {
         assert!(ir.contains("%dyn.Greeter = type { ptr, ptr }"), "missing %dyn.Greeter:\n{}", ir);
         assert!(ir.contains("__vthunk_Greeter_Person_greet"), "missing thunk:\n{}", ir);
         assert!(ir.contains("@__vtbl_Greeter_Person"), "missing vtable global:\n{}", ir);
+    }
+
+    #[test]
+    fn emits_const_field_assign_and_format_string() {
+        let src = r#"
+const ANSWER: i32 = 42;
+const PI: f64 = 3.14;
+const OK: bool = true;
+const LABEL: str = "score";
+
+struct Counter {
+    value: i32,
+}
+
+fn main() {
+    var c = Counter { value: 0 };
+    c.value = ANSWER;
+    var t = (1, 2);
+    t.0 = c.value;
+    let msg = f"{LABEL}={t.0} ok={OK} pi={PI}";
+    print(msg);
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(
+            ir.contains("@const.ANSWER = private constant i32 42"),
+            "missing const ANSWER:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("@const.PI = private constant double 3.14"),
+            "missing const PI:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("@const.OK = private constant i1 true"),
+            "missing const OK:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("@const.LABEL = private constant ptr @.str."),
+            "missing const LABEL:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("getelementptr inbounds %struct.Counter"),
+            "missing struct field GEP:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("getelementptr inbounds %tup."),
+            "missing tuple index GEP:\n{}",
+            ir
+        );
+        assert!(ir.contains("store i32"), "missing store i32:\n{}", ir);
+        assert!(
+            ir.contains("declare i32 @snprintf(ptr, i64, ptr, ...)"),
+            "missing snprintf decl:\n{}",
+            ir
+        );
+        assert!(ir.contains("@snprintf("), "missing snprintf call:\n{}", ir);
     }
 }

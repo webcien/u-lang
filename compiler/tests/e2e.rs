@@ -4746,6 +4746,66 @@ fn e2e_actor_cancel_builtins_zero_leaks() {
     );
 }
 
+#[test]
+fn e2e_p1_stdlib_and_actor_terminate_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        import std.core;
+        import std.time;
+        import std.io;
+
+        actor Job {
+            var runs: i32 = 0;
+            fn step(&mut self) {
+                self.runs += 1;
+            }
+            fn count(&self) -> i32 {
+                return self.runs;
+            }
+        }
+
+        fn main() {
+            // std.core assertions
+            assert_false(false, "should pass");
+            assert_ne_i32(1, 2, "1 != 2");
+            assert_eq_i64(100, 100, "100 == 100");
+            assert_ne_i64(10, 20, "10 != 20");
+            assert_eq_bool(true, true, "true == true");
+            let sa = string_from("ok");
+            let sb = string_from("ok");
+            assert_eq_str(&sa, &sb, "strings match");
+            assert_approx_f64(3.14159, 3.14160, 0.001, "approx pi");
+
+            // std.time helpers
+            print(seconds_to_ms(2));
+            print(minutes_to_ms(1));
+            print(hours_to_ms(1));
+            print(ms_to_seconds(5500));
+            let t0 = now_ms();
+            print(has_elapsed_ms(t0, 0));
+
+            // std.io divider
+            print_divider(4);
+
+            // actor_terminate / actor_is_terminated
+            let j = spawn Job;
+            print(actor_is_terminated(j));
+            j.step();
+            actor_terminate(j);
+            print(actor_is_terminated(j));
+            print(actor_is_cancelled(j));
+            print(j.count());
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        ["2000", "60000", "3600000", "5", "true", "----", "false", "true", "true", "1"].join("\n")
+    );
+}
+
+
 
 
 

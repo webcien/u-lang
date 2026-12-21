@@ -7,3 +7,26 @@ pub fn read_line() -> String {
 pub fn eprintln(msg: &String) {
     io_eprint(msg);
 }
+
+pub fn prompt_line(prompt: &String) -> String {
+    print(prompt);
+    return read_line();
+}
+
+pub fn eprint_kv(key: &String, val: &String) {
+    let sep = string_from("=");
+    let prefix = string_concat(key, &sep);
+    let line = string_concat(&prefix, val);
+    eprintln(&line);
+}
+
+pub fn print_divider(width: i32) {
+    let dash = string_from("-");
+    var line = string_from("");
+    var i: i32 = 0;
+    while i < width {
+        line = string_concat(&line, &dash);
+        i = i + 1;
+    }
+    print(&line);
+}

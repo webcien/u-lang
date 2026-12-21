@@ -1,7 +1,8 @@
 # U-Lang Development Roadmap
 
+**Version**: `1.0.0-rc.1`  
 **Last Updated**: December 21, 2026  
-**Current Status**: Active Development (Core Language, Stdlib, Backends & Tooling Implemented)
+**Current Status**: Release Candidate 1 (`1.0.0-rc.1`) — Core Language, Stdlib, C99/WASM32 Backends, ABI Spec & Tooling Implemented
 
 ---
 
@@ -45,13 +46,13 @@ All 14 core modules are implemented in `stdlib/`:
 ### Runtime & Backends (✅ Implemented)
 
 - **Native C99 backend**: ISO C99 code generation compiled to static/native binaries (Linux, Windows, macOS)
-- **Optional LLVM IR backend**: textual LLVM IR emitter (`--emit-llvm`, `.ll`)
+- **Experimental LLVM IR backend**: textual LLVM IR emitter (`--emit-llvm`, `.ll`) — 25 `; unsupported:` lowering sites remain; `llc` CI verification runs with `continue-on-error: true`
 - **WebAssembly backend**: freestanding `wasm32` target via `zig cc` with coalescing free-list allocator and `__builtin_wasm_memory_grow`
 - **Actor runtime**: FIFO actor mailboxes, actor scheduling, and cancellation/timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`) plus U-Lang builtins (`actor_cancel`, `actor_is_cancelled`)
 - **Async & concurrency**: stackless async state machines and cooperative thread pool
 - **Native GUI DSL**: GUI widget DSL with native platform backends
 - **C FFI**: interop with C libraries (e.g., `printf`, `malloc`)
-- **Cross-target CI**: automated CI workflow covering `wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, and `aarch64-linux-android`
+- **ABI Stability Specification**: formal v1.0 ABI spec completed in [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)
 
 ### Tooling & Ecosystem (✅ Implemented)
 
@@ -92,8 +93,8 @@ All 14 core modules are implemented in `stdlib/`:
 | **Runtime** | FIFO actor mailboxes, cancellation & timeouts (C runtime API) | ✅ Complete |
 | **Runtime** | Stackless async state machines & cooperative thread pool | ✅ Complete |
 | **Runtime** | Native GUI DSL backends | ✅ Complete |
-| **Runtime** | Textual LLVM IR backend (`--emit-llvm`, `.ll`) | ✅ Complete |
-| **Runtime** | Full LLVM lowering (structs, tuples, enums/`match`, heap/`String`, closures, `dyn Trait`) + `llc` CI verify | ✅ Complete |
+| **Runtime** | Textual LLVM IR backend (`--emit-llvm`, `.ll`) | ⚠️ Experimental (25 `; unsupported:` sites; `llc` CI step is `continue-on-error: true`) |
+| **Runtime** | Formal v1.0 ABI stability specification ([docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)) | ✅ Complete |
 | **Tooling** | `ul.toml` / `ul.lock` + `u-registry` | ✅ Complete |
 | **Tooling** | `u-lsp` (tuple `.0`/`.1` completions), `u-dap` (tuple/enum pretty formatting), VS Code extension | ✅ Complete |
 | **Tooling** | `ul doc` (Markdown/HTML), `ul repl`, `ul profile` | ✅ Complete |
@@ -102,7 +103,7 @@ All 14 core modules are implemented in `stdlib/`:
 | **Compiler** | Incremental build cache (`target/u-cache/`, `--no-cache`) & parallel C TU compilation | ✅ Complete |
 | **Platforms** | Linux, Windows, macOS, WASM32 | ✅ Complete |
 | **Platforms** | Cross-target CI (`wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-linux-android`) | ✅ Complete |
-| **Platforms** | Hardware validation for mobile, ARM Linux & RISC-V | Planned |
+| **Platforms** | Real hardware/SDK validation for mobile (Android/iOS), ARM Linux & RISC-V | Pending (v1.0.0 blocker) |
 
 ---
 
@@ -112,9 +113,10 @@ All 14 core modules are implemented in `stdlib/`:
 - U-Lang wrappers for actor timeouts (`u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
 - Automated VS Code `.vsix` release artifact publishing
 
-### Long-Term (Targets & v1.0 Stability)
-- Hardware validation for mobile (Android/iOS), ARM Linux, and RISC-V targets
-- ABI stability specification and v1.0 release
+### Long-Term (Targets & Final v1.0.0 Release)
+- Real hardware/SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets
+- Complete remaining 25 `; unsupported:` LLVM IR lowering sites to graduate `--emit-llvm` from **Experimental**
+- Final `v1.0.0` release (ABI stability specification completed in [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md))
 
 ---
 

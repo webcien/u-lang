@@ -25,3 +25,90 @@ pub fn assert_eq_i32(actual: i32, expected: i32, msg: str) {
         }
     }
 }
+
+pub fn assert_false(cond: bool, msg: str) {
+    if cond {
+        print("ASSERT_FALSE FAILED:");
+        print(msg);
+        unsafe {
+            abort();
+        }
+    }
+}
+
+pub fn assert_ne_i32(actual: i32, unexpected: i32, msg: str) {
+    if actual == unexpected {
+        print("ASSERT_NE FAILED:");
+        print(msg);
+        print(actual);
+        print(unexpected);
+        unsafe {
+            abort();
+        }
+    }
+}
+
+pub fn assert_eq_i64(actual: i64, expected: i64, msg: str) {
+    if actual != expected {
+        print("ASSERT_EQ_I64 FAILED:");
+        print(msg);
+        print(actual);
+        print(expected);
+        unsafe {
+            abort();
+        }
+    }
+}
+
+pub fn assert_ne_i64(actual: i64, unexpected: i64, msg: str) {
+    if actual == unexpected {
+        print("ASSERT_NE_I64 FAILED:");
+        print(msg);
+        print(actual);
+        print(unexpected);
+        unsafe {
+            abort();
+        }
+    }
+}
+
+pub fn assert_eq_bool(actual: bool, expected: bool, msg: str) {
+    if actual != expected {
+        print("ASSERT_EQ_BOOL FAILED:");
+        print(msg);
+        print(actual);
+        print(expected);
+        unsafe {
+            abort();
+        }
+    }
+}
+
+pub fn assert_eq_str(actual: &String, expected: &String, msg: str) {
+    if !string_eq(actual, expected) {
+        print("ASSERT_EQ_STR FAILED:");
+        print(msg);
+        print(actual);
+        print(expected);
+        unsafe {
+            abort();
+        }
+    }
+}
+
+pub fn assert_approx_f64(actual: f64, expected: f64, tol: f64, msg: str) {
+    var diff = actual - expected;
+    if diff < 0.0 {
+        diff = expected - actual;
+    }
+    if !(diff <= tol) {
+        print("ASSERT_APPROX_F64 FAILED:");
+        print(msg);
+        print(actual);
+        print(expected);
+        print(tol);
+        unsafe {
+            abort();
+        }
+    }
+}

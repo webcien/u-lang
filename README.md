@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/webcien/u-lang/actions/workflows/test.yml/badge.svg)](https://github.com/webcien/u-lang/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.txt)
-[![Version](https://img.shields.io/badge/version-0.2.0--alpha-orange.svg)](VERSION.md)
+[![Version](https://img.shields.io/badge/version-1.0.0--rc.1-orange.svg)](VERSION.md)
 
 **U** is a lightweight, statically typed systems programming language that compiles to portable ISO C99, with a Rust-style CFG borrow/ownership checker and automatic deterministic `drop`/`free` memory management.
 
-> **Status (`0.2.0-alpha`):** The core compiler (`u_compiler` + `ul`), standard library (`stdlib/` including portable TCP `std.net`, pure-U HTTP/1.1 `std.http`, and JSON serialization+parsing `std.json`), first-class functions & inline-env closures (`fn(A) -> B`, `|x: i32| x + k`), bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `~`), `const` declarations, compound assignments (`+=`..`%=`), enum & literal `match`/`if` block expressions, `if let`, `?` propagation, cross-module `pub` enforcement (`E0325`), conditional compilation (`#[cfg(feature/target_os/not/all/any)]`, `ul.toml` `[features]`, optional deps, `[build-dependencies]`/`build.ul`), stackless continuation-passing `async`/`await` state machines + bounded cooperative thread pool + `Future<T>`, thread-safe FIFO actor mailboxes + upgraded `runtime/actor_runtime.c`, full-parity freestanding WASM32 backend, native GUI runtime (`runtime/gui/` with Win32, dynamic Linux Wayland + X11, dynamic macOS Cocoa, headless PPM, and reactive `stateSlot`/`syncSlot`), SemVer + `ul.lock` + TLS HTTPS package manager, language server (`u-lsp`), multi-debugger DAP server (`u-dap`: GDB/MI + LLDB-MI + `evaluate`), VS Code extension (with F5 debugging), hardened registry (`u-registry`), cross-OS CI + release automation, modernized `docs/`, and Android/iOS mobile templates are implemented, warning-free (`RUSTFLAGS="-D warnings"`), and verified by 126 automated tests (including native C99 `-Werror -DU_CHECK_LEAKS`, `#[cfg(...)]` + `[features]` + `build.ul`, stackless `async` state-machine high-fanout, concurrent FIFO actor mailbox race-free tests, C99 `actor_runtime.c` stress test, first-class closures, bitwise ops, literal `match`, multi-statement block expressions, `pub` enforcement, concurrent loopback HTTP/1.1 + JSON server/client, TCP networking, `?` propagation, `for x in vec`, `as` casts, `std.{fs,env,time,process,json,net,http}`, `ul test`, all `examples/*.ul`, cross-file `u-lsp` + stdlib completions + safe rename, live `u-registry` HTTP tests, headless GUI PPM rendering, and real WebAssembly execution in Node.js including closures, `?`, `match`, and `for-each`).
+> **Status (`1.0.0-rc.1`):** Release Candidate 1. The core compiler (`u_compiler` + `ul`), standard library (`stdlib/` — 14 modules including `std.net`, `std.http`, and `std.json`), native tuples, f-strings, `macro_rules!`, traits with default methods / associated types / `&dyn Trait` fat pointers, partial field moves, interprocedural lifetimes, stackless `async`/`await` state machines + bounded cooperative thread pool, thread-safe FIFO actor mailboxes + cancellation/timeouts, freestanding WASM32 backend with coalescing free-list allocator, native GUI runtime (Win32, dynamic Linux Wayland + X11, dynamic macOS Cocoa, headless PPM, reactive `stateSlot`/`syncSlot`), experimental textual LLVM IR emitter (`--emit-llvm`), formal ABI stability specification ([docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)), SemVer + `ul.lock` + TLS HTTPS package manager, `u-lsp`, `u-dap` (GDB/MI + LLDB-MI + `evaluate`), `ul doc`/`ul repl`/`ul profile`, VS Code extension, hardened `u-registry`, and Android/iOS mobile templates are implemented and verified. See [VERSION.md](VERSION.md) and [ROADMAP.md](ROADMAP.md) for remaining `v1.0.0` hardware/SDK validation and LLVM IR blockers.
 
 ---
 
@@ -37,7 +37,7 @@
   - `ul` CLI: `ul build` (`--release`/`--debug` honoring `ul.toml` profiles, `--features`/`--no-default-features`, `--locked` strict `ul.lock` verification, `build.ul` pre-build hooks, native GUI auto-linking, `-pthread`/`-lws2_32` auto-linking, `--target wasm32-freestanding`), `ul run`, `ul test` (auto-discovers & runs `fn test_*()` with `-DU_CHECK_LEAKS`), `ul check`, `ul fmt`, `ul lint`, `ul pkg` (`init`, `install`, `add`, `search`, `publish`, `update`).
   - `u-lsp`: Multi-file import-aware Language Server built directly on `u_compiler` (in-memory diagnostics, UTF-16 safe positions, AST symbols, cross-file go-to-definition & hover, 14-module `import std.*` completions, expanded built-in hover docs, safe lexer-backed `rename`/`prepareRename`, formatting).
   - `u-dap`: Multi-debugger Debug Adapter Protocol server over stdio (`Content-Length` framing, `-g -O0` DWARF builds, source breakpoint verification, GDB/MI2 + LLDB-MI auto-selection via `"debugger": "auto"|"gdb"|"lldb"|"direct"`, DAP `"evaluate"` hover/watch expression evaluation, and direct launch fallback).
-  - `editors/vscode/`: VS Code extension with updated TextMate grammar (`#[cfg(...)]`, closures, bitwise ops, compound assigns), `0.2.0-alpha` snippets, `ul` commands (`build`/`run`/`check`/`test`/`lint`/`fmt`), `u-lsp` integration, and built-in `u-dap` F5 debugger registration.
+  - `editors/vscode/`: VS Code extension with updated TextMate grammar (`#[cfg(...)]`, closures, bitwise ops, compound assigns), `1.0.0-rc.1` snippets, `ul` commands (`build`/`run`/`check`/`test`/`lint`/`fmt`), `u-lsp` integration, and built-in `u-dap` F5 debugger registration.
 
 ---
 
@@ -134,24 +134,27 @@ u-lang/
 │   │                    # type_checker, ownership_checker, concurrency_checker,
 │   │                    # optimizer, codegen/{c,gui,wasm}.rs, formatter, linter, package_manager
 │   └── tests/e2e.rs     # Native execution, leak-check, GUI PPM & WASM test suite
-├── stdlib/              # Real U standard library (math, str, collections, core, option, result)
+├── stdlib/              # Real U standard library (14 modules: collections, core, env, fs,
+│                        # http, io, json, math, net, option, process, result, str, time)
 ├── lsp/                 # `u-lsp` Language Server built directly on `u_compiler`
-├── dap/                 # `u-dap` Debug Adapter Protocol server (DWARF + GDB/MI)
+├── dap/                 # `u-dap` Debug Adapter Protocol server (DWARF + GDB/MI + LLDB-MI)
 ├── registry/            # `u-registry` hardened HTTP package registry
 ├── runtime/             # C99 runtimes (gui/, actor_runtime, mobile_entry, stdlib_runtime)
 ├── mobile/              # Android (AGP 8/Gradle/CMake/JNI) & iOS (SwiftPM/XCFramework) templates
 ├── editors/vscode/      # VS Code extension (`u-language`)
 ├── examples/            # Example U programs (CLI, FFI, traits, actors, wasm-browser)
-└── docs/                # Specifications and archived historical notes
+└── docs/                # Specifications (incl. ABI_STABILITY.md) and archived historical notes
 ```
 
 ---
 
 ## Roadmap (Future Enhancements)
 
-- Work-stealing `async` task executor (single-thread / thread-pool state-machine lowering in addition to OS-thread futures)
-- Native macOS Cocoa / Linux Wayland windowing backends in `runtime/gui/`
+- Real hardware / SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets
+- Complete remaining experimental LLVM IR lowering sites (`--emit-llvm`)
 - Hosted public package registry service & publishing portal (`packages.u-lang.dev`)
+
+See [ROADMAP.md](ROADMAP.md) and [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md) for full details.
 
 ## License
 
