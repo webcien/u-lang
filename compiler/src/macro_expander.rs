@@ -23,7 +23,7 @@
 
 use crate::diagnostics::{Diagnostic, Span};
 use crate::lexer::{Token, TokenKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Maximum recursive macro expansion depth before emitting `E0150`.
 pub const MAX_DEPTH: usize = 64;
@@ -35,6 +35,14 @@ pub enum FragmentSpec {
     Lit,
     Ty,
     Tt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepetitionKind {
+    /// `$(...)*` — zero or more repetitions.
+    ZeroOrMore,
+    /// `$(...)+` — one or more repetitions.
+    OneOrMore,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +57,17 @@ pub enum PatternItem {
         close: TokenKind,
         items: Vec<PatternItem>,
     },
+    Repeat {
+        items: Vec<PatternItem>,
+        sep: Option<TokenKind>,
+        kind: RepetitionKind,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum BindingValue {
+    Single(Vec<Token>),
+    Repeated(Vec<Vec<Token>>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,13 +92,15 @@ pub fn expand_tokens(
     tokens: Vec<Token>,
     macros: &mut HashMap<String, MacroDef>,
 ) -> Result<Vec<Token>, Vec<Diagnostic>> {
-    expand_slice(&tokens, macros, 0)
+    let mut hygiene_id = 0u64;
+    expand_slice(&tokens, macros, 0, &mut hygiene_id)
 }
 
 fn expand_slice(
     tokens: &[Token],
     macros: &mut HashMap<String, MacroDef>,
     depth: usize,
+    hygiene_id: &mut u64,
 ) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -128,9 +149,13 @@ fn expand_slice(
                             for arm in &mac.arms {
                                 let mut bindings = HashMap::new();
                                 if match_items(&arm.pattern, arg_slice, &mut bindings) {
-                                    let substituted = substitute(&arm.template, &bindings, call_span);
+                                    *hygiene_id += 1;
+                                    let id = *hygiene_id;
+                                    let substituted =
+                                        substitute(&arm.template, &bindings, call_span, name, None)?;
+                                    let hygienic = apply_hygiene(substituted, id);
                                     let recursively_expanded =
-                                        expand_slice(&substituted, macros, depth + 1)?;
+                                        expand_slice(&hygienic, macros, depth + 1, hygiene_id)?;
                                     expanded_arm = Some(recursively_expanded);
                                     break;
                                 }
@@ -341,6 +366,37 @@ fn parse_pattern(tokens: &[Token], macro_name: &str) -> Result<Vec<PatternItem>,
 
     while i < tokens.len() {
         if is_dollar(&tokens[i]) {
+            // Repetition pattern: `$( <inner> ) <optional sep> <* or +>`
+            if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen)) {
+                let close_idx = find_matching_delim(
+                    tokens,
+                    i + 1,
+                    &TokenKind::LParen,
+                    &TokenKind::RParen,
+                )
+                .ok_or_else(|| {
+                    vec![Diagnostic::error(
+                        "E0152",
+                        format!(
+                            "unclosed repetition delimiter '(' in pattern of macro '{}'",
+                            macro_name
+                        ),
+                        Some(tokens[i + 1].span),
+                    )]
+                })?;
+
+                let inner = parse_pattern(&tokens[i + 2..close_idx], macro_name)?;
+                let (sep, kind, next_i) =
+                    parse_repetition_suffix(tokens, close_idx, macro_name, "pattern")?;
+                items.push(PatternItem::Repeat {
+                    items: inner,
+                    sep,
+                    kind,
+                });
+                i = next_i;
+                continue;
+            }
+
             let name_tok = tokens.get(i + 1).ok_or_else(|| {
                 vec![Diagnostic::error(
                     "E0152",
@@ -460,113 +516,298 @@ fn parse_pattern(tokens: &[Token], macro_name: &str) -> Result<Vec<PatternItem>,
     Ok(items)
 }
 
+fn parse_repetition_suffix(
+    tokens: &[Token],
+    close_idx: usize,
+    macro_name: &str,
+    context: &str,
+) -> Result<(Option<TokenKind>, RepetitionKind, usize), Vec<Diagnostic>> {
+    let tok1 = tokens.get(close_idx + 1).ok_or_else(|| {
+        vec![Diagnostic::error(
+            "E0152",
+            format!(
+                "expected '*' or '+' after repetition in {} of macro '{}'",
+                context, macro_name
+            ),
+            Some(tokens[close_idx].span),
+        )]
+    })?;
+
+    match &tok1.kind {
+        TokenKind::Star => Ok((None, RepetitionKind::ZeroOrMore, close_idx + 2)),
+        TokenKind::Plus => Ok((None, RepetitionKind::OneOrMore, close_idx + 2)),
+        sep_kind => {
+            let tok2 = tokens.get(close_idx + 2).ok_or_else(|| {
+                vec![Diagnostic::error(
+                    "E0152",
+                    format!(
+                        "expected '*' or '+' after repetition separator in {} of macro '{}'",
+                        context, macro_name
+                    ),
+                    Some(tok1.span),
+                )]
+            })?;
+            match &tok2.kind {
+                TokenKind::Star => {
+                    Ok((Some(sep_kind.clone()), RepetitionKind::ZeroOrMore, close_idx + 3))
+                }
+                TokenKind::Plus => {
+                    Ok((Some(sep_kind.clone()), RepetitionKind::OneOrMore, close_idx + 3))
+                }
+                _ => Err(vec![Diagnostic::error(
+                    "E0152",
+                    format!(
+                        "expected '*' or '+' after repetition separator in {} of macro '{}'",
+                        context, macro_name
+                    ),
+                    Some(tok2.span),
+                )]),
+            }
+        }
+    }
+}
+
+fn collect_pattern_vars(items: &[PatternItem], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            PatternItem::MetaVar { name, .. } => out.push(name.clone()),
+            PatternItem::Group { items, .. } | PatternItem::Repeat { items, .. } => {
+                collect_pattern_vars(items, out);
+            }
+            PatternItem::Literal(_) => {}
+        }
+    }
+}
+
 fn match_items(
     pattern: &[PatternItem],
     input: &[Token],
-    bindings: &mut HashMap<String, Vec<Token>>,
+    bindings: &mut HashMap<String, BindingValue>,
 ) -> bool {
+    match match_items_prefix(pattern, input, bindings, None) {
+        Some(consumed) => consumed == input.len(),
+        None => false,
+    }
+}
+
+fn match_items_prefix(
+    pattern: &[PatternItem],
+    input: &[Token],
+    bindings: &mut HashMap<String, BindingValue>,
+    outer_stop: Option<&TokenKind>,
+) -> Option<usize> {
     if pattern.is_empty() {
-        return input.is_empty();
+        return Some(0);
     }
 
     match &pattern[0] {
         PatternItem::Literal(expected) => {
             if let Some(tok) = input.first() {
                 if &tok.kind == expected {
-                    return match_items(&pattern[1..], &input[1..], bindings);
+                    return match_items_prefix(&pattern[1..], &input[1..], bindings, outer_stop)
+                        .map(|n| 1 + n);
                 }
             }
-            false
+            None
         }
         PatternItem::Group { open, close, items } => {
             if let Some(tok) = input.first() {
                 if &tok.kind == open {
                     if let Some(close_idx) = find_matching_delim(input, 0, open, close) {
                         let mut saved = bindings.clone();
-                        if match_items(items, &input[1..close_idx], &mut saved)
-                            && match_items(&pattern[1..], &input[close_idx + 1..], &mut saved)
-                        {
-                            *bindings = saved;
-                            return true;
+                        let inner_ok = match_items(items, &input[1..close_idx], &mut saved);
+                        if inner_ok {
+                            if let Some(rest_consumed) = match_items_prefix(
+                                &pattern[1..],
+                                &input[close_idx + 1..],
+                                &mut saved,
+                                outer_stop,
+                            ) {
+                                *bindings = saved;
+                                return Some(close_idx + 1 + rest_consumed);
+                            }
                         }
                     }
                 }
             }
-            false
+            None
+        }
+        PatternItem::Repeat { items, sep, kind } => {
+            let mut rep_vars = Vec::new();
+            collect_pattern_vars(items, &mut rep_vars);
+
+            let mut collected: HashMap<String, Vec<Vec<Token>>> = HashMap::new();
+            for v in &rep_vars {
+                collected.insert(v.clone(), Vec::new());
+            }
+
+            let mut pos = 0usize;
+            let mut count = 0usize;
+
+            loop {
+                if count == 0 && input.is_empty() {
+                    break;
+                }
+
+                let mut iter_pos = pos;
+                if count > 0 {
+                    if let Some(sep_kind) = sep {
+                        if matches!(input.get(iter_pos).map(|t| &t.kind), Some(k) if k == sep_kind) {
+                            iter_pos += 1;
+                            if iter_pos >= input.len() {
+                                pos = iter_pos;
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                let mut iter_bindings: HashMap<String, BindingValue> = HashMap::new();
+                let Some(consumed) = match_items_prefix(
+                    items,
+                    &input[iter_pos..],
+                    &mut iter_bindings,
+                    sep.as_ref(),
+                ) else {
+                    break;
+                };
+
+                if consumed == 0 && sep.is_none() && iter_pos == pos {
+                    break;
+                }
+
+                for v in &rep_vars {
+                    let entry = collected.entry(v.clone()).or_default();
+                    match iter_bindings.remove(v) {
+                        Some(BindingValue::Single(toks)) => entry.push(toks),
+                        Some(BindingValue::Repeated(nested)) => {
+                            let mut flat = Vec::new();
+                            for part in nested {
+                                flat.extend(part);
+                            }
+                            entry.push(flat);
+                        }
+                        None => entry.push(Vec::new()),
+                    }
+                }
+
+                pos = iter_pos + consumed;
+                count += 1;
+            }
+
+            // Allow a lone trailing separator (e.g., `,`) when matching an empty `*` repetition.
+            if count == 0 && *kind == RepetitionKind::ZeroOrMore {
+                if let Some(sep_kind) = sep {
+                    if matches!(input.get(pos).map(|t| &t.kind), Some(k) if k == sep_kind)
+                        && pos + 1 == input.len()
+                    {
+                        pos += 1;
+                    }
+                }
+            }
+
+            if *kind == RepetitionKind::OneOrMore && count == 0 {
+                return None;
+            }
+
+            let mut saved = bindings.clone();
+            for (v, vals) in collected {
+                saved.insert(v, BindingValue::Repeated(vals));
+            }
+
+            if let Some(rest_consumed) =
+                match_items_prefix(&pattern[1..], &input[pos..], &mut saved, outer_stop)
+            {
+                *bindings = saved;
+                return Some(pos + rest_consumed);
+            }
+            None
         }
         PatternItem::MetaVar { name, spec } => {
             if input.is_empty() {
-                return false;
+                return None;
             }
             match spec {
                 FragmentSpec::Ident => {
                     if matches!(input[0].kind, TokenKind::Ident(_)) {
                         let mut saved = bindings.clone();
-                        saved.insert(name.clone(), vec![input[0].clone()]);
-                        if match_items(&pattern[1..], &input[1..], &mut saved) {
+                        saved.insert(name.clone(), BindingValue::Single(vec![input[0].clone()]));
+                        if let Some(rest) =
+                            match_items_prefix(&pattern[1..], &input[1..], &mut saved, outer_stop)
+                        {
                             *bindings = saved;
-                            return true;
+                            return Some(1 + rest);
                         }
                     }
-                    false
+                    None
                 }
                 FragmentSpec::Lit => {
                     if is_literal(&input[0].kind) {
                         let mut saved = bindings.clone();
-                        saved.insert(name.clone(), vec![input[0].clone()]);
-                        if match_items(&pattern[1..], &input[1..], &mut saved) {
+                        saved.insert(name.clone(), BindingValue::Single(vec![input[0].clone()]));
+                        if let Some(rest) =
+                            match_items_prefix(&pattern[1..], &input[1..], &mut saved, outer_stop)
+                        {
                             *bindings = saved;
-                            return true;
+                            return Some(1 + rest);
                         }
                     }
-                    false
+                    None
                 }
                 FragmentSpec::Tt => {
                     let end = if let Some(close_kind) = matching_close(&input[0].kind) {
                         match find_matching_delim(input, 0, &input[0].kind, &close_kind) {
                             Some(close_idx) => close_idx + 1,
-                            None => return false,
+                            None => return None,
                         }
                     } else {
                         1
                     };
                     let mut saved = bindings.clone();
-                    saved.insert(name.clone(), input[..end].to_vec());
-                    if match_items(&pattern[1..], &input[end..], &mut saved) {
+                    saved.insert(name.clone(), BindingValue::Single(input[..end].to_vec()));
+                    if let Some(rest) =
+                        match_items_prefix(&pattern[1..], &input[end..], &mut saved, outer_stop)
+                    {
                         *bindings = saved;
-                        return true;
+                        return Some(end + rest);
                     }
-                    false
+                    None
                 }
                 FragmentSpec::Expr => {
                     let next_lit = match pattern.get(1) {
                         Some(PatternItem::Literal(k)) => Some(k),
-                        _ => None,
+                        _ => outer_stop,
                     };
                     let end = scan_expr_end(input, next_lit);
                     if end == 0 {
-                        return false;
+                        return None;
                     }
                     let mut saved = bindings.clone();
-                    saved.insert(name.clone(), input[..end].to_vec());
-                    if match_items(&pattern[1..], &input[end..], &mut saved) {
+                    saved.insert(name.clone(), BindingValue::Single(input[..end].to_vec()));
+                    if let Some(rest) =
+                        match_items_prefix(&pattern[1..], &input[end..], &mut saved, outer_stop)
+                    {
                         *bindings = saved;
-                        return true;
+                        return Some(end + rest);
                     }
-                    false
+                    None
                 }
                 FragmentSpec::Ty => {
                     let end = scan_ty_end(input);
                     if end == 0 {
-                        return false;
+                        return None;
                     }
                     let mut saved = bindings.clone();
-                    saved.insert(name.clone(), input[..end].to_vec());
-                    if match_items(&pattern[1..], &input[end..], &mut saved) {
+                    saved.insert(name.clone(), BindingValue::Single(input[..end].to_vec()));
+                    if let Some(rest) =
+                        match_items_prefix(&pattern[1..], &input[end..], &mut saved, outer_stop)
+                    {
                         *bindings = saved;
-                        return true;
+                        return Some(end + rest);
                     }
-                    false
+                    None
                 }
             }
         }
@@ -644,38 +885,196 @@ fn scan_ty_end(input: &[Token]) -> usize {
     i
 }
 
+fn collect_template_vars(tokens: &[Token]) -> Vec<String> {
+    let mut vars = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_dollar(&tokens[i]) {
+            if let Some(Token {
+                kind: TokenKind::Ident(name),
+                ..
+            }) = tokens.get(i + 1)
+            {
+                vars.push(name.clone());
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    vars
+}
+
+/// Expand a macro template, returning `(token, from_template)` pairs so hygiene
+/// only renames identifiers originating in the macro template itself.
 fn substitute(
     template: &[Token],
-    bindings: &HashMap<String, Vec<Token>>,
+    bindings: &HashMap<String, BindingValue>,
     call_span: Span,
-) -> Vec<Token> {
+    macro_name: &str,
+    repeat_index: Option<usize>,
+) -> Result<Vec<(Token, bool)>, Vec<Diagnostic>> {
     let mut out = Vec::with_capacity(template.len());
     let mut i = 0;
 
     while i < template.len() {
         if is_dollar(&template[i]) {
+            // Repetition expansion: `$( <inner> ) <optional sep> <* or +>`
+            if matches!(template.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen)) {
+                let close_idx = find_matching_delim(
+                    template,
+                    i + 1,
+                    &TokenKind::LParen,
+                    &TokenKind::RParen,
+                )
+                .ok_or_else(|| {
+                    vec![Diagnostic::error(
+                        "E0152",
+                        format!(
+                            "unclosed repetition delimiter '(' in template of macro '{}'",
+                            macro_name
+                        ),
+                        Some(template[i + 1].span),
+                    )]
+                })?;
+
+                let inner = &template[i + 2..close_idx];
+                let (sep, _kind, next_i) =
+                    parse_repetition_suffix(template, close_idx, macro_name, "template")?;
+
+                let mut rep_len: Option<(usize, String)> = None;
+                let referenced = collect_template_vars(inner);
+                for var_name in &referenced {
+                    if let Some(BindingValue::Repeated(vals)) = bindings.get(var_name) {
+                        match &rep_len {
+                            None => rep_len = Some((vals.len(), var_name.clone())),
+                            Some((expected_len, first_var)) => {
+                                if vals.len() != *expected_len {
+                                    return Err(vec![Diagnostic::error(
+                                        "E0152",
+                                        format!(
+                                            "mismatched repetition lengths in macro '{}': '{}' has {} item(s) but '{}' has {} item(s)",
+                                            macro_name,
+                                            first_var,
+                                            expected_len,
+                                            var_name,
+                                            vals.len()
+                                        ),
+                                        Some(call_span),
+                                    )]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let count = rep_len.map(|(n, _)| n).unwrap_or(0);
+                for iter in 0..count {
+                    if iter > 0 {
+                        if let Some(ref sep_kind) = sep {
+                            out.push((
+                                Token {
+                                    kind: sep_kind.clone(),
+                                    span: call_span,
+                                },
+                                true,
+                            ));
+                        }
+                    }
+                    let mut expanded =
+                        substitute(inner, bindings, call_span, macro_name, Some(iter))?;
+                    out.append(&mut expanded);
+                }
+
+                i = next_i;
+                continue;
+            }
+
             if let Some(Token {
                 kind: TokenKind::Ident(var_name),
                 ..
             }) = template.get(i + 1)
             {
-                if let Some(captured) = bindings.get(var_name) {
-                    for tok in captured {
-                        out.push(tok.clone());
+                if let Some(binding) = bindings.get(var_name) {
+                    match binding {
+                        BindingValue::Single(captured) => {
+                            for tok in captured {
+                                out.push((tok.clone(), false));
+                            }
+                        }
+                        BindingValue::Repeated(items) => {
+                            if let Some(idx) = repeat_index {
+                                if let Some(captured) = items.get(idx) {
+                                    for tok in captured {
+                                        out.push((tok.clone(), false));
+                                    }
+                                }
+                            } else {
+                                return Err(vec![Diagnostic::error(
+                                    "E0152",
+                                    format!(
+                                        "metavariable '{}' is still repeating in template of macro '{}'",
+                                        var_name, macro_name
+                                    ),
+                                    Some(template[i].span),
+                                )]);
+                            }
+                        }
                     }
                     i += 2;
                     continue;
                 }
             }
         }
-        out.push(Token {
-            kind: template[i].kind.clone(),
-            span: call_span,
-        });
+        out.push((
+            Token {
+                kind: template[i].kind.clone(),
+                span: call_span,
+            },
+            true,
+        ));
         i += 1;
     }
 
-    out
+    Ok(out)
+}
+
+/// Rename template-originated `let`/`var` local declarations (skipping `mut`) and their
+/// matching template-originated identifier references to `<name>__m<hygiene_id>`.
+fn apply_hygiene(tokens: Vec<(Token, bool)>, hygiene_id: u64) -> Vec<Token> {
+    let mut locals: HashSet<String> = HashSet::new();
+
+    for i in 0..tokens.len() {
+        if tokens[i].1 && matches!(tokens[i].0.kind, TokenKind::Let | TokenKind::Var) {
+            let mut j = i + 1;
+            if j < tokens.len() && tokens[j].1 && matches!(tokens[j].0.kind, TokenKind::Mut) {
+                j += 1;
+            }
+            if j < tokens.len() && tokens[j].1 {
+                if let TokenKind::Ident(ref local_name) = tokens[j].0.kind {
+                    locals.insert(local_name.clone());
+                }
+            }
+        }
+    }
+
+    if locals.is_empty() {
+        return tokens.into_iter().map(|(tok, _)| tok).collect();
+    }
+
+    tokens
+        .into_iter()
+        .map(|(mut tok, from_template)| {
+            if from_template {
+                if let TokenKind::Ident(ref name) = tok.kind {
+                    if locals.contains(name) {
+                        tok.kind = TokenKind::Ident(format!("{}__m{}", name, hygiene_id));
+                    }
+                }
+            }
+            tok
+        })
+        .collect()
 }
 
 fn is_dollar(tok: &Token) -> bool {
@@ -893,5 +1292,108 @@ mod tests {
         let mut macros = HashMap::new();
         let expanded = expand_tokens(tokens, &mut macros).expect("should leave unknown intact");
         assert_eq!(kinds(&expanded), expected);
+    }
+
+    #[test]
+    fn test_repetition_star_and_plus() {
+        let src = r#"
+            macro_rules! list {
+                ($($x:expr),*) => { [ $($x),* ] };
+            }
+            macro_rules! sum_plus {
+                ($($x:expr),+) => { 0 $(+ $x)+ };
+            }
+            let a = list!();
+            let b = list!(1, 2, 3);
+            let c = sum_plus!(4, 5, 6);
+        "#;
+        let tokens = lex_with_dollar(src);
+        let mut macros = HashMap::new();
+        let expanded = expand_tokens(tokens, &mut macros).expect("expand should succeed");
+        assert_eq!(
+            kinds(&expanded),
+            vec![
+                TokenKind::Let,
+                TokenKind::Ident("a".into()),
+                TokenKind::Eq,
+                TokenKind::LBracket,
+                TokenKind::RBracket,
+                TokenKind::Semicolon,
+                TokenKind::Let,
+                TokenKind::Ident("b".into()),
+                TokenKind::Eq,
+                TokenKind::LBracket,
+                TokenKind::Int(1),
+                TokenKind::Comma,
+                TokenKind::Int(2),
+                TokenKind::Comma,
+                TokenKind::Int(3),
+                TokenKind::RBracket,
+                TokenKind::Semicolon,
+                TokenKind::Let,
+                TokenKind::Ident("c".into()),
+                TokenKind::Eq,
+                TokenKind::Int(0),
+                TokenKind::Plus,
+                TokenKind::Int(4),
+                TokenKind::Plus,
+                TokenKind::Int(5),
+                TokenKind::Plus,
+                TokenKind::Int(6),
+                TokenKind::Semicolon,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_repetition_plus_requires_one() {
+        let src = r#"
+            macro_rules! at_least_one {
+                ($($x:expr),+) => { 0 $(+ $x)+ };
+            }
+            at_least_one!();
+        "#;
+        let tokens = lex_with_dollar(src);
+        let mut macros = HashMap::new();
+        let errs = expand_tokens(tokens, &mut macros).expect_err("empty + repetition should fail");
+        assert_eq!(errs[0].code, "E0151");
+    }
+
+    #[test]
+    fn test_hygiene_prevents_local_collision() {
+        let src = r#"
+            macro_rules! add_one {
+                ($x:expr) => { { let tmp = $x; tmp + 1 } };
+            }
+            let tmp = 99;
+            let r = add_one!(tmp);
+        "#;
+        let tokens = lex_with_dollar(src);
+        let mut macros = HashMap::new();
+        let expanded = expand_tokens(tokens, &mut macros).expect("expand should succeed");
+        assert_eq!(
+            kinds(&expanded),
+            vec![
+                TokenKind::Let,
+                TokenKind::Ident("tmp".into()),
+                TokenKind::Eq,
+                TokenKind::Int(99),
+                TokenKind::Semicolon,
+                TokenKind::Let,
+                TokenKind::Ident("r".into()),
+                TokenKind::Eq,
+                TokenKind::LBrace,
+                TokenKind::Let,
+                TokenKind::Ident("tmp__m1".into()),
+                TokenKind::Eq,
+                TokenKind::Ident("tmp".into()),
+                TokenKind::Semicolon,
+                TokenKind::Ident("tmp__m1".into()),
+                TokenKind::Plus,
+                TokenKind::Int(1),
+                TokenKind::RBrace,
+                TokenKind::Semicolon,
+            ]
+        );
     }
 }

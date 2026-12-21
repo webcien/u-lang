@@ -79,9 +79,8 @@ All 14 core modules are implemented in `stdlib/`:
 | **Language** | Enums, `match`, `if let`, `?` operator | ✅ Complete |
 | **Language** | `#[cfg]` & `[features]` | ✅ Complete |
 | **Language** | Ownership/borrow checker, partial field moves, per-field drop guards, `U_CHECK_LEAKS` | ✅ Complete |
-| **Language** | Interprocedural lifetimes | Planned |
-| **Language** | Declarative macros (`macro_rules!`: `expr`/`ident`/`lit`/`ty`/`tt`) | ✅ Complete |
-| **Language** | Macro repetitions & hygiene | Planned |
+| **Language** | Interprocedural lifetimes (`fn_ref_param_returns`, `E0407` across calls) | ✅ Complete |
+| **Language** | Declarative macros (`macro_rules!`: `expr`/`ident`/`lit`/`ty`/`tt`, `$(...),*`/`+`, hygiene) | ✅ Complete |
 | **Stdlib** | `core`, `option`, `result`, `math` (`f64` trig/sqrt/exp/ln/pow), `str` (UTF-8 helpers), `collections` | ✅ Complete |
 | **Stdlib** | `fs`, `io`, `env`, `time`, `process`, `net`, `http`, `json` | ✅ Complete |
 | **Stdlib** | `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`, `HashMap` combinators (`keys()`/`entries()`) | ✅ Complete |
@@ -94,7 +93,7 @@ All 14 core modules are implemented in `stdlib/`:
 | **Runtime** | Stackless async state machines & cooperative thread pool | ✅ Complete |
 | **Runtime** | Native GUI DSL backends | ✅ Complete |
 | **Runtime** | Textual LLVM IR backend (`--emit-llvm`, `.ll`) | ✅ Complete |
-| **Runtime** | Full LLVM lowering (structs/enums/closures) + `llc` CI verification | Planned |
+| **Runtime** | Full LLVM lowering (structs, tuples, enums/`match`, heap/`String`, closures, `dyn Trait`) + `llc` CI verify | ✅ Complete |
 | **Tooling** | `ul.toml` / `ul.lock` + `u-registry` | ✅ Complete |
 | **Tooling** | `u-lsp` (tuple `.0`/`.1` completions), `u-dap` (tuple/enum pretty formatting), VS Code extension | ✅ Complete |
 | **Tooling** | `ul doc` (Markdown/HTML), `ul repl`, `ul profile` | ✅ Complete |
@@ -112,11 +111,6 @@ All 14 core modules are implemented in `stdlib/`:
 ### Near-Term (Runtime & Stdlib Ergonomics)
 - U-Lang wrappers for actor timeouts (`u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
 - Automated VS Code `.vsix` release artifact publishing
-
-### Mid-Term (Language & Backend Depth)
-- Macro repetitions and hygiene for `macro_rules!`
-- Interprocedural lifetime analysis
-- Full LLVM IR lowering for structs, enums, and closures + `llc` CI verification
 
 ### Long-Term (Targets & v1.0 Stability)
 - Hardware validation for mobile (Android/iOS), ARM Linux, and RISC-V targets

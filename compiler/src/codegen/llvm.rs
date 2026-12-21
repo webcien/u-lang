@@ -6,8 +6,8 @@
 //! `; unsupported: ...` comment and a typed zero value so codegen never panics.
 
 use crate::ast::*;
-use crate::type_checker::TypeInfo;
-use std::collections::{HashMap, HashSet};
+use crate::type_checker::{ResolvedMethod, TypeInfo};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 struct LoopLabels {
@@ -15,16 +15,34 @@ struct LoopLabels {
     continue_label: String,
 }
 
+struct SavedFnState {
+    tmp_counter: usize,
+    alloca_counter: usize,
+    entry_allocas: Vec<String>,
+    body_lines: Vec<String>,
+    scopes: Vec<HashMap<String, (String, Type)>>,
+    loop_stack: Vec<LoopLabels>,
+    terminated: bool,
+    current_ret_type: Type,
+    current_is_main_void: bool,
+}
+
 pub struct LlvmGenerator<'a> {
     type_info: &'a TypeInfo,
+    type_decls: Vec<String>,
+    tuple_types: HashMap<String, String>,
+    trait_method_order: HashMap<String, Vec<String>>,
+    emitted_vtables: HashSet<(String, String)>,
     globals: Vec<String>,
     string_literals: HashMap<String, (String, usize)>,
     str_counter: usize,
+    closure_counter: usize,
     tmp_counter: usize,
     label_counter: usize,
     alloca_counter: usize,
     declared_externs: HashSet<String>,
     extern_decls: Vec<String>,
+    lifted_fns: String,
     fn_buf: String,
     /// Per-function state.
     entry_allocas: Vec<String>,
@@ -40,14 +58,20 @@ impl<'a> LlvmGenerator<'a> {
     pub fn new(type_info: &'a TypeInfo) -> Self {
         Self {
             type_info,
+            type_decls: Vec::new(),
+            tuple_types: HashMap::new(),
+            trait_method_order: HashMap::new(),
+            emitted_vtables: HashSet::new(),
             globals: Vec::new(),
             string_literals: HashMap::new(),
             str_counter: 0,
+            closure_counter: 0,
             tmp_counter: 0,
             label_counter: 0,
             alloca_counter: 0,
             declared_externs: HashSet::new(),
             extern_decls: Vec::new(),
+            lifted_fns: String::new(),
             fn_buf: String::new(),
             entry_allocas: Vec::new(),
             body_lines: Vec::new(),
@@ -60,6 +84,8 @@ impl<'a> LlvmGenerator<'a> {
     }
 
     pub fn generate(mut self, program: &Program) -> String {
+        self.collect_type_decls();
+
         for decl in &program.declarations {
             match decl {
                 Declaration::Function(f) => {
@@ -89,14 +115,8 @@ impl<'a> LlvmGenerator<'a> {
                         c.name, c.ty
                     );
                 }
-                Declaration::Struct(s) => {
-                    let _ = writeln!(self.fn_buf, "; unsupported: struct {}", s.name);
-                }
-                Declaration::Enum(e) => {
-                    let _ = writeln!(self.fn_buf, "; unsupported: enum {}", e.name);
-                }
-                Declaration::Trait(t) => {
-                    let _ = writeln!(self.fn_buf, "; unsupported: trait {}", t.name);
+                Declaration::Struct(_) | Declaration::Enum(_) | Declaration::Trait(_) => {
+                    // Emitted as named LLVM struct/enum/vtable types in the header.
                 }
                 Declaration::Actor(a) => {
                     let _ = writeln!(self.fn_buf, "; unsupported: actor {}", a.name);
@@ -112,9 +132,20 @@ impl<'a> LlvmGenerator<'a> {
         out.push_str("; U-Lang LLVM IR output\n\n");
         out.push_str("declare i32 @printf(ptr, ...)\n");
         out.push_str("declare i32 @puts(ptr)\n");
+        out.push_str("declare ptr @malloc(i64)\n");
+        out.push_str("declare void @free(ptr)\n");
+        out.push_str("declare i64 @strlen(ptr)\n");
+        out.push_str("declare ptr @memcpy(ptr, ptr, i64)\n");
         for ext in &self.extern_decls {
             out.push_str(ext);
             out.push('\n');
+        }
+        if !self.type_decls.is_empty() {
+            out.push('\n');
+            for td in &self.type_decls {
+                out.push_str(td);
+                out.push('\n');
+            }
         }
         if !self.globals.is_empty() {
             out.push('\n');
@@ -124,8 +155,204 @@ impl<'a> LlvmGenerator<'a> {
             }
         }
         out.push('\n');
+        if !self.lifted_fns.is_empty() {
+            out.push_str(&self.lifted_fns);
+        }
         out.push_str(&self.fn_buf);
         out
+    }
+
+    fn collect_type_decls(&mut self) {
+        // Structs in deterministic order.
+        let mut struct_names: Vec<&String> = self.type_info.structs.keys().collect();
+        struct_names.sort();
+        for name in struct_names {
+            if let Some(info) = self.type_info.structs.get(name) {
+                let safe = Self::sanitize_ident(name);
+                let fields: Vec<&str> = info.fields.iter().map(|(_, t)| Self::llvm_type(t)).collect();
+                if fields.is_empty() {
+                    self.type_decls.push(format!("%struct.{} = type {{}}", safe));
+                } else {
+                    self.type_decls
+                        .push(format!("%struct.{} = type {{ {} }}", safe, fields.join(", ")));
+                }
+            }
+        }
+
+        // Enums in deterministic order: { i32 tag, ptr payload }.
+        let mut enum_names: Vec<&String> = self.type_info.enums.keys().collect();
+        enum_names.sort();
+        for name in enum_names {
+            let safe = Self::sanitize_ident(name);
+            self.type_decls
+                .push(format!("%enum.{} = type {{ i32, ptr }}", safe));
+        }
+
+        // Traits in deterministic order: vtable + dyn fat pointer.
+        let mut trait_names: Vec<&String> = self.type_info.traits.keys().collect();
+        trait_names.sort();
+        for name in trait_names {
+            if let Some(info) = self.type_info.traits.get(name) {
+                let safe = Self::sanitize_ident(name);
+                let mut method_names: Vec<String> = info.methods.keys().cloned().collect();
+                method_names.sort();
+                if method_names.is_empty() {
+                    self.type_decls.push(format!("%vtbl.{} = type {{}}", safe));
+                } else {
+                    let slots: Vec<&str> = method_names.iter().map(|_| "ptr").collect();
+                    self.type_decls
+                        .push(format!("%vtbl.{} = type {{ {} }}", safe, slots.join(", ")));
+                }
+                self.type_decls
+                    .push(format!("%dyn.{} = type {{ ptr, ptr }}", safe));
+                self.trait_method_order.insert(name.clone(), method_names);
+            }
+        }
+
+        // Tuples collected across type_info.
+        for ty in self.type_info.expr_types.values() {
+            self.register_tuples_in_type(ty);
+        }
+        for ty in self.type_info.var_types.values() {
+            self.register_tuples_in_type(ty);
+        }
+        for ty in self.type_info.consts.values() {
+            self.register_tuples_in_type(ty);
+        }
+        for info in self.type_info.structs.values() {
+            for (_, ty) in &info.fields {
+                self.register_tuples_in_type(ty);
+            }
+        }
+        for info in self.type_info.enums.values() {
+            for v in &info.variants {
+                if let Some(ty) = &v.payload {
+                    self.register_tuples_in_type(ty);
+                }
+            }
+        }
+        for sig in self.type_info.functions.values() {
+            for p in &sig.params {
+                self.register_tuples_in_type(p);
+            }
+            self.register_tuples_in_type(&sig.return_type);
+        }
+        for m in self.type_info.methods.values() {
+            for p in &m.params {
+                self.register_tuples_in_type(&p.ty);
+            }
+            self.register_tuples_in_type(&m.return_type);
+        }
+        for c in self.type_info.closure_info.values() {
+            for p in &c.params {
+                self.register_tuples_in_type(&p.ty);
+            }
+            for (_, ty) in &c.captures {
+                self.register_tuples_in_type(ty);
+            }
+            self.register_tuples_in_type(&c.return_type);
+        }
+
+        // Emit collected tuple type definitions deterministically.
+        let sorted_tuples: BTreeMap<String, String> = self
+            .tuple_types
+            .iter()
+            .map(|(k, v)| (v.clone(), k.clone()))
+            .collect();
+        for (tup_name, sig) in sorted_tuples {
+            if sig.is_empty() {
+                self.type_decls.push(format!("{} = type {{}}", tup_name));
+            } else {
+                self.type_decls
+                    .push(format!("{} = type {{ {} }}", tup_name, sig));
+            }
+        }
+    }
+
+    fn register_tuples_in_type(&mut self, ty: &Type) {
+        match ty {
+            Type::Tuple(elems) => {
+                for e in elems {
+                    self.register_tuples_in_type(e);
+                }
+                let _ = self.tuple_type_name(elems);
+            }
+            Type::Ref { inner, .. }
+            | Type::Box(inner)
+            | Type::Vec(inner)
+            | Type::Future(inner) => {
+                self.register_tuples_in_type(inner);
+            }
+            Type::HashMap(k, v) => {
+                self.register_tuples_in_type(k);
+                self.register_tuples_in_type(v);
+            }
+            Type::Generic { args, .. } => {
+                for a in args {
+                    self.register_tuples_in_type(a);
+                }
+            }
+            Type::Function { params, ret } => {
+                for p in params {
+                    self.register_tuples_in_type(p);
+                }
+                self.register_tuples_in_type(ret);
+            }
+            _ => {}
+        }
+    }
+
+    fn tuple_type_name(&mut self, elems: &[Type]) -> String {
+        let sig = elems
+            .iter()
+            .map(Self::llvm_type)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(existing) = self.tuple_types.get(&sig) {
+            return existing.clone();
+        }
+        let suffix = if elems.is_empty() {
+            "empty".to_string()
+        } else {
+            elems
+                .iter()
+                .map(Self::llvm_type)
+                .collect::<Vec<_>>()
+                .join("_")
+        };
+        let name = format!("%tup.{}", suffix);
+        self.tuple_types.insert(sig, name.clone());
+        name
+    }
+
+    fn ensure_tuple_type(&mut self, elems: &[Type]) -> String {
+        let sig = elems
+            .iter()
+            .map(Self::llvm_type)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let existed = self.tuple_types.contains_key(&sig);
+        let name = self.tuple_type_name(elems);
+        if !existed {
+            if sig.is_empty() {
+                self.type_decls.push(format!("{} = type {{}}", name));
+            } else {
+                self.type_decls
+                    .push(format!("{} = type {{ {} }}", name, sig));
+            }
+        }
+        name
+    }
+
+    fn llvm_type_size(ty: &Type) -> u64 {
+        match ty {
+            Type::I32 => 4,
+            Type::I64 => 8,
+            Type::F64 => 8,
+            Type::Bool => 1,
+            Type::Void => 0,
+            _ => 8,
+        }
     }
 
     fn llvm_type(ty: &Type) -> &'static str {
@@ -289,12 +516,57 @@ impl<'a> LlvmGenerator<'a> {
     }
 
     fn alloc_temp_slot(&mut self, prefix: &str, ty: &Type) -> String {
+        let llvm_ty = Self::llvm_type(ty);
+        self.alloc_typed_slot(prefix, llvm_ty)
+    }
+
+    fn alloc_typed_slot(&mut self, prefix: &str, llvm_ty: &str) -> String {
         let reg = format!("%{}.slot.{}", prefix, self.alloca_counter);
         self.alloca_counter += 1;
-        let llvm_ty = Self::llvm_type(ty);
         self.entry_allocas
             .push(format!("  {} = alloca {}", reg, llvm_ty));
         reg
+    }
+
+    fn save_fn_state(&mut self) -> SavedFnState {
+        SavedFnState {
+            tmp_counter: self.tmp_counter,
+            alloca_counter: self.alloca_counter,
+            entry_allocas: std::mem::take(&mut self.entry_allocas),
+            body_lines: std::mem::take(&mut self.body_lines),
+            scopes: std::mem::take(&mut self.scopes),
+            loop_stack: std::mem::take(&mut self.loop_stack),
+            terminated: self.terminated,
+            current_ret_type: std::mem::replace(&mut self.current_ret_type, Type::Void),
+            current_is_main_void: self.current_is_main_void,
+        }
+    }
+
+    fn restore_fn_state(&mut self, state: SavedFnState) {
+        self.tmp_counter = state.tmp_counter;
+        self.alloca_counter = state.alloca_counter;
+        self.entry_allocas = state.entry_allocas;
+        self.body_lines = state.body_lines;
+        self.scopes = state.scopes;
+        self.loop_stack = state.loop_stack;
+        self.terminated = state.terminated;
+        self.current_ret_type = state.current_ret_type;
+        self.current_is_main_void = state.current_is_main_void;
+    }
+
+    fn unwrap_ref_type(ty: &Type) -> &Type {
+        match ty {
+            Type::Ref { inner, .. } => Self::unwrap_ref_type(inner),
+            other => other,
+        }
+    }
+
+    fn extract_named_type(ty: &Type) -> Option<&str> {
+        match Self::unwrap_ref_type(ty) {
+            Type::Named(n) => Some(n.as_str()),
+            Type::Generic { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
     }
 
     fn lookup_local(&self, name: &str) -> Option<(String, Type)> {
@@ -317,6 +589,35 @@ impl<'a> LlvmGenerator<'a> {
             ExprKind::Literal(Literal::Str(_)) => Type::Str,
             ExprKind::Literal(Literal::Null) => Type::Ptr,
             ExprKind::Cast { ty, .. } => ty.clone(),
+            ExprKind::StructInit { name, .. } => Type::Named(name.clone()),
+            ExprKind::EnumInit { enum_name, .. } => Type::Named(enum_name.clone()),
+            ExprKind::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.expr_type(e)).collect()),
+            ExprKind::Borrow { mutable, operand } => Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.expr_type(operand)),
+            },
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => Type::Function {
+                params: params.iter().map(|p| p.ty.clone()).collect(),
+                ret: Box::new(
+                    return_type
+                        .clone()
+                        .unwrap_or_else(|| self.expr_type(body)),
+                ),
+            },
+            ExprKind::Call { callee, .. } => match callee.as_str() {
+                "string_from" | "string_concat" => Type::OwnedStr,
+                "string_len" => Type::I64,
+                _ => self
+                    .type_info
+                    .functions
+                    .get(callee)
+                    .map(|s| s.return_type.clone())
+                    .unwrap_or(Type::I32),
+            },
             _ => Type::I32,
         }
     }
@@ -416,8 +717,20 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!("store {} {}, ptr {}", llvm_ty, coerced, addr));
                 }
             }
-            StmtKind::LetTuple { .. } => {
-                self.emit_comment("unsupported: let tuple destructuring");
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                let (val, val_ty) = self.gen_expr(value);
+                let tup_ty = self
+                    .type_info
+                    .var_types
+                    .get(&stmt.id)
+                    .cloned()
+                    .or_else(|| ty.clone())
+                    .unwrap_or(val_ty);
+                self.bind_tuple_patterns(&val, &tup_ty, bindings);
             }
             StmtKind::Assign { target, value } => match &target.kind {
                 ExprKind::Ident(name) => {
@@ -593,8 +906,8 @@ impl<'a> LlvmGenerator<'a> {
             StmtKind::ForEach { .. } => {
                 self.emit_comment("unsupported: for-each loop");
             }
-            StmtKind::Match { .. } => {
-                self.emit_comment("unsupported: match statement");
+            StmtKind::Match { scrutinee, arms } => {
+                self.gen_match_stmt(scrutinee, arms);
             }
             StmtKind::Return(expr_opt) => {
                 if self.current_is_main_void {
@@ -648,6 +961,16 @@ impl<'a> LlvmGenerator<'a> {
     }
 
     fn gen_expr(&mut self, expr: &Expression) -> (String, Type) {
+        let (val, ty) = self.gen_expr_inner(expr);
+        if let Some((concrete, trait_name, _is_mut)) =
+            self.type_info.dyn_coercions.get(&expr.id).cloned()
+        {
+            return self.emit_dyn_coerce(&val, &concrete, &trait_name);
+        }
+        (val, ty)
+    }
+
+    fn gen_expr_inner(&mut self, expr: &Expression) -> (String, Type) {
         if self.terminated {
             let ty = self.expr_type(expr);
             return (Self::zero_value(&ty).to_string(), ty);
@@ -692,13 +1015,13 @@ impl<'a> LlvmGenerator<'a> {
             }
             ExprKind::Binary { left, op, right } => self.gen_binary(expr.id, left, *op, right),
             ExprKind::Unary { op, operand } => self.gen_unary(expr.id, *op, operand),
-            ExprKind::Call { callee, args, .. } => {
-                if callee == "print" || callee == "println" {
-                    self.gen_print(args)
-                } else {
-                    self.gen_call(expr.id, callee, args)
-                }
-            }
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
+                "print" | "println" => self.gen_print(args),
+                "string_from" => self.gen_string_from(args),
+                "string_len" => self.gen_string_len(expr.id, args),
+                "string_concat" => self.gen_string_concat(args),
+                _ => self.gen_call(expr.id, callee, args),
+            },
             ExprKind::Cast { expr: inner, ty } => {
                 let (val, from_ty) = self.gen_expr(inner);
                 let res = self.coerce_value(&val, &from_ty, ty);
@@ -772,35 +1095,100 @@ impl<'a> LlvmGenerator<'a> {
                 }
             }
             ExprKind::FormatString { .. } => self.unsupported_expr(expr, "format string"),
-            ExprKind::SelfValue => self.unsupported_expr(expr, "self"),
-            ExprKind::StructInit { name, .. } => {
-                self.unsupported_expr(expr, &format!("struct init {}", name))
+            ExprKind::SelfValue => {
+                if let Some((addr, ty)) = self.lookup_local("self") {
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = load {}, ptr {}",
+                        tmp,
+                        Self::llvm_type(&ty),
+                        addr
+                    ));
+                    (tmp, ty)
+                } else {
+                    self.unsupported_expr(expr, "self")
+                }
             }
+            ExprKind::StructInit { name, fields, .. } => self.gen_struct_init(name, fields),
             ExprKind::EnumInit {
                 enum_name,
                 variant_name,
+                payload,
                 ..
-            } => self.unsupported_expr(expr, &format!("enum init {}::{}", enum_name, variant_name)),
-            ExprKind::Borrow { .. } => self.unsupported_expr(expr, "borrow"),
-            ExprKind::CallExpr { .. } => self.unsupported_expr(expr, "indirect call"),
-            ExprKind::Closure { .. } => self.unsupported_expr(expr, "closure"),
-            ExprKind::MethodCall { method, .. } => {
-                self.unsupported_expr(expr, &format!("method call {}", method))
+            } => self.gen_enum_init(enum_name, variant_name, payload.as_deref()),
+            ExprKind::Borrow { operand, mutable } => {
+                if let ExprKind::Ident(name) = &operand.kind {
+                    if let Some((addr, ty)) = self.lookup_local(name) {
+                        if Self::llvm_type(&ty) == "ptr" {
+                            let tmp = self.next_tmp();
+                            self.emit_line(format!("{} = load ptr, ptr {}", tmp, addr));
+                            return (
+                                tmp,
+                                Type::Ref {
+                                    mutable: *mutable,
+                                    inner: Box::new(ty),
+                                },
+                            );
+                        } else {
+                            return (
+                                addr,
+                                Type::Ref {
+                                    mutable: *mutable,
+                                    inner: Box::new(ty),
+                                },
+                            );
+                        }
+                    }
+                }
+                let (val, ty) = self.gen_expr(operand);
+                if Self::llvm_type(&ty) == "ptr" {
+                    (
+                        val,
+                        Type::Ref {
+                            mutable: *mutable,
+                            inner: Box::new(ty),
+                        },
+                    )
+                } else {
+                    let slot = self.alloc_temp_slot("borrow", &ty);
+                    self.emit_line(format!(
+                        "store {} {}, ptr {}",
+                        Self::llvm_type(&ty),
+                        val,
+                        slot
+                    ));
+                    (
+                        slot,
+                        Type::Ref {
+                            mutable: *mutable,
+                            inner: Box::new(ty),
+                        },
+                    )
+                }
             }
-            ExprKind::FieldAccess { field, .. } => {
-                self.unsupported_expr(expr, &format!("field access {}", field))
+            ExprKind::CallExpr { callee, args } => self.gen_call_expr(expr.id, callee, args),
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => self.gen_closure(expr.id, params, return_type.as_ref(), body),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.gen_method_call(expr.id, receiver, method, args),
+            ExprKind::FieldAccess { receiver, field } => {
+                self.gen_field_access(expr, receiver, field)
             }
-            ExprKind::Tuple(_) => self.unsupported_expr(expr, "tuple"),
-            ExprKind::TupleIndex { index, .. } => {
-                self.unsupported_expr(expr, &format!("tuple index {}", index))
-            }
+            ExprKind::Tuple(elems) => self.gen_tuple(elems),
+            ExprKind::TupleIndex { receiver, index } => self.gen_tuple_index(expr, receiver, *index),
             ExprKind::Index { .. } => self.unsupported_expr(expr, "index"),
             ExprKind::Spawn { actor_name } => {
                 self.unsupported_expr(expr, &format!("spawn {}", actor_name))
             }
             ExprKind::Await(_) => self.unsupported_expr(expr, "await"),
             ExprKind::Try(_) => self.unsupported_expr(expr, "try (?)"),
-            ExprKind::Match { .. } => self.unsupported_expr(expr, "match expr"),
+            ExprKind::Match { scrutinee, arms } => self.gen_match_expr(expr, scrutinee, arms),
         }
     }
 
@@ -1178,6 +1566,1188 @@ impl<'a> LlvmGenerator<'a> {
         }
     }
 
+    fn gen_struct_init(
+        &mut self,
+        name: &str,
+        fields: &[(String, Expression)],
+    ) -> (String, Type) {
+        let safe = Self::sanitize_ident(name);
+        let struct_llvm = format!("%struct.{}", safe);
+        let struct_info = self.type_info.structs.get(name).cloned();
+        let slot = self.alloc_typed_slot("struct", &struct_llvm);
+
+        for (pos, (fname, fexpr)) in fields.iter().enumerate() {
+            let (val, val_ty) = self.gen_expr(fexpr);
+            let (idx, target_ty) = struct_info
+                .as_ref()
+                .and_then(|s| {
+                    s.fields
+                        .iter()
+                        .position(|(n, _)| n == fname)
+                        .map(|i| (i, s.fields[i].1.clone()))
+                })
+                .unwrap_or((pos, val_ty.clone()));
+            if target_ty != Type::Void {
+                let coerced = self.coerce_value(&val, &val_ty, &target_ty);
+                let gep = self.next_tmp();
+                self.emit_line(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                    gep, struct_llvm, slot, idx
+                ));
+                self.emit_line(format!(
+                    "store {} {}, ptr {}",
+                    Self::llvm_type(&target_ty),
+                    coerced,
+                    gep
+                ));
+            }
+        }
+        (slot, Type::Named(name.to_string()))
+    }
+
+    fn gen_field_access(
+        &mut self,
+        expr: &Expression,
+        receiver: &Expression,
+        field: &str,
+    ) -> (String, Type) {
+        let (recv_val, recv_ty) = self.gen_expr(receiver);
+        let struct_name = match Self::extract_named_type(&recv_ty) {
+            Some(n) => n.to_string(),
+            None => {
+                return self.unsupported_expr(expr, &format!("field access {}", field));
+            }
+        };
+        let field_entry = self.type_info.structs.get(&struct_name).and_then(|s| {
+            s.fields
+                .iter()
+                .position(|(n, _)| n == field)
+                .map(|i| (i, s.fields[i].1.clone()))
+        });
+        let (idx, field_ty) = match field_entry {
+            Some(entry) => entry,
+            None => {
+                return self.unsupported_expr(expr, &format!("field access {}", field));
+            }
+        };
+        let struct_llvm = format!("%struct.{}", Self::sanitize_ident(&struct_name));
+        let gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+            gep, struct_llvm, recv_val, idx
+        ));
+        if field_ty == Type::Void {
+            ("".to_string(), Type::Void)
+        } else {
+            let tmp = self.next_tmp();
+            self.emit_line(format!(
+                "{} = load {}, ptr {}",
+                tmp,
+                Self::llvm_type(&field_ty),
+                gep
+            ));
+            (tmp, field_ty)
+        }
+    }
+
+    fn gen_tuple(&mut self, elems: &[Expression]) -> (String, Type) {
+        let mut vals = Vec::with_capacity(elems.len());
+        let mut elem_tys = Vec::with_capacity(elems.len());
+        for e in elems {
+            let (v, t) = self.gen_expr(e);
+            elem_tys.push(t.clone());
+            vals.push((v, t));
+        }
+        let tup_llvm = self.ensure_tuple_type(&elem_tys);
+        let slot = self.alloc_typed_slot("tup", &tup_llvm);
+        for (i, (v, t)) in vals.iter().enumerate() {
+            if *t != Type::Void {
+                let gep = self.next_tmp();
+                self.emit_line(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                    gep, tup_llvm, slot, i
+                ));
+                self.emit_line(format!("store {} {}, ptr {}", Self::llvm_type(t), v, gep));
+            }
+        }
+        (slot, Type::Tuple(elem_tys))
+    }
+
+    fn gen_tuple_index(
+        &mut self,
+        expr: &Expression,
+        receiver: &Expression,
+        index: usize,
+    ) -> (String, Type) {
+        let (recv_val, recv_ty) = self.gen_expr(receiver);
+        let elem_tys = match Self::unwrap_ref_type(&recv_ty) {
+            Type::Tuple(tys) => tys.clone(),
+            _ => {
+                return self.unsupported_expr(expr, &format!("tuple index {}", index));
+            }
+        };
+        let tup_llvm = self.ensure_tuple_type(&elem_tys);
+        let elem_ty = elem_tys.get(index).cloned().unwrap_or(Type::I32);
+        let gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+            gep, tup_llvm, recv_val, index
+        ));
+        if elem_ty == Type::Void {
+            ("".to_string(), Type::Void)
+        } else {
+            let tmp = self.next_tmp();
+            self.emit_line(format!(
+                "{} = load {}, ptr {}",
+                tmp,
+                Self::llvm_type(&elem_ty),
+                gep
+            ));
+            (tmp, elem_ty)
+        }
+    }
+
+    fn bind_tuple_patterns(&mut self, tup_ptr: &str, tup_ty: &Type, bindings: &[TuplePattern]) {
+        let elem_tys = match Self::unwrap_ref_type(tup_ty) {
+            Type::Tuple(tys) => tys.clone(),
+            _ => {
+                self.emit_comment("unsupported: non-tuple destructuring target");
+                return;
+            }
+        };
+        let tup_llvm = self.ensure_tuple_type(&elem_tys);
+        for (i, pat) in bindings.iter().enumerate() {
+            let elem_ty = elem_tys.get(i).cloned().unwrap_or(Type::I32);
+            match pat {
+                TuplePattern::Wildcard => {}
+                TuplePattern::Ident { name, .. } => {
+                    let addr = self.alloc_local(name, &elem_ty);
+                    if elem_ty != Type::Void {
+                        let gep = self.next_tmp();
+                        self.emit_line(format!(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                            gep, tup_llvm, tup_ptr, i
+                        ));
+                        let loaded = self.next_tmp();
+                        let llvm_ty = Self::llvm_type(&elem_ty);
+                        self.emit_line(format!("{} = load {}, ptr {}", loaded, llvm_ty, gep));
+                        self.emit_line(format!("store {} {}, ptr {}", llvm_ty, loaded, addr));
+                    }
+                }
+                TuplePattern::Tuple(sub_pats) => {
+                    let gep = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                        gep, tup_llvm, tup_ptr, i
+                    ));
+                    let sub_ptr = self.next_tmp();
+                    self.emit_line(format!("{} = load ptr, ptr {}", sub_ptr, gep));
+                    self.bind_tuple_patterns(&sub_ptr, &elem_ty, sub_pats);
+                }
+            }
+        }
+    }
+
+    fn gen_enum_init(
+        &mut self,
+        enum_name: &str,
+        variant_name: &str,
+        payload: Option<&Expression>,
+    ) -> (String, Type) {
+        let safe = Self::sanitize_ident(enum_name);
+        let enum_llvm = format!("%enum.{}", safe);
+        let variant_info = self
+            .type_info
+            .enums
+            .get(enum_name)
+            .and_then(|e| e.variants.iter().find(|v| v.name == variant_name).cloned());
+        let (tag, expected_payload) = match variant_info {
+            Some(v) => (v.tag, v.payload),
+            None => (0, None),
+        };
+        let slot = self.alloc_typed_slot("enum", &enum_llvm);
+
+        let tag_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+            tag_gep, enum_llvm, slot
+        ));
+        self.emit_line(format!("store i32 {}, ptr {}", tag, tag_gep));
+
+        let pay_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+            pay_gep, enum_llvm, slot
+        ));
+
+        if let Some(p_expr) = payload {
+            let (pval, pval_ty) = self.gen_expr(p_expr);
+            let target_ty = expected_payload.unwrap_or_else(|| pval_ty.clone());
+            let size = Self::llvm_type_size(&target_ty).max(1);
+            let heap_ptr = self.next_tmp();
+            self.emit_line(format!("{} = call ptr @malloc(i64 {})", heap_ptr, size));
+            if target_ty != Type::Void {
+                let coerced = self.coerce_value(&pval, &pval_ty, &target_ty);
+                self.emit_line(format!(
+                    "store {} {}, ptr {}",
+                    Self::llvm_type(&target_ty),
+                    coerced,
+                    heap_ptr
+                ));
+            }
+            self.emit_line(format!("store ptr {}, ptr {}", heap_ptr, pay_gep));
+        } else {
+            self.emit_line(format!("store ptr null, ptr {}", pay_gep));
+        }
+
+        (slot, Type::Named(enum_name.to_string()))
+    }
+
+    fn resolve_enum_arm_info(
+        &self,
+        scrut_ty: &Type,
+        pattern: &MatchPattern,
+        arm_id: Option<NodeId>,
+    ) -> Option<(String, usize, Option<Type>)> {
+        if let Some(id) = arm_id {
+            if let Some((ename, Some(tag), bind_ty)) = self.type_info.match_arm_info.get(&id) {
+                return Some((ename.clone(), *tag, bind_ty.clone()));
+            }
+        }
+        if let MatchPattern::Variant {
+            enum_name,
+            variant_name,
+            ..
+        } = pattern
+        {
+            let ename = enum_name
+                .as_deref()
+                .or_else(|| Self::extract_named_type(scrut_ty))?;
+            let einfo = self.type_info.enums.get(ename)?;
+            let vinfo = einfo.variants.iter().find(|v| v.name == *variant_name)?;
+            return Some((ename.to_string(), vinfo.tag, vinfo.payload.clone()));
+        }
+        None
+    }
+
+    fn gen_pattern_match_cond(
+        &mut self,
+        scrut_val: &str,
+        scrut_ty: &Type,
+        pattern: &MatchPattern,
+        arm_id: Option<NodeId>,
+    ) -> String {
+        match pattern {
+            MatchPattern::Wildcard | MatchPattern::Ident(_) => "true".to_string(),
+            MatchPattern::Literal(lit) => match lit {
+                Literal::Int(v) => {
+                    let cmp_ty = if matches!(scrut_ty, Type::I64) {
+                        Type::I64
+                    } else {
+                        Type::I32
+                    };
+                    let sc = self.coerce_value(scrut_val, scrut_ty, &cmp_ty);
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = icmp eq {} {}, {}",
+                        tmp,
+                        Self::llvm_type(&cmp_ty),
+                        sc,
+                        v
+                    ));
+                    tmp
+                }
+                Literal::Bool(b) => {
+                    let sb = self.coerce_to_bool(scrut_val, scrut_ty);
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = icmp eq i1 {}, {}",
+                        tmp,
+                        sb,
+                        if *b { "true" } else { "false" }
+                    ));
+                    tmp
+                }
+                Literal::Str(s) => {
+                    let (sym, _) = self.intern_string(s);
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!("{} = icmp eq ptr {}, {}", tmp, scrut_val, sym));
+                    tmp
+                }
+                Literal::Null => {
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!("{} = icmp eq ptr {}, null", tmp, scrut_val));
+                    tmp
+                }
+                Literal::Float(v) => {
+                    let sc = self.coerce_value(scrut_val, scrut_ty, &Type::F64);
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = fcmp oeq double {}, {}",
+                        tmp,
+                        sc,
+                        Self::format_float(*v)
+                    ));
+                    tmp
+                }
+            },
+            MatchPattern::Variant { .. } => {
+                if let Some((ename, tag, _)) =
+                    self.resolve_enum_arm_info(scrut_ty, pattern, arm_id)
+                {
+                    let enum_llvm = format!("%enum.{}", Self::sanitize_ident(&ename));
+                    let tag_gep = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+                        tag_gep, enum_llvm, scrut_val
+                    ));
+                    let tag_val = self.next_tmp();
+                    self.emit_line(format!("{} = load i32, ptr {}", tag_val, tag_gep));
+                    let cmp = self.next_tmp();
+                    self.emit_line(format!("{} = icmp eq i32 {}, {}", cmp, tag_val, tag));
+                    cmp
+                } else {
+                    self.emit_comment("unsupported: unresolved enum variant pattern");
+                    "false".to_string()
+                }
+            }
+            MatchPattern::Tuple(sub_pats) => {
+                let elem_tys = match Self::unwrap_ref_type(scrut_ty) {
+                    Type::Tuple(tys) => tys.clone(),
+                    _ => {
+                        self.emit_comment("unsupported: tuple pattern on non-tuple");
+                        return "false".to_string();
+                    }
+                };
+                let tup_llvm = self.ensure_tuple_type(&elem_tys);
+                let mut acc: Option<String> = None;
+                for (i, sub_pat) in sub_pats.iter().enumerate() {
+                    if matches!(sub_pat, MatchPattern::Wildcard | MatchPattern::Ident(_)) {
+                        continue;
+                    }
+                    let elem_ty = elem_tys.get(i).cloned().unwrap_or(Type::I32);
+                    let gep = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                        gep, tup_llvm, scrut_val, i
+                    ));
+                    let ev = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = load {}, ptr {}",
+                        ev,
+                        Self::llvm_type(&elem_ty),
+                        gep
+                    ));
+                    let sub_cond = self.gen_pattern_match_cond(&ev, &elem_ty, sub_pat, None);
+                    acc = Some(match acc {
+                        None => sub_cond,
+                        Some(prev) => {
+                            let combined = self.next_tmp();
+                            self.emit_line(format!(
+                                "{} = and i1 {}, {}",
+                                combined, prev, sub_cond
+                            ));
+                            combined
+                        }
+                    });
+                }
+                acc.unwrap_or_else(|| "true".to_string())
+            }
+        }
+    }
+
+    fn bind_match_pattern(
+        &mut self,
+        scrut_val: &str,
+        scrut_ty: &Type,
+        pattern: &MatchPattern,
+        arm_id: Option<NodeId>,
+    ) {
+        match pattern {
+            MatchPattern::Wildcard | MatchPattern::Literal(_) => {}
+            MatchPattern::Ident(name) => {
+                let addr = self.alloc_local(name, scrut_ty);
+                if *scrut_ty != Type::Void {
+                    self.emit_line(format!(
+                        "store {} {}, ptr {}",
+                        Self::llvm_type(scrut_ty),
+                        scrut_val,
+                        addr
+                    ));
+                }
+            }
+            MatchPattern::Variant {
+                binding: Some(bname),
+                ..
+            } => {
+                if let Some((ename, _, Some(bind_ty))) =
+                    self.resolve_enum_arm_info(scrut_ty, pattern, arm_id)
+                {
+                    let enum_llvm = format!("%enum.{}", Self::sanitize_ident(&ename));
+                    let pay_gep = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                        pay_gep, enum_llvm, scrut_val
+                    ));
+                    let pay_ptr = self.next_tmp();
+                    self.emit_line(format!("{} = load ptr, ptr {}", pay_ptr, pay_gep));
+                    let addr = self.alloc_local(bname, &bind_ty);
+                    if bind_ty != Type::Void {
+                        let llvm_ty = Self::llvm_type(&bind_ty);
+                        let loaded = self.next_tmp();
+                        self.emit_line(format!("{} = load {}, ptr {}", loaded, llvm_ty, pay_ptr));
+                        self.emit_line(format!("store {} {}, ptr {}", llvm_ty, loaded, addr));
+                    }
+                }
+            }
+            MatchPattern::Variant { binding: None, .. } => {}
+            MatchPattern::Tuple(sub_pats) => {
+                if let Type::Tuple(elem_tys) = Self::unwrap_ref_type(scrut_ty) {
+                    let elem_tys = elem_tys.clone();
+                    let tup_llvm = self.ensure_tuple_type(&elem_tys);
+                    for (i, sub_pat) in sub_pats.iter().enumerate() {
+                        if matches!(sub_pat, MatchPattern::Wildcard | MatchPattern::Literal(_)) {
+                            continue;
+                        }
+                        let elem_ty = elem_tys.get(i).cloned().unwrap_or(Type::I32);
+                        let gep = self.next_tmp();
+                        self.emit_line(format!(
+                            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                            gep, tup_llvm, scrut_val, i
+                        ));
+                        let ev = self.next_tmp();
+                        self.emit_line(format!(
+                            "{} = load {}, ptr {}",
+                            ev,
+                            Self::llvm_type(&elem_ty),
+                            gep
+                        ));
+                        self.bind_match_pattern(&ev, &elem_ty, sub_pat, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn gen_match_stmt(&mut self, scrutinee: &Expression, arms: &[MatchArm]) {
+        let (scrut_val, scrut_ty) = self.gen_expr(scrutinee);
+        let merge_lbl = self.next_label("match.end");
+
+        for arm in arms {
+            if self.terminated {
+                break;
+            }
+            let arm_lbl = self.next_label("match.arm");
+            let next_lbl = self.next_label("match.next");
+            let cond =
+                self.gen_pattern_match_cond(&scrut_val, &scrut_ty, &arm.pattern, Some(arm.id));
+            if cond == "true" {
+                self.emit_line(format!("br label %{}", arm_lbl));
+                self.terminated = true;
+            } else {
+                self.emit_line(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    cond, arm_lbl, next_lbl
+                ));
+            }
+
+            self.emit_label(&arm_lbl);
+            self.scopes.push(HashMap::new());
+            self.bind_match_pattern(&scrut_val, &scrut_ty, &arm.pattern, Some(arm.id));
+            for s in &arm.body {
+                self.gen_stmt(s);
+            }
+            self.scopes.pop();
+            if !self.terminated {
+                self.emit_line(format!("br label %{}", merge_lbl));
+            }
+
+            if cond == "true" {
+                self.terminated = true;
+                break;
+            }
+            self.emit_label(&next_lbl);
+        }
+
+        if !self.terminated {
+            self.emit_line(format!("br label %{}", merge_lbl));
+        }
+        self.emit_label(&merge_lbl);
+    }
+
+    fn gen_match_expr(
+        &mut self,
+        expr: &Expression,
+        scrutinee: &Expression,
+        arms: &[MatchExprArm],
+    ) -> (String, Type) {
+        let res_ty = self.expr_type(expr);
+        let llvm_res_ty = Self::llvm_type(&res_ty);
+        let (scrut_val, scrut_ty) = self.gen_expr(scrutinee);
+        let slot = if res_ty != Type::Void {
+            Some(self.alloc_temp_slot("match", &res_ty))
+        } else {
+            None
+        };
+        let merge_lbl = self.next_label("match.end");
+
+        for arm in arms {
+            if self.terminated {
+                break;
+            }
+            let arm_lbl = self.next_label("match.arm");
+            let next_lbl = self.next_label("match.next");
+            let cond =
+                self.gen_pattern_match_cond(&scrut_val, &scrut_ty, &arm.pattern, Some(arm.id));
+            if cond == "true" {
+                self.emit_line(format!("br label %{}", arm_lbl));
+                self.terminated = true;
+            } else {
+                self.emit_line(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    cond, arm_lbl, next_lbl
+                ));
+            }
+
+            self.emit_label(&arm_lbl);
+            self.scopes.push(HashMap::new());
+            self.bind_match_pattern(&scrut_val, &scrut_ty, &arm.pattern, Some(arm.id));
+            let (av, at) = self.gen_expr(&arm.value);
+            if let Some(ref s) = slot {
+                if !self.terminated {
+                    let coerced = self.coerce_value(&av, &at, &res_ty);
+                    self.emit_line(format!("store {} {}, ptr {}", llvm_res_ty, coerced, s));
+                }
+            }
+            self.scopes.pop();
+            if !self.terminated {
+                self.emit_line(format!("br label %{}", merge_lbl));
+            }
+
+            if cond == "true" {
+                self.terminated = true;
+                break;
+            }
+            self.emit_label(&next_lbl);
+        }
+
+        if !self.terminated {
+            self.emit_line(format!("br label %{}", merge_lbl));
+        }
+        self.emit_label(&merge_lbl);
+        if let Some(s) = slot {
+            let out = self.next_tmp();
+            self.emit_line(format!("{} = load {}, ptr {}", out, llvm_res_ty, s));
+            (out, res_ty)
+        } else {
+            ("".to_string(), Type::Void)
+        }
+    }
+
+    fn gen_string_from(&mut self, args: &[Expression]) -> (String, Type) {
+        if let Some(arg) = args.first() {
+            let (s_val, _) = self.gen_expr(arg);
+            let len = self.next_tmp();
+            self.emit_line(format!("{} = call i64 @strlen(ptr {})", len, s_val));
+            let len1 = self.next_tmp();
+            self.emit_line(format!("{} = add i64 {}, 1", len1, len));
+            let buf = self.next_tmp();
+            self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, len1));
+            self.emit_line(format!(
+                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
+                buf, s_val, len1
+            ));
+            (buf, Type::OwnedStr)
+        } else {
+            let (sym, _) = self.intern_string("");
+            (sym, Type::OwnedStr)
+        }
+    }
+
+    fn gen_string_len(&mut self, node_id: NodeId, args: &[Expression]) -> (String, Type) {
+        let target_ty = self
+            .type_info
+            .expr_types
+            .get(&node_id)
+            .cloned()
+            .unwrap_or(Type::I64);
+        if let Some(arg) = args.first() {
+            let (s_val, _) = self.gen_expr(arg);
+            let len = self.next_tmp();
+            self.emit_line(format!("{} = call i64 @strlen(ptr {})", len, s_val));
+            if target_ty == Type::I32 {
+                let res = self.next_tmp();
+                self.emit_line(format!("{} = trunc i64 {} to i32", res, len));
+                (res, Type::I32)
+            } else {
+                (len, Type::I64)
+            }
+        } else {
+            ("0".to_string(), target_ty)
+        }
+    }
+
+    fn gen_string_concat(&mut self, args: &[Expression]) -> (String, Type) {
+        if args.len() >= 2 {
+            let (a_val, _) = self.gen_expr(&args[0]);
+            let (b_val, _) = self.gen_expr(&args[1]);
+            let la = self.next_tmp();
+            self.emit_line(format!("{} = call i64 @strlen(ptr {})", la, a_val));
+            let lb = self.next_tmp();
+            self.emit_line(format!("{} = call i64 @strlen(ptr {})", lb, b_val));
+            let sum = self.next_tmp();
+            self.emit_line(format!("{} = add i64 {}, {}", sum, la, lb));
+            let total = self.next_tmp();
+            self.emit_line(format!("{} = add i64 {}, 1", total, sum));
+            let buf = self.next_tmp();
+            self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, total));
+            self.emit_line(format!(
+                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
+                buf, a_val, la
+            ));
+            let dst2 = self.next_tmp();
+            self.emit_line(format!(
+                "{} = getelementptr inbounds i8, ptr {}, i64 {}",
+                dst2, buf, la
+            ));
+            let lb1 = self.next_tmp();
+            self.emit_line(format!("{} = add i64 {}, 1", lb1, lb));
+            self.emit_line(format!(
+                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
+                dst2, b_val, lb1
+            ));
+            (buf, Type::OwnedStr)
+        } else {
+            let (sym, _) = self.intern_string("");
+            (sym, Type::OwnedStr)
+        }
+    }
+
+    fn gen_closure(
+        &mut self,
+        node_id: NodeId,
+        params: &[Param],
+        return_type: Option<&Type>,
+        body: &Expression,
+    ) -> (String, Type) {
+        let id = self.closure_counter;
+        self.closure_counter += 1;
+        let sym = format!("__closure_{}", id);
+
+        let (resolved_params, resolved_ret, captures) =
+            if let Some(info) = self.type_info.closure_info.get(&node_id) {
+                (
+                    info.params.clone(),
+                    info.return_type.clone(),
+                    info.captures.clone(),
+                )
+            } else {
+                (
+                    params.to_vec(),
+                    return_type
+                        .cloned()
+                        .unwrap_or_else(|| self.expr_type(body)),
+                    Vec::new(),
+                )
+            };
+
+        let env_ty_name = format!("%env.{}", sym);
+        if !captures.is_empty() {
+            let cap_fields: Vec<&str> = captures.iter().map(|(_, t)| Self::llvm_type(t)).collect();
+            self.type_decls
+                .push(format!("{} = type {{ {} }}", env_ty_name, cap_fields.join(", ")));
+        }
+
+        // Capture outer values BEFORE saving function state.
+        let env_ptr = if !captures.is_empty() {
+            let mut env_size: u64 = 0;
+            for (_, t) in &captures {
+                env_size += Self::llvm_type_size(t);
+            }
+            let ptr = self.next_tmp();
+            self.emit_line(format!(
+                "{} = call ptr @malloc(i64 {})",
+                ptr,
+                env_size.max(8)
+            ));
+            for (i, (cname, cty)) in captures.iter().enumerate() {
+                let cval = if let Some((addr, local_ty)) = self.lookup_local(cname) {
+                    let loaded = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = load {}, ptr {}",
+                        loaded,
+                        Self::llvm_type(&local_ty),
+                        addr
+                    ));
+                    self.coerce_value(&loaded, &local_ty, cty)
+                } else {
+                    Self::zero_value(cty).to_string()
+                };
+                if *cty != Type::Void {
+                    let gep = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                        gep, env_ty_name, ptr, i
+                    ));
+                    self.emit_line(format!(
+                        "store {} {}, ptr {}",
+                        Self::llvm_type(cty),
+                        cval,
+                        gep
+                    ));
+                }
+            }
+            ptr
+        } else {
+            "null".to_string()
+        };
+
+        // Emit lifted closure helper into self.lifted_fns.
+        let saved = self.save_fn_state();
+        self.tmp_counter = 0;
+        self.alloca_counter = 0;
+        self.scopes.push(HashMap::new());
+        self.current_ret_type = resolved_ret.clone();
+        self.current_is_main_void = false;
+        self.terminated = false;
+
+        let mut sig_params = vec!["ptr %env".to_string()];
+        let mut preamble = Vec::new();
+        for (i, (cname, cty)) in captures.iter().enumerate() {
+            let addr = self.alloc_local(cname, cty);
+            if *cty != Type::Void {
+                let llvm_ty = Self::llvm_type(cty);
+                let gep = self.next_tmp();
+                let loaded = self.next_tmp();
+                preamble.push(format!(
+                    "  {} = getelementptr inbounds {}, ptr %env, i32 0, i32 {}",
+                    gep, env_ty_name, i
+                ));
+                preamble.push(format!("  {} = load {}, ptr {}", loaded, llvm_ty, gep));
+                preamble.push(format!("  store {} {}, ptr {}", llvm_ty, loaded, addr));
+            }
+        }
+        for p in &resolved_params {
+            let p_ty = Self::llvm_type(&p.ty);
+            let p_name = Self::sanitize_ident(&p.name);
+            sig_params.push(format!("{} %{}", p_ty, p_name));
+            let addr = self.alloc_local(&p.name, &p.ty);
+            preamble.push(format!("  store {} %{}, ptr {}", p_ty, p_name, addr));
+        }
+        self.body_lines.extend(preamble);
+
+        let (bval, bty) = self.gen_expr(body);
+        if !self.terminated {
+            if resolved_ret == Type::Void {
+                self.emit_line("ret void");
+            } else {
+                let coerced = self.coerce_value(&bval, &bty, &resolved_ret);
+                self.emit_line(format!(
+                    "ret {} {}",
+                    Self::llvm_type(&resolved_ret),
+                    coerced
+                ));
+            }
+            self.terminated = true;
+        }
+
+        let ret_llvm = Self::llvm_type(&resolved_ret);
+        let _ = writeln!(
+            self.lifted_fns,
+            "define {} @{}({}) {{",
+            ret_llvm,
+            sym,
+            sig_params.join(", ")
+        );
+        self.lifted_fns.push_str("entry:\n");
+        for alloca in &self.entry_allocas {
+            self.lifted_fns.push_str(alloca);
+            self.lifted_fns.push('\n');
+        }
+        for line in &self.body_lines {
+            self.lifted_fns.push_str(line);
+            self.lifted_fns.push('\n');
+        }
+        self.lifted_fns.push_str("}\n\n");
+
+        self.restore_fn_state(saved);
+
+        // Construct fat-pointer pair { ptr fn, ptr env }.
+        let pair_slot = self.alloc_typed_slot("closure", "{ ptr, ptr }");
+        let fn_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 0",
+            fn_gep, pair_slot
+        ));
+        self.emit_line(format!("store ptr @{}, ptr {}", sym, fn_gep));
+        let env_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 1",
+            env_gep, pair_slot
+        ));
+        self.emit_line(format!("store ptr {}, ptr {}", env_ptr, env_gep));
+
+        let fn_ty = Type::Function {
+            params: resolved_params.iter().map(|p| p.ty.clone()).collect(),
+            ret: Box::new(resolved_ret),
+        };
+        (pair_slot, fn_ty)
+    }
+
+    fn gen_call_expr(
+        &mut self,
+        node_id: NodeId,
+        callee: &Expression,
+        args: &[Expression],
+    ) -> (String, Type) {
+        let (callee_val, callee_ty) = self.gen_expr(callee);
+        let (param_tys, ret_ty) = match callee_ty {
+            Type::Function { params, ret } => (params, *ret),
+            _ => (
+                Vec::new(),
+                self.type_info
+                    .expr_types
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or(Type::Void),
+            ),
+        };
+
+        let fn_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 0",
+            fn_gep, callee_val
+        ));
+        let fn_ptr = self.next_tmp();
+        self.emit_line(format!("{} = load ptr, ptr {}", fn_ptr, fn_gep));
+
+        let env_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 1",
+            env_gep, callee_val
+        ));
+        let env_ptr = self.next_tmp();
+        self.emit_line(format!("{} = load ptr, ptr {}", env_ptr, env_gep));
+
+        let mut typed_args = vec![format!("ptr {}", env_ptr)];
+        for (i, arg) in args.iter().enumerate() {
+            let (av, at) = self.gen_expr(arg);
+            let target_ty = param_tys.get(i).cloned().unwrap_or_else(|| at.clone());
+            let coerced = self.coerce_value(&av, &at, &target_ty);
+            typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+        }
+
+        let ret_llvm = Self::llvm_type(&ret_ty);
+        if ret_ty == Type::Void {
+            self.emit_line(format!("call void {}({})", fn_ptr, typed_args.join(", ")));
+            ("".to_string(), Type::Void)
+        } else {
+            let tmp = self.next_tmp();
+            self.emit_line(format!(
+                "{} = call {} {}({})",
+                tmp,
+                ret_llvm,
+                fn_ptr,
+                typed_args.join(", ")
+            ));
+            (tmp, ret_ty)
+        }
+    }
+
+    fn ensure_dyn_vtable(&mut self, concrete: &str, trait_name: &str) -> String {
+        let safe_trait = Self::sanitize_ident(trait_name);
+        let safe_concrete = Self::sanitize_ident(concrete);
+        let vtbl_sym = format!("@__vtbl_{}_{}", safe_trait, safe_concrete);
+        let key = (concrete.to_string(), trait_name.to_string());
+        if !self.emitted_vtables.insert(key) {
+            return vtbl_sym;
+        }
+
+        let methods = self
+            .trait_method_order
+            .get(trait_name)
+            .cloned()
+            .unwrap_or_default();
+        let mut entries = Vec::with_capacity(methods.len());
+
+        for m in &methods {
+            let safe_m = Self::sanitize_ident(m);
+            let thunk_sym = format!("__vthunk_{}_{}_{}", safe_trait, safe_concrete, safe_m);
+            let target_sym = format!("{}_{}", safe_concrete, safe_m);
+
+            let (non_self_params, ret_ty) = self
+                .type_info
+                .traits
+                .get(trait_name)
+                .and_then(|t| t.methods.get(m))
+                .map(|sig| {
+                    let ps: Vec<Param> = sig
+                        .params
+                        .iter()
+                        .filter(|p| !p.is_self)
+                        .cloned()
+                        .collect();
+                    (ps, sig.return_type.clone())
+                })
+                .or_else(|| {
+                    self.type_info
+                        .methods
+                        .get(&(concrete.to_string(), m.clone()))
+                        .map(|mi| (mi.non_self_params().to_vec(), mi.return_type.clone()))
+                })
+                .unwrap_or_else(|| (Vec::new(), Type::Void));
+
+            let mut sig_params = vec!["ptr %self".to_string()];
+            let mut call_args = vec!["ptr %self".to_string()];
+            for p in &non_self_params {
+                let p_ty = Self::llvm_type(&p.ty);
+                let p_name = Self::sanitize_ident(&p.name);
+                sig_params.push(format!("{} %{}", p_ty, p_name));
+                call_args.push(format!("{} %{}", p_ty, p_name));
+            }
+            let ret_llvm = Self::llvm_type(&ret_ty);
+            let _ = writeln!(
+                self.lifted_fns,
+                "define {} @{}({}) {{",
+                ret_llvm,
+                thunk_sym,
+                sig_params.join(", ")
+            );
+            self.lifted_fns.push_str("entry:\n");
+            if ret_ty == Type::Void {
+                let _ = writeln!(
+                    self.lifted_fns,
+                    "  call void @{}({})",
+                    target_sym,
+                    call_args.join(", ")
+                );
+                self.lifted_fns.push_str("  ret void\n");
+            } else {
+                let _ = writeln!(
+                    self.lifted_fns,
+                    "  %res = call {} @{}({})",
+                    ret_llvm,
+                    target_sym,
+                    call_args.join(", ")
+                );
+                let _ = writeln!(self.lifted_fns, "  ret {} %res", ret_llvm);
+            }
+            self.lifted_fns.push_str("}\n\n");
+
+            entries.push(format!("ptr @{}", thunk_sym));
+        }
+
+        let vtbl_ty = format!("%vtbl.{}", safe_trait);
+        if entries.is_empty() {
+            self.globals.push(format!(
+                "{} = private unnamed_addr constant {} {{}}",
+                vtbl_sym, vtbl_ty
+            ));
+        } else {
+            self.globals.push(format!(
+                "{} = private unnamed_addr constant {} {{ {} }}",
+                vtbl_sym,
+                vtbl_ty,
+                entries.join(", ")
+            ));
+        }
+        vtbl_sym
+    }
+
+    fn emit_dyn_coerce(
+        &mut self,
+        data_val: &str,
+        concrete: &str,
+        trait_name: &str,
+    ) -> (String, Type) {
+        let vtbl_sym = self.ensure_dyn_vtable(concrete, trait_name);
+        let dyn_ty = format!("%dyn.{}", Self::sanitize_ident(trait_name));
+        let slot = self.alloc_typed_slot("dyn", &dyn_ty);
+        let data_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+            data_gep, dyn_ty, slot
+        ));
+        self.emit_line(format!("store ptr {}, ptr {}", data_val, data_gep));
+        let vtbl_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+            vtbl_gep, dyn_ty, slot
+        ));
+        self.emit_line(format!("store ptr {}, ptr {}", vtbl_sym, vtbl_gep));
+        (
+            slot,
+            Type::Ref {
+                mutable: false,
+                inner: Box::new(Type::DynTrait(trait_name.to_string())),
+            },
+        )
+    }
+
+    fn gen_method_call(
+        &mut self,
+        node_id: NodeId,
+        receiver: &Expression,
+        method: &str,
+        args: &[Expression],
+    ) -> (String, Type) {
+        match self.type_info.method_resolutions.get(&node_id).cloned() {
+            Some(ResolvedMethod::DynTraitMethod {
+                trait_name,
+                method_name,
+                ..
+            }) => {
+                let (recv_val, _) = self.gen_expr(receiver);
+                let safe_trait = Self::sanitize_ident(&trait_name);
+                let dyn_ty = format!("%dyn.{}", safe_trait);
+                let vtbl_ty = format!("%vtbl.{}", safe_trait);
+                let slot_idx = self
+                    .trait_method_order
+                    .get(&trait_name)
+                    .and_then(|ms| ms.iter().position(|m| m == &method_name))
+                    .unwrap_or(0);
+
+                let (param_tys, ret_ty) = self
+                    .type_info
+                    .traits
+                    .get(&trait_name)
+                    .and_then(|t| t.methods.get(&method_name))
+                    .map(|sig| {
+                        let ps: Vec<Type> = sig
+                            .params
+                            .iter()
+                            .filter(|p| !p.is_self)
+                            .map(|p| p.ty.clone())
+                            .collect();
+                        (ps, sig.return_type.clone())
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            Vec::new(),
+                            self.type_info
+                                .expr_types
+                                .get(&node_id)
+                                .cloned()
+                                .unwrap_or(Type::Void),
+                        )
+                    });
+
+                let data_gep = self.next_tmp();
+                self.emit_line(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+                    data_gep, dyn_ty, recv_val
+                ));
+                let data_ptr = self.next_tmp();
+                self.emit_line(format!("{} = load ptr, ptr {}", data_ptr, data_gep));
+
+                let vtbl_gep = self.next_tmp();
+                self.emit_line(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                    vtbl_gep, dyn_ty, recv_val
+                ));
+                let vtbl_ptr = self.next_tmp();
+                self.emit_line(format!("{} = load ptr, ptr {}", vtbl_ptr, vtbl_gep));
+
+                let fn_gep = self.next_tmp();
+                self.emit_line(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                    fn_gep, vtbl_ty, vtbl_ptr, slot_idx
+                ));
+                let fn_ptr = self.next_tmp();
+                self.emit_line(format!("{} = load ptr, ptr {}", fn_ptr, fn_gep));
+
+                let mut typed_args = vec![format!("ptr {}", data_ptr)];
+                for (i, arg) in args.iter().enumerate() {
+                    let (av, at) = self.gen_expr(arg);
+                    let target_ty = param_tys.get(i).cloned().unwrap_or_else(|| at.clone());
+                    let coerced = self.coerce_value(&av, &at, &target_ty);
+                    typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+                }
+
+                let ret_llvm = Self::llvm_type(&ret_ty);
+                if ret_ty == Type::Void {
+                    self.emit_line(format!("call void {}({})", fn_ptr, typed_args.join(", ")));
+                    ("".to_string(), Type::Void)
+                } else {
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = call {} {}({})",
+                        tmp,
+                        ret_llvm,
+                        fn_ptr,
+                        typed_args.join(", ")
+                    ));
+                    (tmp, ret_ty)
+                }
+            }
+            Some(ResolvedMethod::StructMethod {
+                type_name,
+                method_name,
+                has_self,
+                ..
+            }) => {
+                let sym = format!(
+                    "{}_{}",
+                    Self::sanitize_ident(&type_name),
+                    Self::sanitize_ident(&method_name)
+                );
+                let mi = self
+                    .type_info
+                    .methods
+                    .get(&(type_name, method_name))
+                    .cloned();
+                let ret_ty = mi
+                    .as_ref()
+                    .map(|m| m.return_type.clone())
+                    .or_else(|| self.type_info.expr_types.get(&node_id).cloned())
+                    .unwrap_or(Type::Void);
+                let mut typed_args = Vec::new();
+                if has_self {
+                    let (rv, rt) = self.gen_expr(receiver);
+                    typed_args.push(format!("{} {}", Self::llvm_type(&rt), rv));
+                }
+                let non_self = mi
+                    .as_ref()
+                    .map(|m| m.non_self_params().to_vec())
+                    .unwrap_or_default();
+                for (i, arg) in args.iter().enumerate() {
+                    let (av, at) = self.gen_expr(arg);
+                    let target_ty = non_self
+                        .get(i)
+                        .map(|p| p.ty.clone())
+                        .unwrap_or_else(|| at.clone());
+                    let coerced = self.coerce_value(&av, &at, &target_ty);
+                    typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+                }
+                let ret_llvm = Self::llvm_type(&ret_ty);
+                if ret_ty == Type::Void {
+                    self.emit_line(format!("call void @{}({})", sym, typed_args.join(", ")));
+                    ("".to_string(), Type::Void)
+                } else {
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = call {} @{}({})",
+                        tmp,
+                        ret_llvm,
+                        sym,
+                        typed_args.join(", ")
+                    ));
+                    (tmp, ret_ty)
+                }
+            }
+            _ => {
+                let ty = self
+                    .type_info
+                    .expr_types
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or(Type::Void);
+                self.emit_comment(format!("unsupported: method call {}", method));
+                (Self::zero_value(&ty).to_string(), ty)
+            }
+        }
+    }
+
     fn coerce_to_bool(&mut self, val: &str, from_ty: &Type) -> String {
         if *from_ty == Type::Bool {
             return val.to_string();
@@ -1289,5 +2859,97 @@ fn main() {
         );
         assert!(ir.contains("define i32 @main()"), "missing main:\n{}", ir);
         assert!(ir.contains("ret i32 0"), "missing ret i32 0:\n{}", ir);
+    }
+
+    #[test]
+    fn emits_structs_and_tuples() {
+        let src = r#"
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn sum_point(p: Point) -> i32 {
+    return p.x + p.y;
+}
+
+fn make_and_read() -> i32 {
+    let p = Point { x: 10, y: 20 };
+    let pair = (p.x, p.y);
+    let (a, b) = pair;
+    return a + b + pair.0 + sum_point(p);
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(ir.contains("%struct.Point = type { i32, i32 }"), "missing %struct.Point:\n{}", ir);
+        assert!(ir.contains("%tup."), "missing %tup. type decl:\n{}", ir);
+        assert!(ir.contains("getelementptr inbounds"), "missing getelementptr inbounds:\n{}", ir);
+        assert!(ir.contains("alloca %struct.Point"), "missing struct alloca:\n{}", ir);
+        assert!(ir.contains("alloca %tup."), "missing tuple alloca:\n{}", ir);
+    }
+
+    #[test]
+    fn emits_enums_match_and_string_helpers() {
+        let src = r#"
+enum Maybe {
+    Some(i32),
+    None,
+}
+
+fn unwrap_or_zero(m: Maybe) -> i32 {
+    match m {
+        Maybe::Some(v) => { return v; }
+        Maybe::None => { return 0; }
+    }
+}
+
+fn main() {
+    let m = Maybe::Some(7);
+    let s = string_from("abc");
+    let _len = string_len(&s);
+    let _x = unwrap_or_zero(m);
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(ir.contains("%enum.Maybe = type { i32, ptr }"), "missing %enum.Maybe:\n{}", ir);
+        assert!(ir.contains("match.arm."), "missing match.arm label:\n{}", ir);
+        assert!(ir.contains("match.end."), "missing match.end label:\n{}", ir);
+        assert!(ir.contains("declare ptr @malloc(i64)"), "missing malloc decl:\n{}", ir);
+        assert!(ir.contains("declare i64 @strlen(ptr)"), "missing strlen decl:\n{}", ir);
+        assert!(ir.contains("call ptr @malloc("), "missing malloc call:\n{}", ir);
+        assert!(ir.contains("call i64 @strlen("), "missing strlen call:\n{}", ir);
+    }
+
+    #[test]
+    fn emits_dyn_trait_vtable_and_thunk() {
+        let src = r#"
+trait Greeter {
+    fn greet(&self) -> i32;
+}
+
+struct Person {
+    id: i32,
+}
+
+impl Greeter for Person {
+    fn greet(&self) -> i32 {
+        return self.id;
+    }
+}
+
+fn call_greeter(g: &dyn Greeter) -> i32 {
+    return g.greet();
+}
+
+fn main() {
+    let p = Person { id: 42 };
+    let _r = call_greeter(&p);
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(ir.contains("%vtbl.Greeter = type"), "missing %vtbl.Greeter:\n{}", ir);
+        assert!(ir.contains("%dyn.Greeter = type { ptr, ptr }"), "missing %dyn.Greeter:\n{}", ir);
+        assert!(ir.contains("__vthunk_Greeter_Person_greet"), "missing thunk:\n{}", ir);
+        assert!(ir.contains("@__vtbl_Greeter_Person"), "missing vtable global:\n{}", ir);
     }
 }

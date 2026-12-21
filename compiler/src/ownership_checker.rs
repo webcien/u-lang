@@ -281,6 +281,8 @@ pub struct OwnershipChecker<'a> {
     type_info: &'a TypeInfo,
     plan: DropPlan,
     diagnostics: DiagnosticBag,
+    /// Interprocedural summary: function name -> sorted parameter indices whose references may be returned.
+    fn_ref_param_returns: HashMap<String, Vec<usize>>,
 }
 
 impl<'a> OwnershipChecker<'a> {
@@ -289,10 +291,12 @@ impl<'a> OwnershipChecker<'a> {
             type_info,
             plan: DropPlan::default(),
             diagnostics: DiagnosticBag::new(),
+            fn_ref_param_returns: HashMap::new(),
         }
     }
 
     pub fn check(mut self, program: &Program) -> Result<DropPlan, Vec<Diagnostic>> {
+        self.compute_fn_ref_param_returns(program);
         for decl in &program.declarations {
             match decl {
                 Declaration::Function(f) => self.check_function(f, None),
@@ -314,6 +318,211 @@ impl<'a> OwnershipChecker<'a> {
             Err(self.diagnostics.into_vec())
         } else {
             Ok(self.plan)
+        }
+    }
+
+    /// Pre-pass computing which reference parameter indices can flow into each function's return value.
+    fn compute_fn_ref_param_returns(&mut self, program: &Program) {
+        let ref_fns: Vec<&FunctionDecl> = program
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Declaration::Function(f) if matches!(f.return_type, Type::Ref { .. }) => Some(f),
+                _ => None,
+            })
+            .collect();
+
+        if ref_fns.is_empty() {
+            return;
+        }
+
+        // Fixed-point loop to propagate summaries across chained calls (bounded for safety).
+        for _ in 0..=ref_fns.len() {
+            let mut changed = false;
+            for func in &ref_fns {
+                let mut param_indices: HashMap<String, HashSet<usize>> = HashMap::new();
+                for (idx, p) in func.params.iter().enumerate() {
+                    if matches!(p.ty, Type::Ref { .. }) {
+                        let mut set = HashSet::new();
+                        set.insert(idx);
+                        param_indices.insert(p.name.clone(), set);
+                    }
+                }
+
+                let mut ret_params: HashSet<usize> = HashSet::new();
+                self.collect_returned_ref_params_stmts(
+                    &func.body,
+                    &mut param_indices,
+                    &mut ret_params,
+                    true,
+                );
+
+                let mut sorted: Vec<usize> = ret_params.into_iter().collect();
+                sorted.sort_unstable();
+                if self.fn_ref_param_returns.get(&func.name) != Some(&sorted) {
+                    self.fn_ref_param_returns.insert(func.name.clone(), sorted);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn merge_param_index_maps(
+        target: &mut HashMap<String, HashSet<usize>>,
+        other: HashMap<String, HashSet<usize>>,
+    ) {
+        for (name, indices) in other {
+            if !indices.is_empty() {
+                target.entry(name).or_default().extend(indices);
+            }
+        }
+    }
+
+    fn collect_returned_ref_params_stmts(
+        &self,
+        stmts: &[Statement],
+        param_indices: &mut HashMap<String, HashSet<usize>>,
+        ret_params: &mut HashSet<usize>,
+        is_tail: bool,
+    ) {
+        let last_idx = stmts.len().saturating_sub(1);
+        for (idx, stmt) in stmts.iter().enumerate() {
+            self.collect_returned_ref_params_stmt(
+                stmt,
+                param_indices,
+                ret_params,
+                is_tail && idx == last_idx,
+            );
+        }
+    }
+
+    fn collect_returned_ref_params_stmt(
+        &self,
+        stmt: &Statement,
+        param_indices: &mut HashMap<String, HashSet<usize>>,
+        ret_params: &mut HashSet<usize>,
+        is_tail: bool,
+    ) {
+        match &stmt.kind {
+            StmtKind::Let { name, value, .. } => {
+                let srcs = self.collect_expr_ref_params(value, param_indices);
+                if srcs.is_empty() {
+                    param_indices.remove(name);
+                } else {
+                    param_indices.insert(name.clone(), srcs);
+                }
+            }
+            StmtKind::Assign { target, value } => {
+                if let ExprKind::Ident(name) = &target.kind {
+                    let srcs = self.collect_expr_ref_params(value, param_indices);
+                    if !srcs.is_empty() {
+                        param_indices.entry(name.clone()).or_default().extend(srcs);
+                    }
+                }
+            }
+            StmtKind::Return(Some(expr)) => {
+                ret_params.extend(self.collect_expr_ref_params(expr, param_indices));
+            }
+            StmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut then_map = param_indices.clone();
+                self.collect_returned_ref_params_stmts(then_branch, &mut then_map, ret_params, is_tail);
+                let mut merged = then_map;
+                if let Some(eb) = else_branch {
+                    let mut else_map = param_indices.clone();
+                    self.collect_returned_ref_params_stmts(eb, &mut else_map, ret_params, is_tail);
+                    Self::merge_param_index_maps(&mut merged, else_map);
+                } else {
+                    Self::merge_param_index_maps(&mut merged, param_indices.clone());
+                }
+                *param_indices = merged;
+            }
+            StmtKind::Match { arms, .. } => {
+                let mut merged = HashMap::new();
+                for arm in arms {
+                    let mut arm_map = param_indices.clone();
+                    self.collect_returned_ref_params_stmts(&arm.body, &mut arm_map, ret_params, is_tail);
+                    Self::merge_param_index_maps(&mut merged, arm_map);
+                }
+                if !arms.is_empty() {
+                    *param_indices = merged;
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::ForRange { body, .. }
+            | StmtKind::ForEach { body, .. }
+            | StmtKind::Unsafe(body) => {
+                self.collect_returned_ref_params_stmts(body, param_indices, ret_params, false);
+            }
+            StmtKind::Expr(expr) => {
+                if is_tail {
+                    ret_params.extend(self.collect_expr_ref_params(expr, param_indices));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_expr_ref_params(
+        &self,
+        expr: &Expression,
+        param_indices: &HashMap<String, HashSet<usize>>,
+    ) -> HashSet<usize> {
+        match &expr.kind {
+            ExprKind::Ident(name) => param_indices.get(name).cloned().unwrap_or_default(),
+            ExprKind::Borrow { operand, .. }
+            | ExprKind::FieldAccess {
+                receiver: operand, ..
+            }
+            | ExprKind::TupleIndex {
+                receiver: operand, ..
+            }
+            | ExprKind::Index {
+                target: operand, ..
+            }
+            | ExprKind::Unary { operand, .. } => {
+                self.collect_expr_ref_params(operand, param_indices)
+            }
+            ExprKind::If {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let mut out = self.collect_expr_ref_params(then_expr, param_indices);
+                out.extend(self.collect_expr_ref_params(else_expr, param_indices));
+                out
+            }
+            ExprKind::Match { arms, .. } => {
+                let mut out = HashSet::new();
+                for arm in arms {
+                    out.extend(self.collect_expr_ref_params(&arm.value, param_indices));
+                }
+                out
+            }
+            ExprKind::Block { stmts, tail } => {
+                let mut block_map = param_indices.clone();
+                let mut ignored_ret = HashSet::new();
+                self.collect_returned_ref_params_stmts(stmts, &mut block_map, &mut ignored_ret, false);
+                self.collect_expr_ref_params(tail, &block_map)
+            }
+            ExprKind::Call { callee, args, .. } => {
+                let mut out = HashSet::new();
+                if let Some(indices) = self.fn_ref_param_returns.get(callee) {
+                    for &idx in indices {
+                        if let Some(arg) = args.get(idx) {
+                            out.extend(self.collect_expr_ref_params(arg, param_indices));
+                        }
+                    }
+                }
+                out
+            }
+            _ => HashSet::new(),
         }
     }
 
@@ -795,22 +1004,31 @@ impl<'a> OwnershipChecker<'a> {
             StmtKind::Return(opt_expr) => {
                 let mut returned_var: Option<String> = None;
                 if let Some(expr) = opt_expr {
-                    // Check for dangling reference return!
-                    if let Some((src_name, src_depth)) = self.extract_borrow_source(expr, state) {
+                    // Check for dangling reference return (direct, via local binding, or interprocedural)!
+                    for (src_name, src_depth) in self.extract_borrow_sources(expr, state) {
                         if let Some(vs) = state.lookup(&src_name) {
                             if !vs.is_param && src_depth > 0 {
-                                self.error_with_hint(
-                                    "E0407",
+                                let msg = if let ExprKind::Call { callee, .. } = &expr.kind {
+                                    format!(
+                                        "cannot return reference derived from local variable '{}' via call to '{}'",
+                                        src_name, callee
+                                    )
+                                } else {
                                     format!(
                                         "cannot return reference to local variable '{}' (dangling reference)",
                                         src_name
-                                    ),
+                                    )
+                                };
+                                self.error_with_hint(
+                                    "E0407",
+                                    msg,
                                     expr.span,
                                     format!(
                                         "return an owned value (e.g. '{}.clone()') instead of a reference to local '{}', or borrow a value that outlives this function",
                                         src_name, src_name
                                     ),
                                 );
+                                break;
                             }
                         }
                     }
@@ -885,10 +1103,65 @@ impl<'a> OwnershipChecker<'a> {
         expr: &Expression,
         state: &FlowState,
     ) -> Option<(String, usize)> {
+        self.extract_borrow_sources(expr, state)
+            .into_iter()
+            .max_by_key(|(_, depth)| *depth)
+    }
+
+    fn extract_borrow_sources(
+        &self,
+        expr: &Expression,
+        state: &FlowState,
+    ) -> Vec<(String, usize)> {
         match &expr.kind {
-            ExprKind::Borrow { operand, .. } => self.place_root_var(operand, state),
-            ExprKind::Ident(name) => state.lookup(name).and_then(|vs| vs.borrows_from.clone()),
-            _ => None,
+            ExprKind::Borrow { operand, .. } => {
+                self.place_root_var(operand, state).into_iter().collect()
+            }
+            ExprKind::Ident(name) => state
+                .lookup(name)
+                .and_then(|vs| vs.borrows_from.clone())
+                .into_iter()
+                .collect(),
+            ExprKind::Call { callee, args, .. } => {
+                let mut sources = Vec::new();
+                if let Some(param_indices) = self.fn_ref_param_returns.get(callee) {
+                    for &idx in param_indices {
+                        if let Some(arg) = args.get(idx) {
+                            for src in self.extract_borrow_sources(arg, state) {
+                                if !sources.contains(&src) {
+                                    sources.push(src);
+                                }
+                            }
+                        }
+                    }
+                }
+                sources
+            }
+            ExprKind::If {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let mut sources = self.extract_borrow_sources(then_expr, state);
+                for src in self.extract_borrow_sources(else_expr, state) {
+                    if !sources.contains(&src) {
+                        sources.push(src);
+                    }
+                }
+                sources
+            }
+            ExprKind::Match { arms, .. } => {
+                let mut sources = Vec::new();
+                for arm in arms {
+                    for src in self.extract_borrow_sources(&arm.value, state) {
+                        if !sources.contains(&src) {
+                            sources.push(src);
+                        }
+                    }
+                }
+                sources
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -1893,5 +2166,60 @@ mod tests {
             .find(|d| d.code == "E0407")
             .expect("expected E0407");
         assert!(!e0407.hint.as_deref().unwrap_or("").is_empty());
+    }
+
+    #[test]
+    fn test_interprocedural_dangling_ref_return_caught() {
+        let src = r#"
+            fn id_ref(x: &i32) -> &i32 { return x; }
+            fn bad() -> &i32 {
+                let local = 1;
+                return id_ref(&local);
+            }
+            fn main() {}
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        let e0407 = err
+            .iter()
+            .find(|d| d.code == "E0407")
+            .expect("expected E0407");
+        assert!(e0407.message.contains("id_ref"));
+        assert!(e0407.hint.as_deref().unwrap_or("").contains(".clone()"));
+    }
+
+    #[test]
+    fn test_interprocedural_dangling_ref_via_local_binding_caught() {
+        let src = r#"
+            fn id_ref(x: &i32) -> &i32 { return x; }
+            fn bad() -> &i32 {
+                let local = 1;
+                let r = id_ref(&local);
+                return r;
+            }
+            fn main() {}
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0407"));
+    }
+
+    #[test]
+    fn test_interprocedural_param_ref_return_allowed() {
+        let src = r#"
+            fn id_ref(x: &i32) -> &i32 { return x; }
+            fn wrap(p: &i32) -> &i32 { return id_ref(p); }
+            fn pick(a: &i32, b: &i32) -> &i32 {
+                if true {
+                    return a;
+                }
+                return b;
+            }
+            fn main() {
+                let x = 1;
+                let y = 2;
+                let r = pick(&x, &y);
+                print(*r);
+            }
+        "#;
+        assert!(run_ownership(src).is_ok());
     }
 }
