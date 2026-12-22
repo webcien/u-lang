@@ -142,7 +142,6 @@ None. v1.3 is fully backward compatible with v1.2.
 
 U Language v1.3 was developed by:
 - **Webcien** - Language design and implementation
-- **Manus AI** - Development assistance and documentation
 
 Special thanks to the open-source community for inspiration from Rust, Go, Zig, and Pony.
 

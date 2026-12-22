@@ -2,7 +2,7 @@
 
 **Desarrollo en Paralelo Exitoso**  
 **Fecha:** 17 de diciembre de 2025  
-**Autor:** Manus AI  
+**Autor:** Webcien  
 **Licencia:** MIT
 
 ---
@@ -583,7 +583,7 @@ La **Opción C: Desarrollo en Paralelo** ha sido un éxito rotundo. U Language v
 
 ---
 
-**Autor:** Manus AI  
+**Autor:** Webcien  
 **Fecha:** 17 de diciembre de 2025  
 **Licencia:** MIT  
 **Repositorio:** https://github.com/webcien/u-lang  

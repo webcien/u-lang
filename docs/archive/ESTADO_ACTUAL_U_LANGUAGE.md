@@ -2,7 +2,7 @@
 
 **Fecha:** 17 de diciembre de 2025  
 **Versión:** 1.5.0  
-**Autor:** Manus AI
+**Autor:** Webcien
 
 ---
 
@@ -466,6 +466,6 @@ Un **parser de logs** que procesa gigabytes de datos con memory safety, compila 
 
 ---
 
-**Autor:** Manus AI  
+**Autor:** Webcien  
 **Fecha:** 17 de diciembre de 2025  
 **Licencia:** MIT

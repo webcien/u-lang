@@ -191,7 +191,6 @@ None. v1.4 is fully backward compatible with v1.3.
 
 U Language v1.4 was developed by:
 - **Webcien** - Language design and implementation
-- **Manus AI** - Development assistance and documentation
 
 Special thanks to the Rust, TypeScript, and LSP communities for inspiration and tooling.
 

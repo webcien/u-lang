@@ -4,7 +4,16 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.txt)
 [![Version](https://img.shields.io/badge/version-1.0.0--rc.1-orange.svg)](VERSION.md)
 
-**U** is a lightweight, statically typed systems programming language that compiles to portable ISO C99, with a Rust-style CFG borrow/ownership checker and automatic deterministic `drop`/`free` memory management.
+**U** is a lightweight, statically typed systems programming language built for memory safety without a garbage collector, portable native/Web/embedded compilation, and ergonomic multiplatform app delivery—from bare-metal RISC-V microcontrollers to desktop, web, and mobile apps.
+
+### At a Glance — Standout Features
+
+- **Memory safety without GC:** Rust-style ownership/borrowing + deterministic `drop`/`free` (zero leaks verified with `-DU_CHECK_LEAKS`).
+- **Portable native + Web + Embedded compilation:** ISO C99, freestanding WASM32, experimental LLVM IR (`--emit-llvm`), and RISC-V (`riscv64-linux-musl`, `RV32I` bare-metal, `RV32E` with `--profile embedded-no-alloc` and compact types `i8`/`i16`/`u8`/`u16`/`u32`/`usize`/`f32`).
+- **Modern systems ergonomics:** Generics with monomorphization & trait bounds, `enum`/`match`/`?`, native tuples, f-strings, `macro_rules!`, `&dyn Trait`, and zero-heap closures.
+- **Fearless concurrency:** Stackless `async`/`await` state machines + bounded cooperative thread pool and thread-safe FIFO actor mailboxes.
+- **Multiplatform packaging & GUI:** Unified `ul package` (`android-apk`, `web`/PWA/Apache, `windows` `.exe`, `linux` `.deb`/`.AppImage`/`.tar.gz`), native GUI runtime (Win32, Wayland, X11, Cocoa), and **U-Lang Studio** (`ul studio`, offline Simple/Pro UI).
+- **Batteries-included tooling & ecosystem:** 14-module stdlib, `ul.toml`/`ul.lock`/`u-registry`, `u-lsp`, `u-dap`, `ul doc`/`ul repl`/`ul profile`, `ul ai` (optional OpenAI-compatible/local Ollama CLI assistant), and VS Code extension.
 
 > **Status (`1.0.0-rc.1`):** Release Candidate 1. The core compiler (`u_compiler` + `ul`), standard library (`stdlib/` — 14 modules including `std.net`, `std.http`, and `std.json`), native tuples, f-strings, `macro_rules!`, traits with default methods / associated types / `&dyn Trait` fat pointers, partial field moves, interprocedural lifetimes, stackless `async`/`await` state machines + bounded cooperative thread pool, thread-safe FIFO actor mailboxes + cancellation/timeouts, freestanding WASM32 backend with coalescing free-list allocator, native GUI runtime (Win32, dynamic Linux Wayland + X11, dynamic macOS Cocoa, headless PPM, reactive `stateSlot`/`syncSlot`), textual LLVM IR emitter (`--emit-llvm`, 10/10 examples verified with Clang 23.1.7 + strict `llc` CI check), formal ABI stability specification ([docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)), SemVer + `ul.lock` + TLS HTTPS package manager, `u-lsp`, `u-dap` (GDB/MI + LLDB-MI + `evaluate`), `ul doc`/`ul repl`/`ul profile`, VS Code extension, hardened `u-registry`, and Android/iOS mobile templates are implemented and verified. See [VERSION.md](VERSION.md) and [ROADMAP.md](ROADMAP.md) for pending `v1.0.0` hardware/SDK validation and hosted `packages.u-lang.dev`.
 
@@ -153,7 +162,7 @@ u-lang/
 - Real hardware / SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets
 - Hosted public package registry service & publishing portal (`packages.u-lang.dev`)
 
-See [ROADMAP.md](ROADMAP.md) and [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md) for full details.
+See [ROADMAP.md](ROADMAP.md), [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md), and [docs/STUDIO_AND_MULTIPLATFORM_ROADMAP.md](docs/STUDIO_AND_MULTIPLATFORM_ROADMAP.md) for full details.
 
 ## License
 

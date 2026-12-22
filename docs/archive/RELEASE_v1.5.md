@@ -113,7 +113,6 @@ None. v1.5 is fully backward compatible with v1.4.
 
 U Language v1.5 was developed by:
 - **Webcien** - Language design and implementation
-- **Manus AI** - Development assistance and documentation
 
 ---
 

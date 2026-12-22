@@ -2,7 +2,7 @@ _to_write="""# U Language v1.4 Architecture Document
 
 **Date:** December 17, 2025
 **Version:** 1.4.0
-**Authors:** Manus AI, Webcien
+**Authors:** Webcien
 
 ---
 

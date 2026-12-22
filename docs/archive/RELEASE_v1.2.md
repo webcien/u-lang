@@ -353,7 +353,6 @@ fn main() {
 
 ## Contributors
 
-- **Manus AI** - Core development
 - **Webcien** - Project lead
 
 ---
