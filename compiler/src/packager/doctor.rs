@@ -179,18 +179,7 @@ fn find_clang() -> Option<PathBuf> {
 }
 
 fn find_zig() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("zig") {
-        return Some(p);
-    }
-    let local_bin = Path::new(".").join("zig").join(exe_name("zig"));
-    if local_bin.is_file() {
-        return Some(local_bin);
-    }
-    let local_file = Path::new(".").join(exe_name("zig"));
-    if local_file.is_file() {
-        return Some(local_file);
-    }
-    None
+    super::web::find_zig_exe()
 }
 
 fn check_simple(name: &str, path: Option<PathBuf>, version_args: &[&str]) -> ToolCheck {
@@ -371,6 +360,22 @@ pub fn detect_tools() -> Vec<ToolCheck> {
             detail: "not found".to_string(),
         });
     }
+
+    checks.push(check_simple(
+        "qemu-riscv64",
+        find_in_path("qemu-riscv64"),
+        &["--version"],
+    ));
+    checks.push(check_simple(
+        "riscv64-gcc",
+        find_in_path("riscv64-linux-gnu-gcc").or_else(|| find_in_path("riscv64-linux-musl-gcc")),
+        &["--version"],
+    ));
+    checks.push(check_simple(
+        "riscv32-elf-gcc",
+        find_in_path("riscv32-unknown-elf-gcc"),
+        &["--version"],
+    ));
 
     #[cfg(target_os = "macos")]
     {

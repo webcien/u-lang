@@ -89,8 +89,8 @@ jobs:
         run: node --check examples/wasm-browser/u-wasm-glue.js
 
   # Cross-target ISO C99 syntax and compile checks via Zig.
-  # - Strict targets: wasm32-freestanding, aarch64-linux-musl
-  # - Experimental targets (continue-on-error): riscv64-linux-musl, aarch64-linux-android
+  # - Strict targets: wasm32-freestanding, aarch64-linux-musl, riscv64-linux-musl
+  # - Experimental targets (continue-on-error): aarch64-linux-android
   cross-targets:
     name: Cross-Target C99 Checks (Zig)
     runs-on: ubuntu-latest
@@ -133,9 +133,8 @@ jobs:
             -c runtime/actor_runtime.c -o /tmp/actor_runtime_aarch64_musl.o
           rm -f /tmp/actor_runtime_aarch64_musl.o
 
-      # Experimental: riscv64-linux-musl runtime compile check
-      - name: Check riscv64-linux-musl C99 compile (experimental)
-        continue-on-error: true
+      # Strict: riscv64-linux-musl runtime compile check
+      - name: Check riscv64-linux-musl C99 compile (strict)
         shell: bash
         run: |
           zig cc -target riscv64-linux-musl -std=c99 -Wall -Wextra -Werror \
@@ -230,7 +229,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for ex in hello arithmetic tuples_demo; do
+          for ex in hello arithmetic tuples_demo functional_closures; do
             cargo run -p u --bin ul -- build --no-link "examples/${ex}.ul" -o "/tmp/${ex}.c"
             zig cc -target riscv64-linux-musl -static -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS \
               "/tmp/${ex}.c" -o "/tmp/${ex}_rv64"

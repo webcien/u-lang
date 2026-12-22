@@ -168,5 +168,5 @@ Hosts passing buffers into the guest must allocate via `u_alloc`, write into lin
 
 The following surfaces are present in `v1.0.0-rc.1` for evaluation and CI testing, but are **not** yet covered by the v1.0 ABI stability guarantee:
 
-- **LLVM IR Backend (`--emit-llvm`, `.ll`):** Emits textual LLVM IR for experimentation and verification. In `v1.0.0-rc.1`, 25 `; unsupported:` lowering sites remain unimplemented, and the `llc` CI verification step runs as `continue-on-error: true`. The ISO C99 backend remains the sole production native backend for `1.0.0-rc.1`.
+- **LLVM IR Backend (`--emit-llvm`, `.ll`):** Emits textual LLVM IR for experimentation and verification. In `v1.0.0-rc.1`, 15 active `; unsupported:` emit sites remain in `compiler/src/codegen/llvm.rs`, while `llvm-ir-verify` runs strictly in CI (`llc`/`clang` object compilation). The ISO C99 backend remains the sole production native backend for `1.0.0-rc.1`.
 - **Cross-Targets Pending Real Hardware / SDK Validation:** `riscv64-linux-musl` and `aarch64-linux-android` (along with physical Android/iOS and ARM Linux device testing) compile in cross-target CI, but require real hardware/SDK runtime validation before receiving full v1.0 Tier-1 ABI guarantees.

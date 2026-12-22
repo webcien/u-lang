@@ -17,6 +17,7 @@ const FALLBACK_PACKAGE_NAME: &str = "u-lang-app";
 pub enum LinuxArch {
     X86_64,
     Aarch64,
+    Riscv64,
 }
 
 impl LinuxArch {
@@ -24,8 +25,9 @@ impl LinuxArch {
         match s.trim().to_ascii_lowercase().as_str() {
             "x86_64" | "amd64" | "x64" => Ok(Self::X86_64),
             "aarch64" | "arm64" | "rpi" => Ok(Self::Aarch64),
+            "riscv64" | "rv64" | "riscv64gc" => Ok(Self::Riscv64),
             other => Err(format!(
-                "Unsupported Linux architecture '{other}'. Expected one of: x86_64, amd64, x64, aarch64, arm64, rpi."
+                "Unsupported Linux architecture '{other}'. Expected one of: x86_64, amd64, x64, aarch64, arm64, rpi, riscv64, rv64, riscv64gc."
             )),
         }
     }
@@ -34,6 +36,7 @@ impl LinuxArch {
         match self {
             Self::X86_64 => "x86_64-linux-musl",
             Self::Aarch64 => "aarch64-linux-musl",
+            Self::Riscv64 => "riscv64-linux-musl",
         }
     }
 
@@ -41,6 +44,7 @@ impl LinuxArch {
         match self {
             Self::X86_64 => "amd64",
             Self::Aarch64 => "arm64",
+            Self::Riscv64 => "riscv64",
         }
     }
 
@@ -48,6 +52,7 @@ impl LinuxArch {
         match self {
             Self::X86_64 => "x86_64",
             Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
         }
     }
 }
@@ -687,7 +692,15 @@ mod tests {
             assert_eq!(arch.appimage_arch(), "aarch64");
         }
 
-        assert!(LinuxArch::parse("riscv64").is_err());
+        for alias in ["riscv64", "rv64", "riscv64gc", " RISCV64 ", "Rv64"] {
+            let arch = LinuxArch::parse(alias).expect("riscv64 alias must parse");
+            assert_eq!(arch, LinuxArch::Riscv64);
+            assert_eq!(arch.zig_target(), "riscv64-linux-musl");
+            assert_eq!(arch.deb_arch(), "riscv64");
+            assert_eq!(arch.appimage_arch(), "riscv64");
+        }
+
+        assert!(LinuxArch::parse("mips64").is_err());
         assert!(LinuxArch::parse("").is_err());
     }
 

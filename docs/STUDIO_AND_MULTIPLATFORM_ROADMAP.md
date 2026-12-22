@@ -57,7 +57,7 @@ flowchart TB
 
 ## Plan por fases
 
-### Fase 0 — Esquema de configuración en `ul.toml` (1–2 semanas)
+### Fase 0 — Esquema de configuración en `ul.toml` *(✅ implementada)*
 Extender `ul.toml` con secciones declarativas opcionales para que **un solo proyecto** sepa cómo empaquetarse en cualquier plataforma:
 
 ```toml
@@ -98,7 +98,7 @@ api_key_env = "UL_AI_API_KEY"
 
 ---
 
-### Fase 1 — CLI de Android sin depender de PowerShell ni Android Studio (2–3 semanas)
+### Fase 1 — CLI de Android sin depender de PowerShell ni Android Studio *(✅ implementada — APK CLI)*
 Portar la lógica probada de [build_apk.ps1](../apps/percentage-calc-android/build_apk.ps1) a Rust multiplataforma dentro de `compiler/src/packager/android.rs`:
 
 - `ul keystore create --out release.keystore --alias mykey` (wrapper de `keytool`).
@@ -114,7 +114,7 @@ Portar la lógica probada de [build_apk.ps1](../apps/percentage-calc-android/bui
 
 ---
 
-### Fase 2 — Web / Sitios Web y PWAs (2–3 semanas)
+### Fase 2 — Web / Sitios Web y PWAs *(✅ implementada — packager web/PWA + `ul dev`)*
 Aprovechar el backend `wasm32-freestanding` ya validado (con free-list allocator + `memory.grow`):
 
 - `ul new --template web-app` / `--template static-site`
@@ -131,7 +131,7 @@ Aprovechar el backend `wasm32-freestanding` ya validado (con free-list allocator
 
 ---
 
-### Fase 3 — Escritorio: Windows y Linux (2–4 semanas)
+### Fase 3 — Escritorio: Windows y Linux *(✅ implementada — empaquetadores Windows y Linux)*
 Empaquetado nativo listo para usuarios finales (sin que tengan que instalar Rust, C ni Zig):
 
 | Plataforma | Comandos | Salidas y firma |
@@ -155,7 +155,7 @@ Requiere un entorno macOS con Xcode (local o runner `macos-latest` de GitHub Act
 
 ---
 
-### Fase 5 — Integración de IA vía API (2–3 semanas, puede correr en paralelo con Fases 2–4)
+### Fase 5 — Integración de IA vía API *(✅ implementada — `ul ai`)*
 Implementar un módulo limpio `compiler/src/ai_assistant.rs` usando **`ureq` + `serde_json`** (ya disponibles en el workspace, cero dependencias nuevas):
 
 - **Compatible con múltiples proveedores** (interfaz unificada `OpenAI-compatible` + adaptadores):
@@ -203,16 +203,52 @@ Cuando HarmonyOS NEXT / OpenHarmony toolchain (DevEco CLI / `ohpm` / `hvigorw` /
 
 ---
 
+## Integración RISC-V y Embedded (riscv64 → riscv32 → RV32I → RV32E)
+
+Plan incremental para llevar U-Lang desde Linux `riscv64` hasta microcontroladores bare-metal `RV32I` y perfiles restringidos `RV32E`, reutilizando las bases existentes del compilador.
+
+### Matriz de toolchains verificada empíricamente (local)
+
+| Toolchain | Target / perfil | Flags verificados | Resultado | Notas |
+|---|---|---|---|---|
+| `zig 0.11.0` | `riscv64-linux-musl` / `gnu` | — | ✅ | Ya en CI vía `qemu-riscv64` |
+| `zig 0.11.0` | `riscv32-linux-musl` / `gnu` | — | ❌ | No incluido en `zig 0.11.0` |
+| `zig 0.11.0` | `riscv32` freestanding `RV32I` | `-mcpu=baseline_rv32-m-a-f-d-c` | ✅ (`RC=0`) | Sin libc; útil para bare-metal RV32I |
+| `zig 0.11.0` | `riscv32` freestanding `RV32E` | ABI `ilp32e` | ❌ | `error: unknown target ABI 'ilp32e'` |
+| `clang 23.1.7` | `riscv32` `RV32I` | `-march=rv32i -mabi=ilp32` | ✅ (`RC=0`) | Soportado directamente |
+| `clang 23.1.7` | `riscv32` `RV32E` | `-march=rv32e -mabi=ilp32e` | ✅ (`RC=0`) | Soportado directamente |
+
+### Hallazgos arquitectónicos clave
+
+- **`codegen/c.rs` es solo *hosted*:** depende de `libc`, `__thread`, `pthread` y `atexit`; no puede apuntar directamente a *bare-metal*.
+- **`codegen/wasm.rs` ya es *freestanding* cero-libc:** solo requiere `<stdint.h>`, `<stdbool.h>` y `<stddef.h>`. Es la base ideal para extraer un `codegen/freestanding.rs` compartido que abstraiga `u_host_log`, el símbolo de entrada, `-DU_HEAP_SIZE=<N>` configurable (en lugar de 1 MiB fijo), la primitiva de *trap* y soporte opcional `no_float`.
+- **`codegen/llvm.rs` sigue fijado a LP64:** emite `malloc(i64)`, punteros de 8 bytes y cabecera `Vec` de 24 bytes.
+- **`ast.rs` carece de `#[cfg]` y tipos compactos:** faltan `#[cfg(target_arch / target_pointer_width / target_env)]` y primitivos (`u8`, `u16`, `u32`, `i8`, `i16`, `usize`, `f32`) necesarios para `RV32E` y acceso MMIO.
+- **Closures pesados para `RV32E`:** `u_fn_{M}` reserva actualmente `uint64_t env[8]` (64 bytes), elevado para una ISA de 16 registros.
+- **`-DU_CHECK_LEAKS` usa atómicos de 64 bits:** emplea `__sync_fetch_and_add` de 64 bits, por lo que requiere *fallback* cuando no existe la extensión `A`.
+
+### Plan por subfases
+
+| Subfase | Alcance | Estado |
+|---|---|---|
+| **RV-A** | `riscv64-linux-musl` Tier-1 en el packager (`LinuxArch::Riscv64`, `doctor.rs`, endurecimiento de CI) | 🔄 En curso |
+| **RV-B** | `riscv32` Linux + portabilidad de 32 bits (`#[cfg]` en `ast.rs` y `TargetLayout` en `llvm.rs`) | Pendiente |
+| **RV-C** | Bare-metal / `RV32I` vía `codegen/freestanding.rs`, `*-unknown-none-elf`, `-march`/`-mabi`/`-T`, `examples/riscv32-baremetal/` (`crt0.S` + `link.ld`) y verificación con `qemu-system-riscv32 -M virt` | Pendiente |
+| **RV-D** | Perfil embebido `RV32E`: tipos enteros/flotantes compactos, `--profile embedded-no-alloc`, `U_CLOSURE_ENV_BYTES` configurable y compilación `rv32e`/`ilp32e` vía Clang/GCC | Pendiente |
+
+---
+
 ## Orden recomendado de ejecución (mayor impacto primero)
 
-1. **Fase 0** (`[app]` y `[ai]` en `ul.toml` + `ul app doctor`) — base común de todo.
-2. **Fase 1** (`ul keystore` + `ul package --target android-apk` en Rust) — automatiza lo que ya funciona hoy con `build_apk.ps1`.
-3. **Fase 2** (`ul package --target web` + `ul dev` para sitios web y PWAs en Apache/Pages).
-4. **Fase 5** (`ul ai` con API OpenAI-compatible + Ollama local + auto-fix guiado por `ul check`).
-5. **Fase 3** (empaquetado `.exe`/`.msi` Windows y `.AppImage`/`.deb` Linux).
-6. **Fase 6 MVP** (**U-Lang Studio**: editor `u-lsp` + preview + botón 1-clic Android/Web + panel IA).
-7. **Fase 4** (`.app`/`.dmg` macOS e `.ipa` iOS en runner macOS).
-8. **Fase 7** (HarmonyOS `.hap` cuando el SDK esté listo).
+1. **Fase 0** (`[app]` y `[ai]` en `ul.toml` + `ul app doctor`) — ✅ implementada.
+2. **Fase 1** (`ul keystore` + `ul package --target android-apk` en Rust) — ✅ implementada (APK CLI).
+3. **Fase 2** (`ul package --target web` + `ul dev` para sitios web y PWAs en Apache/Pages) — ✅ implementada.
+4. **Fase 5** (`ul ai` con API OpenAI-compatible + Ollama local + auto-fix guiado por `ul check`) — ✅ implementada.
+5. **Fase 3** (empaquetado `.exe`/`.msi` Windows y `.AppImage`/`.deb` Linux) — ✅ implementada.
+6. **RISC-V (RV-A → RV-D)** (`riscv64-linux-musl` Tier-1 🔄 en curso, seguido de `riscv32`, `RV32I` bare-metal y `RV32E` embebido).
+7. **Fase 6 MVP** (**U-Lang Studio**: editor `u-lsp` + preview + botón 1-clic Android/Web + panel IA).
+8. **Fase 4** (`.app`/`.dmg` macOS e `.ipa` iOS en runner macOS).
+9. **Fase 7** (HarmonyOS `.hap` cuando el SDK esté listo).
 
 ---
 
