@@ -4,6 +4,7 @@
 //! 2-pass type checking, CFG borrow/ownership checking, concurrency checking,
 //! constant folding, and ISO C99 / GUI / freestanding WASM codegen) as a reusable library.
 
+pub mod ai_assistant;
 pub mod ast;
 pub mod codegen;
 pub mod concurrency_checker;

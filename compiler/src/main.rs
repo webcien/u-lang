@@ -199,9 +199,9 @@ enum Commands {
         subcommand: KeystoreCommands,
     },
 
-    /// Package an app for a distribution target (e.g. `android-apk`)
+    /// Package an app for a distribution target (`android-apk` or `web`)
     Package {
-        /// Target package format (`android-apk`)
+        /// Target package format (`android-apk` or `web`)
         #[arg(long)]
         target: String,
 
@@ -209,9 +209,33 @@ enum Commands {
         #[arg(long)]
         app_dir: Option<PathBuf>,
 
-        /// Output package path
+        /// Output package path (`.apk` for Android, directory for `web`)
         #[arg(long)]
         out: Option<PathBuf>,
+
+        /// Entry `.ul` file (used by `--target web`; defaults to `ul.toml` `[app].entry` or `src/main.ul`)
+        #[arg(long)]
+        entry: Option<PathBuf>,
+
+        /// Public URL base path (used by `--target web`, e.g. `/` or `/app/`)
+        #[arg(long)]
+        base_path: Option<String>,
+
+        /// Generate PWA manifest and offline service worker (used by `--target web`)
+        #[arg(long)]
+        pwa: bool,
+
+        /// Generate Apache `.htaccess` with `application/wasm` MIME type (used by `--target web`)
+        #[arg(long)]
+        htaccess: bool,
+
+        /// Custom `index.html` template to copy into web output (used by `--target web`)
+        #[arg(long)]
+        html: Option<PathBuf>,
+
+        /// Disable optimization when compiling `.wasm` (used by `--target web`)
+        #[arg(long)]
+        no_opt: bool,
 
         /// Path to signing keystore (required with `--release`; defaults to debug.keystore in debug mode)
         #[arg(long)]
@@ -232,6 +256,51 @@ enum Commands {
         /// Build a release-signed package (requires `--keystore` and password env var)
         #[arg(long)]
         release: bool,
+    },
+
+    /// Start a local development server with live reload (`--target web`)
+    Dev {
+        /// Development target (`web`)
+        #[arg(long, default_value = "web")]
+        target: String,
+
+        /// App project or static dist directory (defaults to current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Optional `.ul` entry file to build and watch for live reload
+        #[arg(long)]
+        entry: Option<PathBuf>,
+
+        /// Host interface to bind
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// TCP port to listen on
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+
+        /// Public URL base path (used when building `--entry`)
+        #[arg(long)]
+        base_path: Option<String>,
+
+        /// Generate PWA manifest and offline service worker when building `--entry`
+        #[arg(long)]
+        pwa: bool,
+
+        /// Generate Apache `.htaccess` when building `--entry`
+        #[arg(long)]
+        htaccess: bool,
+
+        /// Custom `index.html` template when building `--entry`
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+
+    /// AI-assisted coding commands (OpenAI-compatible cloud APIs or local Ollama/LM Studio)
+    Ai {
+        #[command(subcommand)]
+        subcommand: AiCommands,
     },
 
     /// Deploy a packaged app to a target device or emulator
@@ -286,6 +355,113 @@ enum KeystoreCommands {
         /// Environment variable containing the keystore password (default: `UL_ANDROID_STORE_PASS`)
         #[arg(long)]
         pass_env: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AiCommands {
+    /// Explain a `.ul` file (including any compiler diagnostics)
+    Explain {
+        /// Input `.ul` source file
+        file: PathBuf,
+
+        /// Optional follow-up question
+        #[arg(long)]
+        question: Option<String>,
+
+        /// Override OpenAI-compatible API endpoint
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Override model name
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Environment variable name containing the API key (default: `UL_AI_API_KEY`)
+        #[arg(long)]
+        api_key_env: Option<String>,
+
+        /// HTTP request timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+
+    /// Diagnose and propose a validated fix for compiler errors in a `.ul` file
+    Fix {
+        /// Input `.ul` source file
+        file: PathBuf,
+
+        /// Overwrite the file only if the AI patch passes `ul check`
+        #[arg(long)]
+        apply: bool,
+
+        /// Override OpenAI-compatible API endpoint
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Override model name
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Environment variable name containing the API key (default: `UL_AI_API_KEY`)
+        #[arg(long)]
+        api_key_env: Option<String>,
+
+        /// HTTP request timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+
+    /// Generate U-Lang code from a natural-language prompt
+    Gen {
+        /// Description of the program or module to generate
+        prompt: String,
+
+        /// Optional output `.ul` file (written only if validation passes)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Override OpenAI-compatible API endpoint
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Override model name
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Environment variable name containing the API key (default: `UL_AI_API_KEY`)
+        #[arg(long)]
+        api_key_env: Option<String>,
+
+        /// HTTP request timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+
+    /// Generate `fn test_*()` unit tests for a `.ul` file
+    Test {
+        /// Input `.ul` source file
+        file: PathBuf,
+
+        /// Optional output `.ul` test file (written only if validation passes)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Override OpenAI-compatible API endpoint
+        #[arg(long)]
+        endpoint: Option<String>,
+
+        /// Override model name
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Environment variable name containing the API key (default: `UL_AI_API_KEY`)
+        #[arg(long)]
+        api_key_env: Option<String>,
+
+        /// HTTP request timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
     },
 }
 
@@ -386,6 +562,12 @@ fn main() -> ExitCode {
             target,
             app_dir,
             out,
+            entry,
+            base_path,
+            pwa,
+            htaccess,
+            html,
+            no_opt,
             keystore,
             alias,
             pass_env,
@@ -395,12 +577,40 @@ fn main() -> ExitCode {
             &target,
             app_dir.as_deref(),
             out.as_deref(),
+            entry.as_deref(),
+            base_path.as_deref(),
+            pwa,
+            htaccess,
+            html.as_deref(),
+            no_opt,
             keystore.as_deref(),
             alias.as_deref(),
             pass_env.as_deref(),
             package_id.as_deref(),
             release,
         ),
+        Commands::Dev {
+            target,
+            dir,
+            entry,
+            host,
+            port,
+            base_path,
+            pwa,
+            htaccess,
+            html,
+        } => cmd_dev(
+            &target,
+            dir.as_deref(),
+            entry.as_deref(),
+            &host,
+            port,
+            base_path.as_deref(),
+            pwa,
+            htaccess,
+            html.as_deref(),
+        ),
+        Commands::Ai { subcommand } => cmd_ai(subcommand),
         Commands::Deploy {
             target,
             apk,
@@ -955,7 +1165,9 @@ fn cmd_run(
         return Ok(build_code);
     }
 
-    let status = Command::new(&bin_path)
+    let mut run_cmd = Command::new(&bin_path);
+    u_compiler::ai_assistant::sanitize_child_command(&mut run_cmd);
+    let status = run_cmd
         .status()
         .map_err(|e| format!("failed to execute '{}': {}", bin_path.display(), e))?;
 
@@ -1040,7 +1252,9 @@ fn cmd_test(
         return Err(e);
     }
 
-    let status = Command::new(&bin_path)
+    let mut test_cmd = Command::new(&bin_path);
+    u_compiler::ai_assistant::sanitize_child_command(&mut test_cmd);
+    let status = test_cmd
         .status()
         .map_err(|e| format!("failed to run test harness '{}': {}", bin_path.display(), e))?;
 
@@ -1311,7 +1525,9 @@ fn run_repl_source(source: &str) -> Result<(), String> {
         return Err(e);
     }
 
-    let status_res = Command::new(&bin_path).status();
+    let mut repl_cmd = Command::new(&bin_path);
+    u_compiler::ai_assistant::sanitize_child_command(&mut repl_cmd);
+    let status_res = repl_cmd.status();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let status = status_res.map_err(|e| format!("failed to execute REPL binary: {}", e))?;
     if !status.success() {
@@ -1494,7 +1710,9 @@ fn cmd_profile(input: &Path, runs: usize, no_opt: bool) -> Result<ExitCode, Stri
     let mut run_times_ms = Vec::with_capacity(runs);
     for _ in 0..runs {
         let t_run = Instant::now();
-        let status = Command::new(&bin_path)
+        let mut prof_cmd = Command::new(&bin_path);
+        u_compiler::ai_assistant::sanitize_child_command(&mut prof_cmd);
+        let status = prof_cmd
             .stdout(std::process::Stdio::null())
             .status()
             .map_err(|e| {
@@ -1649,30 +1867,125 @@ fn cmd_keystore(subcommand: KeystoreCommands) -> Result<ExitCode, String> {
     }
 }
 
+fn load_manifest_if_present(start_dir: &Path) -> Option<Package> {
+    let manifest_path = u_compiler::package_manager::discover_manifest(start_dir)?;
+    PackageManager::new().read_manifest(&manifest_path).ok()
+}
+
+fn resolve_web_package_config(
+    app_dir: &Path,
+    out_dir: &Path,
+    entry: Option<&Path>,
+    base_path: Option<&str>,
+    pwa: bool,
+    htaccess: bool,
+    html: Option<&Path>,
+    no_opt: bool,
+    dev_reload: bool,
+) -> Result<u_compiler::packager::web::WebPackageConfig, String> {
+    let manifest = load_manifest_if_present(app_dir);
+    let app_cfg = manifest.as_ref().and_then(|m| m.app.as_ref());
+    let web_cfg = app_cfg.and_then(|a| a.web.as_ref());
+
+    let entry_path = if let Some(e) = entry {
+        e.to_path_buf()
+    } else if let Some(e) = app_cfg.and_then(|a| a.entry.as_deref()) {
+        app_dir.join(e)
+    } else if app_dir.join("src/main.ul").is_file() {
+        app_dir.join("src/main.ul")
+    } else if app_dir.join("main.ul").is_file() {
+        app_dir.join("main.ul")
+    } else {
+        return Err(format!(
+            "no entry .ul file found in '{}' (pass --entry <file.ul> or set [app].entry in ul.toml)",
+            app_dir.display()
+        ));
+    };
+
+    let app_name = app_cfg
+        .and_then(|a| a.display_name.clone())
+        .or_else(|| manifest.as_ref().map(|m| m.package.name.clone()))
+        .or_else(|| {
+            entry_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "U-Lang App".to_string());
+
+    let resolved_base = base_path
+        .map(str::to_string)
+        .or_else(|| web_cfg.and_then(|w| w.base_path.clone()))
+        .unwrap_or_else(|| "/".to_string());
+
+    let resolved_pwa = pwa || web_cfg.and_then(|w| w.pwa).unwrap_or(false);
+
+    Ok(u_compiler::packager::web::WebPackageConfig {
+        entry: entry_path,
+        out_dir: out_dir.to_path_buf(),
+        app_name,
+        base_path: resolved_base,
+        pwa: resolved_pwa,
+        apache_htaccess: htaccess,
+        optimize: !no_opt,
+        custom_html: html.map(PathBuf::from),
+        dev_reload,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_package(
     target: &str,
     app_dir: Option<&Path>,
     out: Option<&Path>,
+    entry: Option<&Path>,
+    base_path: Option<&str>,
+    pwa: bool,
+    htaccess: bool,
+    html: Option<&Path>,
+    no_opt: bool,
     keystore: Option<&Path>,
     alias: Option<&str>,
     pass_env: Option<&str>,
     package_id: Option<&str>,
     release: bool,
 ) -> Result<ExitCode, String> {
+    let app_dir = app_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+
     match target {
         "android-apk" => {}
+        "web" => {
+            let out_dir = out.map(PathBuf::from).unwrap_or_else(|| app_dir.join("dist"));
+            let cfg = resolve_web_package_config(
+                &app_dir,
+                &out_dir,
+                entry,
+                base_path,
+                pwa,
+                htaccess,
+                html,
+                no_opt,
+                false,
+            )?;
+            let res = u_compiler::packager::web::package_web(&cfg)?;
+            println!(
+                "Packaged web app: {} (app.wasm: {} bytes, {} file(s))",
+                res.out_dir.display(),
+                res.wasm_bytes,
+                res.files_written.len()
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
         other => {
             return Err(format!(
-                "unsupported package target '{}' (expected 'android-apk')",
+                "unsupported package target '{}' (expected 'android-apk' or 'web')",
                 other
             ));
         }
     }
 
-    let app_dir = app_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
     let out_apk = out.map(PathBuf::from).unwrap_or_else(|| {
         let name = if release {
             "app-release.apk"
@@ -1722,6 +2035,211 @@ fn cmd_package(
     let apk = u_compiler::packager::android::package_android_apk(&cfg)?;
     println!("Packaged: {}", apk.display());
     Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_ai_config(
+    start_dir: &Path,
+    endpoint: Option<&str>,
+    model: Option<&str>,
+    api_key_env: Option<&str>,
+    timeout: Option<u64>,
+) -> u_compiler::ai_assistant::AiRequestConfig {
+    let mut cfg = load_manifest_if_present(start_dir)
+        .and_then(|m| m.ai)
+        .map(|ai| u_compiler::ai_assistant::AiRequestConfig::from_manifest_config(&ai))
+        .unwrap_or_default();
+    if let Some(ep) = endpoint {
+        cfg.endpoint = ep.trim_end_matches('/').to_string();
+    }
+    if let Some(m) = model {
+        cfg.model = m.to_string();
+    }
+    if let Some(env_name) = api_key_env {
+        cfg.api_key_env = env_name.to_string();
+    }
+    if let Some(secs) = timeout {
+        cfg.timeout_secs = secs;
+    }
+    cfg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_dev(
+    target: &str,
+    dir: Option<&Path>,
+    entry: Option<&Path>,
+    host: &str,
+    port: u16,
+    base_path: Option<&str>,
+    pwa: bool,
+    htaccess: bool,
+    html: Option<&Path>,
+) -> Result<ExitCode, String> {
+    if target != "web" {
+        return Err(format!(
+            "unsupported dev target '{}' (expected 'web')",
+            target
+        ));
+    }
+    let app_dir = dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let (root_dir, watch_entry, package_config) = if let Some(entry_path) = entry {
+        let out_dir = app_dir.join("dist");
+        let pkg_cfg = resolve_web_package_config(
+            &app_dir,
+            &out_dir,
+            Some(entry_path),
+            base_path,
+            pwa,
+            htaccess,
+            html,
+            true,
+            true,
+        )?;
+        let res = u_compiler::packager::web::package_web(&pkg_cfg)?;
+        println!(
+            "Built web app: {} (app.wasm: {} bytes)",
+            res.out_dir.display(),
+            res.wasm_bytes
+        );
+        (out_dir, Some(pkg_cfg.entry.clone()), Some(pkg_cfg))
+    } else {
+        (app_dir, None, None)
+    };
+
+    let server_cfg = u_compiler::packager::dev_server::DevServerConfig {
+        root_dir,
+        host: host.to_string(),
+        port,
+        watch_entry,
+        package_config,
+    };
+    u_compiler::packager::dev_server::serve(server_cfg)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_ai(subcommand: AiCommands) -> Result<ExitCode, String> {
+    match subcommand {
+        AiCommands::Explain {
+            file,
+            question,
+            endpoint,
+            model,
+            api_key_env,
+            timeout,
+        } => {
+            let start = file.parent().unwrap_or_else(|| Path::new("."));
+            let cfg = resolve_ai_config(
+                start,
+                endpoint.as_deref(),
+                model.as_deref(),
+                api_key_env.as_deref(),
+                timeout,
+            );
+            let text =
+                u_compiler::ai_assistant::explain_file(&cfg, &file, question.as_deref())?;
+            println!("{}", text);
+            Ok(ExitCode::SUCCESS)
+        }
+        AiCommands::Fix {
+            file,
+            apply,
+            endpoint,
+            model,
+            api_key_env,
+            timeout,
+        } => {
+            let start = file.parent().unwrap_or_else(|| Path::new("."));
+            let cfg = resolve_ai_config(
+                start,
+                endpoint.as_deref(),
+                model.as_deref(),
+                api_key_env.as_deref(),
+                timeout,
+            );
+            let res = u_compiler::ai_assistant::fix_file(&cfg, &file, apply)?;
+            if res.already_ok {
+                println!("OK: '{}' already passes ul check (no AI call needed).", file.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !res.diff.is_empty() {
+                println!("{}", res.diff);
+            }
+            if res.validated {
+                if res.applied {
+                    println!("Applied validated fix to '{}'.", file.display());
+                } else {
+                    println!("Fix validated with ul check (re-run with --apply to write changes).");
+                }
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("Proposed fix did not pass ul check:\n{}", res.validation_errors);
+                Ok(ExitCode::FAILURE)
+            }
+        }
+        AiCommands::Gen {
+            prompt,
+            out,
+            endpoint,
+            model,
+            api_key_env,
+            timeout,
+        } => {
+            let start = out
+                .as_deref()
+                .and_then(|p| p.parent())
+                .unwrap_or_else(|| Path::new("."));
+            let cfg = resolve_ai_config(
+                start,
+                endpoint.as_deref(),
+                model.as_deref(),
+                api_key_env.as_deref(),
+                timeout,
+            );
+            let res = u_compiler::ai_assistant::generate_code(&cfg, &prompt, out.as_deref())?;
+            if let Some(path) = &res.written_to {
+                println!("Generated and validated: {}", path.display());
+            } else {
+                println!("{}", res.source);
+            }
+            if res.validated {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("Generated code did not pass ul check:\n{}", res.validation_errors);
+                Ok(ExitCode::FAILURE)
+            }
+        }
+        AiCommands::Test {
+            file,
+            out,
+            endpoint,
+            model,
+            api_key_env,
+            timeout,
+        } => {
+            let start = file.parent().unwrap_or_else(|| Path::new("."));
+            let cfg = resolve_ai_config(
+                start,
+                endpoint.as_deref(),
+                model.as_deref(),
+                api_key_env.as_deref(),
+                timeout,
+            );
+            let res = u_compiler::ai_assistant::generate_tests(&cfg, &file, out.as_deref())?;
+            if let Some(path) = &res.written_to {
+                println!("Generated and validated tests: {}", path.display());
+            } else {
+                println!("{}", res.source);
+            }
+            if res.validated {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("Generated tests did not pass ul check:\n{}", res.validation_errors);
+                Ok(ExitCode::FAILURE)
+            }
+        }
+    }
 }
 
 fn cmd_deploy(target: &str, apk: &Path, package_id: Option<&str>) -> Result<ExitCode, String> {
