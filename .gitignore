@@ -43,3 +43,9 @@ Thumbs.db
 /test_pkg/
 /test_pkg2_dir/
 /test_registry/
+
+# Android app builds & signing keys (never commit private keystores)
+*.keystore
+*.jks
+*.apk
+apps/*/build/

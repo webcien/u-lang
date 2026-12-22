@@ -1,0 +1,112 @@
+// calc_core.ul — U-Lang core engine for Calculation Percentage Android app
+// Supports:
+//  1. Percent of a value
+//  2. Percent increase (e.g. 1000 + 12.5% = 1125)
+//  3. Percent decrease (e.g. 40 - 15% = 34)
+//  4. Combined 4-field solver (initial, percent, diff, final; +/- mode)
+//     Given any 2 known values, solves the other 2 accurately.
+
+pub fn percent_of(initial: f64, pct: f64) -> f64 {
+    return initial * (pct / 100.0);
+}
+
+pub fn percent_increase(initial: f64, pct: f64) -> f64 {
+    return initial + percent_of(initial, pct);
+}
+
+pub fn percent_decrease(initial: f64, pct: f64) -> f64 {
+    return initial - percent_of(initial, pct);
+}
+
+pub fn percent_diff(initial: f64, pct: f64, is_increase: bool) -> f64 {
+    let mag = percent_of(initial, pct);
+    if is_increase {
+        return mag;
+    }
+    return -mag;
+}
+
+// Given (initial, pct), compute (diff_abs, final_val)
+pub fn solve_from_initial_and_pct(initial: f64, pct: f64, is_increase: bool) -> (f64, f64) {
+    let diff = percent_of(initial, pct);
+    if is_increase {
+        return (diff, initial + diff);
+    }
+    return (diff, initial - diff);
+}
+
+// Given (initial, diff_abs), compute (pct, final_val)
+pub fn solve_from_initial_and_diff(initial: f64, diff: f64, is_increase: bool) -> (f64, f64) {
+    var pct = 0.0;
+    if initial != 0.0 {
+        pct = (diff / initial) * 100.0;
+    }
+    if is_increase {
+        return (pct, initial + diff);
+    }
+    return (pct, initial - diff);
+}
+
+// Given (initial, final_val), compute (pct, diff_abs)
+pub fn solve_from_initial_and_final(initial: f64, final_val: f64) -> (f64, f64) {
+    let raw_diff = final_val - initial;
+    var diff = raw_diff;
+    if diff < 0.0 {
+        diff = -diff;
+    }
+    var pct = 0.0;
+    if initial != 0.0 {
+        pct = (diff / initial) * 100.0;
+    }
+    return (pct, diff);
+}
+
+// Given (pct, diff_abs), compute (initial, final_val)
+pub fn solve_from_pct_and_diff(pct: f64, diff: f64, is_increase: bool) -> (f64, f64) {
+    var initial = 0.0;
+    if pct != 0.0 {
+        initial = diff / (pct / 100.0);
+    }
+    if is_increase {
+        return (initial, initial + diff);
+    }
+    return (initial, initial - diff);
+}
+
+// Given (pct, final_val), compute (initial, diff_abs)
+// Finds original price before discount or increase!
+pub fn solve_from_pct_and_final(pct: f64, final_val: f64, is_increase: bool) -> (f64, f64) {
+    var factor = 1.0 - (pct / 100.0);
+    if is_increase {
+        factor = 1.0 + (pct / 100.0);
+    }
+    var initial = 0.0;
+    if factor != 0.0 {
+        initial = final_val / factor;
+    }
+    let diff = percent_of(initial, pct);
+    return (initial, diff);
+}
+
+// Given (diff_abs, final_val), compute (initial, pct)
+pub fn solve_from_diff_and_final(diff: f64, final_val: f64, is_increase: bool) -> (f64, f64) {
+    var initial = final_val + diff;
+    if is_increase {
+        initial = final_val - diff;
+    }
+    var pct = 0.0;
+    if initial != 0.0 {
+        pct = (diff / initial) * 100.0;
+    }
+    return (initial, pct);
+}
+
+fn main() {
+    print(f"pct_of(1000,12.5)={percent_of(1000.0, 12.5)}");
+    print(f"inc(1000,12.5)={percent_increase(1000.0, 12.5)}");
+    print(f"dec(40,15)={percent_decrease(40.0, 15.0)}");
+    let (d1, f1) = solve_from_initial_and_pct(1000.0, 12.5, true);
+    print(f"solve_ip=({d1},{f1})");
+    let (i2, d2) = solve_from_pct_and_final(15.0, 34.0, false);
+    print(f"solve_pf=({i2},{d2})");
+}

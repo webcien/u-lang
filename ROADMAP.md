@@ -118,6 +118,7 @@ All 14 core modules are implemented in `stdlib/`:
 - Real hardware/SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets (follow checklist in [docs/MOBILE_AND_WASM_GUIDE.md](docs/MOBILE_AND_WASM_GUIDE.md))
 - Hosted public package registry service & publishing portal (`packages.u-lang.dev`) (pending)
 - Final `v1.0.0` release (ABI stability specification completed in [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md))
+- Post-1.0 ecosystem plan for multiplatform CLI packaging, AI integration & U-Lang Studio: [docs/STUDIO_AND_MULTIPLATFORM_ROADMAP.md](docs/STUDIO_AND_MULTIPLATFORM_ROADMAP.md)
 
 ---
 

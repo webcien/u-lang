@@ -18,6 +18,7 @@ pub mod monomorphize;
 pub mod optimizer;
 pub mod ownership_checker;
 pub mod package_manager;
+pub mod packager;
 pub mod parser;
 pub mod semver;
 pub mod type_checker;

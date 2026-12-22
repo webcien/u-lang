@@ -1,0 +1,866 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Calculation Percentage</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #283548;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-dark: #0284c7;
+      --green: #34d399;
+      --red: #fb7185;
+      --gray-toggle: #475569;
+      --computed-bg: #0c2a3f;
+      --computed-border: #38bdf8;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      background: #0b1222;
+      padding: 16px 16px 0;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .badge {
+      font-size: 11px;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding-bottom: 0;
+    }
+
+    .tabs::-webkit-scrollbar { display: none; }
+
+    .tab {
+      flex: 1 0 auto;
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-bottom: 3px solid transparent;
+      padding: 10px 12px 11px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.15s, border-color 0.15s;
+    }
+
+    .tab.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+
+    main {
+      flex: 1;
+      padding: 16px;
+      max-width: 520px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .panel {
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .panel.active {
+      display: flex;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .hint {
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.4;
+      margin: 0;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .tag-calc {
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(56, 189, 248, 0.14);
+      padding: 2px 6px;
+      border-radius: 6px;
+      display: none;
+    }
+
+    .field.computed .tag-calc {
+      display: inline-block;
+    }
+
+    .input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    input[type="number"], input[type="text"].num-input {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 14px;
+      font-size: 20px;
+      font-weight: 600;
+      outline: none;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    input:focus {
+      border-color: var(--accent);
+    }
+
+    .field.computed input {
+      background: var(--computed-bg);
+      border-color: var(--computed-border);
+      color: #e0f2fe;
+    }
+
+    .unit {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--muted);
+      min-width: 24px;
+      text-align: center;
+    }
+
+    /* Gray quick-toggle box in Combined mode */
+    .mode-toggle-box {
+      background: var(--gray-toggle);
+      color: #f8fafc;
+      border: 1.5px solid #64748b;
+      border-radius: 12px;
+      min-width: 58px;
+      height: 53px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      user-select: none;
+      transition: transform 0.08s, background 0.15s;
+      flex-shrink: 0;
+    }
+
+    .mode-toggle-box:active {
+      transform: scale(0.95);
+    }
+
+    .mode-toggle-box .sym {
+      font-size: 24px;
+      font-weight: 800;
+      line-height: 1;
+    }
+
+    .mode-toggle-box .lbl {
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      opacity: 0.9;
+      margin-top: 2px;
+    }
+
+    .mode-toggle-box.is-inc {
+      background: #475569;
+      border-color: var(--green);
+    }
+
+    .mode-toggle-box.is-inc .sym {
+      color: var(--green);
+    }
+
+    .mode-toggle-box.is-dec {
+      background: #475569;
+      border-color: var(--red);
+    }
+
+    .mode-toggle-box.is-dec .sym {
+      color: var(--red);
+    }
+
+    .result-box {
+      background: linear-gradient(135deg, #0c2a3f, #132238);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .result-label {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .result-value {
+      font-size: 32px;
+      font-weight: 800;
+      color: var(--accent);
+      word-break: break-all;
+    }
+
+    .result-sub {
+      font-size: 13px;
+      color: #cbd5e1;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 8px;
+    }
+
+    .btn-secondary {
+      flex: 1;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn-secondary:active {
+      background: #334155;
+    }
+
+    /* Combined mode status banner */
+    .status-pill {
+      font-size: 12px;
+      color: #cbd5e1;
+      background: rgba(148, 163, 184, 0.12);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      line-height: 1.35;
+    }
+
+    .status-pill.ok {
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #a7f3d0;
+      background: rgba(52, 211, 153, 0.08);
+    }
+
+    /* Complete (Traditional) Calculator */
+    .calc-display {
+      background: #0b1222;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+      text-align: right;
+      min-height: 108px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+
+    .calc-history {
+      font-size: 13px;
+      color: var(--muted);
+      min-height: 18px;
+      word-break: break-all;
+    }
+
+    .calc-expr {
+      font-size: 30px;
+      font-weight: 700;
+      color: var(--text);
+      word-break: break-all;
+      line-height: 1.15;
+    }
+
+    .calc-preview {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--accent);
+      min-height: 20px;
+    }
+
+    .keypad {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+
+    .key {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 14px;
+      height: 58px;
+      font-size: 20px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+
+    .key:active { transform: scale(0.96); }
+    .key.op { background: #1e3a5f; color: var(--accent); border-color: #2c5282; }
+    .key.fn { background: var(--surface-2); color: #e2e8f0; }
+    .key.clear { background: #3f1d2e; color: var(--red); border-color: #6b2944; }
+    .key.eq { background: var(--accent-dark); color: #fff; border-color: var(--accent); }
+
+    footer {
+      text-align: center;
+      font-size: 11px;
+      color: var(--muted);
+      padding: 8px 16px 14px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Calculation Percentage</h1>
+      <span class="badge">U-Lang Core</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="of">% de</button>
+      <button class="tab" data-tab="inc">Aumento</button>
+      <button class="tab" data-tab="dec">Disminución</button>
+      <button class="tab" data-tab="comb">Combinado</button>
+      <button class="tab" data-tab="complete">Complete</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- 1. Porcentaje de una cantidad -->
+    <section class="panel active" id="panel-of">
+      <div class="card">
+        <p class="hint">Calcula exactamente cuánto representa una fracción porcentual sobre un monto total.</p>
+        <div class="field">
+          <label for="of-init">Valor inicial</label>
+          <input id="of-init" type="number" inputmode="decimal" step="any" placeholder="Ej: 1000" />
+        </div>
+        <div class="field">
+          <label for="of-pct">Porcentaje (%)</label>
+          <div class="input-row">
+            <input id="of-pct" type="number" inputmode="decimal" step="any" placeholder="Ej: 12.5" />
+            <span class="unit">%</span>
+          </div>
+        </div>
+        <div class="result-box">
+          <div class="result-label">Resultado</div>
+          <div class="result-value" id="of-res">—</div>
+          <div class="result-sub" id="of-sub">Ingresa el valor inicial y el porcentaje.</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn-secondary" onclick="clearSimple('of')">Limpiar</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Aumento porcentual -->
+    <section class="panel" id="panel-inc">
+      <div class="card">
+        <p class="hint">Suma un porcentaje a una cifra base (ej. 1000 + 12.5% = 1125).</p>
+        <div class="field">
+          <label for="inc-init">Valor inicial</label>
+          <input id="inc-init" type="number" inputmode="decimal" step="any" placeholder="Ej: 1000" />
+        </div>
+        <div class="field">
+          <label for="inc-pct">Porcentaje de aumento (%)</label>
+          <div class="input-row">
+            <input id="inc-pct" type="number" inputmode="decimal" step="any" placeholder="Ej: 12.5" />
+            <span class="unit">%</span>
+          </div>
+        </div>
+        <div class="result-box">
+          <div class="result-label">Valor final</div>
+          <div class="result-value" id="inc-res">—</div>
+          <div class="result-sub" id="inc-sub">Ingresa el valor inicial y el porcentaje.</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn-secondary" onclick="clearSimple('inc')">Limpiar</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Disminución porcentual -->
+    <section class="panel" id="panel-dec">
+      <div class="card">
+        <p class="hint">Resta un porcentaje a un valor inicial (ej. 40 − 15% = 34).</p>
+        <div class="field">
+          <label for="dec-init">Valor inicial</label>
+          <input id="dec-init" type="number" inputmode="decimal" step="any" placeholder="Ej: 40" />
+        </div>
+        <div class="field">
+          <label for="dec-pct">Porcentaje de disminución (%)</label>
+          <div class="input-row">
+            <input id="dec-pct" type="number" inputmode="decimal" step="any" placeholder="Ej: 15" />
+            <span class="unit">%</span>
+          </div>
+        </div>
+        <div class="result-box">
+          <div class="result-label">Valor final</div>
+          <div class="result-value" id="dec-res">—</div>
+          <div class="result-sub" id="dec-sub">Ingresa el valor inicial y el porcentaje.</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn-secondary" onclick="clearSimple('dec')">Limpiar</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Modo Combinado -->
+    <section class="panel" id="panel-comb">
+      <div class="card">
+        <p class="hint">Ingresa <strong>dos de los cuatro datos</strong> y se calculan automáticamente los otros dos (incluyendo precio original o % aplicado).</p>
+        <div class="status-pill" id="comb-status">Ingresa 2 valores cualesquiera para resolver los otros 2.</div>
+
+        <div class="field" id="wrap-comb-init">
+          <label for="comb-init">Valor inicial <span class="tag-calc">CALCULADO</span></label>
+          <input id="comb-init" type="number" inputmode="decimal" step="any" placeholder="Ej: 1000" />
+        </div>
+
+        <div class="field" id="wrap-comb-pct">
+          <label for="comb-pct">Porcentaje <span class="tag-calc">CALCULADO</span></label>
+          <div class="input-row">
+            <button type="button" class="mode-toggle-box is-inc" id="comb-toggle" title="Cambiar entre aumento y disminución">
+              <span class="sym" id="comb-toggle-sym">+</span>
+              <span class="lbl" id="comb-toggle-lbl">Aum.</span>
+            </button>
+            <input id="comb-pct" type="number" inputmode="decimal" step="any" placeholder="Ej: 12.5" />
+            <span class="unit">%</span>
+          </div>
+        </div>
+
+        <div class="field" id="wrap-comb-diff">
+          <label for="comb-diff">Diferencia <span class="tag-calc">CALCULADO</span></label>
+          <input id="comb-diff" type="number" inputmode="decimal" step="any" placeholder="Ej: 125" />
+        </div>
+
+        <div class="field" id="wrap-comb-final">
+          <label for="comb-final">Valor final <span class="tag-calc">CALCULADO</span></label>
+          <input id="comb-final" type="number" inputmode="decimal" step="any" placeholder="Ej: 1125" />
+        </div>
+
+        <div class="btn-row">
+          <button class="btn-secondary" onclick="clearCombined()">Limpiar todo</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Modo Complete (Calculadora tradicional) -->
+    <section class="panel" id="panel-complete">
+      <div class="calc-display">
+        <div class="calc-history" id="calc-history"></div>
+        <div class="calc-expr" id="calc-expr">0</div>
+        <div class="calc-preview" id="calc-preview"></div>
+      </div>
+      <div class="keypad">
+        <button class="key clear" onclick="calcClear()">C</button>
+        <button class="key fn" onclick="calcAppend('(')">(</button>
+        <button class="key fn" onclick="calcAppend(')')">)</button>
+        <button class="key op" onclick="calcAppend('%')">%</button>
+
+        <button class="key" onclick="calcAppend('7')">7</button>
+        <button class="key" onclick="calcAppend('8')">8</button>
+        <button class="key" onclick="calcAppend('9')">9</button>
+        <button class="key op" onclick="calcAppend('÷')">÷</button>
+
+        <button class="key" onclick="calcAppend('4')">4</button>
+        <button class="key" onclick="calcAppend('5')">5</button>
+        <button class="key" onclick="calcAppend('6')">6</button>
+        <button class="key op" onclick="calcAppend('×')">×</button>
+
+        <button class="key" onclick="calcAppend('1')">1</button>
+        <button class="key" onclick="calcAppend('2')">2</button>
+        <button class="key" onclick="calcAppend('3')">3</button>
+        <button class="key op" onclick="calcAppend('-')">−</button>
+
+        <button class="key" onclick="calcAppend('0')">0</button>
+        <button class="key" onclick="calcAppend('.')">.</button>
+        <button class="key fn" onclick="calcBackspace()">⌫</button>
+        <button class="key op" onclick="calcAppend('+')">+</button>
+
+        <button class="key fn" style="grid-column: span 2; font-size: 14px;" onclick="calcPercentPreset('inc')">+ % rápido</button>
+        <button class="key eq" style="grid-column: span 2;" onclick="calcEquals()">=</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>Motor de cálculo validado en U-Lang · 100% offline</footer>
+
+  <script>
+    // ---- Formatting helper ----
+    function fmt(n) {
+      if (!Number.isFinite(n)) return 'Error';
+      const rounded = Math.round(n * 1e10) / 1e10;
+      if (Object.is(rounded, -0)) return '0';
+      return rounded.toString();
+    }
+
+    function parseNum(str) {
+      if (str === null || str === undefined) return null;
+      const t = String(str).trim().replace(',', '.');
+      if (t === '' || t === '-' || t === '.') return null;
+      const n = Number(t);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    // ---- U-Lang calc_core.ul mirror equations ----
+    const Core = {
+      percentOf: (initial, pct) => initial * (pct / 100.0),
+      percentIncrease: (initial, pct) => initial + initial * (pct / 100.0),
+      percentDecrease: (initial, pct) => initial - initial * (pct / 100.0),
+      fromInitialAndPct: (initial, pct, isInc) => {
+        const diff = initial * (pct / 100.0);
+        return [diff, isInc ? initial + diff : initial - diff];
+      },
+      fromInitialAndDiff: (initial, diff, isInc) => {
+        const pct = initial !== 0 ? (diff / initial) * 100.0 : NaN;
+        return [pct, isInc ? initial + diff : initial - diff];
+      },
+      fromInitialAndFinal: (initial, finalVal) => {
+        const diff = Math.abs(finalVal - initial);
+        const pct = initial !== 0 ? (diff / initial) * 100.0 : NaN;
+        return [pct, diff, finalVal >= initial];
+      },
+      fromPctAndDiff: (pct, diff, isInc) => {
+        const initial = pct !== 0 ? diff / (pct / 100.0) : NaN;
+        return [initial, isInc ? initial + diff : initial - diff];
+      },
+      fromPctAndFinal: (pct, finalVal, isInc) => {
+        const factor = isInc ? 1.0 + pct / 100.0 : 1.0 - pct / 100.0;
+        const initial = factor !== 0 ? finalVal / factor : NaN;
+        const diff = initial * (pct / 100.0);
+        return [initial, diff];
+      },
+      fromDiffAndFinal: (diff, finalVal, isInc) => {
+        const initial = isInc ? finalVal - diff : finalVal + diff;
+        const pct = initial !== 0 ? (diff / initial) * 100.0 : NaN;
+        return [initial, pct];
+      },
+    };
+
+    // ---- Top navigation tabs ----
+    document.querySelectorAll('.tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === `panel-${target}`));
+      });
+    });
+
+    // ---- Modes 1, 2, 3 ----
+    function updateSimple(mode) {
+      const init = parseNum(document.getElementById(`${mode}-init`).value);
+      const pct = parseNum(document.getElementById(`${mode}-pct`).value);
+      const resEl = document.getElementById(`${mode}-res`);
+      const subEl = document.getElementById(`${mode}-sub`);
+      if (init === null || pct === null) {
+        resEl.textContent = '—';
+        subEl.textContent = 'Ingresa el valor inicial y el porcentaje.';
+        return;
+      }
+      const diff = Core.percentOf(init, pct);
+      if (mode === 'of') {
+        resEl.textContent = fmt(diff);
+        subEl.textContent = `${fmt(pct)}% de ${fmt(init)} = ${fmt(diff)}`;
+      } else if (mode === 'inc') {
+        const out = Core.percentIncrease(init, pct);
+        resEl.textContent = fmt(out);
+        subEl.textContent = `${fmt(init)} + ${fmt(diff)} (${fmt(pct)}%) = ${fmt(out)}`;
+      } else {
+        const out = Core.percentDecrease(init, pct);
+        resEl.textContent = fmt(out);
+        subEl.textContent = `${fmt(init)} − ${fmt(diff)} (${fmt(pct)}%) = ${fmt(out)}`;
+      }
+    }
+
+    function clearSimple(mode) {
+      document.getElementById(`${mode}-init`).value = '';
+      document.getElementById(`${mode}-pct`).value = '';
+      updateSimple(mode);
+    }
+
+    ['of', 'inc', 'dec'].forEach(mode => {
+      document.getElementById(`${mode}-init`).addEventListener('input', () => updateSimple(mode));
+      document.getElementById(`${mode}-pct`).addEventListener('input', () => updateSimple(mode));
+    });
+
+    // ---- Mode 4: Combined 4-field solver ----
+    const combFields = ['init', 'pct', 'diff', 'final'];
+    let combIsIncrease = true;
+    // Track last 2 fields edited by user (most recent at the end)
+    let userEditedOrder = [];
+    let isUpdatingComb = false;
+
+    function syncToggleUI() {
+      const box = document.getElementById('comb-toggle');
+      const sym = document.getElementById('comb-toggle-sym');
+      const lbl = document.getElementById('comb-toggle-lbl');
+      box.classList.toggle('is-inc', combIsIncrease);
+      box.classList.toggle('is-dec', !combIsIncrease);
+      sym.textContent = combIsIncrease ? '+' : '−';
+      lbl.textContent = combIsIncrease ? 'Aum.' : 'Dism.';
+    }
+
+    document.getElementById('comb-toggle').addEventListener('click', () => {
+      combIsIncrease = !combIsIncrease;
+      syncToggleUI();
+      solveCombined();
+    });
+
+    function clearComputedMarks() {
+      combFields.forEach(k => document.getElementById(`wrap-comb-${k}`).classList.remove('computed'));
+    }
+
+    function setComputed(key, val) {
+      const el = document.getElementById(`comb-${key}`);
+      el.value = fmt(val);
+      document.getElementById(`wrap-comb-${key}`).classList.add('computed');
+    }
+
+    function solveCombined() {
+      if (isUpdatingComb) return;
+      isUpdatingComb = true;
+      clearComputedMarks();
+
+      // Keep only fields that currently have a valid number in userEditedOrder
+      const vals = {};
+      userEditedOrder = userEditedOrder.filter(k => {
+        const v = parseNum(document.getElementById(`comb-${k}`).value);
+        if (v !== null) {
+          vals[k] = v;
+          return true;
+        }
+        return false;
+      });
+
+      const status = document.getElementById('comb-status');
+      if (userEditedOrder.length < 2) {
+        status.className = 'status-pill';
+        status.textContent = `Ingresa ${2 - userEditedOrder.length} valor${userEditedOrder.length === 1 ? '' : 'es'} más para calcular los otros 2.`;
+        isUpdatingComb = false;
+        return;
+      }
+
+      const [k1, k2] = userEditedOrder.slice(-2);
+      const pair = new Set([k1, k2]);
+      const has = (a, b) => pair.has(a) && pair.has(b);
+
+      if (has('init', 'pct')) {
+        const [d, f] = Core.fromInitialAndPct(vals.init, vals.pct, combIsIncrease);
+        setComputed('diff', d);
+        setComputed('final', f);
+        status.textContent = `Calculado: Diferencia y Valor final (${combIsIncrease ? 'aumento' : 'disminución'}).`;
+      } else if (has('init', 'diff')) {
+        const [p, f] = Core.fromInitialAndDiff(vals.init, vals.diff, combIsIncrease);
+        setComputed('pct', p);
+        setComputed('final', f);
+        status.textContent = `Calculado: Porcentaje y Valor final (${combIsIncrease ? 'aumento' : 'disminución'}).`;
+      } else if (has('init', 'final')) {
+        const [p, d, isInc] = Core.fromInitialAndFinal(vals.init, vals.final);
+        combIsIncrease = isInc;
+        syncToggleUI();
+        setComputed('pct', p);
+        setComputed('diff', d);
+        status.textContent = `Detectado ${isInc ? 'aumento' : 'disminución'} del ${fmt(p)}% (${fmt(d)}).`;
+      } else if (has('pct', 'diff')) {
+        const [i, f] = Core.fromPctAndDiff(vals.pct, vals.diff, combIsIncrease);
+        setComputed('init', i);
+        setComputed('final', f);
+        status.textContent = `Calculado: Valor inicial y Valor final (${combIsIncrease ? 'aumento' : 'disminución'}).`;
+      } else if (has('pct', 'final')) {
+        const [i, d] = Core.fromPctAndFinal(vals.pct, vals.final, combIsIncrease);
+        setComputed('init', i);
+        setComputed('diff', d);
+        status.textContent = `Precio original hallado antes de ${combIsIncrease ? 'aumento' : 'descuento'}: ${fmt(i)}.`;
+      } else if (has('diff', 'final')) {
+        const [i, p] = Core.fromDiffAndFinal(vals.diff, vals.final, combIsIncrease);
+        setComputed('init', i);
+        setComputed('pct', p);
+        status.textContent = `Calculado: Valor inicial y Porcentaje (${combIsIncrease ? 'aumento' : 'disminución'}).`;
+      }
+
+      status.className = 'status-pill ok';
+      isUpdatingComb = false;
+    }
+
+    combFields.forEach(key => {
+      document.getElementById(`comb-${key}`).addEventListener('input', () => {
+        if (isUpdatingComb) return;
+        const val = parseNum(document.getElementById(`comb-${key}`).value);
+        // Remove previous occurrence
+        userEditedOrder = userEditedOrder.filter(k => k !== key);
+        if (val !== null) {
+          userEditedOrder.push(key);
+          // Clear oldest computed fields if more than 2 user inputs exist
+          if (userEditedOrder.length > 2) {
+            userEditedOrder = userEditedOrder.slice(-2);
+          }
+        }
+        solveCombined();
+      });
+    });
+
+    function clearCombined() {
+      isUpdatingComb = true;
+      userEditedOrder = [];
+      combFields.forEach(k => {
+        document.getElementById(`comb-${k}`).value = '';
+      });
+      clearComputedMarks();
+      const status = document.getElementById('comb-status');
+      status.className = 'status-pill';
+      status.textContent = 'Ingresa 2 valores cualesquiera para resolver los otros 2.';
+      isUpdatingComb = false;
+    }
+
+    // ---- Mode 5: Complete Traditional Calculator ----
+    let calcInput = '';
+
+    function evalCalcExpr(raw) {
+      if (!raw) return null;
+      let expr = raw.replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-');
+      // Convert trailing percentage patterns like "1000+12.5%" -> "1000+(1000*12.5/100)"
+      // and "40-15%" -> "40-(40*15/100)" and standalone "15%" -> "(15/100)"
+      expr = expr.replace(/(\d+(?:\.\d+)?)\s*([+\-])\s*(\d+(?:\.\d+)?)%/g, '($1$2($1*$3/100))');
+      expr = expr.replace(/(\d+(?:\.\d+)?)%/g, '($1/100)');
+      if (!/^[0-9+\-*/().\s]+$/.test(expr)) return null;
+      try {
+        const res = Function(`"use strict"; return (${expr});`)();
+        return typeof res === 'number' && Number.isFinite(res) ? res : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function renderCalc() {
+      document.getElementById('calc-expr').textContent = calcInput || '0';
+      const p = evalCalcExpr(calcInput);
+      document.getElementById('calc-preview').textContent = (calcInput && p !== null) ? `= ${fmt(p)}` : '';
+    }
+
+    function calcAppend(ch) {
+      calcInput += ch;
+      renderCalc();
+    }
+
+    function calcBackspace() {
+      calcInput = calcInput.slice(0, -1);
+      renderCalc();
+    }
+
+    function calcClear() {
+      calcInput = '';
+      document.getElementById('calc-history').textContent = '';
+      renderCalc();
+    }
+
+    function calcPercentPreset() {
+      if (!calcInput) return;
+      if (/[+\-]$/.test(calcInput)) {
+        calcInput += '10%';
+      } else {
+        calcInput += '+10%';
+      }
+      renderCalc();
+    }
+
+    function calcEquals() {
+      const res = evalCalcExpr(calcInput);
+      if (res === null) {
+        document.getElementById('calc-preview').textContent = 'Expresión inválida';
+        return;
+      }
+      document.getElementById('calc-history').textContent = `${calcInput} =`;
+      calcInput = fmt(res);
+      renderCalc();
+    }
+  </script>
+</body>
+</html>

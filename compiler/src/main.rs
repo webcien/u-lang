@@ -186,6 +186,107 @@ enum Commands {
         #[command(subcommand)]
         subcommand: PkgCommands,
     },
+
+    /// Inspect or manage app tooling and packaging environment
+    App {
+        #[command(subcommand)]
+        subcommand: AppCommands,
+    },
+
+    /// Create and inspect Android signing keystores
+    Keystore {
+        #[command(subcommand)]
+        subcommand: KeystoreCommands,
+    },
+
+    /// Package an app for a distribution target (e.g. `android-apk`)
+    Package {
+        /// Target package format (`android-apk`)
+        #[arg(long)]
+        target: String,
+
+        /// App project directory (defaults to current directory)
+        #[arg(long)]
+        app_dir: Option<PathBuf>,
+
+        /// Output package path
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Path to signing keystore (required with `--release`; defaults to debug.keystore in debug mode)
+        #[arg(long)]
+        keystore: Option<PathBuf>,
+
+        /// Key alias inside the keystore
+        #[arg(long)]
+        alias: Option<String>,
+
+        /// Environment variable containing the keystore password (default: `UL_ANDROID_STORE_PASS`)
+        #[arg(long)]
+        pass_env: Option<String>,
+
+        /// Application / package identifier (e.g. `com.example.app`)
+        #[arg(long)]
+        package_id: Option<String>,
+
+        /// Build a release-signed package (requires `--keystore` and password env var)
+        #[arg(long)]
+        release: bool,
+    },
+
+    /// Deploy a packaged app to a target device or emulator
+    Deploy {
+        /// Deployment target (`android`)
+        #[arg(long)]
+        target: String,
+
+        /// Path to the `.apk` file to install and launch
+        #[arg(long)]
+        apk: PathBuf,
+
+        /// Application / package identifier to launch after install
+        #[arg(long)]
+        package_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppCommands {
+    /// Check availability of external packaging tools (Java, Android SDK, Zig, etc.)
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum KeystoreCommands {
+    /// Create a new signing keystore (reads password from `--pass-env` / `UL_ANDROID_STORE_PASS`)
+    Create {
+        /// Output keystore path
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Key alias inside the keystore
+        #[arg(long, default_value = "ul-app")]
+        alias: String,
+
+        /// Distinguished name (`dname`) for the generated certificate
+        #[arg(long, default_value = "CN=U-Lang App,O=Unknown,C=US")]
+        dname: String,
+
+        /// Environment variable containing the keystore password (default: `UL_ANDROID_STORE_PASS`)
+        #[arg(long)]
+        pass_env: Option<String>,
+    },
+
+    /// Display certificate and alias details for an existing keystore
+    Info {
+        /// Path to the keystore file
+        #[arg(long)]
+        ks: PathBuf,
+
+        /// Environment variable containing the keystore password (default: `UL_ANDROID_STORE_PASS`)
+        #[arg(long)]
+        pass_env: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -279,6 +380,32 @@ fn main() -> ExitCode {
             no_opt,
         } => cmd_profile(&input, runs, no_opt),
         Commands::Pkg { subcommand } => cmd_pkg(subcommand),
+        Commands::App { subcommand } => cmd_app(subcommand),
+        Commands::Keystore { subcommand } => cmd_keystore(subcommand),
+        Commands::Package {
+            target,
+            app_dir,
+            out,
+            keystore,
+            alias,
+            pass_env,
+            package_id,
+            release,
+        } => cmd_package(
+            &target,
+            app_dir.as_deref(),
+            out.as_deref(),
+            keystore.as_deref(),
+            alias.as_deref(),
+            pass_env.as_deref(),
+            package_id.as_deref(),
+            release,
+        ),
+        Commands::Deploy {
+            target,
+            apk,
+            package_id,
+        } => cmd_deploy(&target, &apk, package_id.as_deref()),
     };
 
     match result {
@@ -1447,6 +1574,169 @@ fn cmd_pkg(subcommand: PkgCommands) -> Result<ExitCode, String> {
         PkgCommands::Update => pm.update(Path::new("ul.toml")),
     };
     res?;
+    Ok(ExitCode::SUCCESS)
+}
+
+const DEFAULT_STORE_PASS_ENV: &str = "UL_ANDROID_STORE_PASS";
+const FALLBACK_STORE_PASS_ENV: &str = "UL_KEYSTORE_PASS";
+
+fn read_store_password_optional(pass_env: Option<&str>) -> Option<String> {
+    if let Some(var) = pass_env {
+        return std::env::var(var).ok().filter(|v| !v.is_empty());
+    }
+    std::env::var(DEFAULT_STORE_PASS_ENV)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var(FALLBACK_STORE_PASS_ENV)
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+}
+
+fn read_store_password_required(pass_env: Option<&str>) -> Result<String, String> {
+    if let Some(val) = read_store_password_optional(pass_env) {
+        return Ok(val);
+    }
+    match pass_env {
+        Some(var) => Err(format!(
+            "keystore password environment variable '{}' is not set or empty",
+            var
+        )),
+        None => Err(format!(
+            "keystore password not found: set '{}' (or '{}') or pass --pass-env <VAR>",
+            DEFAULT_STORE_PASS_ENV, FALLBACK_STORE_PASS_ENV
+        )),
+    }
+}
+
+fn cmd_app(subcommand: AppCommands) -> Result<ExitCode, String> {
+    match subcommand {
+        AppCommands::Doctor => {
+            let checks = u_compiler::packager::doctor::detect_tools();
+            let report = u_compiler::packager::doctor::format_doctor_report(&checks);
+            print!("{}", report);
+            if !report.ends_with('\n') {
+                println!();
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_keystore(subcommand: KeystoreCommands) -> Result<ExitCode, String> {
+    match subcommand {
+        KeystoreCommands::Create {
+            out,
+            alias,
+            dname,
+            pass_env,
+        } => {
+            let store_pass = read_store_password_required(pass_env.as_deref())?;
+            u_compiler::packager::android::create_keystore(&out, &alias, &store_pass, &dname)?;
+            println!("Created keystore: {} (alias: {})", out.display(), alias);
+            Ok(ExitCode::SUCCESS)
+        }
+        KeystoreCommands::Info { ks, pass_env } => {
+            let store_pass = read_store_password_required(pass_env.as_deref())?;
+            let info = u_compiler::packager::android::keystore_info(&ks, &store_pass)?;
+            print!("{}", info);
+            if !info.ends_with('\n') {
+                println!();
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_package(
+    target: &str,
+    app_dir: Option<&Path>,
+    out: Option<&Path>,
+    keystore: Option<&Path>,
+    alias: Option<&str>,
+    pass_env: Option<&str>,
+    package_id: Option<&str>,
+    release: bool,
+) -> Result<ExitCode, String> {
+    match target {
+        "android-apk" => {}
+        other => {
+            return Err(format!(
+                "unsupported package target '{}' (expected 'android-apk')",
+                other
+            ));
+        }
+    }
+
+    let app_dir = app_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let out_apk = out.map(PathBuf::from).unwrap_or_else(|| {
+        let name = if release {
+            "app-release.apk"
+        } else {
+            "app-debug.apk"
+        };
+        app_dir.join(name)
+    });
+
+    let (keystore_path, key_alias, store_pass, auto_create_debug_keystore) = if release {
+        let ks = keystore.ok_or_else(|| {
+            "--release requires --keystore <path> and a keystore password env var".to_string()
+        })?;
+        let pass = read_store_password_required(pass_env)?;
+        let alias = alias.unwrap_or("ul-app").to_string();
+        (ks.to_path_buf(), alias, pass, false)
+    } else if let Some(ks) = keystore {
+        let pass = read_store_password_required(pass_env)?;
+        let alias = alias.unwrap_or("androiddebugkey").to_string();
+        (ks.to_path_buf(), alias, pass, false)
+    } else {
+        let ks = app_dir.join("debug.keystore");
+        let pass = if pass_env.is_some() {
+            read_store_password_required(pass_env)?
+        } else {
+            read_store_password_optional(None).unwrap_or_else(|| "android".to_string())
+        };
+        let alias = alias.unwrap_or("androiddebugkey").to_string();
+        (ks, alias, pass, true)
+    };
+
+    let key_pass = std::env::var("UL_ANDROID_KEY_PASS")
+        .ok()
+        .filter(|v| !v.is_empty());
+
+    let cfg = u_compiler::packager::android::AndroidPackageConfig {
+        app_dir,
+        out_apk,
+        keystore: keystore_path,
+        key_alias,
+        store_pass,
+        key_pass,
+        package_id: package_id.map(str::to_string),
+        auto_create_debug_keystore,
+    };
+
+    let apk = u_compiler::packager::android::package_android_apk(&cfg)?;
+    println!("Packaged: {}", apk.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_deploy(target: &str, apk: &Path, package_id: Option<&str>) -> Result<ExitCode, String> {
+    match target {
+        "android" => {}
+        other => {
+            return Err(format!(
+                "unsupported deploy target '{}' (expected 'android')",
+                other
+            ));
+        }
+    }
+
+    u_compiler::packager::android::deploy_android_apk(apk, package_id)?;
+    println!("Deployed: {}", apk.display());
     Ok(ExitCode::SUCCESS)
 }
 

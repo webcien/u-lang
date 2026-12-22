@@ -40,6 +40,10 @@ pub struct Package {
     pub lib: Option<LibTarget>,
     #[serde(default)]
     pub bin: Vec<BinTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<AppConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +140,151 @@ pub struct Profiles {
 pub struct TargetConfig {
     #[serde(default)]
     pub dependencies: HashMap<String, Dependency>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub android: Option<AndroidAppConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios: Option<IosAppConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebAppConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsAppConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux: Option<LinuxAppConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harmonyos: Option<HarmonyAppConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AndroidAppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_sdk: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_sdk: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_code: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keystore: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IosAppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_ios: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WebAppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pwa: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WindowsAppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subsystem: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LinuxAppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub categories: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appimage: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HarmonyAppConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+}
+
+/// Reject plaintext API keys or raw keystore passwords in `[ai]` and `[app.android]`.
+/// Only `api_key_env` and `env:<VAR>` references are permitted for secrets.
+pub fn validate_manifest_secrets(content: &str) -> Result<(), String> {
+    let value: toml::Value =
+        toml::from_str(content).map_err(|e| format!("Failed to parse ul.toml: {}", e))?;
+
+    if let Some(ai) = value.get("ai").and_then(|v| v.as_table()) {
+        for forbidden in ["api_key", "api-key", "secret", "password"] {
+            if let Some(val) = ai.get(forbidden) {
+                let is_env_ref = val
+                    .as_str()
+                    .map(|s| s.starts_with("env:") && s.len() > 4)
+                    .unwrap_or(false);
+                if !is_env_ref {
+                    return Err(format!(
+                        "Plaintext secret '{}' is not allowed in [ai]; use `api_key_env = \"VAR_NAME\"` or an `env:VAR_NAME` reference",
+                        forbidden
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(app) = value.get("app").and_then(|v| v.as_table()) {
+        if let Some(android) = app.get("android").and_then(|v| v.as_table()) {
+            for forbidden in ["store_pass", "store_password", "key_pass", "key_password"] {
+                if let Some(val) = android.get(forbidden) {
+                    let is_env_ref = val
+                        .as_str()
+                        .map(|s| s.starts_with("env:") && s.len() > 4)
+                        .unwrap_or(false);
+                    if !is_env_ref {
+                        return Err(format!(
+                            "Plaintext secret '{}' is not allowed in [app.android]; use an `env:VAR_NAME` reference",
+                            forbidden
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 impl Package {
@@ -838,6 +987,7 @@ path = "src/main.ul"
         let manifest_content = fs::read_to_string(manifest_path)
             .map_err(|e| format!("Failed to read ul.toml: {}", e))?;
 
+        validate_manifest_secrets(&manifest_content)?;
         let package: Package = toml::from_str(&manifest_content)
             .map_err(|e| format!("Failed to parse ul.toml: {}", e))?;
 
@@ -1015,6 +1165,7 @@ path = "src/main.ul"
         let manifest_content = fs::read_to_string(manifest_path)
             .map_err(|e| format!("Failed to read ul.toml: {}", e))?;
 
+        validate_manifest_secrets(&manifest_content)?;
         let package: Package = toml::from_str(&manifest_content)
             .map_err(|e| format!("Failed to parse ul.toml: {}", e))?;
 
@@ -1261,6 +1412,7 @@ path = "src/main.ul"
         let content = fs::read_to_string(path)
             .map_err(|e| format!("Failed to read ul.toml: {}", e))?;
 
+        validate_manifest_secrets(&content)?;
         toml::from_str(&content)
             .map_err(|e| format!("Failed to parse ul.toml: {}", e))
     }
@@ -1590,6 +1742,8 @@ mod tests {
             target: HashMap::new(),
             lib: None,
             bin: vec![],
+            app: None,
+            ai: None,
         };
 
         assert!(pm.validate_package(&package).is_ok());
@@ -2190,5 +2344,153 @@ with-opt = ["dep:opt-lib"]
         );
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_parse_ul_toml_with_app_and_ai_sections() {
+        let minimal = r#"
+[package]
+name = "legacy-app"
+version = "0.1.0"
+"#;
+        validate_manifest_secrets(minimal).expect("minimal manifest has no secrets");
+        let legacy: Package = toml::from_str(minimal).expect("legacy manifest should still parse");
+        assert!(legacy.app.is_none());
+        assert!(legacy.ai.is_none());
+
+        let full = r#"
+[package]
+name = "cross-platform-app"
+version = "1.2.3"
+edition = "2025"
+
+[app]
+display_name = "Cross Platform App"
+id = "dev.ulang.crossapp"
+icon = "assets/icon.png"
+entry = "src/main.ul"
+
+[app.android]
+min_sdk = 24
+target_sdk = 34
+version_code = 12
+keystore = "env:ANDROID_KEYSTORE"
+alias = "release-key"
+
+[app.ios]
+bundle_id = "dev.ulang.crossapp"
+min_ios = "15.0"
+
+[app.web]
+base_path = "/app"
+pwa = true
+mode = "wasm"
+
+[app.windows]
+icon = "assets/icon.ico"
+subsystem = "windows"
+
+[app.linux]
+categories = "Utility;Development;"
+appimage = true
+
+[app.harmonyos]
+bundle_name = "dev.ulang.crossapp"
+api_version = 12
+
+[ai]
+provider = "openai"
+endpoint = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+"#;
+        validate_manifest_secrets(full).expect("valid env references should pass");
+        let pkg: Package = toml::from_str(full).expect("full manifest should parse");
+
+        let app = pkg.app.as_ref().expect("[app] section should be present");
+        assert_eq!(app.display_name.as_deref(), Some("Cross Platform App"));
+        assert_eq!(app.id.as_deref(), Some("dev.ulang.crossapp"));
+        assert_eq!(app.icon.as_deref(), Some("assets/icon.png"));
+        assert_eq!(app.entry.as_deref(), Some("src/main.ul"));
+
+        let android = app.android.as_ref().expect("[app.android]");
+        assert_eq!(android.min_sdk, Some(24));
+        assert_eq!(android.target_sdk, Some(34));
+        assert_eq!(android.version_code, Some(12));
+        assert_eq!(android.keystore.as_deref(), Some("env:ANDROID_KEYSTORE"));
+        assert_eq!(android.alias.as_deref(), Some("release-key"));
+
+        let ios = app.ios.as_ref().expect("[app.ios]");
+        assert_eq!(ios.bundle_id.as_deref(), Some("dev.ulang.crossapp"));
+        assert_eq!(ios.min_ios.as_deref(), Some("15.0"));
+
+        let web = app.web.as_ref().expect("[app.web]");
+        assert_eq!(web.base_path.as_deref(), Some("/app"));
+        assert_eq!(web.pwa, Some(true));
+        assert_eq!(web.mode.as_deref(), Some("wasm"));
+
+        let windows = app.windows.as_ref().expect("[app.windows]");
+        assert_eq!(windows.icon.as_deref(), Some("assets/icon.ico"));
+        assert_eq!(windows.subsystem.as_deref(), Some("windows"));
+
+        let linux = app.linux.as_ref().expect("[app.linux]");
+        assert_eq!(linux.categories.as_deref(), Some("Utility;Development;"));
+        assert_eq!(linux.appimage, Some(true));
+
+        let harmony = app.harmonyos.as_ref().expect("[app.harmonyos]");
+        assert_eq!(harmony.bundle_name.as_deref(), Some("dev.ulang.crossapp"));
+        assert_eq!(harmony.api_version, Some(12));
+
+        let ai = pkg.ai.as_ref().expect("[ai] section should be present");
+        assert_eq!(ai.provider.as_deref(), Some("openai"));
+        assert_eq!(ai.endpoint.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(ai.model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(ai.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+
+        // Ensure round-trip serialization skips absent optional sections.
+        let legacy_toml = toml::to_string_pretty(&legacy).expect("legacy serialize");
+        assert!(!legacy_toml.contains("[app]"));
+        assert!(!legacy_toml.contains("[ai]"));
+
+        // Reject plaintext secrets in [ai] and [app.android], allow `env:` references.
+        let bad_ai = r#"
+[package]
+name = "bad-ai"
+version = "0.1.0"
+
+[ai]
+api_key = "sk-plaintext-secret"
+"#;
+        assert!(validate_manifest_secrets(bad_ai).is_err());
+
+        let env_ref_ai = r#"
+[package]
+name = "ok-ai"
+version = "0.1.0"
+
+[ai]
+api_key = "env:MY_AI_KEY"
+"#;
+        assert!(validate_manifest_secrets(env_ref_ai).is_ok());
+
+        let bad_android = r#"
+[package]
+name = "bad-android"
+version = "0.1.0"
+
+[app.android]
+store_pass = "hunter2"
+"#;
+        assert!(validate_manifest_secrets(bad_android).is_err());
+
+        let env_ref_android = r#"
+[package]
+name = "ok-android"
+version = "0.1.0"
+
+[app.android]
+store_pass = "env:ANDROID_STORE_PASS"
+"#;
+        assert!(validate_manifest_secrets(env_ref_android).is_ok());
     }
 }
