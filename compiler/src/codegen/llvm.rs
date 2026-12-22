@@ -92,8 +92,10 @@ pub struct LlvmGenerator<'a> {
     tuple_types: HashMap<String, String>,
     trait_method_order: HashMap<String, Vec<String>>,
     emitted_vtables: HashSet<(String, String)>,
+    emitted_fn_wrappers: HashSet<String>,
     globals: Vec<String>,
     consts: HashMap<String, (String, Type)>,
+    const_vals: HashMap<String, ConstVal>,
     uses_snprintf: bool,
     string_literals: HashMap<String, (String, usize)>,
     str_counter: usize,
@@ -128,8 +130,10 @@ impl<'a> LlvmGenerator<'a> {
             tuple_types: HashMap::new(),
             trait_method_order: HashMap::new(),
             emitted_vtables: HashSet::new(),
+            emitted_fn_wrappers: HashSet::new(),
             globals: Vec::new(),
             consts: HashMap::new(),
+            const_vals: HashMap::new(),
             uses_snprintf: false,
             string_literals: HashMap::new(),
             str_counter: 0,
@@ -814,6 +818,40 @@ impl<'a> LlvmGenerator<'a> {
         }
     }
 
+    fn resolve_field_info(&self, recv_ty: &Type, field: &str) -> Option<(String, usize, Type)> {
+        match Self::unwrap_ref_type(recv_ty) {
+            Type::Named(name) | Type::Generic { name, .. } => {
+                if let Some(s) = self.type_info.structs.get(name) {
+                    let idx = s.fields.iter().position(|(n, _)| n == field)?;
+                    return Some((
+                        format!("%struct.{}", Self::sanitize_ident(name)),
+                        idx,
+                        s.fields[idx].1.clone(),
+                    ));
+                }
+                if let Some(a) = self.type_info.actors.get(name) {
+                    let idx = a.state_vars.iter().position(|(n, _, _)| n == field)?;
+                    return Some((
+                        format!("%actor.{}", Self::sanitize_ident(name)),
+                        idx,
+                        a.state_vars[idx].1.clone(),
+                    ));
+                }
+                None
+            }
+            Type::ActorRef(name) => {
+                let a = self.type_info.actors.get(name)?;
+                let idx = a.state_vars.iter().position(|(n, _, _)| n == field)?;
+                Some((
+                    format!("%actor.{}", Self::sanitize_ident(name)),
+                    idx,
+                    a.state_vars[idx].1.clone(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn lookup_local(&self, name: &str) -> Option<(String, Type)> {
         for scope in self.scopes.iter().rev() {
             if let Some(entry) = scope.get(name) {
@@ -867,15 +905,16 @@ impl<'a> LlvmGenerator<'a> {
         }
     }
 
-    fn eval_const_expr(expr: &Expression) -> Option<ConstVal> {
+    fn eval_const_expr(&self, expr: &Expression) -> Option<ConstVal> {
         match &expr.kind {
             ExprKind::Literal(Literal::Int(v)) => Some(ConstVal::Int(*v)),
             ExprKind::Literal(Literal::Float(v)) => Some(ConstVal::Float(*v)),
             ExprKind::Literal(Literal::Bool(b)) => Some(ConstVal::Bool(*b)),
             ExprKind::Literal(Literal::Str(s)) => Some(ConstVal::Str(s.clone())),
             ExprKind::Literal(Literal::Null) => Some(ConstVal::Null),
+            ExprKind::Ident(name) => self.const_vals.get(name).cloned(),
             ExprKind::Unary { op, operand } => {
-                let val = Self::eval_const_expr(operand)?;
+                let val = self.eval_const_expr(operand)?;
                 match (op, val) {
                     (UnaryOp::Neg, ConstVal::Int(v)) => Some(ConstVal::Int(v.wrapping_neg())),
                     (UnaryOp::Neg, ConstVal::Float(v)) => Some(ConstVal::Float(-v)),
@@ -885,8 +924,8 @@ impl<'a> LlvmGenerator<'a> {
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                let lv = Self::eval_const_expr(left)?;
-                let rv = Self::eval_const_expr(right)?;
+                let lv = self.eval_const_expr(left)?;
+                let rv = self.eval_const_expr(right)?;
                 match (lv, rv) {
                     (ConstVal::Int(a), ConstVal::Int(b)) => match op {
                         BinaryOp::Add => Some(ConstVal::Int(a.wrapping_add(b))),
@@ -966,7 +1005,7 @@ impl<'a> LlvmGenerator<'a> {
                 }
             }
             ExprKind::Cast { expr: inner, ty } => {
-                let val = Self::eval_const_expr(inner)?;
+                let val = self.eval_const_expr(inner)?;
                 match (val, ty) {
                     (
                         ConstVal::Int(v),
@@ -1019,7 +1058,8 @@ impl<'a> LlvmGenerator<'a> {
     fn gen_const(&mut self, c: &ConstDecl) {
         let safe = Self::sanitize_ident(&c.name);
         let sym = format!("@const.{}", safe);
-        let emitted = match Self::eval_const_expr(&c.value) {
+        let evaluated = self.eval_const_expr(&c.value);
+        let emitted = match evaluated.as_ref() {
             Some(ConstVal::Int(v)) => {
                 let ty = self.llvm_type(&c.ty);
                 self.globals
@@ -1029,22 +1069,22 @@ impl<'a> LlvmGenerator<'a> {
             Some(ConstVal::Float(v)) => {
                 let ty = self.llvm_type(&c.ty);
                 let lit_val = if c.ty == Type::F32 {
-                    Self::format_float_f32(v)
+                    Self::format_float_f32(*v)
                 } else {
-                    Self::format_float(v)
+                    Self::format_float(*v)
                 };
                 self.globals
                     .push(format!("{} = private constant {} {}", sym, ty, lit_val));
                 true
             }
             Some(ConstVal::Bool(b)) => {
-                let lit_val = if b { "true" } else { "false" };
+                let lit_val = if *b { "true" } else { "false" };
                 self.globals
                     .push(format!("{} = private constant i1 {}", sym, lit_val));
                 true
             }
             Some(ConstVal::Str(s)) => {
-                let (str_sym, _) = self.intern_string(&s);
+                let (str_sym, _) = self.intern_string(s);
                 self.globals
                     .push(format!("{} = private constant ptr {}", sym, str_sym));
                 true
@@ -1058,6 +1098,9 @@ impl<'a> LlvmGenerator<'a> {
         };
         if emitted {
             self.consts.insert(c.name.clone(), (sym, c.ty.clone()));
+            if let Some(cv) = evaluated {
+                self.const_vals.insert(c.name.clone(), cv);
+            }
         } else {
             let _ = writeln!(self.fn_buf, "; unsupported: const {}: {}", c.name, c.ty);
         }
@@ -1283,36 +1326,21 @@ impl<'a> LlvmGenerator<'a> {
                 ExprKind::FieldAccess { receiver, field } => {
                     let (val, val_ty) = self.gen_expr(value);
                     let (recv_val, recv_ty) = self.gen_expr(receiver);
-                    if let Some(struct_name) =
-                        Self::extract_named_type(&recv_ty).map(|s| s.to_string())
+                    if let Some((agg_llvm, idx, field_ty)) =
+                        self.resolve_field_info(&recv_ty, field)
                     {
-                        let field_entry = self.type_info.structs.get(&struct_name).and_then(|s| {
-                            s.fields
-                                .iter()
-                                .position(|(n, _)| n == field)
-                                .map(|i| (i, s.fields[i].1.clone()))
-                        });
-                        if let Some((idx, field_ty)) = field_entry {
-                            if field_ty != Type::Void {
-                                let struct_llvm =
-                                    format!("%struct.{}", Self::sanitize_ident(&struct_name));
-                                let gep = self.next_tmp();
-                                self.emit_line(format!(
-                                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
-                                    gep, struct_llvm, recv_val, idx
-                                ));
-                                let coerced = self.coerce_value(&val, &val_ty, &field_ty);
-                                self.emit_line(format!(
-                                    "store {} {}, ptr {}",
-                                    self.llvm_type(&field_ty),
-                                    coerced,
-                                    gep
-                                ));
-                            }
-                        } else {
-                            self.emit_comment(format!(
-                                "unsupported: assign to unknown field '{}'",
-                                field
+                        if field_ty != Type::Void {
+                            let gep = self.next_tmp();
+                            self.emit_line(format!(
+                                "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                                gep, agg_llvm, recv_val, idx
+                            ));
+                            let coerced = self.coerce_value(&val, &val_ty, &field_ty);
+                            self.emit_line(format!(
+                                "store {} {}, ptr {}",
+                                self.llvm_type(&field_ty),
+                                coerced,
+                                gep
                             ));
                         }
                     } else {
@@ -1373,6 +1401,27 @@ impl<'a> LlvmGenerator<'a> {
                         ));
                         let coerced = self.coerce_value(&val, &val_ty, &elem_ty);
                         self.emit_line(format!("store {} {}, ptr {}", elem_llvm, coerced, gep));
+                    }
+                }
+                ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    operand,
+                } => {
+                    let (val, val_ty) = self.gen_expr(value);
+                    let (ptr_val, ptr_ty) = self.gen_expr(operand);
+                    let elem_ty = match &ptr_ty {
+                        Type::Ref { inner, .. } | Type::Box(inner) => (**inner).clone(),
+                        _ => self.expr_type(target),
+                    };
+                    if elem_ty != Type::Void {
+                        let ptr_llvm = self.coerce_value(&ptr_val, &ptr_ty, &Type::Ptr);
+                        let coerced = self.coerce_value(&val, &val_ty, &elem_ty);
+                        self.emit_line(format!(
+                            "store {} {}, ptr {}",
+                            self.llvm_type(&elem_ty),
+                            coerced,
+                            ptr_llvm
+                        ));
                     }
                 }
                 _ => {
@@ -1767,6 +1816,26 @@ impl<'a> LlvmGenerator<'a> {
                         sym
                     ));
                     (tmp, ty)
+                } else if let Some((fn_name, sig)) = self
+                    .type_info
+                    .fn_value_idents
+                    .get(&expr.id)
+                    .cloned()
+                    .or_else(|| {
+                        self.type_info
+                            .functions
+                            .contains_key(name)
+                            .then(|| name.clone())
+                    })
+                    .and_then(|fn_name| {
+                        self.type_info
+                            .functions
+                            .get(&fn_name)
+                            .cloned()
+                            .map(|sig| (fn_name, sig))
+                    })
+                {
+                    self.gen_fn_value(&fn_name, &sig)
                 } else {
                     let ty = self.expr_type(expr);
                     self.emit_comment(format!("unsupported: ident '{}'", name));
@@ -2677,33 +2746,20 @@ impl<'a> LlvmGenerator<'a> {
         field: &str,
     ) -> (String, Type) {
         let (recv_val, recv_ty) = self.gen_expr(receiver);
-        let struct_name = match Self::extract_named_type(&recv_ty) {
-            Some(n) => n.to_string(),
-            None => {
-                return self.unsupported_expr(expr, &format!("field access {}", field));
-            }
-        };
-        let field_entry = self.type_info.structs.get(&struct_name).and_then(|s| {
-            s.fields
-                .iter()
-                .position(|(n, _)| n == field)
-                .map(|i| (i, s.fields[i].1.clone()))
-        });
-        let (idx, field_ty) = match field_entry {
+        let (agg_llvm, idx, field_ty) = match self.resolve_field_info(&recv_ty, field) {
             Some(entry) => entry,
             None => {
                 return self.unsupported_expr(expr, &format!("field access {}", field));
             }
         };
-        let struct_llvm = format!("%struct.{}", Self::sanitize_ident(&struct_name));
-        let gep = self.next_tmp();
-        self.emit_line(format!(
-            "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
-            gep, struct_llvm, recv_val, idx
-        ));
         if field_ty == Type::Void {
             ("".to_string(), Type::Void)
         } else {
+            let gep = self.next_tmp();
+            self.emit_line(format!(
+                "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                gep, agg_llvm, recv_val, idx
+            ));
             let tmp = self.next_tmp();
             self.emit_line(format!(
                 "{} = load {}, ptr {}",
@@ -3652,25 +3708,81 @@ impl<'a> LlvmGenerator<'a> {
         (pair_slot, fn_ty)
     }
 
-    fn gen_call_expr(
+    fn gen_fn_value(
         &mut self,
-        node_id: NodeId,
-        callee: &Expression,
+        fn_name: &str,
+        sig: &crate::type_checker::FunctionSig,
+    ) -> (String, Type) {
+        let safe = Self::sanitize_ident(fn_name);
+        let wrap_sym = format!("__fn_wrap_{}", safe);
+
+        if self.emitted_fn_wrappers.insert(fn_name.to_string()) {
+            let ret_llvm = self.llvm_type(&sig.return_type);
+            let mut wrap_params = vec!["ptr %env".to_string()];
+            let mut call_args = Vec::with_capacity(sig.params.len());
+            for (i, pty) in sig.params.iter().enumerate() {
+                let p_llvm = self.llvm_type(pty);
+                let pname = format!("%a{}", i);
+                wrap_params.push(format!("{} {}", p_llvm, pname));
+                call_args.push(format!("{} {}", p_llvm, pname));
+            }
+            let _ = writeln!(
+                self.lifted_fns,
+                "define {} @{}({}) {{",
+                ret_llvm,
+                wrap_sym,
+                wrap_params.join(", ")
+            );
+            self.lifted_fns.push_str("entry:\n");
+            if sig.return_type == Type::Void {
+                let _ = writeln!(
+                    self.lifted_fns,
+                    "  call void @{}({})",
+                    safe,
+                    call_args.join(", ")
+                );
+                self.lifted_fns.push_str("  ret void\n");
+            } else {
+                let _ = writeln!(
+                    self.lifted_fns,
+                    "  %r = call {} @{}({})",
+                    ret_llvm,
+                    safe,
+                    call_args.join(", ")
+                );
+                let _ = writeln!(self.lifted_fns, "  ret {} %r", ret_llvm);
+            }
+            self.lifted_fns.push_str("}\n\n");
+        }
+
+        let pair_slot = self.alloc_typed_slot("fnval", "{ ptr, ptr }");
+        let fn_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 0",
+            fn_gep, pair_slot
+        ));
+        self.emit_line(format!("store ptr @{}, ptr {}", wrap_sym, fn_gep));
+        let env_gep = self.next_tmp();
+        self.emit_line(format!(
+            "{} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 1",
+            env_gep, pair_slot
+        ));
+        self.emit_line(format!("store ptr null, ptr {}", env_gep));
+
+        let fn_ty = Type::Function {
+            params: sig.params.clone(),
+            ret: Box::new(sig.return_type.clone()),
+        };
+        (pair_slot, fn_ty)
+    }
+
+    fn gen_indirect_call(
+        &mut self,
+        callee_val: &str,
+        param_tys: &[Type],
+        ret_ty: Type,
         args: &[Expression],
     ) -> (String, Type) {
-        let (callee_val, callee_ty) = self.gen_expr(callee);
-        let (param_tys, ret_ty) = match callee_ty {
-            Type::Function { params, ret } => (params, *ret),
-            _ => (
-                Vec::new(),
-                self.type_info
-                    .expr_types
-                    .get(&node_id)
-                    .cloned()
-                    .unwrap_or(Type::Void),
-            ),
-        };
-
         let fn_gep = self.next_tmp();
         self.emit_line(format!(
             "{} = getelementptr inbounds {{ ptr, ptr }}, ptr {}, i32 0, i32 0",
@@ -3710,6 +3822,27 @@ impl<'a> LlvmGenerator<'a> {
             ));
             (tmp, ret_ty)
         }
+    }
+
+    fn gen_call_expr(
+        &mut self,
+        node_id: NodeId,
+        callee: &Expression,
+        args: &[Expression],
+    ) -> (String, Type) {
+        let (callee_val, callee_ty) = self.gen_expr(callee);
+        let (param_tys, ret_ty) = match callee_ty {
+            Type::Function { params, ret } => (params, *ret),
+            _ => (
+                Vec::new(),
+                self.type_info
+                    .expr_types
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or(Type::Void),
+            ),
+        };
+        self.gen_indirect_call(&callee_val, &param_tys, ret_ty, args)
     }
 
     fn ensure_dyn_vtable(&mut self, concrete: &str, trait_name: &str) -> String {
@@ -3991,6 +4124,141 @@ impl<'a> LlvmGenerator<'a> {
                         typed_args.join(", ")
                     ));
                     (tmp, ret_ty)
+                }
+            }
+            Some(ResolvedMethod::ActorMethod {
+                actor_name,
+                method_name,
+            }) => {
+                let sym = format!(
+                    "{}_{}",
+                    Self::sanitize_ident(&actor_name),
+                    Self::sanitize_ident(&method_name)
+                );
+                let mi = self
+                    .type_info
+                    .methods
+                    .get(&(actor_name, method_name))
+                    .cloned();
+                let ret_ty = mi
+                    .as_ref()
+                    .map(|m| m.return_type.clone())
+                    .or_else(|| self.type_info.expr_types.get(&node_id).cloned())
+                    .unwrap_or(Type::Void);
+                let (rv, rt) = self.gen_expr(receiver);
+                let recv_ptr = self.coerce_value(&rv, &rt, &Type::Ptr);
+                let mut typed_args = vec![format!("ptr {}", recv_ptr)];
+                let non_self = mi
+                    .as_ref()
+                    .map(|m| m.non_self_params().to_vec())
+                    .unwrap_or_default();
+                for (i, arg) in args.iter().enumerate() {
+                    let (av, at) = self.gen_expr(arg);
+                    let target_ty = non_self
+                        .get(i)
+                        .map(|p| p.ty.clone())
+                        .unwrap_or_else(|| at.clone());
+                    let coerced = self.coerce_value(&av, &at, &target_ty);
+                    typed_args.push(format!("{} {}", self.llvm_type(&target_ty), coerced));
+                }
+                let ret_llvm = self.llvm_type(&ret_ty);
+                if ret_ty == Type::Void {
+                    self.emit_line(format!("call void @{}({})", sym, typed_args.join(", ")));
+                    ("".to_string(), Type::Void)
+                } else {
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = call {} @{}({})",
+                        tmp,
+                        ret_llvm,
+                        sym,
+                        typed_args.join(", ")
+                    ));
+                    (tmp, ret_ty)
+                }
+            }
+            Some(ResolvedMethod::FieldCall {
+                field_name,
+                fn_type,
+            }) => {
+                let (recv_val, recv_ty) = self.gen_expr(receiver);
+                let (agg_llvm, idx, field_ty) = match self.resolve_field_info(&recv_ty, &field_name)
+                {
+                    Some(entry) => entry,
+                    None => {
+                        let ty = self
+                            .type_info
+                            .expr_types
+                            .get(&node_id)
+                            .cloned()
+                            .unwrap_or(Type::Void);
+                        self.emit_comment(format!("unsupported: field call {}", field_name));
+                        return (Self::zero_value(&ty).to_string(), ty);
+                    }
+                };
+                if field_ty == Type::Void {
+                    return ("".to_string(), Type::Void);
+                }
+                let gep = self.next_tmp();
+                self.emit_line(format!(
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                    gep, agg_llvm, recv_val, idx
+                ));
+                let callee_val = self.next_tmp();
+                self.emit_line(format!("{} = load ptr, ptr {}", callee_val, gep));
+                let (param_tys, ret_ty) = match fn_type {
+                    Type::Function { params, ret } => (params, *ret),
+                    _ => match field_ty {
+                        Type::Function { params, ret } => (params, *ret),
+                        _ => (
+                            Vec::new(),
+                            self.type_info
+                                .expr_types
+                                .get(&node_id)
+                                .cloned()
+                                .unwrap_or(Type::Void),
+                        ),
+                    },
+                };
+                self.gen_indirect_call(&callee_val, &param_tys, ret_ty, args)
+            }
+            Some(ResolvedMethod::Clone { inner_type }) => {
+                let (recv_val, recv_ty) = self.gen_expr(receiver);
+                match inner_type {
+                    Type::Void => ("".to_string(), Type::Void),
+                    Type::Str | Type::OwnedStr => {
+                        let size_ty = self.layout.size_ty();
+                        let len = self.next_tmp();
+                        self.emit_line(format!(
+                            "{} = call {} @strlen(ptr {})",
+                            len, size_ty, recv_val
+                        ));
+                        let len1 = self.next_tmp();
+                        self.emit_line(format!("{} = add {} {}, 1", len1, size_ty, len));
+                        let buf = self.next_tmp();
+                        self.emit_line(format!("{} = call ptr @malloc({} {})", buf, size_ty, len1));
+                        self.emit_line(format!(
+                            "call ptr @memcpy(ptr {}, ptr {}, {} {})",
+                            buf, recv_val, size_ty, len1
+                        ));
+                        (buf, inner_type)
+                    }
+                    _ => {
+                        if matches!(recv_ty, Type::Ref { .. })
+                            && self.llvm_type(&inner_type) != "ptr"
+                        {
+                            let tmp = self.next_tmp();
+                            self.emit_line(format!(
+                                "{} = load {}, ptr {}",
+                                tmp,
+                                self.llvm_type(&inner_type),
+                                recv_val
+                            ));
+                            (tmp, inner_type)
+                        } else {
+                            (recv_val, inner_type)
+                        }
+                    }
                 }
             }
             _ => {
@@ -4683,5 +4951,214 @@ fn compact(a: i8, b: i16, c: u8, d: u16, e: u32, f: usize, g: f32) -> u32 {
         assert!(ir.contains("fpext float "), "missing fpext float:\n{}", ir);
         assert!(ir.contains("fptrunc double "), "missing fptrunc double:\n{}", ir);
         assert!(ir.contains("fadd float "), "missing fadd float:\n{}", ir);
+    }
+
+    #[test]
+    fn emits_actor_field_access_and_assign() {
+        let src = r#"
+actor Counter {
+    var count: i32 = 0;
+
+    fn inc(&mut self) -> i32 {
+        self.count = self.count + 1;
+        return self.count;
+    }
+}
+
+fn main() {
+    let c = spawn Counter;
+    let _v = c.inc();
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(
+            ir.contains("%actor.Counter = type { i32 }"),
+            "missing %actor.Counter type:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("getelementptr inbounds %actor.Counter, ptr"),
+            "missing actor field GEP:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("store i32"),
+            "missing actor field store:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("call i32 @Counter_inc(ptr"),
+            "missing actor method call:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_deref_assign() {
+        let src = r#"
+fn set_val(p: &mut i32) {
+    *p = 42;
+}
+
+fn main() {
+    var x: i32 = 0;
+    set_val(&mut x);
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(
+            ir.contains("store i32 42, ptr"),
+            "missing deref assign store:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_const_to_const_reference() {
+        let src = r#"
+const A: i32 = 10;
+const B: i32 = A + 5;
+
+fn main() -> i32 {
+    return B;
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(
+            ir.contains("@const.A = private constant i32 10"),
+            "missing const A:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("@const.B = private constant i32 15"),
+            "missing const B:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_actor_method_field_call_and_clone() {
+        let src = r#"
+actor Worker {
+    var value: i32 = 7;
+
+    fn add(&mut self, delta: i32) -> i32 {
+        self.value = self.value + delta;
+        return self.value;
+    }
+}
+
+struct Handler {
+    cb: fn(i32) -> i32,
+}
+
+fn apply_handler(h: &Handler, x: i32) -> i32 {
+    return h.cb(x);
+}
+
+fn clone_items(s: &String, s2: str, n: i32, r: &i32) -> i32 {
+    let _sc = s.clone();
+    let _s2c = s2.clone();
+    let a = n.clone();
+    let b = r.clone();
+    return a + b;
+}
+
+fn main() {
+    let w = spawn Worker;
+    let _v = w.add(5);
+    let h = Handler { cb: |x: i32| x * 2 };
+    let _r = apply_handler(&h, 10);
+    let s = string_from("hi");
+    let _c = clone_items(&s, "ok", 3, &4);
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(
+            ir.contains("call i32 @Worker_add(ptr"),
+            "missing Worker_add call:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("getelementptr inbounds %struct.Handler, ptr"),
+            "missing Handler field GEP:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("getelementptr inbounds { ptr, ptr }, ptr"),
+            "missing fat-pointer dispatch for FieldCall:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("call i64 @strlen(ptr") && ir.contains("call ptr @memcpy(ptr"),
+            "missing strlen/memcpy for str clone:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_first_class_fn_value_thunk() {
+        let src = r#"
+fn double(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 {
+    return f(x);
+}
+
+fn main() -> i32 {
+    let a = apply(double, 10);
+    let b = apply(double, 11);
+    return a + b;
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert_eq!(
+            ir.matches("define i32 @__fn_wrap_double(ptr %env, i32 %a0)").count(),
+            1,
+            "thunk wrapper should be emitted exactly once:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("call i32 @double(i32 %a0)"),
+            "missing wrapped call to @double:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("store ptr @__fn_wrap_double, ptr"),
+            "missing fat-pointer fn store:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("store ptr null, ptr"),
+            "missing fat-pointer null env store:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
     }
 }
