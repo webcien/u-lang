@@ -106,9 +106,13 @@ struct u_gui_ctx {
     int32_t focused_textfield_id;
     int32_t next_auto_textfield_id;
     uint32_t textfield_draw_seq;
+    bool tf_readonly[32];
+    void (*on_change_cb)(void);
+    bool in_on_change;
 
     u_gui_state_slot_t state_slots[U_GUI_MAX_STATE_SLOTS];
     bool needs_redraw;
+    bool is_rendering;
 
     int32_t clip_x;
     int32_t clip_y;
@@ -131,6 +135,8 @@ struct u_gui_ctx {
     HWND hwnd;
 #endif
 };
+
+static u_gui_ctx_t* g_u_gui_active_ctx = NULL;
 
 /* ==================== Embedded 5x7 ASCII Bitmap Font (32..126) ====================
  * Each character has 5 vertical columns; bit 0 is top row, bit 6 is bottom row.
@@ -246,6 +252,39 @@ static char* u_gui_strdup(const char* src) {
     return copy;
 }
 
+static size_t u_gui_copy_utf8(char* dst, size_t dst_size, const char* src) {
+    if (!dst || dst_size == 0u) {
+        return 0u;
+    }
+    if (!src || src[0] == '\0') {
+        dst[0] = '\0';
+        return 0u;
+    }
+    size_t len = strlen(src);
+    if (len >= dst_size) {
+        len = dst_size - 1u;
+        while (len > 0u && (((unsigned char)src[len]) & 0xC0u) == 0x80u) {
+            len--;
+        }
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return len;
+}
+
+static size_t u_gui_utf8_char_count(const char* src) {
+    if (!src) {
+        return 0u;
+    }
+    size_t count = 0u;
+    for (const unsigned char* p = (const unsigned char*)src; *p != '\0'; ++p) {
+        if ((*p & 0xC0u) != 0x80u) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static uint8_t u_gui_clamp_u8(int32_t v) {
     if (v < 0) {
         return 0u;
@@ -347,6 +386,23 @@ static int u_gui_clip_widget_rect(const u_gui_ctx_t* ctx,
     *out_w = (int32_t)(sx1 - sx0);
     *out_h = (int32_t)(sy1 - sy0);
     return 1;
+}
+
+static bool u_gui_is_textfield_readonly(const u_gui_ctx_t* ctx, int32_t id) {
+    return ctx && id >= 0 && id < 32 && ctx->tf_readonly[id];
+}
+
+static void u_gui_fire_on_change(u_gui_ctx_t* ctx) {
+    if (!ctx || !ctx->on_change_cb || ctx->in_on_change) {
+        return;
+    }
+    u_gui_ctx_t* prev_active = g_u_gui_active_ctx;
+    g_u_gui_active_ctx = ctx;
+    ctx->in_on_change = true;
+    ctx->on_change_cb();
+    ctx->in_on_change = false;
+    g_u_gui_active_ctx = prev_active;
+    u_gui_request_redraw(ctx);
 }
 
 static u_gui_textfield_t* u_gui_find_textfield_mut(u_gui_ctx_t* ctx, int32_t id) {
@@ -522,7 +578,7 @@ static int u_gui_handle_mouse_down(u_gui_ctx_t* ctx, int32_t mx, int32_t my) {
     uint32_t best_order = 0u;
     for (size_t i = 0u; i < ctx->textfield_count; ++i) {
         const u_gui_textfield_t* tf = &ctx->textfields[i];
-        if (!tf->visible) {
+        if (!tf->visible || u_gui_is_textfield_readonly(ctx, tf->id)) {
             continue;
         }
         if (mx >= tf->x && mx < tf->x + tf->w &&
@@ -545,6 +601,9 @@ static int u_gui_handle_mouse_down(u_gui_ctx_t* ctx, int32_t mx, int32_t my) {
         need_repaint = 1;
     }
 
+    u_gui_ctx_t* prev_active = g_u_gui_active_ctx;
+    g_u_gui_active_ctx = ctx;
+
     for (size_t i = ctx->button_count; i > 0u; --i) {
         const u_gui_button_region_t* btn = &ctx->buttons[i - 1u];
         if (mx >= btn->x && mx < btn->x + btn->w &&
@@ -557,6 +616,7 @@ static int u_gui_handle_mouse_down(u_gui_ctx_t* ctx, int32_t mx, int32_t my) {
         }
     }
 
+    g_u_gui_active_ctx = prev_active;
     return need_repaint;
 }
 #endif
@@ -820,14 +880,23 @@ void u_gui_draw_textfield_id(u_gui_ctx_t* ctx,
         }
     }
 
-    int is_focused = (ctx->focused_textfield_id == id);
-    u_gui_color_t bg = {255u, 255u, 255u, 255u};
-    u_gui_color_t border = is_focused
-                               ? (u_gui_color_t){37u, 99u, 235u, 255u}
-                               : (u_gui_color_t){148u, 163u, 184u, 255u};
-    u_gui_color_t inner_shadow = {226u, 232u, 240u, 255u};
+    bool is_readonly = u_gui_is_textfield_readonly(ctx, id);
+    int is_focused = (!is_readonly && ctx->focused_textfield_id == id);
+    u_gui_color_t bg = is_readonly
+                           ? (u_gui_color_t){17u, 24u, 39u, 255u}
+                           : (u_gui_color_t){255u, 255u, 255u, 255u};
+    u_gui_color_t border = is_readonly
+                               ? (u_gui_color_t){51u, 65u, 85u, 255u}
+                               : (is_focused
+                                      ? (u_gui_color_t){37u, 99u, 235u, 255u}
+                                      : (u_gui_color_t){148u, 163u, 184u, 255u});
+    u_gui_color_t inner_shadow = is_readonly
+                                     ? (u_gui_color_t){15u, 23u, 42u, 255u}
+                                     : (u_gui_color_t){226u, 232u, 240u, 255u};
     u_gui_color_t ph_color = {100u, 116u, 139u, 255u};
-    u_gui_color_t text_color = {15u, 23u, 42u, 255u};
+    u_gui_color_t text_color = is_readonly
+                                   ? (u_gui_color_t){203u, 213u, 225u, 255u}
+                                   : (u_gui_color_t){15u, 23u, 42u, 255u};
     u_gui_color_t caret_color = {37u, 99u, 235u, 255u};
 
     u_gui_draw_rect(ctx, x, y, w, h, bg);
@@ -871,7 +940,8 @@ void u_gui_draw_textfield_id(u_gui_ctx_t* ctx,
                 scale = 1;
             }
             int32_t char_adv = ctx->use_gdi_text ? 7 : (6 * scale);
-            int32_t caret_x = x + 8 + (int32_t)text_len * char_adv;
+            size_t disp_len = (ctx->use_gdi_text && tf) ? u_gui_utf8_char_count(tf->text) : text_len;
+            int32_t caret_x = x + 8 + (int32_t)disp_len * char_adv;
             if (caret_x > x + w - 5) {
                 caret_x = x + w - 5;
             }
@@ -920,6 +990,9 @@ void u_gui_focus_textfield(u_gui_ctx_t* ctx, int32_t id) {
         ctx->focused_textfield_id = -1;
         return;
     }
+    if (u_gui_is_textfield_readonly(ctx, id)) {
+        return;
+    }
     if (u_gui_find_or_create_textfield(ctx, id)) {
         ctx->focused_textfield_id = id;
     }
@@ -929,21 +1002,33 @@ void u_gui_inject_char(u_gui_ctx_t* ctx, char ch) {
     if (!ctx || ctx->focused_textfield_id < 0) {
         return;
     }
+    if (u_gui_is_textfield_readonly(ctx, ctx->focused_textfield_id)) {
+        return;
+    }
     u_gui_textfield_t* tf = u_gui_find_or_create_textfield(ctx, ctx->focused_textfield_id);
     if (!tf) {
         return;
     }
+    bool changed = false;
     unsigned char uch = (unsigned char)ch;
     if (uch == '\b' || uch == 127u) {
         if (tf->len > 0u) {
             tf->len--;
+            while (tf->len > 0u && (((unsigned char)tf->text[tf->len]) & 0xC0u) == 0x80u) {
+                tf->len--;
+            }
             tf->text[tf->len] = '\0';
+            changed = true;
         }
     } else if (uch >= 32u && uch <= 126u) {
         if (tf->len + 1u < sizeof(tf->text)) {
             tf->text[tf->len++] = ch;
             tf->text[tf->len] = '\0';
+            changed = true;
         }
+    }
+    if (changed) {
+        u_gui_fire_on_change(ctx);
     }
 }
 
@@ -1026,7 +1111,7 @@ void u_gui_request_redraw(u_gui_ctx_t* ctx) {
     }
     ctx->needs_redraw = true;
 #ifdef _WIN32
-    if (ctx->hwnd) {
+    if (ctx->hwnd && !ctx->is_rendering) {
         InvalidateRect(ctx->hwnd, NULL, FALSE);
     }
 #endif
@@ -1037,18 +1122,14 @@ void u_gui_set_state_text(u_gui_ctx_t* ctx, int32_t slot, const char* text) {
         return;
     }
     u_gui_state_slot_t* s = &ctx->state_slots[slot];
-    if (text && text[0] != '\0') {
-        size_t len = strlen(text);
-        if (len >= sizeof(s->text)) {
-            len = sizeof(s->text) - 1u;
-        }
-        memcpy(s->text, text, len);
-        s->text[len] = '\0';
-        s->has_text = true;
-    } else {
-        s->text[0] = '\0';
-        s->has_text = false;
+    char new_buf[sizeof(s->text)];
+    size_t new_len = u_gui_copy_utf8(new_buf, sizeof(new_buf), text);
+    bool new_has_text = (new_len > 0u);
+    if (s->has_text == new_has_text && strcmp(s->text, new_buf) == 0) {
+        return;
     }
+    memcpy(s->text, new_buf, new_len + 1u);
+    s->has_text = new_has_text;
     u_gui_request_redraw(ctx);
 }
 
@@ -1065,6 +1146,9 @@ void u_gui_set_state_int(u_gui_ctx_t* ctx, int32_t slot, int32_t value) {
         return;
     }
     u_gui_state_slot_t* s = &ctx->state_slots[slot];
+    if (s->has_int && s->int_val == value) {
+        return;
+    }
     s->int_val = value;
     s->has_int = true;
     u_gui_request_redraw(ctx);
@@ -1111,7 +1195,75 @@ void u_gui_sync_textfield_to_state(u_gui_ctx_t* ctx, int32_t textfield_id, int32
         return;
     }
     const char* tf_text = u_gui_get_textfield_text(ctx, textfield_id);
+    const u_gui_state_slot_t* s = &ctx->state_slots[state_slot];
+    bool new_has_text = (tf_text && tf_text[0] != '\0');
+    const char* cur_text = s->has_text ? s->text : "";
+    if (s->has_text == new_has_text && strcmp(cur_text, tf_text ? tf_text : "") == 0) {
+        return;
+    }
     u_gui_set_state_text(ctx, state_slot, tf_text);
+}
+
+/* ==================== Active Context & Callback State Helpers ==================== */
+
+u_gui_ctx_t* u_gui_active_ctx(void) {
+    return g_u_gui_active_ctx;
+}
+
+const char* u_gui_active_get_state(int32_t slot) {
+    return u_gui_get_state_text(g_u_gui_active_ctx, slot);
+}
+
+void u_gui_active_set_state(int32_t slot, const char* text) {
+    u_gui_set_state_text(g_u_gui_active_ctx, slot, text);
+}
+
+const char* u_gui_active_get_textfield(int32_t id) {
+    return u_gui_get_textfield_text(g_u_gui_active_ctx, id);
+}
+
+void u_gui_active_set_textfield(int32_t id, const char* text) {
+    u_gui_ctx_t* ctx = g_u_gui_active_ctx;
+    if (!ctx || id < 0) {
+        return;
+    }
+    u_gui_textfield_t* tf = u_gui_find_or_create_textfield(ctx, id);
+    if (!tf) {
+        return;
+    }
+    char new_buf[sizeof(tf->text)];
+    size_t new_len = u_gui_copy_utf8(new_buf, sizeof(new_buf), text);
+    if (tf->len == new_len && memcmp(tf->text, new_buf, new_len + 1u) == 0) {
+        return;
+    }
+    memcpy(tf->text, new_buf, new_len + 1u);
+    tf->len = new_len;
+    u_gui_request_redraw(ctx);
+}
+
+void u_gui_active_set_textfield_readonly(int32_t id, int32_t readonly) {
+    u_gui_ctx_t* ctx = g_u_gui_active_ctx;
+    if (!ctx || id < 0 || id >= 32) {
+        return;
+    }
+    bool next_ro = (readonly != 0);
+    bool changed = (ctx->tf_readonly[id] != next_ro);
+    ctx->tf_readonly[id] = next_ro;
+    if (next_ro && ctx->focused_textfield_id == id) {
+        ctx->focused_textfield_id = -1;
+        changed = true;
+    }
+    if (changed) {
+        u_gui_request_redraw(ctx);
+    }
+}
+
+void u_gui_active_set_on_change(void (*cb)(void)) {
+    u_gui_ctx_t* ctx = g_u_gui_active_ctx;
+    if (!ctx) {
+        return;
+    }
+    ctx->on_change_cb = cb;
 }
 
 int32_t u_gui_save_ppm(const u_gui_ctx_t* ctx, const char* path) {
@@ -1141,12 +1293,17 @@ static int u_gui_is_truthy_env(const char* val) {
 }
 
 static int32_t u_gui_run_headless(u_gui_ctx_t* ctx, const char* headless_env) {
+    u_gui_ctx_t* prev_active = g_u_gui_active_ctx;
+    g_u_gui_active_ctx = ctx;
     u_gui_reset_frame_lists(ctx);
     ctx->use_gdi_text = 0;
+    ctx->is_rendering = true;
     ctx->needs_redraw = false;
     if (ctx->render_fn) {
         ctx->render_fn(ctx);
     }
+    ctx->is_rendering = false;
+    g_u_gui_active_ctx = prev_active;
 
     const char* ppm_path = getenv("U_GUI_OUTPUT_PPM");
     int32_t save_rc = 0;
@@ -1183,18 +1340,113 @@ static int32_t u_gui_run_headless(u_gui_ctx_t* ctx, const char* headless_env) {
 
 #ifdef _WIN32
 
-static void u_gui_win32_blit_and_paint(u_gui_ctx_t* ctx, HDC hdc) {
+static int u_utf8_to_wide(const char* src, WCHAR* dst, int dst_cap) {
+    if (!dst || dst_cap <= 0) {
+        return 0;
+    }
+    if (!src || src[0] == '\0') {
+        dst[0] = L'\0';
+        return 0;
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, dst_cap);
+    if (written > 0) {
+        return written - 1;
+    }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && dst_cap > 1) {
+        int needed = MultiByteToWideChar(CP_UTF8, 0, src, -1, NULL, 0);
+        if (needed > 0) {
+            WCHAR* tmp = (WCHAR*)malloc((size_t)needed * sizeof(WCHAR));
+            if (tmp) {
+                int got = MultiByteToWideChar(CP_UTF8, 0, src, -1, tmp, needed);
+                if (got > 0) {
+                    int copy_len = got - 1;
+                    if (copy_len >= dst_cap) {
+                        copy_len = dst_cap - 1;
+                    }
+                    memcpy(dst, tmp, (size_t)copy_len * sizeof(WCHAR));
+                    dst[copy_len] = L'\0';
+                    free(tmp);
+                    return copy_len;
+                }
+                free(tmp);
+            }
+        }
+    }
+    dst[0] = L'\0';
+    return 0;
+}
+
+static int u_gui_win32_append_utf16_char(u_gui_ctx_t* ctx, WCHAR ch) {
+    if (!ctx || ctx->focused_textfield_id < 0) {
+        return 0;
+    }
+    if (u_gui_is_textfield_readonly(ctx, ctx->focused_textfield_id)) {
+        return 0;
+    }
+    if (ch >= 0xD800u && ch <= 0xDFFFu) {
+        return 0;
+    }
+    u_gui_textfield_t* tf = u_gui_find_or_create_textfield(ctx, ctx->focused_textfield_id);
+    if (!tf) {
+        return 0;
+    }
+    char utf8[8];
+    int n = WideCharToMultiByte(CP_UTF8, 0, &ch, 1, utf8, (int)sizeof(utf8), NULL, NULL);
+    if (n <= 0 || tf->len + (size_t)n >= sizeof(tf->text)) {
+        return 0;
+    }
+    memcpy(tf->text + tf->len, utf8, (size_t)n);
+    tf->len += (size_t)n;
+    tf->text[tf->len] = '\0';
+    return 1;
+}
+
+static void u_gui_win32_blit_and_paint(u_gui_ctx_t* ctx, HDC hdc, HWND hwnd) {
     if (!ctx || !ctx->pixels || !ctx->dib_buf) {
         return;
     }
 
+    u_gui_ctx_t* prev_active = g_u_gui_active_ctx;
+    g_u_gui_active_ctx = ctx;
     u_gui_reset_frame_lists(ctx);
     ctx->use_gdi_text = 1;
+    ctx->is_rendering = true;
     ctx->needs_redraw = false;
     if (ctx->render_fn) {
         ctx->render_fn(ctx);
     }
+    ctx->is_rendering = false;
     ctx->use_gdi_text = 0;
+    g_u_gui_active_ctx = prev_active;
+
+    RECT client_rc;
+    int32_t buf_w = ctx->width;
+    int32_t buf_h = ctx->height;
+    if (hwnd && GetClientRect(hwnd, &client_rc)) {
+        int32_t cw = (int32_t)(client_rc.right - client_rc.left);
+        int32_t ch = (int32_t)(client_rc.bottom - client_rc.top);
+        if (cw > 0 && ch > 0) {
+            buf_w = cw;
+            buf_h = ch;
+        }
+    }
+    if (buf_w <= 0 || buf_h <= 0) {
+        return;
+    }
+
+    HDC mem_dc = CreateCompatibleDC(hdc);
+    HBITMAP mem_bmp = mem_dc ? CreateCompatibleBitmap(hdc, buf_w, buf_h) : NULL;
+    HGDIOBJ old_bmp = (mem_dc && mem_bmp) ? SelectObject(mem_dc, mem_bmp) : NULL;
+    HDC draw_dc = (mem_dc && mem_bmp && old_bmp) ? mem_dc : hdc;
+
+    if (buf_w > ctx->width || buf_h > ctx->height) {
+        HBRUSH bg_brush = CreateSolidBrush(RGB(ctx->pixels[0], ctx->pixels[1], ctx->pixels[2]));
+        if (bg_brush) {
+            RECT fill_rc = {0, 0, buf_w, buf_h};
+            FillRect(draw_dc, &fill_rc, bg_brush);
+            DeleteObject(bg_brush);
+        }
+    }
 
     for (int32_t y = 0; y < ctx->height; ++y) {
         const uint8_t* src = ctx->pixels + (size_t)y * (size_t)ctx->width * 3u;
@@ -1217,7 +1469,7 @@ static void u_gui_win32_blit_and_paint(u_gui_ctx_t* ctx, HDC hdc) {
     bmi.bmiHeader.biBitCount = 24;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    StretchDIBits(hdc,
+    StretchDIBits(draw_dc,
                   0,
                   0,
                   ctx->width,
@@ -1231,59 +1483,112 @@ static void u_gui_win32_blit_and_paint(u_gui_ctx_t* ctx, HDC hdc) {
                   DIB_RGB_COLORS,
                   SRCCOPY);
 
-    SetBkMode(hdc, TRANSPARENT);
+    SetBkMode(draw_dc, TRANSPARENT);
+    HFONT cur_font = NULL;
+    HGDIOBJ old_font = NULL;
+    int cur_font_height = 0;
+
     for (size_t i = 0u; i < ctx->text_count; ++i) {
         const u_gui_text_cmd_t* tc = &ctx->texts[i];
-        if (!tc->text || tc->clip_w <= 0 || tc->clip_h <= 0) {
+        if (!tc->text || tc->text[0] == '\0' || tc->clip_w <= 0 || tc->clip_h <= 0) {
             continue;
         }
         int font_height = (tc->font_size > 0) ? -tc->font_size : -14;
-        HFONT hfont = CreateFontA(font_height,
-                                  0,
-                                  0,
-                                  0,
-                                  FW_NORMAL,
-                                  FALSE,
-                                  FALSE,
-                                  FALSE,
-                                  DEFAULT_CHARSET,
-                                  OUT_DEFAULT_PRECIS,
-                                  CLIP_DEFAULT_PRECIS,
-                                  CLEARTYPE_QUALITY,
-                                  DEFAULT_PITCH | FF_SWISS,
-                                  "Segoe UI");
-        HGDIOBJ old_font = hfont ? SelectObject(hdc, hfont) : NULL;
-        SetTextColor(hdc, RGB(tc->color.r, tc->color.g, tc->color.b));
+        if (!cur_font || cur_font_height != font_height) {
+            if (old_font) {
+                SelectObject(draw_dc, old_font);
+                old_font = NULL;
+            }
+            if (cur_font) {
+                DeleteObject(cur_font);
+                cur_font = NULL;
+            }
+            cur_font = CreateFontW(font_height,
+                                   0,
+                                   0,
+                                   0,
+                                   FW_NORMAL,
+                                   FALSE,
+                                   FALSE,
+                                   FALSE,
+                                   DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS,
+                                   CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS,
+                                   L"Segoe UI");
+            cur_font_height = font_height;
+            old_font = cur_font ? SelectObject(draw_dc, cur_font) : NULL;
+        }
+
+        SetTextColor(draw_dc, RGB(tc->color.r, tc->color.g, tc->color.b));
         RECT clip_rc;
         clip_rc.left = tc->clip_x;
         clip_rc.top = tc->clip_y;
         clip_rc.right = tc->clip_x + tc->clip_w;
         clip_rc.bottom = tc->clip_y + tc->clip_h;
-        ExtTextOutA(hdc,
-                    tc->x,
-                    tc->y,
-                    ETO_CLIPPED,
-                    &clip_rc,
-                    tc->text,
-                    (UINT)strlen(tc->text),
-                    NULL);
-        if (old_font) {
-            SelectObject(hdc, old_font);
+
+        WCHAR wstack[512];
+        WCHAR* wptr = wstack;
+        int wlen = 0;
+        int needed = MultiByteToWideChar(CP_UTF8, 0, tc->text, -1, NULL, 0);
+        if (needed > 0) {
+            if (needed <= (int)(sizeof(wstack) / sizeof(wstack[0]))) {
+                wlen = u_utf8_to_wide(tc->text, wstack, (int)(sizeof(wstack) / sizeof(wstack[0])));
+            } else {
+                WCHAR* heap_buf = (WCHAR*)malloc((size_t)needed * sizeof(WCHAR));
+                if (heap_buf) {
+                    wlen = u_utf8_to_wide(tc->text, heap_buf, needed);
+                    wptr = heap_buf;
+                } else {
+                    wlen = u_utf8_to_wide(tc->text, wstack, (int)(sizeof(wstack) / sizeof(wstack[0])));
+                }
+            }
+            if (wlen > 0) {
+                ExtTextOutW(draw_dc,
+                            tc->x,
+                            tc->y,
+                            ETO_CLIPPED,
+                            &clip_rc,
+                            wptr,
+                            (UINT)wlen,
+                            NULL);
+            }
+            if (wptr != wstack) {
+                free(wptr);
+            }
         }
-        if (hfont) {
-            DeleteObject(hfont);
-        }
+    }
+
+    if (old_font) {
+        SelectObject(draw_dc, old_font);
+    }
+    if (cur_font) {
+        DeleteObject(cur_font);
+    }
+
+    if (draw_dc == mem_dc) {
+        BitBlt(hdc, 0, 0, buf_w, buf_h, mem_dc, 0, 0, SRCCOPY);
+    }
+    if (old_bmp) {
+        SelectObject(mem_dc, old_bmp);
+    }
+    if (mem_bmp) {
+        DeleteObject(mem_bmp);
+    }
+    if (mem_dc) {
+        DeleteDC(mem_dc);
     }
 }
 
 static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
-        CREATESTRUCTA* cs = (CREATESTRUCTA*)lParam;
-        SetWindowLongPtrA(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
-        return DefWindowProcA(hwnd, msg, wParam, lParam);
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    u_gui_ctx_t* ctx = (u_gui_ctx_t*)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+    u_gui_ctx_t* ctx = (u_gui_ctx_t*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
@@ -1292,7 +1597,7 @@ static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
             if (ctx) {
-                u_gui_win32_blit_and_paint(ctx, hdc);
+                u_gui_win32_blit_and_paint(ctx, hdc, hwnd);
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -1311,9 +1616,25 @@ static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
         }
 
         case WM_CHAR: {
-            if (ctx && ctx->focused_textfield_id >= 0 && wParam <= 127u) {
-                u_gui_inject_char(ctx, (char)(wParam & 0x7Fu));
-                InvalidateRect(hwnd, NULL, FALSE);
+            if (ctx && ctx->focused_textfield_id >= 0 &&
+                !u_gui_is_textfield_readonly(ctx, ctx->focused_textfield_id)) {
+                int32_t focused_id = ctx->focused_textfield_id;
+                const u_gui_textfield_t* tf = u_gui_find_textfield(ctx, focused_id);
+                size_t old_len = tf ? tf->len : 0u;
+                int changed = 0;
+                if (wParam <= 127u) {
+                    u_gui_inject_char(ctx, (char)(wParam & 0x7Fu));
+                    tf = u_gui_find_textfield(ctx, focused_id);
+                    changed = (tf && tf->len != old_len);
+                } else if (wParam <= 0xFFFFu) {
+                    changed = u_gui_win32_append_utf16_char(ctx, (WCHAR)wParam);
+                    if (changed) {
+                        u_gui_fire_on_change(ctx);
+                    }
+                }
+                if (changed) {
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
             }
             return 0;
         }
@@ -1335,29 +1656,35 @@ static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
         }
 
         case WM_DESTROY:
+            if (g_u_gui_active_ctx == ctx) {
+                g_u_gui_active_ctx = NULL;
+            }
             PostQuitMessage(0);
             return 0;
 
         default:
-            return DefWindowProcA(hwnd, msg, wParam, lParam);
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
 
 static int32_t u_gui_run_win32(u_gui_ctx_t* ctx) {
-    static const char* const kClassName = "ULangNativeGuiWindowClass";
+    static const WCHAR kClassName[] = L"ULangNativeGuiWindowClass";
     HINSTANCE hinst = GetModuleHandleA(NULL);
+    HICON app_icon = LoadIconA(hinst, "IDI_ICON1");
 
-    WNDCLASSEXA wc;
+    WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = u_gui_win32_wndproc;
     wc.hInstance = hinst;
+    wc.hIcon = app_icon;
+    wc.hIconSm = app_icon;
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = kClassName;
 
-    if (!RegisterClassExA(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         return -1;
     }
 
@@ -1369,9 +1696,14 @@ static int32_t u_gui_run_win32(u_gui_ctx_t* ctx) {
     rc.bottom = ctx->height;
     AdjustWindowRect(&rc, style, FALSE);
 
-    HWND hwnd = CreateWindowExA(0,
+    WCHAR title_w[256];
+    u_utf8_to_wide(ctx->title ? ctx->title : "U-Lang App",
+                   title_w,
+                   (int)(sizeof(title_w) / sizeof(title_w[0])));
+
+    HWND hwnd = CreateWindowExW(0,
                                 kClassName,
-                                ctx->title ? ctx->title : "U-Lang App",
+                                title_w,
                                 style,
                                 CW_USEDEFAULT,
                                 CW_USEDEFAULT,
@@ -1385,17 +1717,25 @@ static int32_t u_gui_run_win32(u_gui_ctx_t* ctx) {
         return -1;
     }
 
+    if (app_icon) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)app_icon);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)app_icon);
+    }
+
+    u_gui_ctx_t* prev_active = g_u_gui_active_ctx;
+    g_u_gui_active_ctx = ctx;
     ctx->hwnd = hwnd;
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
     MSG msg;
-    while (GetMessageA(&msg, NULL, 0u, 0u) > 0) {
+    while (GetMessageW(&msg, NULL, 0u, 0u) > 0) {
         TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        DispatchMessageW(&msg);
     }
 
     ctx->hwnd = NULL;
+    g_u_gui_active_ctx = prev_active;
     return 0;
 }
 
@@ -3746,29 +4086,40 @@ int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*)) {
         return -1;
     }
     ctx->render_fn = render_fn;
+    u_gui_ctx_t* prev_active = g_u_gui_active_ctx;
+    g_u_gui_active_ctx = ctx;
 
+    int32_t rc = 0;
     const char* headless_env = getenv("U_GUI_HEADLESS");
     if (u_gui_is_truthy_env(headless_env)) {
-        return u_gui_run_headless(ctx, headless_env);
+        rc = u_gui_run_headless(ctx, headless_env);
+        g_u_gui_active_ctx = prev_active;
+        return rc;
     }
 
 #ifdef _WIN32
-    return u_gui_run_win32(ctx);
+    rc = u_gui_run_win32(ctx);
 #elif defined(__linux__)
     if (u_gui_run_wayland(ctx) == 0) {
-        return 0;
+        rc = 0;
+    } else {
+        rc = u_gui_run_x11(ctx);
     }
-    return u_gui_run_x11(ctx);
 #elif defined(__APPLE__)
-    return u_gui_run_cocoa(ctx);
+    rc = u_gui_run_cocoa(ctx);
 #else
-    return u_gui_run_headless(ctx, NULL);
+    rc = u_gui_run_headless(ctx, NULL);
 #endif
+    g_u_gui_active_ctx = prev_active;
+    return rc;
 }
 
 void u_gui_destroy(u_gui_ctx_t* ctx) {
     if (!ctx) {
         return;
+    }
+    if (g_u_gui_active_ctx == ctx) {
+        g_u_gui_active_ctx = NULL;
     }
     u_gui_reset_frame_lists(ctx);
     free(ctx->buttons);

@@ -1,0 +1,718 @@
+// calc_native.ul — 100% Native Win32 GUI Calculation Percentage in U-Lang
+// Targets runtime/gui/ with double buffering, UTF-8 accents, readonly output fields,
+// live onChange auto-calculation, and fn ui_init() startup wiring.
+//
+// State slots:
+//   10 = Result line
+//   11 = Formula / help line
+//   12 = Direction ("+" or "-")
+//   13 = Mode label
+//   14 = Direction badge ("[ + ] SUMAR" or "[ - ] RESTAR")
+//   15 = Active mode code ("pct" | "inc" | "dec" | "comb")
+//   20 = Active 2-field pair lock in Combinado ("", "01", "02", "03", "12", "13", "23")
+
+// ==================== Core Percentage Math (from calc_core.ul) ====================
+
+pub fn percent_of(initial: f64, pct: f64) -> f64 {
+    return initial * (pct / 100.0);
+}
+
+pub fn solve_from_initial_and_pct(initial: f64, pct: f64, is_increase: bool) -> (f64, f64) {
+    let diff = percent_of(initial, pct);
+    if is_increase {
+        return (diff, initial + diff);
+    }
+    return (diff, initial - diff);
+}
+
+pub fn solve_from_initial_and_diff(initial: f64, diff: f64, is_increase: bool) -> (f64, f64) {
+    var pct = 0.0;
+    if initial != 0.0 {
+        pct = (diff / initial) * 100.0;
+    }
+    if is_increase {
+        return (pct, initial + diff);
+    }
+    return (pct, initial - diff);
+}
+
+pub fn solve_from_initial_and_final(initial: f64, final_val: f64) -> (f64, f64) {
+    var diff = final_val - initial;
+    if diff < 0.0 {
+        diff = -diff;
+    }
+    var pct = 0.0;
+    if initial != 0.0 {
+        pct = (diff / initial) * 100.0;
+    }
+    return (pct, diff);
+}
+
+pub fn solve_from_pct_and_diff(pct: f64, diff: f64, is_increase: bool) -> (f64, f64) {
+    var initial = 0.0;
+    if pct != 0.0 {
+        initial = diff / (pct / 100.0);
+    }
+    if is_increase {
+        return (initial, initial + diff);
+    }
+    return (initial, initial - diff);
+}
+
+pub fn solve_from_pct_and_final(pct: f64, final_val: f64, is_increase: bool) -> (f64, f64) {
+    var factor = 1.0 - (pct / 100.0);
+    if is_increase {
+        factor = 1.0 + (pct / 100.0);
+    }
+    var initial = 0.0;
+    if factor != 0.0 {
+        initial = final_val / factor;
+    }
+    let diff = percent_of(initial, pct);
+    return (initial, diff);
+}
+
+pub fn solve_from_diff_and_final(diff: f64, final_val: f64, is_increase: bool) -> (f64, f64) {
+    var initial = final_val + diff;
+    if is_increase {
+        initial = final_val - diff;
+    }
+    var pct = 0.0;
+    if initial != 0.0 {
+        pct = (diff / initial) * 100.0;
+    }
+    return (initial, pct);
+}
+
+// ==================== State Helpers ====================
+
+fn slot_eq(slot: i32, expected: str) -> bool {
+    let cur = ui_get_state(slot);
+    let exp = string_from(expected);
+    return string_eq(&cur, &exp);
+}
+
+fn is_increase_mode() -> bool {
+    return !slot_eq(12, "-");
+}
+
+fn set_direction(is_inc: bool) {
+    if is_inc {
+        ui_set_state(12, "+");
+        ui_set_state(14, "[ + ] SUMAR");
+    } else {
+        ui_set_state(12, "-");
+        ui_set_state(14, "[ - ] RESTAR");
+    }
+}
+
+fn read_trimmed(id: i32) -> String {
+    let raw = ui_get_textfield(id);
+    return str_trim(&raw);
+}
+
+fn clear_all_fields() {
+    ui_set_textfield(0, "");
+    ui_set_textfield(1, "");
+    ui_set_textfield(2, "");
+    ui_set_textfield(3, "");
+    ui_set_state(20, "");
+}
+
+fn lock_two_field_mode() {
+    ui_set_textfield_readonly(0, false);
+    ui_set_textfield_readonly(1, false);
+    ui_set_textfield_readonly(2, true);
+    ui_set_textfield_readonly(3, true);
+}
+
+fn unlock_all_fields() {
+    ui_set_textfield_readonly(0, false);
+    ui_set_textfield_readonly(1, false);
+    ui_set_textfield_readonly(2, false);
+    ui_set_textfield_readonly(3, false);
+}
+
+fn set_feedback(result_text: &String, formula_text: &String) {
+    ui_set_state(10, result_text);
+    ui_set_state(11, formula_text);
+}
+
+// ==================== Live Calculators ====================
+
+fn calc_two_field_mode() {
+    let s_base = read_trimmed(0);
+    let s_pct = read_trimmed(1);
+    let is_pct_mode = slot_eq(15, "pct");
+    let is_inc = is_increase_mode();
+
+    if string_len(&s_base) == 0 || string_len(&s_pct) == 0 {
+        ui_set_textfield(2, "");
+        ui_set_textfield(3, "");
+        if is_pct_mode {
+            let r = string_from("Escribe Base y Porcentaje (%)");
+            let f = string_from("Ej: Base = 1000, % = 8 -> Dif: 80, Final: 1080");
+            set_feedback(&r, &f);
+        } else if is_inc {
+            let r = string_from("Escribe Base y % de aumento");
+            let f = string_from("Ej: Base = 1000, % = 12.5 -> Final: 1125");
+            set_feedback(&r, &f);
+        } else {
+            let r = string_from("Escribe Base y % de descuento");
+            let f = string_from("Ej: Base = 40, % = 15 -> Final: 34");
+            set_feedback(&r, &f);
+        }
+        return;
+    }
+
+    let base = str_parse_f64(&s_base);
+    let pct = str_parse_f64(&s_pct);
+    let (diff, final_val) = solve_from_initial_and_pct(base, pct, is_inc);
+    ui_set_textfield(2, float_to_string(diff));
+    ui_set_textfield(3, float_to_string(final_val));
+
+    if is_inc {
+        let r = f"Dif: +{diff}   |   Final: {final_val}";
+        let f = f"{base} + {pct}% = {final_val}  (automático)";
+        set_feedback(&r, &f);
+    } else {
+        let r = f"Dif: -{diff}   |   Final: {final_val}";
+        let f = f"{base} - {pct}% = {final_val}  (automático)";
+        set_feedback(&r, &f);
+    }
+}
+
+fn calc_combined_mode() {
+    let s0 = read_trimmed(0);
+    let s1 = read_trimmed(1);
+    let s2 = read_trimmed(2);
+    let s3 = read_trimmed(3);
+
+    let has0 = string_len(&s0) > 0;
+    let has1 = string_len(&s1) > 0;
+    let has2 = string_len(&s2) > 0;
+    let has3 = string_len(&s3) > 0;
+    let is_inc = is_increase_mode();
+
+    let pair = ui_get_state(20);
+    let has_pair = string_len(&pair) > 0;
+
+    // If a pair is already locked, keep recalculating from that pair until one of the 2 is erased.
+    if has_pair {
+        let p01 = string_from("01");
+        let p02 = string_from("02");
+        let p03 = string_from("03");
+        let p12 = string_from("12");
+        let p13 = string_from("13");
+        let p23 = string_from("23");
+
+        if string_eq(&pair, &p01) {
+            if !has0 || !has1 {
+                ui_set_state(20, "");
+                ui_set_textfield(2, "");
+                ui_set_textfield(3, "");
+                unlock_all_fields();
+                let r = string_from("Ingresa exactamente 2 valores");
+                let f = string_from("Los otros 2 se bloquean y calculan solos");
+                set_feedback(&r, &f);
+                return;
+            }
+            let a = str_parse_f64(&s0);
+            let b = str_parse_f64(&s1);
+            let (d, fv) = solve_from_initial_and_pct(a, b, is_inc);
+            ui_set_textfield(2, float_to_string(d));
+            ui_set_textfield(3, float_to_string(fv));
+            let r = f"Dif: {d}   |   Final: {fv}";
+            let f = string_from("Bloqueados: Dif y Final (desde Base + %)");
+            set_feedback(&r, &f);
+            return;
+        }
+        if string_eq(&pair, &p02) {
+            if !has0 || !has2 {
+                ui_set_state(20, "");
+                ui_set_textfield(1, "");
+                ui_set_textfield(3, "");
+                unlock_all_fields();
+                let r = string_from("Ingresa exactamente 2 valores");
+                let f = string_from("Los otros 2 se bloquean y calculan solos");
+                set_feedback(&r, &f);
+                return;
+            }
+            let a = str_parse_f64(&s0);
+            let b = str_parse_f64(&s2);
+            let (p, fv) = solve_from_initial_and_diff(a, b, is_inc);
+            ui_set_textfield(1, float_to_string(p));
+            ui_set_textfield(3, float_to_string(fv));
+            let r = f"%: {p}%   |   Final: {fv}";
+            let f = string_from("Bloqueados: % y Final (desde Base + Dif)");
+            set_feedback(&r, &f);
+            return;
+        }
+        if string_eq(&pair, &p03) {
+            if !has0 || !has3 {
+                ui_set_state(20, "");
+                ui_set_textfield(1, "");
+                ui_set_textfield(2, "");
+                unlock_all_fields();
+                let r = string_from("Ingresa exactamente 2 valores");
+                let f = string_from("Los otros 2 se bloquean y calculan solos");
+                set_feedback(&r, &f);
+                return;
+            }
+            let a = str_parse_f64(&s0);
+            let b = str_parse_f64(&s3);
+            let (p, d) = solve_from_initial_and_final(a, b);
+            set_direction(b >= a);
+            ui_set_textfield(1, float_to_string(p));
+            ui_set_textfield(2, float_to_string(d));
+            let r = f"%: {p}%   |   Dif: {d}";
+            let f = string_from("Bloqueados: % y Dif (desde Base + Final)");
+            set_feedback(&r, &f);
+            return;
+        }
+        if string_eq(&pair, &p12) {
+            if !has1 || !has2 {
+                ui_set_state(20, "");
+                ui_set_textfield(0, "");
+                ui_set_textfield(3, "");
+                unlock_all_fields();
+                let r = string_from("Ingresa exactamente 2 valores");
+                let f = string_from("Los otros 2 se bloquean y calculan solos");
+                set_feedback(&r, &f);
+                return;
+            }
+            let a = str_parse_f64(&s1);
+            let b = str_parse_f64(&s2);
+            let (i, fv) = solve_from_pct_and_diff(a, b, is_inc);
+            ui_set_textfield(0, float_to_string(i));
+            ui_set_textfield(3, float_to_string(fv));
+            let r = f"Base: {i}   |   Final: {fv}";
+            let f = string_from("Bloqueados: Base y Final (desde % + Dif)");
+            set_feedback(&r, &f);
+            return;
+        }
+        if string_eq(&pair, &p13) {
+            if !has1 || !has3 {
+                ui_set_state(20, "");
+                ui_set_textfield(0, "");
+                ui_set_textfield(2, "");
+                unlock_all_fields();
+                let r = string_from("Ingresa exactamente 2 valores");
+                let f = string_from("Los otros 2 se bloquean y calculan solos");
+                set_feedback(&r, &f);
+                return;
+            }
+            let a = str_parse_f64(&s1);
+            let b = str_parse_f64(&s3);
+            let (i, d) = solve_from_pct_and_final(a, b, is_inc);
+            ui_set_textfield(0, float_to_string(i));
+            ui_set_textfield(2, float_to_string(d));
+            let r = f"Base: {i}   |   Dif: {d}";
+            let f = string_from("Bloqueados: Base y Dif (desde % + Final)");
+            set_feedback(&r, &f);
+            return;
+        }
+        if string_eq(&pair, &p23) {
+            if !has2 || !has3 {
+                ui_set_state(20, "");
+                ui_set_textfield(0, "");
+                ui_set_textfield(1, "");
+                unlock_all_fields();
+                let r = string_from("Ingresa exactamente 2 valores");
+                let f = string_from("Los otros 2 se bloquean y calculan solos");
+                set_feedback(&r, &f);
+                return;
+            }
+            let a = str_parse_f64(&s2);
+            let b = str_parse_f64(&s3);
+            let (i, p) = solve_from_diff_and_final(a, b, is_inc);
+            ui_set_textfield(0, float_to_string(i));
+            ui_set_textfield(1, float_to_string(p));
+            let r = f"Base: {i}   |   %: {p}%";
+            let f = string_from("Bloqueados: Base y % (desde Dif + Final)");
+            set_feedback(&r, &f);
+            return;
+        }
+    }
+
+    // No pair locked yet: detect as soon as any 2 fields are populated, lock the other 2!
+    if has0 && has1 {
+        ui_set_state(20, "01");
+        ui_set_textfield_readonly(2, true);
+        ui_set_textfield_readonly(3, true);
+        calc_combined_mode();
+    } else if has0 && has2 {
+        ui_set_state(20, "02");
+        ui_set_textfield_readonly(1, true);
+        ui_set_textfield_readonly(3, true);
+        calc_combined_mode();
+    } else if has0 && has3 {
+        ui_set_state(20, "03");
+        ui_set_textfield_readonly(1, true);
+        ui_set_textfield_readonly(2, true);
+        calc_combined_mode();
+    } else if has1 && has2 {
+        ui_set_state(20, "12");
+        ui_set_textfield_readonly(0, true);
+        ui_set_textfield_readonly(3, true);
+        calc_combined_mode();
+    } else if has1 && has3 {
+        ui_set_state(20, "13");
+        ui_set_textfield_readonly(0, true);
+        ui_set_textfield_readonly(2, true);
+        calc_combined_mode();
+    } else if has2 && has3 {
+        ui_set_state(20, "23");
+        ui_set_textfield_readonly(0, true);
+        ui_set_textfield_readonly(1, true);
+        calc_combined_mode();
+    } else {
+        let r = string_from("Ingresa 1 valor más (total 2)");
+        let f = string_from("Los otros 2 campos se bloquearán al completar");
+        set_feedback(&r, &f);
+    }
+}
+
+fn on_any_change() {
+    if slot_eq(15, "comb") {
+        calc_combined_mode();
+    } else {
+        calc_two_field_mode();
+    }
+}
+
+// ==================== Mode Switching (always resets inputs!) ====================
+
+fn activate_pct_mode() {
+    clear_all_fields();
+    lock_two_field_mode();
+    ui_set_state(15, "pct");
+    ui_set_state(13, "Modo: % de una cantidad");
+    set_direction(true);
+    let r = string_from("Escribe Base y Porcentaje (%)");
+    let f = string_from("Campos Diferencia y Final se calculan solos");
+    set_feedback(&r, &f);
+}
+
+fn ui_init() {
+    ui_on_change(on_any_change);
+    activate_pct_mode();
+}
+
+fn on_percent_of() {
+    ui_on_change(on_any_change);
+    activate_pct_mode();
+}
+
+fn on_increase() {
+    ui_on_change(on_any_change);
+    clear_all_fields();
+    lock_two_field_mode();
+    ui_set_state(15, "inc");
+    ui_set_state(13, "Modo: Aumento porcentual");
+    set_direction(true);
+    let r = string_from("Escribe Base y % de aumento");
+    let f = string_from("Campos Diferencia y Final se calculan solos");
+    set_feedback(&r, &f);
+}
+
+fn on_decrease() {
+    ui_on_change(on_any_change);
+    clear_all_fields();
+    lock_two_field_mode();
+    ui_set_state(15, "dec");
+    ui_set_state(13, "Modo: Disminución porcentual");
+    set_direction(false);
+    let r = string_from("Escribe Base y % de descuento");
+    let f = string_from("Campos Diferencia y Final se calculan solos");
+    set_feedback(&r, &f);
+}
+
+fn on_combined() {
+    ui_on_change(on_any_change);
+    clear_all_fields();
+    unlock_all_fields();
+    ui_set_state(15, "comb");
+    ui_set_state(13, "Modo: Combinado (2 de 4)");
+    let r = string_from("Ingresa exactamente 2 valores");
+    let f = string_from("Al completar 2, los otros 2 se bloquean y calculan");
+    set_feedback(&r, &f);
+}
+
+fn on_toggle_sign() {
+    ui_on_change(on_any_change);
+    let next_inc = !is_increase_mode();
+    set_direction(next_inc);
+    if slot_eq(15, "inc") && !next_inc {
+        ui_set_state(15, "dec");
+        ui_set_state(13, "Modo: Disminución porcentual");
+    } else if slot_eq(15, "dec") && next_inc {
+        ui_set_state(15, "inc");
+        ui_set_state(13, "Modo: Aumento porcentual");
+    }
+    on_any_change();
+}
+
+fn on_clear() {
+    ui_on_change(on_any_change);
+    clear_all_fields();
+    if slot_eq(15, "comb") {
+        unlock_all_fields();
+        let r = string_from("Ingresa exactamente 2 valores");
+        let f = string_from("Al completar 2, los otros 2 se bloquean y calculan");
+        set_feedback(&r, &f);
+    } else {
+        lock_two_field_mode();
+        calc_two_field_mode();
+    }
+}
+
+// ==================== Native Win32 GUI Layout (460 x 560) ====================
+
+ui calc_window {
+    Container {
+        title: "Calculation Percentage",
+        width: 460,
+        height: 560,
+        background: "#0F172A",
+        padding: 16,
+        child: Column {
+            spacing: 10,
+            children: [
+                // Header card
+                Container {
+                    width: 428,
+                    height: 68,
+                    background: "#1E293B",
+                    padding: 12,
+                    spacing: 4,
+                    children: [
+                        Text {
+                            content: "Calculation Percentage",
+                            fontSize: 20,
+                            color: "#F8FAFC"
+                        },
+                        Text {
+                            content: "Campos oscuros = salida calculada automáticamente",
+                            fontSize: 12,
+                            color: "#94A3B8"
+                        }
+                    ]
+                },
+
+                // Input card (4 TextFields; readonly toggled dynamically per mode)
+                Container {
+                    width: 428,
+                    height: 186,
+                    background: "#1E293B",
+                    padding: 12,
+                    spacing: 8,
+                    children: [
+                        Row {
+                            spacing: 10,
+                            height: 34,
+                            children: [
+                                Container {
+                                    width: 144,
+                                    height: 34,
+                                    background: "#1E293B",
+                                    padding: 7,
+                                    child: Text {
+                                        content: "Base / Inicial",
+                                        fontSize: 13,
+                                        color: "#CBD5E1"
+                                    }
+                                },
+                                TextField {
+                                    id: 0,
+                                    placeholder: "Ej: 1000",
+                                    width: 250,
+                                    height: 34
+                                }
+                            ]
+                        },
+                        Row {
+                            spacing: 10,
+                            height: 34,
+                            children: [
+                                Container {
+                                    width: 144,
+                                    height: 34,
+                                    background: "#1E293B",
+                                    padding: 7,
+                                    child: Text {
+                                        content: "Porcentaje (%)",
+                                        fontSize: 13,
+                                        color: "#CBD5E1"
+                                    }
+                                },
+                                TextField {
+                                    id: 1,
+                                    placeholder: "Ej: 8",
+                                    width: 250,
+                                    height: 34
+                                }
+                            ]
+                        },
+                        Row {
+                            spacing: 10,
+                            height: 34,
+                            children: [
+                                Container {
+                                    width: 144,
+                                    height: 34,
+                                    background: "#1E293B",
+                                    padding: 7,
+                                    child: Text {
+                                        content: "Diferencia",
+                                        fontSize: 13,
+                                        color: "#CBD5E1"
+                                    }
+                                },
+                                TextField {
+                                    id: 2,
+                                    placeholder: "Auto (bloqueado)",
+                                    width: 250,
+                                    height: 34
+                                }
+                            ]
+                        },
+                        Row {
+                            spacing: 10,
+                            height: 34,
+                            children: [
+                                Container {
+                                    width: 144,
+                                    height: 34,
+                                    background: "#1E293B",
+                                    padding: 7,
+                                    child: Text {
+                                        content: "Valor final",
+                                        fontSize: 13,
+                                        color: "#CBD5E1"
+                                    }
+                                },
+                                TextField {
+                                    id: 3,
+                                    placeholder: "Auto (bloqueado)",
+                                    width: 250,
+                                    height: 34
+                                }
+                            ]
+                        }
+                    ]
+                },
+
+                // Operations row 1: % de | Aumento | Disminución
+                Row {
+                    width: 428,
+                    height: 38,
+                    spacing: 8,
+                    children: [
+                        Button {
+                            label: "% de",
+                            width: 132,
+                            height: 38,
+                            color: "#2563EB",
+                            onClick: on_percent_of
+                        },
+                        Button {
+                            label: "Aumento",
+                            width: 132,
+                            height: 38,
+                            color: "#16A34A",
+                            onClick: on_increase
+                        },
+                        Button {
+                            label: "Disminución",
+                            width: 148,
+                            height: 38,
+                            color: "#DC2626",
+                            onClick: on_decrease
+                        }
+                    ]
+                },
+
+                // Operations row 2: Combinado | + / - | Limpiar
+                Row {
+                    width: 428,
+                    height: 38,
+                    spacing: 8,
+                    children: [
+                        Button {
+                            label: "Combinado",
+                            width: 154,
+                            height: 38,
+                            color: "#7C3AED",
+                            onClick: on_combined
+                        },
+                        Button {
+                            label: "+ / -",
+                            width: 132,
+                            height: 38,
+                            color: "#0284C7",
+                            onClick: on_toggle_sign
+                        },
+                        Button {
+                            label: "Limpiar",
+                            width: 126,
+                            height: 38,
+                            color: "#475569",
+                            onClick: on_clear
+                        }
+                    ]
+                },
+
+                // Live Results card
+                Container {
+                    width: 428,
+                    height: 126,
+                    background: "#1E293B",
+                    padding: 12,
+                    spacing: 8,
+                    children: [
+                        Row {
+                            width: 404,
+                            height: 22,
+                            spacing: 8,
+                            children: [
+                                Text {
+                                    content: "Modo: % de una cantidad",
+                                    stateSlot: 13,
+                                    width: 244,
+                                    fontSize: 13,
+                                    color: "#38BDF8"
+                                },
+                                Text {
+                                    content: "[ + ] SUMAR",
+                                    stateSlot: 14,
+                                    width: 152,
+                                    fontSize: 12,
+                                    color: "#FBBF24"
+                                }
+                            ]
+                        },
+                        Text {
+                            content: "Escribe Base y Porcentaje (%)",
+                            stateSlot: 10,
+                            fontSize: 14,
+                            color: "#4ADE80"
+                        },
+                        Text {
+                            content: "Ej: Base = 1000, % = 8 -> Dif: 80, Final: 1080",
+                            stateSlot: 11,
+                            fontSize: 12,
+                            color: "#94A3B8"
+                        }
+                    ]
+                },
+
+                Text {
+                    content: "Nativo 64-bit Win32 — Motor de cálculo en U-Lang",
+                    fontSize: 11,
+                    color: "#64748B"
+                }
+            ]
+        }
+    }
+}

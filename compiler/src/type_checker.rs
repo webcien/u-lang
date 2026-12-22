@@ -3783,6 +3783,122 @@ impl TypeChecker {
                 }
                 return Type::F64;
             }
+            "ui_get_state" | "ui_get_textfield" => {
+                if args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 1 'i32' argument", callee),
+                        span,
+                    );
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I32), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() expects 'i32', found '{}'", callee, t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "ui_set_state" | "ui_set_textfield" => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 2 arguments (i32, str | String | &String)", callee),
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I32), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() arg 1 expects 'i32', found '{}'", callee, t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], None, ctx);
+                    let ok = matches!(t1, Type::Str | Type::OwnedStr)
+                        || matches!(&t1, Type::Ref { inner, .. } if **inner == Type::OwnedStr);
+                    if !ok {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "{}() arg 2 expects str, String, or &String, found '{}'",
+                                callee, t1
+                            ),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "ui_set_textfield_readonly" => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        "ui_set_textfield_readonly() expects 2 arguments (i32, bool)",
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I32), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "ui_set_textfield_readonly() arg 1 expects 'i32', found '{}'",
+                                t0
+                            ),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::Bool), ctx);
+                    if t1 != Type::Bool {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "ui_set_textfield_readonly() arg 2 expects 'bool', found '{}'",
+                                t1
+                            ),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "ui_on_change" => {
+                let expected_cb = Type::Function {
+                    params: Vec::new(),
+                    ret: Box::new(Type::Void),
+                };
+                if args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        "ui_on_change() expects 1 argument (fn() -> void)",
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&expected_cb), ctx);
+                    if t0 != expected_cb {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "ui_on_change() expects 'fn() -> void', found '{}'",
+                                t0
+                            ),
+                            args[0].span,
+                        );
+                    } else if !self.info.fn_value_idents.contains_key(&args[0].id) {
+                        self.error(
+                            "E0301",
+                            "ui_on_change() requires a top-level zero-arg 'fn() -> void' function",
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
             "str_replace" => {
                 let ref_str = Type::Ref {
                     mutable: false,

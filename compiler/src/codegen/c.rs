@@ -27,6 +27,8 @@ pub struct CGenerator<'a> {
     uses_actors: bool,
     uses_sys_time: bool,
     uses_net: bool,
+    uses_gui: bool,
+    uses_gui_state: bool,
     pre_stmts: Vec<String>,
     current_actor_name: Option<String>,
     current_actor_state: HashSet<String>,
@@ -61,6 +63,8 @@ impl<'a> CGenerator<'a> {
             uses_actors: false,
             uses_sys_time: false,
             uses_net: false,
+            uses_gui: false,
+            uses_gui_state: false,
             pre_stmts: Vec::new(),
             current_actor_name: None,
             current_actor_state: HashSet::new(),
@@ -85,6 +89,11 @@ impl<'a> CGenerator<'a> {
             .any(|d| matches!(d, Declaration::Actor(_)));
         self.uses_sys_time = program_uses_time(program);
         self.uses_net = program_uses_net(program);
+        self.uses_gui = program
+            .declarations
+            .iter()
+            .any(|d| matches!(d, Declaration::UiBlock(_)));
+        self.uses_gui_state = program_uses_gui_state(program);
         self.emit_preamble();
         self.emit_extern_decls(program);
         self.emit_const_decls(program);
@@ -330,7 +339,14 @@ static inline U_MAYBE_UNUSED u_string_t u_string_from(const char* s) {
 }
 
 static inline U_MAYBE_UNUSED u_string_t u_string_clone(const u_string_t* s) {
-    return u_string_from(s && s->data ? s->data : "");
+    size_t len = (s && s->data) ? s->len : 0;
+    char* buf = (char*)u_alloc(len + 1);
+    if (len > 0) memcpy(buf, s->data, len);
+    buf[len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = len;
+    return out;
 }
 
 static inline U_MAYBE_UNUSED u_string_t u_string_concat(const u_string_t* a, const u_string_t* b) {
@@ -433,6 +449,28 @@ static inline U_MAYBE_UNUSED uint64_t u_hash_f32(const float* v) {
     memcpy(&bits, &norm, sizeof(bits));
     return u_hash_u64_mix((uint64_t)bits);
 }
+static inline U_MAYBE_UNUSED uint64_t u_hash_f64(const double* v) {
+    double norm = (*v == 0.0) ? 0.0 : *v;
+    uint64_t bits = 0;
+    memcpy(&bits, &norm, sizeof(bits));
+    return u_hash_u64_mix(bits);
+}
+static inline U_MAYBE_UNUSED uint64_t u_hash_bool(const bool* v) {
+    return u_hash_u64_mix((uint64_t)(*v ? 1u : 0u));
+}
+static inline U_MAYBE_UNUSED uint64_t u_hash_str(const char* const* s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (s && *s) {
+        for (const unsigned char* p = (const unsigned char*)(*s); *p; p++) {
+            h ^= (uint64_t)(*p);
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+static inline U_MAYBE_UNUSED uint64_t u_hash_ptr(const void* const* p) {
+    return u_hash_u64_mix((uint64_t)(uintptr_t)(p ? *p : NULL));
+}
 static inline U_MAYBE_UNUSED bool u_eq_i8(const int8_t* a, const int8_t* b) { return *a == *b; }
 static inline U_MAYBE_UNUSED bool u_eq_i16(const int16_t* a, const int16_t* b) { return *a == *b; }
 static inline U_MAYBE_UNUSED bool u_eq_i32(const int32_t* a, const int32_t* b) { return *a == *b; }
@@ -442,6 +480,16 @@ static inline U_MAYBE_UNUSED bool u_eq_u16(const uint16_t* a, const uint16_t* b)
 static inline U_MAYBE_UNUSED bool u_eq_u32(const uint32_t* a, const uint32_t* b) { return *a == *b; }
 static inline U_MAYBE_UNUSED bool u_eq_usize(const size_t* a, const size_t* b) { return *a == *b; }
 static inline U_MAYBE_UNUSED bool u_eq_f32(const float* a, const float* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_f64(const double* a, const double* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_bool(const bool* a, const bool* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_str(const char* const* a, const char* const* b) {
+    const char* sa = (a && *a) ? *a : "";
+    const char* sb = (b && *b) ? *b : "";
+    return strcmp(sa, sb) == 0;
+}
+static inline U_MAYBE_UNUSED bool u_eq_ptr(const void* const* a, const void* const* b) {
+    return (a ? *a : NULL) == (b ? *b : NULL);
+}
 
 static inline U_MAYBE_UNUSED void u_print_i32(int32_t v) { printf("%d\n", v); }
 static inline U_MAYBE_UNUSED void u_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
@@ -950,6 +998,39 @@ static inline U_MAYBE_UNUSED void u_time_sleep_ms(int64_t ms) {
     nanosleep(&ts, NULL);
 }
 #endif
+
+"#,
+            );
+        }
+        if self.uses_gui {
+            self.out
+                .push_str("#ifndef U_GUI_H\n#include \"u_gui.h\"\n#endif\n\n");
+        } else if self.uses_gui_state {
+            self.out.push_str(
+                r#"/* No-op GUI reactive state stubs when compiling without a ui block */
+static inline U_MAYBE_UNUSED const char* u_gui_active_get_state(int32_t slot) {
+    (void)slot;
+    return "";
+}
+static inline U_MAYBE_UNUSED void u_gui_active_set_state(int32_t slot, const char* text) {
+    (void)slot;
+    (void)text;
+}
+static inline U_MAYBE_UNUSED const char* u_gui_active_get_textfield(int32_t id) {
+    (void)id;
+    return "";
+}
+static inline U_MAYBE_UNUSED void u_gui_active_set_textfield(int32_t id, const char* text) {
+    (void)id;
+    (void)text;
+}
+static inline U_MAYBE_UNUSED void u_gui_active_set_textfield_readonly(int32_t id, int32_t readonly) {
+    (void)id;
+    (void)readonly;
+}
+static inline U_MAYBE_UNUSED void u_gui_active_set_on_change(void (*cb)(void)) {
+    (void)cb;
+}
 
 "#,
             );
@@ -2214,6 +2295,8 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
 
             let (hash_fn, eq_fn) = match k {
                 Type::OwnedStr => ("u_hash_string", "u_string_eq"),
+                Type::Str => ("u_hash_str", "u_eq_str"),
+                Type::Bool => ("u_hash_bool", "u_eq_bool"),
                 Type::I8 => ("u_hash_i8", "u_eq_i8"),
                 Type::I16 => ("u_hash_i16", "u_eq_i16"),
                 Type::I32 => ("u_hash_i32", "u_eq_i32"),
@@ -2223,7 +2306,9 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 Type::U32 => ("u_hash_u32", "u_eq_u32"),
                 Type::USize => ("u_hash_usize", "u_eq_usize"),
                 Type::F32 => ("u_hash_f32", "u_eq_f32"),
-                _ => ("u_hash_i64", "u_eq_i64"),
+                Type::F64 => ("u_hash_f64", "u_eq_f64"),
+                Type::Ptr => ("u_hash_ptr", "u_eq_ptr"),
+                ref other => panic!("unsupported HashMap key type in C99 codegen: {other}"),
             };
 
             self.emit_line(&format!("static inline U_MAYBE_UNUSED u_hm_{0} u_hm_new_{0}(void) {{", tag));
@@ -5867,6 +5952,83 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             "str_to_upper" => format!("u_str_to_upper({})", self.emit_expr(&args[0])),
             "str_to_lower" => format!("u_str_to_lower({})", self.emit_expr(&args[0])),
             "str_parse_f64" => format!("u_str_parse_f64({})", self.emit_expr(&args[0])),
+            "ui_get_state" => format!(
+                "u_string_from(u_gui_active_get_state((int32_t)({})))",
+                self.emit_expr(&args[0])
+            ),
+            "ui_get_textfield" => format!(
+                "u_string_from(u_gui_active_get_textfield((int32_t)({})))",
+                self.emit_expr(&args[0])
+            ),
+            "ui_set_state" | "ui_set_textfield" => {
+                let c_fn = if callee == "ui_set_state" {
+                    "u_gui_active_set_state"
+                } else {
+                    "u_gui_active_set_textfield"
+                };
+                let arg_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&args[1].id)
+                    .cloned()
+                    .unwrap_or(Type::Str);
+                let slot_expr = self.emit_expr(&args[0]);
+                match arg_ty {
+                    Type::OwnedStr => {
+                        let slot_tmp = self.next_tmp("uislot");
+                        self.pre_stmts
+                            .push(format!("int32_t {} = (int32_t)({});", slot_tmp, slot_expr));
+                        let val_expr = self.emit_expr(&args[1]);
+                        let tmp = self.next_tmp("uistr");
+                        self.pre_stmts
+                            .push(format!("u_string_t {} = {};", tmp, val_expr));
+                        self.pre_stmts.push(format!(
+                            "{}({}, {}.data ? {}.data : \"\");",
+                            c_fn, slot_tmp, tmp, tmp
+                        ));
+                        self.pre_stmts.push(format!("u_string_drop(&{});", tmp));
+                        "((void)0)".to_string()
+                    }
+                    Type::Ref { .. } => {
+                        let slot_tmp = self.next_tmp("uislot");
+                        self.pre_stmts
+                            .push(format!("int32_t {} = (int32_t)({});", slot_tmp, slot_expr));
+                        let val_expr = self.emit_expr(&args[1]);
+                        let tmp = self.next_tmp("uistr_ref");
+                        self.pre_stmts
+                            .push(format!("const u_string_t* {} = {};", tmp, val_expr));
+                        format!(
+                            "{}({}, ({} && {}->data) ? {}->data : \"\")",
+                            c_fn, slot_tmp, tmp, tmp, tmp
+                        )
+                    }
+                    _ => {
+                        let val_expr = self.emit_expr(&args[1]);
+                        format!("{}((int32_t)({}), {})", c_fn, slot_expr, val_expr)
+                    }
+                }
+            }
+            "ui_set_textfield_readonly" => format!(
+                "u_gui_active_set_textfield_readonly((int32_t)({}), (int32_t)(({}) ? 1 : 0))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "ui_on_change" => {
+                if let ExprKind::Ident(name) = &args[0].kind {
+                    let fn_name = self
+                        .type_info
+                        .fn_value_idents
+                        .get(&args[0].id)
+                        .map(|s| s.as_str())
+                        .unwrap_or(name.as_str());
+                    if let Some(sig) = self.type_info.functions.get(fn_name) {
+                        if sig.params.is_empty() && sig.return_type == Type::Void {
+                            return format!("u_gui_active_set_on_change(u_fn_{})", fn_name);
+                        }
+                    }
+                }
+                "u_gui_active_set_on_change(NULL)".to_string()
+            }
             "str_slice" => format!(
                 "u_str_slice({}, (int64_t)({}), (int64_t)({}))",
                 self.emit_expr(&args[0]),
@@ -6717,6 +6879,140 @@ pub fn program_uses_net(program: &Program) -> bool {
             Declaration::Actor(a)
                 if a.state_vars.iter().any(|sv| expr_uses_net(&sv.initializer))
                     || a.methods.iter().any(|m| stmts_use_net(&m.body)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn program_uses_gui_state(program: &Program) -> bool {
+    fn expr_uses_gui_state(e: &Expression) -> bool {
+        match &e.kind {
+            ExprKind::Call { callee, args, .. } => {
+                matches!(
+                    callee.as_str(),
+                    "ui_get_state"
+                        | "ui_set_state"
+                        | "ui_get_textfield"
+                        | "ui_set_textfield"
+                        | "ui_set_textfield_readonly"
+                        | "ui_on_change"
+                ) || args.iter().any(expr_uses_gui_state)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                expr_uses_gui_state(left) || expr_uses_gui_state(right)
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Borrow { operand, .. }
+            | ExprKind::Await(operand)
+            | ExprKind::Try(operand)
+            | ExprKind::Cast { expr: operand, .. } => expr_uses_gui_state(operand),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                expr_uses_gui_state(receiver) || args.iter().any(expr_uses_gui_state)
+            }
+            ExprKind::FieldAccess { receiver, .. }
+            | ExprKind::TupleIndex { receiver, .. } => expr_uses_gui_state(receiver),
+            ExprKind::Tuple(elems) => elems.iter().any(expr_uses_gui_state),
+            ExprKind::Index { target, index } => {
+                expr_uses_gui_state(target) || expr_uses_gui_state(index)
+            }
+            ExprKind::StructInit { fields, .. } => {
+                fields.iter().any(|(_, v)| expr_uses_gui_state(v))
+            }
+            ExprKind::EnumInit { payload, .. } => payload
+                .as_ref()
+                .map(|p| expr_uses_gui_state(p))
+                .unwrap_or(false),
+            ExprKind::Match { scrutinee, arms } => {
+                expr_uses_gui_state(scrutinee)
+                    || arms.iter().any(|a| expr_uses_gui_state(&a.value))
+            }
+            ExprKind::If {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                expr_uses_gui_state(condition)
+                    || expr_uses_gui_state(then_expr)
+                    || expr_uses_gui_state(else_expr)
+            }
+            ExprKind::Block { stmts, tail } => {
+                stmts_use_gui_state(stmts) || expr_uses_gui_state(tail)
+            }
+            ExprKind::CallExpr { callee, args } => {
+                expr_uses_gui_state(callee) || args.iter().any(expr_uses_gui_state)
+            }
+            ExprKind::Closure { body, .. } => expr_uses_gui_state(body),
+            ExprKind::FormatString { parts } => parts.iter().any(|p| match p {
+                FormatPart::Literal(_) => false,
+                FormatPart::Expr(inner) => expr_uses_gui_state(inner),
+            }),
+            _ => false,
+        }
+    }
+    fn stmts_use_gui_state(stmts: &[Statement]) -> bool {
+        for s in stmts {
+            let hit = match &s.kind {
+                StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+                    expr_uses_gui_state(value)
+                }
+                StmtKind::Assign { target, value } => {
+                    expr_uses_gui_state(target) || expr_uses_gui_state(value)
+                }
+                StmtKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    expr_uses_gui_state(condition)
+                        || stmts_use_gui_state(then_branch)
+                        || else_branch
+                            .as_ref()
+                            .map(|b| stmts_use_gui_state(b))
+                            .unwrap_or(false)
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    expr_uses_gui_state(scrutinee)
+                        || arms.iter().any(|a| stmts_use_gui_state(&a.body))
+                }
+                StmtKind::While { condition, body } => {
+                    expr_uses_gui_state(condition) || stmts_use_gui_state(body)
+                }
+                StmtKind::ForRange {
+                    start, end, body, ..
+                } => {
+                    expr_uses_gui_state(start)
+                        || expr_uses_gui_state(end)
+                        || stmts_use_gui_state(body)
+                }
+                StmtKind::ForEach { iterable, body, .. } => {
+                    expr_uses_gui_state(iterable) || stmts_use_gui_state(body)
+                }
+                StmtKind::Return(opt) => opt.as_ref().map(expr_uses_gui_state).unwrap_or(false),
+                StmtKind::Unsafe(body) => stmts_use_gui_state(body),
+                StmtKind::Expr(e) => expr_uses_gui_state(e),
+                StmtKind::Break | StmtKind::Continue => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Function(f) if stmts_use_gui_state(&f.body) => return true,
+            Declaration::Impl(imp) if imp.methods.iter().any(|m| stmts_use_gui_state(&m.body)) => {
+                return true;
+            }
+            Declaration::Actor(a)
+                if a.state_vars
+                    .iter()
+                    .any(|sv| expr_uses_gui_state(&sv.initializer))
+                    || a.methods.iter().any(|m| stmts_use_gui_state(&m.body)) =>
             {
                 return true;
             }
@@ -7873,5 +8169,138 @@ mod tests {
         assert!(c_code.contains("u_async_try_suspend"));
         assert!(c_code.contains("switch (__sm->__state)"));
         assert!(c_code.contains("u_async_complete_hdr"));
+    }
+
+    #[test]
+    fn test_codegen_gui_state_builtins_and_drops() {
+        let src = r##"
+            fn on_calc() {
+                let raw = ui_get_textfield(0);
+                let prev = ui_get_state(10);
+                ui_set_textfield(1, "42");
+                ui_set_state(11, &raw);
+                ui_set_state(12, prev);
+                ui_set_state(13, float_to_string(3.5));
+            }
+
+            ui app {
+                Container {
+                    width: 200,
+                    height: 120,
+                    child: Button { label: "Go", onClick: on_calc }
+                }
+            }
+        "##;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        let inc_pos = c_code.find("#include \"u_gui.h\"").expect("missing u_gui.h include");
+        let fn_pos = c_code.find("void u_fn_on_calc(void)").expect("missing callback fn");
+        assert!(inc_pos < fn_pos, "u_gui.h must be included before callback definitions");
+        assert!(c_code.contains("u_string_from(u_gui_active_get_textfield((int32_t)(0)))"));
+        assert!(c_code.contains("u_string_from(u_gui_active_get_state((int32_t)(10)))"));
+        assert!(c_code.contains("u_gui_active_set_textfield((int32_t)(1), \"42\")"));
+        assert!(c_code.contains("u_gui_active_set_state("));
+        // Owned `prev` and temporary `float_to_string(3.5)` must be dropped cleanly inside u_fn_on_calc.
+        let fn_body = &c_code[fn_pos..];
+        let fn_end = fn_body.find("\n}\n").unwrap();
+        let fn_body = &fn_body[..fn_end];
+        assert!(fn_body.contains("u_string_drop(&raw);"), "raw should be dropped at scope exit");
+        assert!(!fn_body.contains("u_string_drop(&prev);"), "moved prev should not be double-dropped");
+        assert_eq!(
+            fn_body.matches("u_string_drop(&__u_uistr_").count(),
+            2,
+            "expected exactly 2 temp drops (prev + float_to_string), got:\n{}",
+            fn_body
+        );
+    }
+
+    #[test]
+    fn test_codegen_gui_state_noop_stubs_without_ui_block() {
+        let src = r#"
+            fn main() {
+                let s = ui_get_state(0);
+                ui_set_state(1, &s);
+                let tf = ui_get_textfield(2);
+                ui_set_textfield(3, tf);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(!c_code.contains("#include \"u_gui.h\""));
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED const char* u_gui_active_get_state(int32_t slot)"));
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED void u_gui_active_set_state(int32_t slot, const char* text)"));
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED const char* u_gui_active_get_textfield(int32_t id)"));
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED void u_gui_active_set_textfield(int32_t id, const char* text)"));
+    }
+
+    #[test]
+    fn test_codegen_gui_state_readonly_on_change_and_ui_init() {
+        let src = r##"
+            fn recalc() {
+                let raw = ui_get_textfield(0);
+                ui_set_textfield(1, &raw);
+            }
+
+            fn ui_init() {
+                ui_set_textfield_readonly(1, true);
+                ui_on_change(recalc);
+            }
+
+            ui app {
+                Container {
+                    width: 200,
+                    height: 120,
+                    child: Button { label: "Go", onClick: recalc }
+                }
+            }
+        "##;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("u_gui_active_set_textfield_readonly((int32_t)(1), (int32_t)((true) ? 1 : 0))"));
+        assert!(
+            c_code.contains("u_gui_active_set_on_change(u_fn_recalc)"),
+            "expected direct void (*)(void) callback u_fn_recalc, got:\n{}",
+            c_code
+        );
+        assert!(
+            !c_code.contains("u_gui_active_set_on_change(((u_fn_"),
+            "must not pass fat pointer struct to u_gui_active_set_on_change"
+        );
+        assert!(c_code.contains("static int __u_gui_init_done_app = 0;"));
+        assert!(c_code.contains("u_fn_ui_init();"));
+    }
+
+    #[test]
+    fn test_codegen_gui_state_readonly_on_change_noop_stubs() {
+        let src = r#"
+            fn recalc() {}
+            fn main() {
+                ui_set_textfield_readonly(0, false);
+                ui_on_change(recalc);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(!c_code.contains("#include \"u_gui.h\""));
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED void u_gui_active_set_textfield_readonly(int32_t id, int32_t readonly)"));
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED void u_gui_active_set_on_change(void (*cb)(void))"));
+        assert!(c_code.contains("u_gui_active_set_textfield_readonly((int32_t)(0), (int32_t)((false) ? 1 : 0))"));
+        assert!(c_code.contains("u_gui_active_set_on_change(u_fn_recalc)"));
     }
 }

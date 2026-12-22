@@ -722,7 +722,16 @@ U_UNUSED static inline u_string_t u_string_from(const char* s) {
 }
 
 U_UNUSED static inline u_string_t u_string_clone(const u_string_t* s) {
-    return u_string_from((s && s->data) ? s->data : "");
+    size_t len = (s && s->data) ? s->len : 0u;
+    char* buf = (char*)u_alloc(len + 1u);
+    if (len > 0u) {
+        u_memcpy(buf, s->data, len);
+    }
+    buf[len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = len;
+    return out;
 }
 
 U_UNUSED static inline u_string_t u_string_concat(const u_string_t* a, const u_string_t* b) {
@@ -1187,6 +1196,32 @@ U_UNUSED static inline uint64_t u_hash_u8(const uint8_t* v) { return u_mix_u64((
 U_UNUSED static inline uint64_t u_hash_u16(const uint16_t* v) { return u_mix_u64((uint64_t)(*v)); }
 U_UNUSED static inline uint64_t u_hash_u32(const uint32_t* v) { return u_mix_u64((uint64_t)(*v)); }
 U_UNUSED static inline uint64_t u_hash_usize(const size_t* v) { return u_mix_u64((uint64_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_f32(const float* v) {
+    float norm = (*v == 0.0f) ? 0.0f : *v;
+    uint32_t bits = 0u;
+    u_memcpy(&bits, &norm, sizeof(bits));
+    return u_mix_u64((uint64_t)bits);
+}
+U_UNUSED static inline uint64_t u_hash_f64(const double* v) {
+    double norm = (*v == 0.0) ? 0.0 : *v;
+    uint64_t bits = 0u;
+    u_memcpy(&bits, &norm, sizeof(bits));
+    return u_mix_u64(bits);
+}
+U_UNUSED static inline uint64_t u_hash_bool(const bool* v) { return u_mix_u64((uint64_t)(*v ? 1u : 0u)); }
+U_UNUSED static inline uint64_t u_hash_str(const char* const* s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (s && *s) {
+        for (const unsigned char* p = (const unsigned char*)(*s); *p; p++) {
+            h ^= (uint64_t)(*p);
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+U_UNUSED static inline uint64_t u_hash_ptr(const void* const* p) {
+    return u_mix_u64((uint64_t)(uintptr_t)(p ? *p : NULL));
+}
 
 U_UNUSED static inline bool u_eq_i8(const int8_t* a, const int8_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_i16(const int16_t* a, const int16_t* b) { return *a == *b; }
@@ -1196,6 +1231,17 @@ U_UNUSED static inline bool u_eq_u8(const uint8_t* a, const uint8_t* b) { return
 U_UNUSED static inline bool u_eq_u16(const uint16_t* a, const uint16_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_u32(const uint32_t* a, const uint32_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_usize(const size_t* a, const size_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_f32(const float* a, const float* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_f64(const double* a, const double* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_bool(const bool* a, const bool* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_str(const char* const* a, const char* const* b) {
+    const char* sa = (a && *a) ? *a : "";
+    const char* sb = (b && *b) ? *b : "";
+    return u_cstr_eq(sa, sb);
+}
+U_UNUSED static inline bool u_eq_ptr(const void* const* a, const void* const* b) {
+    return (a ? *a : NULL) == (b ? *b : NULL);
+}
 
 "#,
         );
@@ -1945,6 +1991,8 @@ U_UNUSED static inline bool u_eq_usize(const size_t* a, const size_t* b) { retur
 
             let (hash_fn, eq_fn) = match k {
                 Type::OwnedStr => ("u_hash_string", "u_string_eq"),
+                Type::Str => ("u_hash_str", "u_eq_str"),
+                Type::Bool => ("u_hash_bool", "u_eq_bool"),
                 Type::I8 => ("u_hash_i8", "u_eq_i8"),
                 Type::I16 => ("u_hash_i16", "u_eq_i16"),
                 Type::I32 => ("u_hash_i32", "u_eq_i32"),
@@ -1953,7 +2001,10 @@ U_UNUSED static inline bool u_eq_usize(const size_t* a, const size_t* b) { retur
                 Type::U16 => ("u_hash_u16", "u_eq_u16"),
                 Type::U32 => ("u_hash_u32", "u_eq_u32"),
                 Type::USize => ("u_hash_usize", "u_eq_usize"),
-                _ => ("u_hash_i64", "u_eq_i64"),
+                Type::F32 => ("u_hash_f32", "u_eq_f32"),
+                Type::F64 => ("u_hash_f64", "u_eq_f64"),
+                Type::Ptr => ("u_hash_ptr", "u_eq_ptr"),
+                ref other => panic!("unsupported HashMap key type in WASM codegen: {other}"),
             };
 
             self.emit_line(&format!(

@@ -51,6 +51,7 @@ struct GuiEmitter<'a> {
     needed_thunks: BTreeSet<String>,
     ui_blocks: Vec<&'a UiBlock>,
     next_textfield_id: i32,
+    has_ui_init: bool,
 }
 
 /// Emits ISO C99 rendering and launch functions for all `Declaration::UiBlock` items
@@ -83,11 +84,24 @@ pub fn emit_ui_blocks(program: &Program) -> Option<String> {
         }
     }
 
+    let has_ui_init = program.declarations.iter().any(|d| {
+        matches!(
+            d,
+            Declaration::Function(f)
+                if f.name == "ui_init"
+                    && !f.is_async
+                    && f.type_params.is_empty()
+                    && f.params.is_empty()
+                    && f.return_type == Type::Void
+        )
+    });
+
     let mut emitter = GuiEmitter {
         callbacks,
         needed_thunks: BTreeSet::new(),
         ui_blocks,
         next_textfield_id: 0,
+        has_ui_init,
     };
 
     Some(emitter.generate())
@@ -133,6 +147,13 @@ impl<'a> GuiEmitter<'a> {
 
         let _ = writeln!(out, "void u_render_ui_{}(u_gui_ctx_t* ctx) {{", c_name);
         out.push_str("    if (!ctx) {\n        return;\n    }\n");
+        if self.has_ui_init {
+            let _ = writeln!(
+                out,
+                "    static int __u_gui_init_done_{0} = 0;\n    if (!__u_gui_init_done_{0}) {{\n        __u_gui_init_done_{0} = 1;\n        u_fn_ui_init();\n    }}",
+                c_name
+            );
+        }
         let _ = writeln!(out, "    u_gui_clear(ctx, {});", clear_bg.to_c_literal());
 
         self.next_textfield_id = 0;
@@ -1159,5 +1180,55 @@ mod tests {
             "expected u_gui_sync_textfield_to_state(ctx, 7, 3), got:\n{}",
             code
         );
+    }
+
+    #[test]
+    fn emits_ui_init_hook_once_when_declared() {
+        let program = Program {
+            declarations: vec![
+                void_fn("ui_init"),
+                Declaration::UiBlock(UiBlock {
+                    name: "calc_app".to_string(),
+                    root: widget("Container", vec![("width", WidgetValue::Int(200))]),
+                    span: Span::default(),
+                }),
+            ],
+        };
+        let code = emit_ui_blocks(&program).expect("expected UI codegen output");
+        let render_pos = code.find("void u_render_ui_calc_app(u_gui_ctx_t* ctx)").unwrap();
+        let init_pos = code.find("u_fn_ui_init();").unwrap();
+        let clear_pos = code.find("u_gui_clear(ctx,").unwrap();
+        assert!(render_pos < init_pos && init_pos < clear_pos);
+        assert!(code.contains("static int __u_gui_init_done_calc_app = 0;"));
+        assert!(code.contains("if (!__u_gui_init_done_calc_app) {"));
+        assert!(code.contains("__u_gui_init_done_calc_app = 1;"));
+    }
+
+    #[test]
+    fn omits_ui_init_hook_when_absent_or_wrong_signature() {
+        let program = Program {
+            declarations: vec![
+                Declaration::Function(FunctionDecl {
+                    id: 1,
+                    name: "ui_init".to_string(),
+                    is_async: false,
+                    is_pub: false,
+                    module_id: 0,
+                    type_params: Vec::new(),
+                    params: Vec::new(),
+                    return_type: Type::I32,
+                    body: Vec::new(),
+                    span: Span::default(),
+                }),
+                Declaration::UiBlock(UiBlock {
+                    name: "plain_app".to_string(),
+                    root: widget("Container", vec![("width", WidgetValue::Int(200))]),
+                    span: Span::default(),
+                }),
+            ],
+        };
+        let code = emit_ui_blocks(&program).expect("expected UI codegen output");
+        assert!(!code.contains("__u_gui_init_done_"));
+        assert!(!code.contains("u_fn_ui_init();"));
     }
 }

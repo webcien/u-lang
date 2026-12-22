@@ -62,6 +62,15 @@ void u_gui_draw_dynamic_text(u_gui_ctx_t* ctx,
 void u_gui_sync_textfield_to_state(u_gui_ctx_t* ctx, int32_t textfield_id, int32_t state_slot);
 void u_gui_request_redraw(u_gui_ctx_t* ctx);
 
+/* Active Context & Callback State Helpers */
+u_gui_ctx_t *u_gui_active_ctx(void);
+const char *u_gui_active_get_state(int32_t slot);
+void u_gui_active_set_state(int32_t slot, const char *text);
+const char *u_gui_active_get_textfield(int32_t id);
+void u_gui_active_set_textfield(int32_t id, const char *text);
+void u_gui_active_set_textfield_readonly(int32_t id, int32_t readonly);
+void u_gui_active_set_on_change(void (*cb)(void));
+
 int32_t u_gui_save_ppm(const u_gui_ctx_t* ctx, const char* path);
 int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*));
 void u_gui_destroy(u_gui_ctx_t* ctx);

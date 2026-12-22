@@ -1,0 +1,21 @@
+[package]
+name = "percentage-calc-webview2"
+version = "1.0.0"
+edition = "2021"
+description = "Calculation Percentage — Windows 11 native WebView2 host for the U-Lang WASM engine"
+
+# Keep completely independent from the parent U-Lang Cargo workspace.
+[workspace]
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
