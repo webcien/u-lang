@@ -717,7 +717,11 @@ static inline double u_str_parse_f64(const u_string_t* s) {
 
 static inline int32_t u_proc_exec(const u_string_t* cmd) {
     if (!cmd || !cmd->data) return -1;
+#if defined(__wasi__)
+    return -1;
+#else
     return (int32_t)system(cmd->data);
+#endif
 }
 
 static inline void u_proc_exit(int32_t code) {
@@ -728,7 +732,38 @@ static inline void u_proc_exit(int32_t code) {
         );
         if self.uses_net {
             self.out.push_str(
-                r#"/* Portable TCP Networking runtime (Winsock2 / POSIX sockets) */
+                r#"#if defined(__wasi__)
+/* WASI preview1 has no POSIX BSD sockets; return error stubs */
+static inline int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
+    (void)host; (void)port;
+    return -1;
+}
+static inline int32_t u_net_tcp_local_port(int64_t fd) {
+    (void)fd;
+    return -1;
+}
+static inline int64_t u_net_tcp_accept(int64_t fd) {
+    (void)fd;
+    return -1;
+}
+static inline int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
+    (void)host; (void)port;
+    return -1;
+}
+static inline int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
+    (void)fd; (void)data;
+    return -1;
+}
+static inline u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
+    (void)fd; (void)max_bytes;
+    u__io_last_ok = false;
+    return u_string_from("");
+}
+static inline void u_net_tcp_close(int64_t fd) {
+    (void)fd;
+}
+#else
+/* Portable TCP Networking runtime (Winsock2 / POSIX sockets) */
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -877,6 +912,7 @@ static inline u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
 static inline void u_net_tcp_close(int64_t fd) {
     if (fd >= 0) u_sock_close_raw((u_sock_t)fd);
 }
+#endif
 
 "#,
             );
@@ -1026,6 +1062,47 @@ static U_MAYBE_UNUSED BOOL CALLBACK u_async_init_once_cb(PINIT_ONCE once, PVOID 
 
 static inline void u_async_pool_ensure_init(void) {
     InitOnceExecuteOnce(&u__async_once, u_async_init_once_cb, NULL, NULL);
+}
+#elif defined(__wasi__)
+/* Single-threaded cooperative queue executor for WASI (no pthread worker pool) */
+typedef struct {
+    u_async_task_t queue[U_ASYNC_QUEUE_CAP];
+    size_t head;
+    size_t tail;
+    size_t count;
+    bool shutdown;
+    bool initialized;
+} u_async_pool_t;
+static u_async_pool_t u__async_pool;
+
+static inline void u_async_lock(void) {}
+static inline void u_async_unlock(void) {}
+static inline void u_async_wait_work(void) {}
+static inline void u_async_signal_work(void) {}
+static inline void u_async_broadcast_work(void) {}
+static inline void u_async_wait_done(void) {}
+static inline void u_async_broadcast_done(void) {}
+
+static U_MAYBE_UNUSED void u_async_pool_shutdown(void) {
+    if (!u__async_pool.initialized) return;
+#ifdef U_HAS_ACTORS
+    u_actor_drain_and_shutdown();
+#endif
+    while (u__async_pool.count > 0) {
+        u_async_task_t task = u__async_pool.queue[u__async_pool.head];
+        u__async_pool.head = (u__async_pool.head + 1) % U_ASYNC_QUEUE_CAP;
+        u__async_pool.count--;
+        task.fn(task.arg);
+    }
+    u__async_pool.shutdown = true;
+    u__async_pool.initialized = false;
+}
+
+static inline void u_async_pool_ensure_init(void) {
+    if (u__async_pool.initialized) return;
+    memset(&u__async_pool, 0, sizeof(u__async_pool));
+    u__async_pool.initialized = true;
+    atexit(u_async_pool_shutdown);
 }
 #else
 #include <pthread.h>

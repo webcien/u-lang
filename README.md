@@ -9,7 +9,7 @@
 ### At a Glance — Standout Features
 
 - **Memory safety without GC:** Rust-style ownership/borrowing + deterministic `drop`/`free` (zero leaks verified with `-DU_CHECK_LEAKS`).
-- **Portable native + Web + Embedded compilation:** ISO C99, freestanding WASM32, experimental LLVM IR (`--emit-llvm`), and RISC-V (`riscv64-linux-musl`, `RV32I` bare-metal, `RV32E` with `--profile embedded-no-alloc` and compact types `i8`/`i16`/`u8`/`u16`/`u32`/`usize`/`f32`).
+- **Portable native + Web + Embedded compilation:** ISO C99 (with `--cpu`/`--march` tuning such as `x86-64-v3`/`x86-64-v4`), WebAssembly (`wasm32-freestanding` and `wasm32-wasi`), experimental LLVM IR (`--emit-llvm`), and RISC-V (`riscv64-linux-musl`, `RV32I` bare-metal, `RV32E` with `--profile embedded-no-alloc` and compact types `i8`/`i16`/`u8`/`u16`/`u32`/`usize`/`f32`).
 - **Modern systems ergonomics:** Generics with monomorphization & trait bounds, `enum`/`match`/`?`, native tuples, f-strings, `macro_rules!`, `&dyn Trait`, and zero-heap closures.
 - **Fearless concurrency:** Stackless `async`/`await` state machines + bounded cooperative thread pool and thread-safe FIFO actor mailboxes.
 - **Multiplatform packaging & GUI:** Unified `ul package` (`android-apk`, `web`/PWA/Apache, `windows` `.exe`, `linux` `.deb`/`.AppImage`/`.tar.gz`), native GUI runtime (Win32, Wayland, X11, Cocoa), and **U-Lang Studio** (`ul studio`, offline Simple/Pro UI).

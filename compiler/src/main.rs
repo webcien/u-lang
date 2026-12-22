@@ -35,6 +35,10 @@ enum Commands {
         #[arg(long)]
         target: Option<String>,
 
+        /// Target CPU microarchitecture (e.g. x86-64-v3, x86-64-v4, native)
+        #[arg(long, alias = "march")]
+        cpu: Option<String>,
+
         /// Emit C code only without invoking the C compiler
         #[arg(long)]
         no_link: bool,
@@ -545,6 +549,7 @@ fn main() -> ExitCode {
             file,
             output,
             target,
+            cpu,
             no_link,
             emit_c,
             emit_llvm,
@@ -582,6 +587,7 @@ fn main() -> ExitCode {
                 &resolved,
                 output.as_deref(),
                 target.as_deref(),
+                cpu.as_deref(),
                 no_link,
                 emit_c,
                 emit_llvm,
@@ -803,6 +809,66 @@ struct ProjectContext {
     package_roots: Option<HashMap<String, PathBuf>>,
 }
 
+fn is_wasi_target(target: Option<&str>) -> bool {
+    target
+        .map(|t| t.to_ascii_lowercase().contains("wasi"))
+        .unwrap_or(false)
+}
+
+fn is_freestanding_wasm_target(target: Option<&str>) -> bool {
+    target
+        .map(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.contains("wasm") && !lower.contains("wasi")
+        })
+        .unwrap_or(false)
+}
+
+fn normalize_zig_target_triple(target: &str) -> String {
+    let lower = target.to_ascii_lowercase();
+    if lower == "wasm32-wasi" || lower == "wasm32-wasip1" {
+        "wasm32-wasi-musl".to_string()
+    } else {
+        target.to_string()
+    }
+}
+
+fn validate_cpu_flag(cpu: &str) -> Result<(), String> {
+    if cpu.is_empty() || cpu.starts_with('-') {
+        return Err(format!("invalid --cpu value '{}'", cpu));
+    }
+    if !cpu
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'))
+    {
+        return Err(format!("invalid --cpu value '{}'", cpu));
+    }
+    Ok(())
+}
+
+fn cpu_flag_for_toolchain(cpu: &str, is_zig: bool) -> Result<String, String> {
+    validate_cpu_flag(cpu)?;
+    if is_zig {
+        let normalized = match cpu {
+            "x86-64-v2" => "x86_64_v2",
+            "x86-64-v3" => "x86_64_v3",
+            "x86-64-v4" => "x86_64_v4",
+            "x86-64" => "x86_64",
+            other => other,
+        };
+        Ok(format!("-mcpu={}", normalized))
+    } else {
+        let normalized = match cpu {
+            "x86_64_v2" => "x86-64-v2",
+            "x86_64_v3" => "x86-64-v3",
+            "x86_64_v4" => "x86-64-v4",
+            "x86_64" => "x86-64",
+            other => other,
+        };
+        Ok(format!("-march={}", normalized))
+    }
+}
+
 fn is_bare_metal_target(target: Option<&str>) -> bool {
     target
         .map(|t| {
@@ -818,7 +884,9 @@ fn target_os_from_triple(target: Option<&str>) -> String {
     match target {
         Some(t) => {
             let lower = t.to_ascii_lowercase();
-            if lower.contains("wasm") {
+            if lower.contains("wasi") {
+                "wasi".to_string()
+            } else if lower.contains("wasm") {
                 "wasm".to_string()
             } else if lower.contains("windows") || lower.contains("mingw") || lower.contains("msvc")
             {
@@ -859,6 +927,8 @@ fn target_meta_from_triple(target: Option<&str>) -> (&'static str, &'static str,
                     "freestanding"
                 };
                 ("riscv64", "64", env)
+            } else if lower.contains("wasi") {
+                ("wasm32", "32", "wasi")
             } else if lower.contains("wasm32") || lower.contains("wasm") {
                 ("wasm32", "32", "wasm")
             } else if lower.starts_with("aarch64") || lower.starts_with("arm64") {
@@ -1032,6 +1102,8 @@ fn run_build_script(
         compiled.uses_net,
         false,
         cfg!(windows),
+        false,
+        None,
     );
     if let Err(e) = cc_res {
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1109,6 +1181,7 @@ fn cmd_build(
     file: &Path,
     output: Option<&Path>,
     target: Option<&str>,
+    cpu: Option<&str>,
     no_link: bool,
     emit_c: bool,
     emit_llvm: bool,
@@ -1133,8 +1206,13 @@ fn cmd_build(
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
 
-    let is_wasm_target = target.map(|t| t.contains("wasm")).unwrap_or(false);
-    let is_bare_metal = !is_wasm_target && is_bare_metal_target(target);
+    if let Some(c) = cpu {
+        validate_cpu_flag(c)?;
+    }
+
+    let is_wasi = is_wasi_target(target);
+    let is_wasm_target = is_freestanding_wasm_target(target);
+    let is_bare_metal = !is_wasm_target && !is_wasi && is_bare_metal_target(target);
     let is_windows_target = target
         .map(|t| t.contains("windows"))
         .unwrap_or(cfg!(windows));
@@ -1180,7 +1258,7 @@ fn cmd_build(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let cache_key = if !no_cache {
+    let cache_key = if !no_cache && cpu.is_none() {
         let input = build_cache::BuildCacheInput {
             root_file: file,
             source: &source,
@@ -1218,7 +1296,7 @@ fn cmd_build(
     let bin_out = match output {
         Some(p) => p.to_path_buf(),
         None => {
-            if is_wasm_target {
+            if is_wasm_target || is_wasi {
                 PathBuf::from(format!("{}.wasm", stem))
             } else if is_windows_target {
                 PathBuf::from(format!("{}.exe", stem))
@@ -1338,6 +1416,8 @@ fn cmd_build(
         compiled.uses_net,
         is_wasm_target,
         is_windows_target,
+        is_wasi,
+        cpu,
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
     compile_res?;
@@ -1365,6 +1445,7 @@ fn cmd_run(
     let build_code = cmd_build(
         file,
         Some(&bin_path),
+        None,
         None,
         false,
         false,
@@ -1467,6 +1548,8 @@ fn cmd_test(
         compiled.uses_net,
         false,
         cfg!(windows),
+        false,
+        None,
     );
     if let Err(e) = cc_res {
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1740,6 +1823,8 @@ fn run_repl_source(source: &str) -> Result<(), String> {
         compiled.uses_net,
         false,
         cfg!(windows),
+        false,
+        None,
     );
     if let Err(e) = cc_res {
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1919,6 +2004,8 @@ fn cmd_profile(input: &Path, runs: usize, no_opt: bool) -> Result<ExitCode, Stri
         compiled.uses_net,
         false,
         cfg!(windows),
+        false,
+        None,
     );
     let cc_ms = t_cc.elapsed().as_secs_f64() * 1000.0;
     if let Err(e) = cc_res {
@@ -2864,6 +2951,7 @@ fn compile_c_units_parallel(
     run_c_command(link_cmd, "link")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invoke_c_compiler(
     c_file: &Path,
     bin_out: &Path,
@@ -2877,6 +2965,8 @@ fn invoke_c_compiler(
     uses_net: bool,
     is_wasm_target: bool,
     is_windows_target: bool,
+    is_wasi_target: bool,
+    cpu: Option<&str>,
 ) -> Result<(), String> {
     let effective_target = if is_wasm_target {
         Some("wasm32-freestanding")
@@ -2884,6 +2974,7 @@ fn invoke_c_compiler(
         target
     };
     let toolchain = find_c_toolchain(effective_target)?;
+    let is_zig = matches!(toolchain, CToolchain::Zig(_));
     let (cc_exe, prefix_args) = match &toolchain {
         CToolchain::Zig(zig) => {
             let mut prefix = vec!["cc".to_string()];
@@ -2892,7 +2983,7 @@ fn invoke_c_compiler(
                     return Err(format!("invalid target triple '{}'", t));
                 }
                 prefix.push("-target".to_string());
-                prefix.push(t.to_string());
+                prefix.push(normalize_zig_target_triple(t));
             }
             (zig.as_path(), prefix)
         }
@@ -2906,6 +2997,9 @@ fn invoke_c_compiler(
         "-Wall".to_string(),
         "-Wextra".to_string(),
     ];
+    if let Some(c) = cpu {
+        flags.push(cpu_flag_for_toolchain(c, is_zig)?);
+    }
     if debug_info && !is_wasm_target {
         flags.push("-g".to_string());
     }
@@ -2916,6 +3010,10 @@ fn invoke_c_compiler(
         flags.push("-nostdlib".to_string());
         flags.push("-shared".to_string());
         flags.push("-Wl,--export-dynamic".to_string());
+    } else if is_wasi_target {
+        if check_leaks {
+            flags.push("-DU_CHECK_LEAKS".to_string());
+        }
     } else {
         if check_leaks {
             flags.push("-DU_CHECK_LEAKS".to_string());
@@ -2957,7 +3055,11 @@ fn invoke_c_compiler(
 
 #[cfg(test)]
 mod tests {
-    use super::partition_c_flags;
+    use super::{
+        cpu_flag_for_toolchain, is_freestanding_wasm_target, is_wasi_target,
+        normalize_zig_target_triple, partition_c_flags, target_meta_from_triple,
+        target_os_from_triple, validate_cpu_flag,
+    };
 
     #[test]
     fn test_partition_c_flags_separates_compile_and_link() {
@@ -2966,6 +3068,8 @@ mod tests {
             "-O2",
             "-Wall",
             "-Wextra",
+            "-mcpu=x86_64_v3",
+            "-march=x86-64-v3",
             "-g",
             "-DU_CHECK_LEAKS",
             "-Iruntime/gui",
@@ -2990,6 +3094,8 @@ mod tests {
                 "-O2",
                 "-Wall",
                 "-Wextra",
+                "-mcpu=x86_64_v3",
+                "-march=x86-64-v3",
                 "-g",
                 "-DU_CHECK_LEAKS",
                 "-Iruntime/gui",
@@ -3007,5 +3113,157 @@ mod tests {
                 "-nostdlib",
             ]
         );
+    }
+
+    #[test]
+    fn test_is_wasi_and_freestanding_wasm_target() {
+        assert!(is_wasi_target(Some("wasm32-wasi")));
+        assert!(is_wasi_target(Some("wasm32-wasip1")));
+        assert!(is_wasi_target(Some("wasm32-wasi-musl")));
+        assert!(is_wasi_target(Some("WASM32-WASI")));
+        assert!(!is_wasi_target(Some("wasm32-unknown-unknown")));
+        assert!(!is_wasi_target(Some("wasm32-freestanding")));
+        assert!(!is_wasi_target(Some("x86_64-unknown-linux-gnu")));
+        assert!(!is_wasi_target(None));
+
+        assert!(!is_freestanding_wasm_target(Some("wasm32-wasi")));
+        assert!(!is_freestanding_wasm_target(Some("wasm32-wasip1")));
+        assert!(!is_freestanding_wasm_target(Some("wasm32-wasi-musl")));
+        assert!(is_freestanding_wasm_target(Some("wasm32-unknown-unknown")));
+        assert!(is_freestanding_wasm_target(Some("wasm32-freestanding")));
+        assert!(is_freestanding_wasm_target(Some("WASM32")));
+        assert!(!is_freestanding_wasm_target(Some("x86_64-unknown-linux-gnu")));
+        assert!(!is_freestanding_wasm_target(None));
+    }
+
+    #[test]
+    fn test_normalize_zig_target_triple() {
+        assert_eq!(normalize_zig_target_triple("wasm32-wasi"), "wasm32-wasi-musl");
+        assert_eq!(
+            normalize_zig_target_triple("wasm32-wasip1"),
+            "wasm32-wasi-musl"
+        );
+        assert_eq!(
+            normalize_zig_target_triple("WASM32-WASI"),
+            "wasm32-wasi-musl"
+        );
+        assert_eq!(
+            normalize_zig_target_triple("wasm32-wasi-musl"),
+            "wasm32-wasi-musl"
+        );
+        assert_eq!(
+            normalize_zig_target_triple("wasm32-freestanding"),
+            "wasm32-freestanding"
+        );
+        assert_eq!(
+            normalize_zig_target_triple("x86_64-unknown-linux-gnu"),
+            "x86_64-unknown-linux-gnu"
+        );
+    }
+
+    #[test]
+    fn test_target_os_and_meta_wasi_vs_wasm() {
+        assert_eq!(target_os_from_triple(Some("wasm32-wasi")), "wasi");
+        assert_eq!(target_os_from_triple(Some("wasm32-wasip1")), "wasi");
+        assert_eq!(target_os_from_triple(Some("wasm32-wasi-musl")), "wasi");
+        assert_eq!(target_os_from_triple(Some("wasm32-unknown-unknown")), "wasm");
+        assert_eq!(target_os_from_triple(Some("wasm32-freestanding")), "wasm");
+
+        assert_eq!(
+            target_meta_from_triple(Some("wasm32-wasi")),
+            ("wasm32", "32", "wasi")
+        );
+        assert_eq!(
+            target_meta_from_triple(Some("wasm32-wasip1")),
+            ("wasm32", "32", "wasi")
+        );
+        assert_eq!(
+            target_meta_from_triple(Some("wasm32-unknown-unknown")),
+            ("wasm32", "32", "wasm")
+        );
+        assert_eq!(
+            target_meta_from_triple(Some("wasm32-freestanding")),
+            ("wasm32", "32", "wasm")
+        );
+    }
+
+    #[test]
+    fn test_cpu_flag_for_toolchain_zig_and_cc() {
+        // Zig normalizes hyphenated x86-64 microarch levels to underscores
+        assert_eq!(
+            cpu_flag_for_toolchain("x86-64", true).unwrap(),
+            "-mcpu=x86_64"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86-64-v2", true).unwrap(),
+            "-mcpu=x86_64_v2"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86-64-v3", true).unwrap(),
+            "-mcpu=x86_64_v3"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86-64-v4", true).unwrap(),
+            "-mcpu=x86_64_v4"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86_64_v3", true).unwrap(),
+            "-mcpu=x86_64_v3"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86_64_v4", true).unwrap(),
+            "-mcpu=x86_64_v4"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("native", true).unwrap(),
+            "-mcpu=native"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("generic+avx2", true).unwrap(),
+            "-mcpu=generic+avx2"
+        );
+
+        // GCC/Clang normalizes underscored x86_64 microarch levels to hyphens
+        assert_eq!(
+            cpu_flag_for_toolchain("x86_64", false).unwrap(),
+            "-march=x86-64"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86_64_v2", false).unwrap(),
+            "-march=x86-64-v2"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86_64_v3", false).unwrap(),
+            "-march=x86-64-v3"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86_64_v4", false).unwrap(),
+            "-march=x86-64-v4"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86-64-v3", false).unwrap(),
+            "-march=x86-64-v3"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("x86-64-v4", false).unwrap(),
+            "-march=x86-64-v4"
+        );
+        assert_eq!(
+            cpu_flag_for_toolchain("native", false).unwrap(),
+            "-march=native"
+        );
+    }
+
+    #[test]
+    fn test_cpu_flag_rejects_injection() {
+        for bad in ["", "-foo", "--target=bar", "x86-64-v3 -O0", "native;ls", "a/b", "cpu=v3"] {
+            assert!(
+                validate_cpu_flag(bad).is_err(),
+                "expected '{}' to be rejected",
+                bad
+            );
+            assert!(cpu_flag_for_toolchain(bad, true).is_err());
+            assert!(cpu_flag_for_toolchain(bad, false).is_err());
+        }
     }
 }
