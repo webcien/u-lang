@@ -27,6 +27,7 @@ pub const SECRET_ENV_VARS: &[&str] = &[
     "UL_ANDROID_STORE_PASS",
     "UL_ANDROID_KEY_PASS",
     "UL_KEYSTORE_PASS",
+    "UL_WIN_SIGN_PASS",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "ANTHROPIC_API_KEY",

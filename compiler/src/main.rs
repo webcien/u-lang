@@ -199,9 +199,9 @@ enum Commands {
         subcommand: KeystoreCommands,
     },
 
-    /// Package an app for a distribution target (`android-apk` or `web`)
+    /// Package an app for a distribution target (`android-apk`, `web`, `windows`, or `linux`)
     Package {
-        /// Target package format (`android-apk` or `web`)
+        /// Target package format (`android-apk`, `web`, `windows`, or `linux`)
         #[arg(long)]
         target: String,
 
@@ -209,13 +209,49 @@ enum Commands {
         #[arg(long)]
         app_dir: Option<PathBuf>,
 
-        /// Output package path (`.apk` for Android, directory for `web`)
+        /// Output package path (`.apk` for Android, directory for `web`/`windows`/`linux`)
         #[arg(long)]
         out: Option<PathBuf>,
 
-        /// Entry `.ul` file (used by `--target web`; defaults to `ul.toml` `[app].entry` or `src/main.ul`)
+        /// Entry `.ul` file (used by `web`/`windows`/`linux`; defaults to `ul.toml` `[app].entry` or `src/main.ul`)
         #[arg(long)]
         entry: Option<PathBuf>,
+
+        /// Target CPU architecture (used by `linux`: `x86_64` or `aarch64`)
+        #[arg(long)]
+        arch: Option<String>,
+
+        /// Application icon path (`.ico` for `windows`, `.png` for `linux`)
+        #[arg(long)]
+        icon: Option<PathBuf>,
+
+        /// Hide console window on Windows GUI apps (`-mwindows`)
+        #[arg(long)]
+        gui: bool,
+
+        /// Create a `.zip` bundle alongside the `.exe` (used by `windows`)
+        #[arg(long)]
+        zip: bool,
+
+        /// Optional Authenticode `.pfx` certificate path (used by `windows`)
+        #[arg(long)]
+        sign_pfx: Option<PathBuf>,
+
+        /// Environment variable containing the Windows `.pfx` signing password (default: `UL_WIN_SIGN_PASS`)
+        #[arg(long)]
+        sign_pass_env: Option<String>,
+
+        /// Stage/build a Debian `.deb` package (used by `linux`)
+        #[arg(long)]
+        deb: bool,
+
+        /// Stage/build an `.AppImage` package (used by `linux`)
+        #[arg(long)]
+        appimage: bool,
+
+        /// Build a `.tar.gz` archive (used by `linux`)
+        #[arg(long)]
+        tar_gz: bool,
 
         /// Public URL base path (used by `--target web`, e.g. `/` or `/app/`)
         #[arg(long)]
@@ -563,6 +599,15 @@ fn main() -> ExitCode {
             app_dir,
             out,
             entry,
+            arch,
+            icon,
+            gui,
+            zip,
+            sign_pfx,
+            sign_pass_env,
+            deb,
+            appimage,
+            tar_gz,
             base_path,
             pwa,
             htaccess,
@@ -578,6 +623,15 @@ fn main() -> ExitCode {
             app_dir.as_deref(),
             out.as_deref(),
             entry.as_deref(),
+            arch.as_deref(),
+            icon.as_deref(),
+            gui,
+            zip,
+            sign_pfx.as_deref(),
+            sign_pass_env.as_deref(),
+            deb,
+            appimage,
+            tar_gz,
             base_path.as_deref(),
             pwa,
             htaccess,
@@ -1933,12 +1987,96 @@ fn resolve_web_package_config(
     })
 }
 
+struct DesktopAppMeta {
+    entry_path: PathBuf,
+    app_name: String,
+    app_id: String,
+    pkg_name: String,
+    version: String,
+    description: String,
+    maintainer: String,
+}
+
+fn resolve_desktop_meta(
+    app_dir: &Path,
+    entry: Option<&Path>,
+    package_id: Option<&str>,
+) -> Result<DesktopAppMeta, String> {
+    let manifest = load_manifest_if_present(app_dir);
+    let app_cfg = manifest.as_ref().and_then(|m| m.app.as_ref());
+
+    let entry_path = if let Some(e) = entry {
+        e.to_path_buf()
+    } else if let Some(e) = app_cfg.and_then(|a| a.entry.as_deref()) {
+        app_dir.join(e)
+    } else if app_dir.join("src/main.ul").is_file() {
+        app_dir.join("src/main.ul")
+    } else if app_dir.join("main.ul").is_file() {
+        app_dir.join("main.ul")
+    } else {
+        return Err(format!(
+            "no entry .ul file found in '{}' (pass --entry <file.ul> or set [app].entry in ul.toml)",
+            app_dir.display()
+        ));
+    };
+
+    let pkg_name = manifest
+        .as_ref()
+        .map(|m| m.package.name.clone())
+        .or_else(|| {
+            entry_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "u-lang-app".to_string());
+    let app_name = app_cfg
+        .and_then(|a| a.display_name.clone())
+        .unwrap_or_else(|| pkg_name.clone());
+    let app_id = package_id
+        .map(str::to_string)
+        .or_else(|| app_cfg.and_then(|a| a.id.clone()))
+        .unwrap_or_else(|| format!("dev.ulang.{}", pkg_name.replace('-', "")));
+    let version = manifest
+        .as_ref()
+        .map(|m| m.package.version.clone())
+        .unwrap_or_else(|| "1.0.0".to_string());
+    let description = manifest
+        .as_ref()
+        .map(|m| m.package.description.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{app_name} built with U-Lang"));
+    let maintainer = manifest
+        .as_ref()
+        .and_then(|m| m.package.authors.first().cloned())
+        .unwrap_or_else(|| "U-Lang Developer <dev@example.com>".to_string());
+
+    Ok(DesktopAppMeta {
+        entry_path,
+        app_name,
+        app_id,
+        pkg_name,
+        version,
+        description,
+        maintainer,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_package(
     target: &str,
     app_dir: Option<&Path>,
     out: Option<&Path>,
     entry: Option<&Path>,
+    arch: Option<&str>,
+    icon: Option<&Path>,
+    gui: bool,
+    zip: bool,
+    sign_pfx: Option<&Path>,
+    sign_pass_env: Option<&str>,
+    deb: bool,
+    appimage: bool,
+    tar_gz: bool,
     base_path: Option<&str>,
     pwa: bool,
     htaccess: bool,
@@ -1978,9 +2116,89 @@ fn cmd_package(
             );
             return Ok(ExitCode::SUCCESS);
         }
+        "windows" => {
+            let meta = resolve_desktop_meta(&app_dir, entry, package_id)?;
+            let out_dir = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| app_dir.join("dist-windows"));
+            let cfg = u_compiler::packager::windows::WindowsPackageConfig {
+                entry: meta.entry_path,
+                out_dir,
+                app_name: meta.app_name,
+                app_id: meta.app_id,
+                version: meta.version,
+                icon_ico: icon.map(PathBuf::from),
+                gui_subsystem: gui,
+                optimize: !no_opt,
+                sign_pfx: sign_pfx.map(PathBuf::from),
+                sign_pass_env: sign_pass_env.map(str::to_string),
+                create_zip: zip,
+            };
+            let res = u_compiler::packager::windows::package_windows(&cfg)?;
+            println!(
+                "Packaged Windows app: {} ({} bytes, signed: {})",
+                res.exe_path.display(),
+                res.exe_bytes,
+                res.signed
+            );
+            if let Some(zp) = &res.zip_path {
+                println!("ZIP bundle: {}", zp.display());
+            }
+            for note in &res.notes {
+                println!("note: {}", note);
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        "linux" => {
+            let meta = resolve_desktop_meta(&app_dir, entry, package_id)?;
+            let linux_arch = match arch {
+                Some(a) => u_compiler::packager::linux::LinuxArch::parse(a)?,
+                None => u_compiler::packager::linux::LinuxArch::X86_64,
+            };
+            let out_dir = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| app_dir.join("dist-linux"));
+            let cfg = u_compiler::packager::linux::LinuxPackageConfig {
+                entry: meta.entry_path,
+                out_dir,
+                app_name: meta.app_name,
+                package_name: meta.pkg_name,
+                version: meta.version,
+                description: meta.description,
+                maintainer: meta.maintainer,
+                categories: "Utility;".to_string(),
+                icon_png: icon.map(PathBuf::from),
+                arch: linux_arch,
+                optimize: !no_opt,
+                format_deb: deb,
+                format_appimage: appimage,
+                format_tar_gz: tar_gz,
+            };
+            let res = u_compiler::packager::linux::package_linux(&cfg)?;
+            println!(
+                "Packaged Linux app ({}): {} ({} bytes)",
+                linux_arch.zig_target(),
+                res.binary_path.display(),
+                res.binary_bytes
+            );
+            println!("Desktop entry: {}", res.desktop_path.display());
+            if let Some(p) = &res.deb_path {
+                println!("DEB: {}", p.display());
+            }
+            if let Some(p) = &res.appimage_path {
+                println!("AppImage: {}", p.display());
+            }
+            if let Some(p) = &res.tar_gz_path {
+                println!("tar.gz: {}", p.display());
+            }
+            for note in &res.notes {
+                println!("note: {}", note);
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         other => {
             return Err(format!(
-                "unsupported package target '{}' (expected 'android-apk' or 'web')",
+                "unsupported package target '{}' (expected 'android-apk', 'web', 'windows', or 'linux')",
                 other
             ));
         }
