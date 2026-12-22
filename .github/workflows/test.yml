@@ -279,3 +279,128 @@ jobs:
             -std=c99 -O2 -Wall -Wextra -Werror -pthread \
             -c runtime/actor_runtime.c -o /tmp/actor_runtime_ios_sim.o
           rm -f /tmp/actor_runtime_ios_sim.o
+
+  # WebAssembly WASI execution via wasmtime.
+  wasi-verify:
+    name: WebAssembly WASI Execution (wasmtime)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Setup Zig toolchain
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.13.0'
+
+      - name: Install Wasmtime runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSf https://wasmtime.dev/install.sh | bash
+          echo "${HOME}/.wasmtime/bin" >> "$GITHUB_PATH"
+
+      - name: Build ul compiler
+        run: cargo build -p u --bin ul
+
+      - name: Compile and execute wasm32-wasi examples under wasmtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          wasmtime --version
+          for ex in hello tuples_demo functional_closures; do
+            ./target/debug/ul build --target wasm32-wasi --check-leaks "examples/${ex}.ul" -o "/tmp/${ex}_wasi.wasm"
+            test -s "/tmp/${ex}_wasi.wasm"
+            echo "=== Running ${ex} on wasmtime ==="
+            out="$(wasmtime "/tmp/${ex}_wasi.wasm")"
+            echo "${out}"
+            test -n "${out}"
+            rm -f "/tmp/${ex}_wasi.wasm"
+          done
+
+  # Bare-metal RV32I / RV32E cross-compilation checks via Zig (strict).
+  rv32i-baremetal-verify:
+    name: RV32I / RV32E Bare-Metal Cross-Compile (Zig)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Setup Zig toolchain
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.13.0'
+
+      - name: Build ul compiler
+        run: cargo build -p u --bin ul
+
+      - name: Emit bare-metal C99 and cross-compile RV32I / RV32E objects (strict)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/debug/ul build --target riscv32-unknown-none-elf --heap-bytes 4096 --no-link \
+            examples/riscv32-baremetal/hello_rv32.ul -o /tmp/hello_rv32.c
+          test -s /tmp/hello_rv32.c
+          zig cc -target riscv32-freestanding -mcpu=baseline_rv32-m-a-f-d-c -std=c99 -O2 \
+            -ffreestanding -nostdlib -c /tmp/hello_rv32.c -o /tmp/hello_rv32.o
+          test -s /tmp/hello_rv32.o
+
+          ./target/debug/ul build --target riscv32-unknown-none-elf --profile embedded-no-alloc --no-link \
+            examples/riscv32-baremetal/rv32e_no_alloc.ul -o /tmp/rv32e_no_alloc.c
+          test -s /tmp/rv32e_no_alloc.c
+          zig cc -target riscv32-freestanding -mcpu=baseline_rv32-m-a-f-d-c -std=c99 -O2 \
+            -ffreestanding -nostdlib -c /tmp/rv32e_no_alloc.c -o /tmp/rv32e_no_alloc.o
+          test -s /tmp/rv32e_no_alloc.o
+
+          rm -f /tmp/hello_rv32.c /tmp/hello_rv32.o /tmp/rv32e_no_alloc.c /tmp/rv32e_no_alloc.o
+
+      - name: Verify embedded-no-alloc rejects heap/closure example with E0701
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          diag_out="$(./target/debug/ul build --target riscv32-unknown-none-elf --profile embedded-no-alloc --no-link examples/functional_closures.ul -o /tmp/functional_closures_rv32e.c 2>&1)"
+          status=$?
+          set -e
+          echo "${diag_out}"
+          if [ "${status}" -eq 0 ]; then
+            echo "ERROR: functional_closures.ul unexpectedly passed --profile embedded-no-alloc!"
+            exit 1
+          fi
+          if ! echo "${diag_out}" | grep -q "E0701"; then
+            echo "ERROR: expected E0701 diagnostic when compiling functional_closures.ul under --profile embedded-no-alloc!"
+            exit 1
+          fi
+          rm -f /tmp/functional_closures_rv32e.c

@@ -1258,12 +1258,13 @@ fn cmd_build(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let cache_key = if !no_cache && cpu.is_none() {
+    let cache_key = if !no_cache {
         let input = build_cache::BuildCacheInput {
             root_file: file,
             source: &source,
             manifest_dir: ctx.manifest_dir.as_deref(),
             target,
+            cpu,
             target_os: &target_os,
             is_wasm_target,
             is_windows_target,

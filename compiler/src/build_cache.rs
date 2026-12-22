@@ -92,6 +92,7 @@ pub struct BuildCacheInput<'a> {
     pub source: &'a str,
     pub manifest_dir: Option<&'a Path>,
     pub target: Option<&'a str>,
+    pub cpu: Option<&'a str>,
     pub target_os: &'a str,
     pub is_wasm_target: bool,
     pub is_windows_target: bool,
@@ -140,6 +141,7 @@ impl BuildCacheKey {
 
         // Target & compilation flags
         h.write_opt_str(input.target);
+        h.write_opt_str(input.cpu);
         h.write_str(input.target_os);
         h.write_bool(input.is_wasm_target);
         h.write_bool(input.is_windows_target);
@@ -447,6 +449,7 @@ mod tests {
             source: "fn main() -> i32 { return 0; }",
             manifest_dir: None,
             target: None,
+            cpu: None,
             target_os: "linux",
             is_wasm_target: false,
             is_windows_target: false,
@@ -483,6 +486,7 @@ mod tests {
             source: "fn main() -> i32 { return 0; }",
             manifest_dir: None,
             target: Some("x86_64-unknown-linux-gnu"),
+            cpu: None,
             target_os: "linux",
             is_wasm_target: false,
             is_windows_target: false,
@@ -529,6 +533,27 @@ mod tests {
                 enabled_features: &with_feat,
                 ..base
             },
+            cache_dir.clone(),
+        );
+        let diff_cpu_empty = BuildCacheKey::compute_in_dir(
+            &BuildCacheInput {
+                cpu: Some(""),
+                ..base
+            },
+            cache_dir.clone(),
+        );
+        let diff_cpu_v3 = BuildCacheKey::compute_in_dir(
+            &BuildCacheInput {
+                cpu: Some("x86-64-v3"),
+                ..base
+            },
+            cache_dir.clone(),
+        );
+        let diff_cpu_v4 = BuildCacheKey::compute_in_dir(
+            &BuildCacheInput {
+                cpu: Some("x86-64-v4"),
+                ..base
+            },
             cache_dir,
         );
 
@@ -537,6 +562,12 @@ mod tests {
         assert_ne!(base_key.as_str(), diff_opt.as_str());
         assert_ne!(base_key.as_str(), diff_leaks.as_str());
         assert_ne!(base_key.as_str(), diff_feat.as_str());
+        assert_ne!(base_key.as_str(), diff_cpu_empty.as_str());
+        assert_ne!(base_key.as_str(), diff_cpu_v3.as_str());
+        assert_ne!(base_key.as_str(), diff_cpu_v4.as_str());
+        assert_ne!(diff_cpu_empty.as_str(), diff_cpu_v3.as_str());
+        assert_ne!(diff_cpu_empty.as_str(), diff_cpu_v4.as_str());
+        assert_ne!(diff_cpu_v3.as_str(), diff_cpu_v4.as_str());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -556,6 +587,7 @@ mod tests {
             source: src,
             manifest_dir: None,
             target: None,
+            cpu: None,
             target_os: "linux",
             is_wasm_target: false,
             is_windows_target: false,

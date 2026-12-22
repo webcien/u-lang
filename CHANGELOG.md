@@ -5,6 +5,31 @@ All notable changes to the U programming language will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Compact Primitive Types:** Added `i8`, `i16`, `u8`, `u16`, `u32`, `usize`, and `f32` (all `Copy`) with ISO C99 lowering (`int8_t`, `int16_t`, `uint8_t`, `uint16_t`, `uint32_t`, `size_t`, `float`), LLVM IR lowering (`i8`, `i16`, `i32`, `size_ty`, `float`), explicit `as` casts, `print`/`f"..."` formatting, `Vec<T>`, and `HashMap<K, V>` hashing/equality helpers.
+- **Target-Aware `#[cfg(...)]`:** Extended conditional compilation predicates with `target_arch`, `target_pointer_width`, and `target_env` alongside `feature`, `target_os`, `not`, `all`, and `any`.
+- **RISC-V & Embedded Targets (`RV-A`–`RV-D`):**
+  - Added `riscv64-linux-musl` Tier-1 Linux packager support and strict CI compilation of `runtime/actor_runtime.c`, plus `qemu-riscv64` execution of `hello`, `arithmetic`, `tuples_demo`, and `functional_closures` under `-DU_CHECK_LEAKS`.
+  - Added LLVM `TargetLayout` supporting 32-bit and 64-bit targets (`triple`, `datalayout`, `ptr_bits`, `size_ty()`).
+  - Added `FreestandingConfig` (`FreestandingTarget::Wasm32` / `FreestandingTarget::BareMetal`) with `--heap-bytes`, `--closure-env-bytes` (`U_CLOSURE_ENV_BYTES`), weak bare-metal `u_host_log`, `ebreak` trap (`U_TRAP`), and optional `enable_float_fmt`.
+  - Added `--profile embedded-no-alloc` (`compiler/src/embedded.rs`, diagnostic `E0701`) rejecting heap allocation, `async`, and actors on zero-heap/RV32E targets.
+  - Added `examples/riscv32-baremetal/` (`crt0.S`, `link.ld`, `hello_rv32.ul`, `rv32e_no_alloc.ul`, `README.md`) and CI build checks for `riscv32-unknown-none-elf`.
+- **WebAssembly WASI & CPU Microarchitecture Tuning:**
+  - Added native `--target wasm32-wasi` support using hosted `codegen/c.rs` + `wasi-libc` (normalized to `wasm32-wasi-musl` for Zig) with `__wasi__` guards for `system()`, POSIX sockets, and a single-threaded cooperative async queue executor, verified under `wasmtime` in CI (`wasi-verify`).
+  - Added `--cpu` / `--march` (e.g., `x86-64-v3`, `x86-64-v4`, `native`), validated against flag injection (`validate_cpu_flag`) and normalized to `-mcpu=` for Zig and `-march=` for GCC/Clang.
+- **Multiplatform CLI & Ecosystem (Phases 0–3, 5, 6 MVP):**
+  - Added `[app]` (`android`, `ios`, `web`, `windows`, `linux`, `harmonyos`) and `[ai]` (`provider`, `endpoint`, `model`, `api_key_env`) sections in `ul.toml` with `validate_manifest_secrets` rejecting plaintext API keys and keystore passwords.
+  - Added `ul app doctor` (detecting local `zig`, `node`, `qemu-riscv64`, `riscv64-gcc`, `riscv32-elf-gcc`, Java, and Android SDK tools), `ul keystore {create, info}`, `ul package --target {android-apk, web, windows, linux}`, `ul deploy --target android`, and `ul dev --target web`.
+  - Added `ul ai {explain, fix, gen, test}` (OpenAI-compatible APIs or local Ollama/LM Studio) with `sanitize_child_command` secret environment variable stripping and `ul check` validation prior to writing/applying output.
+  - Added `ul studio` (Phase 6 MVP): local JSON-RPC backend bound strictly to `127.0.0.1` with per-session `X-UL-Studio-Token` authentication and an embedded offline Simple/Pro WebView UI with zero secrets exposed in JS.
+  - Added `apps/percentage-calc-android/` (`calc_core.ul`, `AndroidManifest.xml`, `MainActivity.java`, `assets/index.html`, `build_apk.ps1`).
+- **LLVM IR & Emulation CI:** Completed LLVM IR lowering for examples verified with Clang/`llc` in CI, and added `qemu-riscv64` and iOS Simulator SDK CI verification jobs.
+
+### Changed
+- **Build Cache & C99 Warning Hygiene:** Keyed `BuildCacheInput.cpu` into incremental build cache hashes (`compiler/src/build_cache.rs`) so `--cpu`/`--march` changes invalidate cached builds, and added `U_MAYBE_UNUSED` (`__attribute__((unused))`) annotations in generated C99 (`compiler/src/codegen/c.rs`) for clean `-Wall -Wextra -Werror` compilation across host, `wasm32-wasi`, and cross-targets.
+
 ## [1.0.0-rc.1] - 2026-12-21
 
 ### Release Candidate 1 (commits `59e551f`..`049907c` + P0 release prep)

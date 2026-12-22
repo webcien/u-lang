@@ -287,28 +287,28 @@ static int64_t u__live_allocs = 0;
 #define U_ALLOC_INC() ((void)(u__live_allocs++))
 #define U_ALLOC_DEC() ((void)(u__live_allocs--))
 #endif
-static inline void* u_alloc(size_t sz) {
+static inline U_MAYBE_UNUSED void* u_alloc(size_t sz) {
     void* p = malloc(sz ? sz : 1);
     if (!p) { fprintf(stderr, "u runtime: out of memory\n"); abort(); }
     U_ALLOC_INC();
     return p;
 }
-static inline void u_dealloc(void* p) {
+static inline U_MAYBE_UNUSED void u_dealloc(void* p) {
     if (p) { U_ALLOC_DEC(); free(p); }
 }
-static void u__check_leaks_atexit(void) {
+static void U_MAYBE_UNUSED u__check_leaks_atexit(void) {
     if (u__live_allocs != 0) {
         fprintf(stderr, "U_LEAK_DETECTED: %lld live allocation(s) not freed\n", (long long)u__live_allocs);
         _Exit(99);
     }
 }
 #else
-static inline void* u_alloc(size_t sz) {
+static inline U_MAYBE_UNUSED void* u_alloc(size_t sz) {
     void* p = malloc(sz ? sz : 1);
     if (!p) { fprintf(stderr, "u runtime: out of memory\n"); abort(); }
     return p;
 }
-static inline void u_dealloc(void* p) {
+static inline U_MAYBE_UNUSED void u_dealloc(void* p) {
     free(p);
 }
 #endif
@@ -318,7 +318,7 @@ typedef struct {
     size_t len;
 } u_string_t;
 
-static inline u_string_t u_string_from(const char* s) {
+static inline U_MAYBE_UNUSED u_string_t u_string_from(const char* s) {
     size_t len = s ? strlen(s) : 0;
     char* buf = (char*)u_alloc(len + 1);
     if (len > 0) memcpy(buf, s, len);
@@ -329,11 +329,11 @@ static inline u_string_t u_string_from(const char* s) {
     return out;
 }
 
-static inline u_string_t u_string_clone(const u_string_t* s) {
+static inline U_MAYBE_UNUSED u_string_t u_string_clone(const u_string_t* s) {
     return u_string_from(s && s->data ? s->data : "");
 }
 
-static inline u_string_t u_string_concat(const u_string_t* a, const u_string_t* b) {
+static inline U_MAYBE_UNUSED u_string_t u_string_concat(const u_string_t* a, const u_string_t* b) {
     size_t la = (a && a->data) ? a->len : 0;
     size_t lb = (b && b->data) ? b->len : 0;
     char* buf = (char*)u_alloc(la + lb + 1);
@@ -346,16 +346,16 @@ static inline u_string_t u_string_concat(const u_string_t* a, const u_string_t* 
     return out;
 }
 
-static inline int64_t u_string_len(const u_string_t* s) {
+static inline U_MAYBE_UNUSED int64_t u_string_len(const u_string_t* s) {
     return (s && s->data) ? (int64_t)s->len : 0;
 }
 
-static inline int32_t u_str_byte_at(const u_string_t* s, int64_t idx) {
+static inline U_MAYBE_UNUSED int32_t u_str_byte_at(const u_string_t* s, int64_t idx) {
     if (!s || !s->data || idx < 0 || (size_t)idx >= s->len) return -1;
     return (int32_t)(uint8_t)s->data[idx];
 }
 
-static inline int64_t u_str_utf8_len(const u_string_t* s) {
+static inline U_MAYBE_UNUSED int64_t u_str_utf8_len(const u_string_t* s) {
     if (!s || !s->data || s->len == 0) return 0;
     int64_t count = 0;
     for (size_t i = 0; i < s->len; i++) {
@@ -364,14 +364,14 @@ static inline int64_t u_str_utf8_len(const u_string_t* s) {
     return count;
 }
 
-static inline bool u_string_eq(const u_string_t* a, const u_string_t* b) {
+static inline U_MAYBE_UNUSED bool u_string_eq(const u_string_t* a, const u_string_t* b) {
     if (!a || !b) return a == b;
     if (a->len != b->len) return false;
     if (a->len == 0) return true;
     return memcmp(a->data, b->data, a->len) == 0;
 }
 
-static inline void u_string_drop(u_string_t* s) {
+static inline U_MAYBE_UNUSED void u_string_drop(u_string_t* s) {
     if (s && s->data) {
         u_dealloc(s->data);
         s->data = NULL;
@@ -379,14 +379,14 @@ static inline void u_string_drop(u_string_t* s) {
     }
 }
 
-static inline void u_string_append_str(u_string_t* acc, const u_string_t* piece) {
+static inline U_MAYBE_UNUSED void u_string_append_str(u_string_t* acc, const u_string_t* piece) {
     if (!acc || !piece || !piece->data || piece->len == 0) return;
     u_string_t next = u_string_concat(acc, piece);
     u_string_drop(acc);
     *acc = next;
 }
 
-static inline void u_string_append_cstr(u_string_t* acc, const char* s) {
+static inline U_MAYBE_UNUSED void u_string_append_cstr(u_string_t* acc, const char* s) {
     if (!acc || !s) return;
     size_t slen = strlen(s);
     if (slen == 0) return;
@@ -400,7 +400,7 @@ static inline void u_string_append_cstr(u_string_t* acc, const char* s) {
     acc->len = alen + slen;
 }
 
-static inline uint64_t u_hash_string(const u_string_t* s) {
+static inline U_MAYBE_UNUSED uint64_t u_hash_string(const u_string_t* s) {
     uint64_t h = 14695981039346656037ULL;
     if (s && s->data) {
         for (size_t i = 0; i < s->len; i++) {
@@ -410,67 +410,67 @@ static inline uint64_t u_hash_string(const u_string_t* s) {
     }
     return h;
 }
-static inline uint64_t u_hash_u64_mix(uint64_t x) {
+static inline U_MAYBE_UNUSED uint64_t u_hash_u64_mix(uint64_t x) {
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
 }
-static inline uint64_t u_hash_i8(const int8_t* v) { return u_hash_u64_mix((uint64_t)(uint8_t)(*v)); }
-static inline uint64_t u_hash_i16(const int16_t* v) { return u_hash_u64_mix((uint64_t)(uint16_t)(*v)); }
-static inline uint64_t u_hash_i32(const int32_t* v) {
+static inline U_MAYBE_UNUSED uint64_t u_hash_i8(const int8_t* v) { return u_hash_u64_mix((uint64_t)(uint8_t)(*v)); }
+static inline U_MAYBE_UNUSED uint64_t u_hash_i16(const int16_t* v) { return u_hash_u64_mix((uint64_t)(uint16_t)(*v)); }
+static inline U_MAYBE_UNUSED uint64_t u_hash_i32(const int32_t* v) {
     return u_hash_u64_mix((uint64_t)(uint32_t)(*v));
 }
-static inline uint64_t u_hash_i64(const int64_t* v) {
+static inline U_MAYBE_UNUSED uint64_t u_hash_i64(const int64_t* v) {
     return u_hash_u64_mix((uint64_t)(*v));
 }
-static inline uint64_t u_hash_u8(const uint8_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
-static inline uint64_t u_hash_u16(const uint16_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
-static inline uint64_t u_hash_u32(const uint32_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
-static inline uint64_t u_hash_usize(const size_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
-static inline uint64_t u_hash_f32(const float* v) {
+static inline U_MAYBE_UNUSED uint64_t u_hash_u8(const uint8_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
+static inline U_MAYBE_UNUSED uint64_t u_hash_u16(const uint16_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
+static inline U_MAYBE_UNUSED uint64_t u_hash_u32(const uint32_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
+static inline U_MAYBE_UNUSED uint64_t u_hash_usize(const size_t* v) { return u_hash_u64_mix((uint64_t)(*v)); }
+static inline U_MAYBE_UNUSED uint64_t u_hash_f32(const float* v) {
     float norm = (*v == 0.0f) ? 0.0f : *v;
     uint32_t bits = 0;
     memcpy(&bits, &norm, sizeof(bits));
     return u_hash_u64_mix((uint64_t)bits);
 }
-static inline bool u_eq_i8(const int8_t* a, const int8_t* b) { return *a == *b; }
-static inline bool u_eq_i16(const int16_t* a, const int16_t* b) { return *a == *b; }
-static inline bool u_eq_i32(const int32_t* a, const int32_t* b) { return *a == *b; }
-static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { return *a == *b; }
-static inline bool u_eq_u8(const uint8_t* a, const uint8_t* b) { return *a == *b; }
-static inline bool u_eq_u16(const uint16_t* a, const uint16_t* b) { return *a == *b; }
-static inline bool u_eq_u32(const uint32_t* a, const uint32_t* b) { return *a == *b; }
-static inline bool u_eq_usize(const size_t* a, const size_t* b) { return *a == *b; }
-static inline bool u_eq_f32(const float* a, const float* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_i8(const int8_t* a, const int8_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_i16(const int16_t* a, const int16_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_i32(const int32_t* a, const int32_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_i64(const int64_t* a, const int64_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_u8(const uint8_t* a, const uint8_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_u16(const uint16_t* a, const uint16_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_u32(const uint32_t* a, const uint32_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_usize(const size_t* a, const size_t* b) { return *a == *b; }
+static inline U_MAYBE_UNUSED bool u_eq_f32(const float* a, const float* b) { return *a == *b; }
 
-static inline void u_print_i32(int32_t v) { printf("%d\n", v); }
-static inline void u_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
-static inline void u_print_u64(uint64_t v) { printf("%llu\n", (unsigned long long)v); }
-static inline void u_print_f64(double v) { printf("%g\n", v); }
-static inline void u_print_bool(bool v) { printf("%s\n", v ? "true" : "false"); }
-static inline void u_print_str(const char* s) { printf("%s\n", s ? s : "(null)"); }
-static inline void u_print_string(const u_string_t* s) { printf("%s\n", (s && s->data) ? s->data : ""); }
-static inline void u_print_ptr(const void* p) { printf("%p\n", p); }
+static inline U_MAYBE_UNUSED void u_print_i32(int32_t v) { printf("%d\n", v); }
+static inline U_MAYBE_UNUSED void u_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
+static inline U_MAYBE_UNUSED void u_print_u64(uint64_t v) { printf("%llu\n", (unsigned long long)v); }
+static inline U_MAYBE_UNUSED void u_print_f64(double v) { printf("%g\n", v); }
+static inline U_MAYBE_UNUSED void u_print_bool(bool v) { printf("%s\n", v ? "true" : "false"); }
+static inline U_MAYBE_UNUSED void u_print_str(const char* s) { printf("%s\n", s ? s : "(null)"); }
+static inline U_MAYBE_UNUSED void u_print_string(const u_string_t* s) { printf("%s\n", (s && s->data) ? s->data : ""); }
+static inline U_MAYBE_UNUSED void u_print_ptr(const void* p) { printf("%p\n", p); }
 
-static inline u_string_t u_int_to_string(int64_t n) {
+static inline U_MAYBE_UNUSED u_string_t u_int_to_string(int64_t n) {
     char buf[32];
     snprintf(buf, sizeof(buf), "%lld", (long long)n);
     return u_string_from(buf);
 }
 
-static inline u_string_t u_uint_to_string(uint64_t n) {
+static inline U_MAYBE_UNUSED u_string_t u_uint_to_string(uint64_t n) {
     char buf[32];
     snprintf(buf, sizeof(buf), "%llu", (unsigned long long)n);
     return u_string_from(buf);
 }
 
-static inline u_string_t u_float_to_string(double v) {
+static inline U_MAYBE_UNUSED u_string_t u_float_to_string(double v) {
     char buf[64];
     snprintf(buf, sizeof(buf), "%g", v);
     return u_string_from(buf);
 }
 
-static inline u_string_t u_str_replace(const u_string_t* s, const u_string_t* from, const u_string_t* to) {
+static inline U_MAYBE_UNUSED u_string_t u_str_replace(const u_string_t* s, const u_string_t* from, const u_string_t* to) {
     if (!s || !s->data) return u_string_from("");
     if (!from || !from->data || from->len == 0) return u_string_clone(s);
     const char* to_data = (to && to->data) ? to->data : "";
@@ -505,7 +505,7 @@ static inline u_string_t u_str_replace(const u_string_t* s, const u_string_t* fr
     return out;
 }
 
-static inline u_string_t u_str_to_upper(const u_string_t* s) {
+static inline U_MAYBE_UNUSED u_string_t u_str_to_upper(const u_string_t* s) {
     if (!s || !s->data || s->len == 0) return u_string_from("");
     char* buf = (char*)u_alloc(s->len + 1);
     for (size_t i = 0; i < s->len; i++) {
@@ -519,7 +519,7 @@ static inline u_string_t u_str_to_upper(const u_string_t* s) {
     return out;
 }
 
-static inline u_string_t u_str_to_lower(const u_string_t* s) {
+static inline U_MAYBE_UNUSED u_string_t u_str_to_lower(const u_string_t* s) {
     if (!s || !s->data || s->len == 0) return u_string_from("");
     char* buf = (char*)u_alloc(s->len + 1);
     for (size_t i = 0; i < s->len; i++) {
@@ -533,7 +533,7 @@ static inline u_string_t u_str_to_lower(const u_string_t* s) {
     return out;
 }
 
-static inline u_string_t u_str_slice(const u_string_t* s, int64_t start, int64_t end) {
+static inline U_MAYBE_UNUSED u_string_t u_str_slice(const u_string_t* s, int64_t start, int64_t end) {
     if (!s || !s->data) return u_string_from("");
     int64_t len = (int64_t)s->len;
     if (start < 0) start = 0;
@@ -549,7 +549,7 @@ static inline u_string_t u_str_slice(const u_string_t* s, int64_t start, int64_t
     return out;
 }
 
-static inline int64_t u_str_find(const u_string_t* h, const u_string_t* n) {
+static inline U_MAYBE_UNUSED int64_t u_str_find(const u_string_t* h, const u_string_t* n) {
     if (!h || !n) return -1;
     if (n->len == 0) return 0;
     if (!h->data || !n->data || n->len > h->len) return -1;
@@ -559,7 +559,7 @@ static inline int64_t u_str_find(const u_string_t* h, const u_string_t* n) {
     return -1;
 }
 
-static inline bool u_str_contains(const u_string_t* h, const u_string_t* n) {
+static inline U_MAYBE_UNUSED bool u_str_contains(const u_string_t* h, const u_string_t* n) {
     if (!h || !n) return false;
     if (n->len == 0) return true;
     if (!h->data || !n->data || n->len > h->len) return false;
@@ -569,14 +569,14 @@ static inline bool u_str_contains(const u_string_t* h, const u_string_t* n) {
     return false;
 }
 
-static inline bool u_str_starts_with(const u_string_t* s, const u_string_t* p) {
+static inline U_MAYBE_UNUSED bool u_str_starts_with(const u_string_t* s, const u_string_t* p) {
     if (!s || !p) return false;
     if (p->len == 0) return true;
     if (!s->data || !p->data || p->len > s->len) return false;
     return memcmp(s->data, p->data, p->len) == 0;
 }
 
-static inline bool u_str_ends_with(const u_string_t* s, const u_string_t* suf) {
+static inline U_MAYBE_UNUSED bool u_str_ends_with(const u_string_t* s, const u_string_t* suf) {
     if (!s || !suf) return false;
     if (suf->len == 0) return true;
     if (!s->data || !suf->data || suf->len > s->len) return false;
@@ -584,9 +584,9 @@ static inline bool u_str_ends_with(const u_string_t* s, const u_string_t* suf) {
 }
 
 static U_THREAD_LOCAL bool u__io_last_ok = true;
-static inline bool u_io_last_ok(void) { return u__io_last_ok; }
+static inline U_MAYBE_UNUSED bool u_io_last_ok(void) { return u__io_last_ok; }
 
-static inline u_string_t u_fs_read_raw(const u_string_t* path) {
+static inline U_MAYBE_UNUSED u_string_t u_fs_read_raw(const u_string_t* path) {
     u__io_last_ok = false;
     if (!path || !path->data) return u_string_from("");
     FILE* f = fopen(path->data, "rb");
@@ -606,7 +606,7 @@ static inline u_string_t u_fs_read_raw(const u_string_t* path) {
     return out;
 }
 
-static inline bool u_fs_write_raw(const u_string_t* path, const u_string_t* content) {
+static inline U_MAYBE_UNUSED bool u_fs_write_raw(const u_string_t* path, const u_string_t* content) {
     if (!path || !path->data || !content) return false;
     FILE* f = fopen(path->data, "wb");
     if (!f) return false;
@@ -615,7 +615,7 @@ static inline bool u_fs_write_raw(const u_string_t* path, const u_string_t* cont
     return written == content->len && rc == 0;
 }
 
-static inline bool u_fs_exists(const u_string_t* path) {
+static inline U_MAYBE_UNUSED bool u_fs_exists(const u_string_t* path) {
     if (!path || !path->data) return false;
     FILE* f = fopen(path->data, "rb");
     if (!f) return false;
@@ -623,12 +623,12 @@ static inline bool u_fs_exists(const u_string_t* path) {
     return true;
 }
 
-static inline bool u_fs_remove(const u_string_t* path) {
+static inline U_MAYBE_UNUSED bool u_fs_remove(const u_string_t* path) {
     if (!path || !path->data) return false;
     return remove(path->data) == 0;
 }
 
-static inline u_string_t u_io_read_line(void) {
+static inline U_MAYBE_UNUSED u_string_t u_io_read_line(void) {
     size_t cap = 64;
     size_t len = 0;
     char* buf = (char*)u_alloc(cap);
@@ -652,16 +652,16 @@ static inline u_string_t u_io_read_line(void) {
     return out;
 }
 
-static inline void u_io_eprint(const u_string_t* msg) {
+static inline U_MAYBE_UNUSED void u_io_eprint(const u_string_t* msg) {
     fprintf(stderr, "%s\n", (msg && msg->data) ? msg->data : "");
 }
 
-static inline bool u_env_has(const u_string_t* key) {
+static inline U_MAYBE_UNUSED bool u_env_has(const u_string_t* key) {
     if (!key || !key->data) return false;
     return getenv(key->data) != NULL;
 }
 
-static inline u_string_t u_env_get_raw(const u_string_t* key) {
+static inline U_MAYBE_UNUSED u_string_t u_env_get_raw(const u_string_t* key) {
     if (!key || !key->data) return u_string_from("");
     const char* val = getenv(key->data);
     return u_string_from(val ? val : "");
@@ -670,11 +670,11 @@ static inline u_string_t u_env_get_raw(const u_string_t* key) {
 static int u__argc = 0;
 static char** u__argv = NULL;
 
-static inline bool u__is_ascii_space(char c) {
+static inline U_MAYBE_UNUSED bool u__is_ascii_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-static inline u_string_t u_str_trim(const u_string_t* s) {
+static inline U_MAYBE_UNUSED u_string_t u_str_trim(const u_string_t* s) {
     if (!s || !s->data || s->len == 0) return u_string_from("");
     size_t start = 0;
     size_t end = s->len;
@@ -683,7 +683,7 @@ static inline u_string_t u_str_trim(const u_string_t* s) {
     return u_str_slice(s, (int64_t)start, (int64_t)end);
 }
 
-static inline int64_t u_str_parse_i64(const u_string_t* s) {
+static inline U_MAYBE_UNUSED int64_t u_str_parse_i64(const u_string_t* s) {
     u__io_last_ok = false;
     u_string_t trimmed = u_str_trim(s);
     if (trimmed.len == 0) {
@@ -699,7 +699,7 @@ static inline int64_t u_str_parse_i64(const u_string_t* s) {
     return ok ? (int64_t)v : 0;
 }
 
-static inline double u_str_parse_f64(const u_string_t* s) {
+static inline U_MAYBE_UNUSED double u_str_parse_f64(const u_string_t* s) {
     u__io_last_ok = false;
     u_string_t trimmed = u_str_trim(s);
     if (trimmed.len == 0) {
@@ -715,7 +715,7 @@ static inline double u_str_parse_f64(const u_string_t* s) {
     return ok ? v : 0.0;
 }
 
-static inline int32_t u_proc_exec(const u_string_t* cmd) {
+static inline U_MAYBE_UNUSED int32_t u_proc_exec(const u_string_t* cmd) {
     if (!cmd || !cmd->data) return -1;
 #if defined(__wasi__)
     return -1;
@@ -724,7 +724,7 @@ static inline int32_t u_proc_exec(const u_string_t* cmd) {
 #endif
 }
 
-static inline void u_proc_exit(int32_t code) {
+static inline U_MAYBE_UNUSED void u_proc_exit(int32_t code) {
     exit((int)code);
 }
 
@@ -734,32 +734,32 @@ static inline void u_proc_exit(int32_t code) {
             self.out.push_str(
                 r#"#if defined(__wasi__)
 /* WASI preview1 has no POSIX BSD sockets; return error stubs */
-static inline int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
     (void)host; (void)port;
     return -1;
 }
-static inline int32_t u_net_tcp_local_port(int64_t fd) {
+static inline U_MAYBE_UNUSED int32_t u_net_tcp_local_port(int64_t fd) {
     (void)fd;
     return -1;
 }
-static inline int64_t u_net_tcp_accept(int64_t fd) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_accept(int64_t fd) {
     (void)fd;
     return -1;
 }
-static inline int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
     (void)host; (void)port;
     return -1;
 }
-static inline int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
     (void)fd; (void)data;
     return -1;
 }
-static inline u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
+static inline U_MAYBE_UNUSED u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
     (void)fd; (void)max_bytes;
     u__io_last_ok = false;
     return u_string_from("");
 }
-static inline void u_net_tcp_close(int64_t fd) {
+static inline U_MAYBE_UNUSED void u_net_tcp_close(int64_t fd) {
     (void)fd;
 }
 #else
@@ -773,11 +773,11 @@ static inline void u_net_tcp_close(int64_t fd) {
 typedef SOCKET u_sock_t;
 #define U_INVALID_SOCK INVALID_SOCKET
 typedef int u_socklen_t;
-static inline void u_net_init(void) {
+static inline U_MAYBE_UNUSED void u_net_init(void) {
     WSADATA wsa;
     (void)WSAStartup(MAKEWORD(2, 2), &wsa);
 }
-static inline void u_sock_close_raw(u_sock_t s) { closesocket(s); }
+static inline U_MAYBE_UNUSED void u_sock_close_raw(u_sock_t s) { closesocket(s); }
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -788,11 +788,11 @@ static inline void u_sock_close_raw(u_sock_t s) { closesocket(s); }
 typedef int u_sock_t;
 #define U_INVALID_SOCK (-1)
 typedef socklen_t u_socklen_t;
-static inline void u_net_init(void) {}
-static inline void u_sock_close_raw(u_sock_t s) { close(s); }
+static inline U_MAYBE_UNUSED void u_net_init(void) {}
+static inline U_MAYBE_UNUSED void u_sock_close_raw(u_sock_t s) { close(s); }
 #endif
 
-static inline bool u_net_fill_ipv4(const char* host, int32_t port, struct sockaddr_in* out) {
+static inline U_MAYBE_UNUSED bool u_net_fill_ipv4(const char* host, int32_t port, struct sockaddr_in* out) {
     memset(out, 0, sizeof(*out));
     out->sin_family = AF_INET;
     out->sin_port = htons((uint16_t)port);
@@ -821,7 +821,7 @@ static inline bool u_net_fill_ipv4(const char* host, int32_t port, struct sockad
     return false;
 }
 
-static inline int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
     u_net_init();
     struct sockaddr_in addr;
     if (!u_net_fill_ipv4(host ? host->data : NULL, port, &addr)) return -1;
@@ -840,7 +840,7 @@ static inline int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
     return (int64_t)s;
 }
 
-static inline int32_t u_net_tcp_local_port(int64_t fd) {
+static inline U_MAYBE_UNUSED int32_t u_net_tcp_local_port(int64_t fd) {
     if (fd < 0) return -1;
     struct sockaddr_in addr;
     u_socklen_t len = (u_socklen_t)sizeof(addr);
@@ -849,14 +849,14 @@ static inline int32_t u_net_tcp_local_port(int64_t fd) {
     return (int32_t)ntohs(addr.sin_port);
 }
 
-static inline int64_t u_net_tcp_accept(int64_t fd) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_accept(int64_t fd) {
     if (fd < 0) return -1;
     u_sock_t c = accept((u_sock_t)fd, NULL, NULL);
     if (c == U_INVALID_SOCK) return -1;
     return (int64_t)c;
 }
 
-static inline int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
     u_net_init();
     struct sockaddr_in addr;
     if (!u_net_fill_ipv4(host ? host->data : NULL, port, &addr)) return -1;
@@ -869,7 +869,7 @@ static inline int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
     return (int64_t)s;
 }
 
-static inline int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
     if (fd < 0 || !data) return -1;
     size_t sent = 0;
     while (sent < data->len) {
@@ -886,7 +886,7 @@ static inline int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
     return (int64_t)sent;
 }
 
-static inline u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
+static inline U_MAYBE_UNUSED u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
     u__io_last_ok = false;
     if (fd < 0 || max_bytes <= 0) return u_string_from("");
     size_t cap = (size_t)max_bytes;
@@ -909,7 +909,7 @@ static inline u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
     return out;
 }
 
-static inline void u_net_tcp_close(int64_t fd) {
+static inline U_MAYBE_UNUSED void u_net_tcp_close(int64_t fd) {
     if (fd >= 0) u_sock_close_raw((u_sock_t)fd);
 }
 #endif
@@ -925,24 +925,24 @@ static inline void u_net_tcp_close(int64_t fd) {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-static inline int64_t u_time_now_ms(void) {
+static inline U_MAYBE_UNUSED int64_t u_time_now_ms(void) {
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
     /* Convert Windows 100ns ticks since 1601-01-01 to Unix epoch milliseconds */
     return (int64_t)((t - 116444736000000000ULL) / 10000ULL);
 }
-static inline void u_time_sleep_ms(int64_t ms) {
+static inline U_MAYBE_UNUSED void u_time_sleep_ms(int64_t ms) {
     if (ms > 0) Sleep((DWORD)ms);
 }
 #else
 #include <time.h>
-static inline int64_t u_time_now_ms(void) {
+static inline U_MAYBE_UNUSED int64_t u_time_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
-static inline void u_time_sleep_ms(int64_t ms) {
+static inline U_MAYBE_UNUSED void u_time_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
     struct timespec ts;
     ts.tv_sec = (time_t)(ms / 1000LL);
@@ -995,13 +995,13 @@ typedef struct {
 static u_async_pool_t u__async_pool;
 static INIT_ONCE u__async_once = INIT_ONCE_STATIC_INIT;
 
-static inline void u_async_lock(void) { EnterCriticalSection(&u__async_pool.lock); }
-static inline void u_async_unlock(void) { LeaveCriticalSection(&u__async_pool.lock); }
-static inline void u_async_wait_work(void) { SleepConditionVariableCS(&u__async_pool.work_cv, &u__async_pool.lock, INFINITE); }
-static inline void u_async_signal_work(void) { WakeConditionVariable(&u__async_pool.work_cv); }
-static inline void u_async_broadcast_work(void) { WakeAllConditionVariable(&u__async_pool.work_cv); }
-static inline void u_async_wait_done(void) { SleepConditionVariableCS(&u__async_pool.done_cv, &u__async_pool.lock, INFINITE); }
-static inline void u_async_broadcast_done(void) { WakeAllConditionVariable(&u__async_pool.done_cv); }
+static inline U_MAYBE_UNUSED void u_async_lock(void) { EnterCriticalSection(&u__async_pool.lock); }
+static inline U_MAYBE_UNUSED void u_async_unlock(void) { LeaveCriticalSection(&u__async_pool.lock); }
+static inline U_MAYBE_UNUSED void u_async_wait_work(void) { SleepConditionVariableCS(&u__async_pool.work_cv, &u__async_pool.lock, INFINITE); }
+static inline U_MAYBE_UNUSED void u_async_signal_work(void) { WakeConditionVariable(&u__async_pool.work_cv); }
+static inline U_MAYBE_UNUSED void u_async_broadcast_work(void) { WakeAllConditionVariable(&u__async_pool.work_cv); }
+static inline U_MAYBE_UNUSED void u_async_wait_done(void) { SleepConditionVariableCS(&u__async_pool.done_cv, &u__async_pool.lock, INFINITE); }
+static inline U_MAYBE_UNUSED void u_async_broadcast_done(void) { WakeAllConditionVariable(&u__async_pool.done_cv); }
 
 static U_MAYBE_UNUSED DWORD WINAPI u_async_worker_main(LPVOID unused) {
     (void)unused;
@@ -1060,7 +1060,7 @@ static U_MAYBE_UNUSED BOOL CALLBACK u_async_init_once_cb(PINIT_ONCE once, PVOID 
     return TRUE;
 }
 
-static inline void u_async_pool_ensure_init(void) {
+static inline U_MAYBE_UNUSED void u_async_pool_ensure_init(void) {
     InitOnceExecuteOnce(&u__async_once, u_async_init_once_cb, NULL, NULL);
 }
 #elif defined(__wasi__)
@@ -1075,13 +1075,13 @@ typedef struct {
 } u_async_pool_t;
 static u_async_pool_t u__async_pool;
 
-static inline void u_async_lock(void) {}
-static inline void u_async_unlock(void) {}
-static inline void u_async_wait_work(void) {}
-static inline void u_async_signal_work(void) {}
-static inline void u_async_broadcast_work(void) {}
-static inline void u_async_wait_done(void) {}
-static inline void u_async_broadcast_done(void) {}
+static inline U_MAYBE_UNUSED void u_async_lock(void) {}
+static inline U_MAYBE_UNUSED void u_async_unlock(void) {}
+static inline U_MAYBE_UNUSED void u_async_wait_work(void) {}
+static inline U_MAYBE_UNUSED void u_async_signal_work(void) {}
+static inline U_MAYBE_UNUSED void u_async_broadcast_work(void) {}
+static inline U_MAYBE_UNUSED void u_async_wait_done(void) {}
+static inline U_MAYBE_UNUSED void u_async_broadcast_done(void) {}
 
 static U_MAYBE_UNUSED void u_async_pool_shutdown(void) {
     if (!u__async_pool.initialized) return;
@@ -1098,7 +1098,7 @@ static U_MAYBE_UNUSED void u_async_pool_shutdown(void) {
     u__async_pool.initialized = false;
 }
 
-static inline void u_async_pool_ensure_init(void) {
+static inline U_MAYBE_UNUSED void u_async_pool_ensure_init(void) {
     if (u__async_pool.initialized) return;
     memset(&u__async_pool, 0, sizeof(u__async_pool));
     u__async_pool.initialized = true;
@@ -1121,13 +1121,13 @@ typedef struct {
 static u_async_pool_t u__async_pool;
 static pthread_once_t u__async_once = PTHREAD_ONCE_INIT;
 
-static inline void u_async_lock(void) { pthread_mutex_lock(&u__async_pool.lock); }
-static inline void u_async_unlock(void) { pthread_mutex_unlock(&u__async_pool.lock); }
-static inline void u_async_wait_work(void) { pthread_cond_wait(&u__async_pool.work_cv, &u__async_pool.lock); }
-static inline void u_async_signal_work(void) { pthread_cond_signal(&u__async_pool.work_cv); }
-static inline void u_async_broadcast_work(void) { pthread_cond_broadcast(&u__async_pool.work_cv); }
-static inline void u_async_wait_done(void) { pthread_cond_wait(&u__async_pool.done_cv, &u__async_pool.lock); }
-static inline void u_async_broadcast_done(void) { pthread_cond_broadcast(&u__async_pool.done_cv); }
+static inline U_MAYBE_UNUSED void u_async_lock(void) { pthread_mutex_lock(&u__async_pool.lock); }
+static inline U_MAYBE_UNUSED void u_async_unlock(void) { pthread_mutex_unlock(&u__async_pool.lock); }
+static inline U_MAYBE_UNUSED void u_async_wait_work(void) { pthread_cond_wait(&u__async_pool.work_cv, &u__async_pool.lock); }
+static inline U_MAYBE_UNUSED void u_async_signal_work(void) { pthread_cond_signal(&u__async_pool.work_cv); }
+static inline U_MAYBE_UNUSED void u_async_broadcast_work(void) { pthread_cond_broadcast(&u__async_pool.work_cv); }
+static inline U_MAYBE_UNUSED void u_async_wait_done(void) { pthread_cond_wait(&u__async_pool.done_cv, &u__async_pool.lock); }
+static inline U_MAYBE_UNUSED void u_async_broadcast_done(void) { pthread_cond_broadcast(&u__async_pool.done_cv); }
 
 static U_MAYBE_UNUSED void* u_async_worker_main(void* unused) {
     (void)unused;
@@ -1183,12 +1183,12 @@ static U_MAYBE_UNUSED void u_async_init_once_cb(void) {
     atexit(u_async_pool_shutdown);
 }
 
-static inline void u_async_pool_ensure_init(void) {
+static inline U_MAYBE_UNUSED void u_async_pool_ensure_init(void) {
     pthread_once(&u__async_once, u_async_init_once_cb);
 }
 #endif
 
-static inline void u_async_pool_submit(u_async_task_fn_t fn, void* arg) {
+static inline U_MAYBE_UNUSED void u_async_pool_submit(u_async_task_fn_t fn, void* arg) {
     u_async_pool_ensure_init();
     u_async_lock();
     if (u__async_pool.count < U_ASYNC_QUEUE_CAP) {
@@ -1204,7 +1204,7 @@ static inline void u_async_pool_submit(u_async_task_fn_t fn, void* arg) {
     }
 }
 
-static inline void u_async_complete_hdr(u_future_hdr_t* h) {
+static inline U_MAYBE_UNUSED void u_async_complete_hdr(u_future_hdr_t* h) {
     u_async_lock();
     h->done = true;
     u_async_task_fn_t fn = h->waiter_fn;
@@ -1218,7 +1218,7 @@ static inline void u_async_complete_hdr(u_future_hdr_t* h) {
     }
 }
 
-static inline bool u_async_try_suspend(u_future_hdr_t* child, u_async_task_fn_t resume_fn, void* frame) {
+static inline U_MAYBE_UNUSED bool u_async_try_suspend(u_future_hdr_t* child, u_async_task_fn_t resume_fn, void* frame) {
     u_async_pool_ensure_init();
     u_async_lock();
     if (child->done) {
@@ -1231,7 +1231,7 @@ static inline bool u_async_try_suspend(u_future_hdr_t* child, u_async_task_fn_t 
     return true;
 }
 
-static inline void u_async_await_flag(volatile bool* done_flag) {
+static inline U_MAYBE_UNUSED void u_async_await_flag(volatile bool* done_flag) {
     u_async_pool_ensure_init();
     u_async_lock();
     while (!(*done_flag)) {
@@ -1314,7 +1314,7 @@ static U_MAYBE_UNUSED void u_actor_mbox_pump(void* raw_mbox) {
     }
 }
 
-static inline void u_actor_enqueue_mbox(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+static inline U_MAYBE_UNUSED void u_actor_enqueue_mbox(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
     u_async_pool_ensure_init();
     bool need_schedule = false;
     u_async_lock();
@@ -1336,13 +1336,13 @@ static inline void u_actor_enqueue_mbox(u_actor_mbox_t* mbox, u_actor_msg_t* msg
     }
 }
 
-static inline void u_actor_post(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+static inline U_MAYBE_UNUSED void u_actor_post(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
     msg->has_reply = false;
     msg->done = false;
     u_actor_enqueue_mbox(mbox, msg);
 }
 
-static inline void u_actor_call(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+static inline U_MAYBE_UNUSED void u_actor_call(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
     msg->has_reply = true;
     msg->done = false;
     u_actor_enqueue_mbox(mbox, msg);
@@ -1390,7 +1390,7 @@ static inline U_MAYBE_UNUSED bool u_actor_is_terminated(void* actor) {
     return terminated;
 }
 
-static inline void u_actor_registry_register(void* actor, void (*drop_fn)(void* actor)) {
+static inline U_MAYBE_UNUSED void u_actor_registry_register(void* actor, void (*drop_fn)(void* actor)) {
     u_async_pool_ensure_init();
     u_actor_reg_node_t* node = (u_actor_reg_node_t*)u_alloc(sizeof(u_actor_reg_node_t));
     node->actor = actor;
@@ -1976,21 +1976,21 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             match decl {
                 Declaration::Struct(s) => {
                     self.emit_line(&format!(
-                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src);",
+                        "static inline U_MAYBE_UNUSED u_type_{0} u_clone_{0}(const u_type_{0}* src);",
                         s.name
                     ));
                     self.emit_line(&format!(
-                        "static inline void u_drop_{0}(u_type_{0}* s);",
+                        "static inline U_MAYBE_UNUSED void u_drop_{0}(u_type_{0}* s);",
                         s.name
                     ));
                 }
                 Declaration::Enum(e) => {
                     self.emit_line(&format!(
-                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src);",
+                        "static inline U_MAYBE_UNUSED u_type_{0} u_clone_{0}(const u_type_{0}* src);",
                         e.name
                     ));
                     self.emit_line(&format!(
-                        "static inline void u_drop_{0}(u_type_{0}* s);",
+                        "static inline U_MAYBE_UNUSED void u_drop_{0}(u_type_{0}* s);",
                         e.name
                     ));
                 }
@@ -2001,11 +2001,11 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
         for elems in &tuple_types {
             let m = mangle_type(&Type::Tuple(elems.clone()));
             self.emit_line(&format!(
-                "static inline u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src);",
+                "static inline U_MAYBE_UNUSED u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src);",
                 m
             ));
             self.emit_line(&format!(
-                "static inline void u_tup_drop_{0}(u_tup_{0}* t);",
+                "static inline U_MAYBE_UNUSED void u_tup_drop_{0}(u_tup_{0}* t);",
                 m
             ));
         }
@@ -2013,7 +2013,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
         for inner in future_types {
             let m = mangle_type(&inner);
             self.emit_line(&format!(
-                "static inline void u_future_drop_{0}(u_future_{0}** fp);",
+                "static inline U_MAYBE_UNUSED void u_future_drop_{0}(u_future_{0}** fp);",
                 m
             ));
         }
@@ -2024,7 +2024,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
         for inner in box_types {
             let m = mangle_type(&inner);
             let cty = self.type_to_c(&inner);
-            self.emit_line(&format!("static inline {0}* u_box_new_{1}({0} val) {{", cty, m));
+            self.emit_line(&format!("static inline U_MAYBE_UNUSED {0}* u_box_new_{1}({0} val) {{", cty, m));
             self.indent += 1;
             self.emit_line(&format!("{0}* p = ({0}*)u_alloc(sizeof({0}));", cty));
             self.emit_line("*p = val;");
@@ -2033,7 +2033,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline {0}* u_box_clone_{1}({0}* const* src) {{",
+                "static inline U_MAYBE_UNUSED {0}* u_box_clone_{1}({0}* const* src) {{",
                 cty, m
             ));
             self.indent += 1;
@@ -2043,7 +2043,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.indent -= 1;
             self.emit_line("}");
 
-            self.emit_line(&format!("static inline void u_box_drop_{1}({0}** p) {{", cty, m));
+            self.emit_line(&format!("static inline U_MAYBE_UNUSED void u_box_drop_{1}({0}** p) {{", cty, m));
             self.indent += 1;
             self.emit_line("if (p && *p) {");
             self.indent += 1;
@@ -2067,7 +2067,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             let cty = self.type_to_c(&elem);
             let needs_drop = self.type_info.type_needs_drop(&elem);
 
-            self.emit_line(&format!("static inline u_vec_{0} u_vec_new_{0}(void) {{", m));
+            self.emit_line(&format!("static inline U_MAYBE_UNUSED u_vec_{0} u_vec_new_{0}(void) {{", m));
             self.indent += 1;
             self.emit_line(&format!("u_vec_{} v = {{ NULL, 0, 0 }};", m));
             self.emit_line("return v;");
@@ -2075,7 +2075,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_vec_push_{0}(u_vec_{0}* v, {1} val) {{",
+                "static inline U_MAYBE_UNUSED void u_vec_push_{0}(u_vec_{0}* v, {1} val) {{",
                 m, cty
             ));
             self.indent += 1;
@@ -2100,7 +2100,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline {1} u_vec_pop_{0}(u_vec_{0}* v) {{",
+                "static inline U_MAYBE_UNUSED {1} u_vec_pop_{0}(u_vec_{0}* v) {{",
                 m, cty
             ));
             self.indent += 1;
@@ -2110,7 +2110,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline {1}* u_vec_at_{0}(const u_vec_{0}* v, int64_t idx) {{",
+                "static inline U_MAYBE_UNUSED {1}* u_vec_at_{0}(const u_vec_{0}* v, int64_t idx) {{",
                 m, cty
             ));
             self.indent += 1;
@@ -2120,7 +2120,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_vec_clear_{0}(u_vec_{0}* v) {{",
+                "static inline U_MAYBE_UNUSED void u_vec_clear_{0}(u_vec_{0}* v) {{",
                 m
             ));
             self.indent += 1;
@@ -2137,7 +2137,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_vec_drop_{0}(u_vec_{0}* v) {{",
+                "static inline U_MAYBE_UNUSED void u_vec_drop_{0}(u_vec_{0}* v) {{",
                 m
             ));
             self.indent += 1;
@@ -2149,7 +2149,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline u_vec_{0} u_vec_clone_{0}(const u_vec_{0}* src) {{",
+                "static inline U_MAYBE_UNUSED u_vec_{0} u_vec_clone_{0}(const u_vec_{0}* src) {{",
                 m
             ));
             self.indent += 1;
@@ -2166,7 +2166,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
         }
         if self.vec_types_seen.contains("String") {
             self.out.push_str(
-                r#"static inline u_vec_String u_str_split(const u_string_t* s, const u_string_t* sep) {
+                r#"static inline U_MAYBE_UNUSED u_vec_String u_str_split(const u_string_t* s, const u_string_t* sep) {
     u_vec_String out = u_vec_new_String();
     if (!s || !s->data) return out;
     if (!sep || !sep->data || sep->len == 0) {
@@ -2188,7 +2188,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
     return out;
 }
 
-static inline u_vec_String u_env_args(void) {
+static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
     u_vec_String out = u_vec_new_String();
     for (int i = 0; i < u__argc; i++) {
         u_vec_push_String(&out, u_string_from(u__argv && u__argv[i] ? u__argv[i] : ""));
@@ -2226,7 +2226,7 @@ static inline u_vec_String u_env_args(void) {
                 _ => ("u_hash_i64", "u_eq_i64"),
             };
 
-            self.emit_line(&format!("static inline u_hm_{0} u_hm_new_{0}(void) {{", tag));
+            self.emit_line(&format!("static inline U_MAYBE_UNUSED u_hm_{0} u_hm_new_{0}(void) {{", tag));
             self.indent += 1;
             self.emit_line(&format!("u_hm_{} m = {{ NULL, 0, 0 }};", tag));
             self.emit_line("return m;");
@@ -2234,7 +2234,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_hm_grow_{0}(u_hm_{0}* m, size_t new_cap) {{",
+                "static inline U_MAYBE_UNUSED void u_hm_grow_{0}(u_hm_{0}* m, size_t new_cap) {{",
                 tag
             ));
             self.indent += 1;
@@ -2261,7 +2261,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_hm_insert_{0}(u_hm_{0}* m, {1} key, {2} val) {{",
+                "static inline U_MAYBE_UNUSED void u_hm_insert_{0}(u_hm_{0}* m, {1} key, {2} val) {{",
                 tag, ck, cv
             ));
             self.indent += 1;
@@ -2301,7 +2301,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline bool u_hm_contains_{0}(const u_hm_{0}* m, const {1}* key) {{",
+                "static inline U_MAYBE_UNUSED bool u_hm_contains_{0}(const u_hm_{0}* m, const {1}* key) {{",
                 tag, ck
             ));
             self.indent += 1;
@@ -2319,7 +2319,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline {2} u_hm_get_or_{0}(const u_hm_{0}* m, const {1}* key, {2} def_val) {{",
+                "static inline U_MAYBE_UNUSED {2} u_hm_get_or_{0}(const u_hm_{0}* m, const {1}* key, {2} def_val) {{",
                 tag, ck, cv
             ));
             self.indent += 1;
@@ -2348,7 +2348,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline bool u_hm_remove_{0}(u_hm_{0}* m, const {1}* key) {{",
+                "static inline U_MAYBE_UNUSED bool u_hm_remove_{0}(u_hm_{0}* m, const {1}* key) {{",
                 tag, ck
             ));
             self.indent += 1;
@@ -2380,7 +2380,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_hm_clear_{0}(u_hm_{0}* m) {{",
+                "static inline U_MAYBE_UNUSED void u_hm_clear_{0}(u_hm_{0}* m) {{",
                 tag
             ));
             self.indent += 1;
@@ -2406,7 +2406,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_hm_drop_{0}(u_hm_{0}* m) {{",
+                "static inline U_MAYBE_UNUSED void u_hm_drop_{0}(u_hm_{0}* m) {{",
                 tag
             ));
             self.indent += 1;
@@ -2418,7 +2418,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline u_hm_{0} u_hm_clone_{0}(const u_hm_{0}* src) {{",
+                "static inline U_MAYBE_UNUSED u_hm_{0} u_hm_clone_{0}(const u_hm_{0}* src) {{",
                 tag
             ));
             self.indent += 1;
@@ -2444,7 +2444,7 @@ static inline u_vec_String u_env_args(void) {
             let mk = mangle_type(&k);
             if self.vec_types_seen.contains(&mk) {
                 self.emit_line(&format!(
-                    "static inline u_vec_{0} u_hm_keys_{1}(const u_hm_{1}* m) {{",
+                    "static inline U_MAYBE_UNUSED u_vec_{0} u_hm_keys_{1}(const u_hm_{1}* m) {{",
                     mk, tag
                 ));
                 self.indent += 1;
@@ -2473,7 +2473,7 @@ static inline u_vec_String u_env_args(void) {
             let mp = mangle_type(&pair_ty);
             if self.vec_types_seen.contains(&mp) && self.tuple_types_seen.contains(&mp) {
                 self.emit_line(&format!(
-                    "static inline u_vec_{0} u_hm_entries_{1}(const u_hm_{1}* m) {{",
+                    "static inline U_MAYBE_UNUSED u_vec_{0} u_hm_entries_{1}(const u_hm_{1}* m) {{",
                     mp, tag
                 ));
                 self.indent += 1;
@@ -2514,7 +2514,7 @@ static inline u_vec_String u_env_args(void) {
                 Declaration::Struct(s) => {
                     // Clone helper
                     self.emit_line(&format!(
-                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src) {{",
+                        "static inline U_MAYBE_UNUSED u_type_{0} u_clone_{0}(const u_type_{0}* src) {{",
                         s.name
                     ));
                     self.indent += 1;
@@ -2534,7 +2534,7 @@ static inline u_vec_String u_env_args(void) {
 
                     // Drop helper
                     self.emit_line(&format!(
-                        "static inline void u_drop_{0}(u_type_{0}* s) {{",
+                        "static inline U_MAYBE_UNUSED void u_drop_{0}(u_type_{0}* s) {{",
                         s.name
                     ));
                     self.indent += 1;
@@ -2554,7 +2554,7 @@ static inline u_vec_String u_env_args(void) {
                     for (tag, v) in e.variants.iter().enumerate() {
                         if let Some(pty) = &v.payload {
                             self.emit_line(&format!(
-                                "static inline u_type_{0} u_make_{0}__{1}({2}) {{",
+                                "static inline U_MAYBE_UNUSED u_type_{0} u_make_{0}__{1}({2}) {{",
                                 e.name,
                                 v.name,
                                 self.param_to_c("val", pty)
@@ -2568,7 +2568,7 @@ static inline u_vec_String u_env_args(void) {
                             self.emit_line("}");
                         } else {
                             self.emit_line(&format!(
-                                "static inline u_type_{0} u_make_{0}__{1}(void) {{",
+                                "static inline U_MAYBE_UNUSED u_type_{0} u_make_{0}__{1}(void) {{",
                                 e.name, v.name
                             ));
                             self.indent += 1;
@@ -2583,7 +2583,7 @@ static inline u_vec_String u_env_args(void) {
 
                     // Clone helper
                     self.emit_line(&format!(
-                        "static inline u_type_{0} u_clone_{0}(const u_type_{0}* src) {{",
+                        "static inline U_MAYBE_UNUSED u_type_{0} u_clone_{0}(const u_type_{0}* src) {{",
                         e.name
                     ));
                     self.indent += 1;
@@ -2607,7 +2607,7 @@ static inline u_vec_String u_env_args(void) {
 
                     // Drop helper
                     self.emit_line(&format!(
-                        "static inline void u_drop_{0}(u_type_{0}* s) {{",
+                        "static inline U_MAYBE_UNUSED void u_drop_{0}(u_type_{0}* s) {{",
                         e.name
                     ));
                     self.indent += 1;
@@ -2636,7 +2636,7 @@ static inline u_vec_String u_env_args(void) {
         for elems in &tuple_types {
             let m = mangle_type(&Type::Tuple(elems.clone()));
             self.emit_line(&format!(
-                "static inline u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src) {{",
+                "static inline U_MAYBE_UNUSED u_tup_{0} u_tup_clone_{0}(const u_tup_{0}* src) {{",
                 m
             ));
             self.indent += 1;
@@ -2654,7 +2654,7 @@ static inline u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline void u_tup_drop_{0}(u_tup_{0}* t) {{",
+                "static inline U_MAYBE_UNUSED void u_tup_drop_{0}(u_tup_{0}* t) {{",
                 m
             ));
             self.indent += 1;
@@ -2682,7 +2682,7 @@ static inline u_vec_String u_env_args(void) {
                 self.emit_line("};");
 
                 self.emit_line(&format!(
-                    "static inline void u_future_await_{0}(u_future_{0}* f) {{",
+                    "static inline U_MAYBE_UNUSED void u_future_await_{0}(u_future_{0}* f) {{",
                     m
                 ));
                 self.indent += 1;
@@ -2693,7 +2693,7 @@ static inline u_vec_String u_env_args(void) {
                 self.emit_line("}");
 
                 self.emit_line(&format!(
-                    "static inline void u_future_drop_{0}(u_future_{0}** fp) {{",
+                    "static inline U_MAYBE_UNUSED void u_future_drop_{0}(u_future_{0}** fp) {{",
                     m
                 ));
                 self.indent += 1;
@@ -2713,7 +2713,7 @@ static inline u_vec_String u_env_args(void) {
                 self.emit_line("};");
 
                 self.emit_line(&format!(
-                    "static inline {1} u_future_await_{0}(u_future_{0}* f) {{",
+                    "static inline U_MAYBE_UNUSED {1} u_future_await_{0}(u_future_{0}* f) {{",
                     m, cty
                 ));
                 self.indent += 1;
@@ -2728,7 +2728,7 @@ static inline u_vec_String u_env_args(void) {
                 self.emit_line("}");
 
                 self.emit_line(&format!(
-                    "static inline void u_future_drop_{0}(u_future_{0}** fp) {{",
+                    "static inline U_MAYBE_UNUSED void u_future_drop_{0}(u_future_{0}** fp) {{",
                     m
                 ));
                 self.indent += 1;
@@ -2800,7 +2800,7 @@ static inline u_vec_String u_env_args(void) {
 
                 // Spawn constructor: tracked via u_alloc and registered for clean shutdown
                 self.emit_line(&format!(
-                    "static inline u_actor_{0}* u_spawn_{0}(void) {{",
+                    "static inline U_MAYBE_UNUSED u_actor_{0}* u_spawn_{0}(void) {{",
                     a.name
                 ));
                 self.indent += 1;
@@ -3057,7 +3057,7 @@ static inline u_vec_String u_env_args(void) {
             params.push(self.param_to_c(&c_ident(&p.name), &p.ty));
         }
         format!(
-            "static inline {} u_actor_{}__{}_impl({})",
+            "static inline U_MAYBE_UNUSED {} u_actor_{}__{}_impl({})",
             ret,
             actor_name,
             f.name,
@@ -3214,7 +3214,7 @@ static inline u_vec_String u_env_args(void) {
         } else {
             params.join(", ")
         };
-        format!("static inline {} {}({})", ret, c_name, pstr)
+        format!("static inline U_MAYBE_UNUSED {} {}({})", ret, c_name, pstr)
     }
 
     fn emit_function(&mut self, f: &FunctionDecl, owner: Option<&str>, is_actor: bool) {
@@ -3294,7 +3294,7 @@ static inline u_vec_String u_env_args(void) {
         self.current_is_main = false;
         self.current_fn_return = f.return_type.clone();
         self.emit_line(&format!(
-            "static inline {} u_async_body_{}({}) {{",
+            "static inline U_MAYBE_UNUSED {} u_async_body_{}({}) {{",
             inner_ret_c, f.name, pstr
         ));
         self.indent += 1;
