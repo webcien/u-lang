@@ -354,14 +354,28 @@ pub fn package_linux(config: &LinuxPackageConfig) -> Result<LinuxPackageResult, 
     })?;
 
     let filename = config.entry.display().to_string();
-    let compiled = crate::compile_to_c_with_dir(&src, config.entry.parent(), config.optimize)
-        .map_err(|diags| {
-            diags
-                .iter()
-                .map(|d| d.format_with_source(&filename, Some(&src)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
+    let target_arch = config.arch.appimage_arch();
+    let options = crate::CompileOptions {
+        target_os: "linux".to_string(),
+        optimize: config.optimize,
+        ..crate::CompileOptions::default()
+    };
+    let compiled = crate::compile_to_c_with_target_meta(
+        &src,
+        config.entry.parent(),
+        &options,
+        None,
+        target_arch,
+        "64",
+        "linux",
+    )
+    .map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| d.format_with_source(&filename, Some(&src)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
 
     let zig = web::find_zig_exe().ok_or_else(|| {
         "zig compiler not found. Set ZIG_HOME, add zig to PATH, or place zig under ./zig/."

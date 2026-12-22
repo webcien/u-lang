@@ -70,6 +70,18 @@
       font-weight: 600;
     }
 
+    .badge.wasm {
+      color: var(--green);
+      background: rgba(52, 211, 153, 0.12);
+      border-color: rgba(52, 211, 153, 0.4);
+    }
+
+    .badge.fallback {
+      color: #fbbf24;
+      background: rgba(251, 191, 36, 0.12);
+      border-color: rgba(251, 191, 36, 0.4);
+    }
+
     .tabs {
       display: flex;
       gap: 4px;
@@ -403,7 +415,7 @@
   <header>
     <div class="brand">
       <h1>Calculation Percentage</h1>
-      <span class="badge">U-Lang Core</span>
+      <span class="badge" id="engine-badge">Engine: Loading…</span>
     </div>
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="of">% de</button>
@@ -571,7 +583,7 @@
     </section>
   </main>
 
-  <footer>Motor de cálculo validado en U-Lang · 100% offline</footer>
+  <footer id="engine-footer">Motor de cálculo validado en U-Lang · 100% offline</footer>
 
   <script>
     // ---- Formatting helper ----
@@ -590,40 +602,146 @@
       return Number.isFinite(n) ? n : null;
     }
 
-    // ---- U-Lang calc_core.ul mirror equations ----
+    // ---- Real U-Lang WebAssembly engine (with JS fallback) ----
+    let wasmExports = null;
+
     const Core = {
-      percentOf: (initial, pct) => initial * (pct / 100.0),
-      percentIncrease: (initial, pct) => initial + initial * (pct / 100.0),
-      percentDecrease: (initial, pct) => initial - initial * (pct / 100.0),
+      percentOf: (initial, pct) =>
+        wasmExports ? wasmExports.u_percent_of(initial, pct) : initial * (pct / 100.0),
+      percentIncrease: (initial, pct) =>
+        wasmExports ? wasmExports.u_percent_increase(initial, pct) : initial + initial * (pct / 100.0),
+      percentDecrease: (initial, pct) =>
+        wasmExports ? wasmExports.u_percent_decrease(initial, pct) : initial - initial * (pct / 100.0),
       fromInitialAndPct: (initial, pct, isInc) => {
+        if (wasmExports) {
+          wasmExports.u_solve_from_initial_and_pct(initial, pct, isInc ? 1 : 0);
+          return [wasmExports.u_res_0(), wasmExports.u_res_1()];
+        }
         const diff = initial * (pct / 100.0);
         return [diff, isInc ? initial + diff : initial - diff];
       },
       fromInitialAndDiff: (initial, diff, isInc) => {
-        const pct = initial !== 0 ? (diff / initial) * 100.0 : NaN;
+        if (wasmExports) {
+          wasmExports.u_solve_from_initial_and_diff(initial, diff, isInc ? 1 : 0);
+          return [wasmExports.u_res_0(), wasmExports.u_res_1()];
+        }
+        const pct = initial !== 0 ? (diff / initial) * 100.0 : 0.0;
         return [pct, isInc ? initial + diff : initial - diff];
       },
       fromInitialAndFinal: (initial, finalVal) => {
+        if (wasmExports) {
+          const isInc = wasmExports.u_solve_from_initial_and_final(initial, finalVal) !== 0;
+          return [wasmExports.u_res_0(), wasmExports.u_res_1(), isInc];
+        }
         const diff = Math.abs(finalVal - initial);
-        const pct = initial !== 0 ? (diff / initial) * 100.0 : NaN;
+        const pct = initial !== 0 ? (diff / initial) * 100.0 : 0.0;
         return [pct, diff, finalVal >= initial];
       },
       fromPctAndDiff: (pct, diff, isInc) => {
-        const initial = pct !== 0 ? diff / (pct / 100.0) : NaN;
+        if (wasmExports) {
+          wasmExports.u_solve_from_pct_and_diff(pct, diff, isInc ? 1 : 0);
+          return [wasmExports.u_res_0(), wasmExports.u_res_1()];
+        }
+        const initial = pct !== 0 ? diff / (pct / 100.0) : 0.0;
         return [initial, isInc ? initial + diff : initial - diff];
       },
       fromPctAndFinal: (pct, finalVal, isInc) => {
+        if (wasmExports) {
+          wasmExports.u_solve_from_pct_and_final(pct, finalVal, isInc ? 1 : 0);
+          return [wasmExports.u_res_0(), wasmExports.u_res_1()];
+        }
         const factor = isInc ? 1.0 + pct / 100.0 : 1.0 - pct / 100.0;
-        const initial = factor !== 0 ? finalVal / factor : NaN;
+        const initial = factor !== 0 ? finalVal / factor : 0.0;
         const diff = initial * (pct / 100.0);
         return [initial, diff];
       },
       fromDiffAndFinal: (diff, finalVal, isInc) => {
+        if (wasmExports) {
+          wasmExports.u_solve_from_diff_and_final(diff, finalVal, isInc ? 1 : 0);
+          return [wasmExports.u_res_0(), wasmExports.u_res_1()];
+        }
         const initial = isInc ? finalVal - diff : finalVal + diff;
-        const pct = initial !== 0 ? (diff / initial) * 100.0 : NaN;
+        const pct = initial !== 0 ? (diff / initial) * 100.0 : 0.0;
         return [initial, pct];
       },
     };
+
+    async function initULangWasm() {
+      const badge = document.getElementById('engine-badge');
+      const footer = document.getElementById('engine-footer');
+      const decoder = new TextDecoder('utf-8');
+      let wasmMemory = null;
+      const imports = {
+        env: {
+          u_host_log(ptr, len) {
+            if (!wasmMemory || !len) return;
+            const bytes = new Uint8Array(wasmMemory.buffer, ptr, len);
+            console.log('[U-Lang WASM]', decoder.decode(bytes));
+          },
+        },
+      };
+      try {
+        const resp = await fetch('./calc_core.wasm');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        let result;
+        const ct = (resp.headers.get('content-type') || '').toLowerCase();
+        if (typeof WebAssembly.instantiateStreaming === 'function' && ct.includes('application/wasm')) {
+          const fallbackResp = resp.clone();
+          try {
+            result = await WebAssembly.instantiateStreaming(resp, imports);
+          } catch (_) {
+            const buf = await fallbackResp.arrayBuffer();
+            result = await WebAssembly.instantiate(buf, imports);
+          }
+        } else {
+          const buf = await resp.arrayBuffer();
+          result = await WebAssembly.instantiate(buf, imports);
+        }
+        const exp = result.instance.exports;
+        wasmMemory = exp.memory;
+        const required = [
+          'u_percent_of',
+          'u_percent_increase',
+          'u_percent_decrease',
+          'u_solve_from_initial_and_pct',
+          'u_solve_from_initial_and_diff',
+          'u_solve_from_initial_and_final',
+          'u_solve_from_pct_and_diff',
+          'u_solve_from_pct_and_final',
+          'u_solve_from_diff_and_final',
+          'u_res_0',
+          'u_res_1',
+        ];
+        for (const fn of required) {
+          if (typeof exp[fn] !== 'function') {
+            throw new Error(`Missing WASM export: ${fn}`);
+          }
+        }
+        wasmExports = exp;
+        if (badge) {
+          badge.textContent = 'Engine: U-Lang WASM';
+          badge.classList.add('wasm');
+          badge.classList.remove('fallback');
+        }
+        if (footer) {
+          footer.textContent = 'Motor U-Lang WASM (calc_core.wasm) · 100% offline';
+        }
+        // Re-evaluate active inputs if user interacted before WASM finished loading
+        ['of', 'inc', 'dec'].forEach(updateSimple);
+        if (userEditedOrder.length >= 2) solveCombined();
+      } catch (err) {
+        console.warn('WASM load failed, using JS fallback:', err);
+        wasmExports = null;
+        if (badge) {
+          badge.textContent = 'Engine: JS fallback';
+          badge.classList.add('fallback');
+          badge.classList.remove('wasm');
+        }
+        if (footer) {
+          footer.textContent = 'Motor de cálculo JS fallback (espejo U-Lang) · 100% offline';
+        }
+      }
+    }
 
     // ---- Top navigation tabs ----
     document.querySelectorAll('.tab').forEach(btn => {
@@ -861,6 +979,8 @@
       calcInput = fmt(res);
       renderCalc();
     }
+
+    initULangWasm();
   </script>
 </body>
 </html>

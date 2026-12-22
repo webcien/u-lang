@@ -1,0 +1,112 @@
+// rpi_hardware_check.ul — Raspberry Pi (ARM64 Linux) hardware validation showcase
+// Verifies conditional compilation, compact primitive types, bitwise ops,
+// native tuples, f-strings, Vec, HashMap, closures, and std.math with zero leaks.
+
+import std.collections;
+import std.math;
+
+#[cfg(target_arch = "aarch64")]
+fn detected_arch() -> str {
+    return "aarch64";
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn detected_arch() -> str {
+    return "non-aarch64";
+}
+
+#[cfg(target_pointer_width = "64")]
+fn detected_ptr_width() -> i32 {
+    return 64;
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn detected_ptr_width() -> i32 {
+    return 32;
+}
+
+#[cfg(target_os = "linux")]
+fn detected_os() -> str {
+    return "linux";
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detected_os() -> str {
+    return "non-linux";
+}
+
+fn div_mod(a: i32, b: i32) -> (i32, i32) {
+    return (a / b, a % b);
+}
+
+fn make_tagged_sample(id: i32, tag: String) -> (i32, String, bool) {
+    return (id, tag, id > 0);
+}
+
+fn main() {
+    print("=== U-Lang Hardware Validation ===");
+
+    // 1. Conditional compilation target detection
+    let arch = detected_arch();
+    let ptr_bits = detected_ptr_width();
+    let os = detected_os();
+    print(f"cfg: arch={arch}, ptr_width={ptr_bits}, os={os}");
+
+    // 2. Compact primitive types, explicit casts, and bitwise arithmetic
+    let s8: i8 = -42 as i8;
+    let s16: i16 = 1024 as i16;
+    let b8: u8 = 170 as u8;
+    let w16: u16 = 4660 as u16;
+    let d32: u32 = 252641535 as u32;
+    let mask32: u32 = 16711935 as u32;
+    let masked: u32 = (d32 & mask32) | ((b8 as u32) << 8);
+    let shifted: u16 = (w16 >> 4) ^ (170 as u16);
+    let size_val: usize = 64 as usize;
+    let temp_c: f32 = 42.5 as f32;
+    let compact_sum: i32 = (s8 as i32) + (s16 as i32) + (b8 as i32) + (size_val as i32);
+    print(f"primitives: sum={compact_sum}, masked={masked}, shifted={shifted}, temp={temp_c}");
+
+    // 3. Native tuples, destructuring (with zero-leak discard), and f-strings
+    let (q, r) = div_mod(19, 6);
+    let nested = ((10, 20), (30, 40));
+    let (id, _, ok): (i32, String, bool) = make_tagged_sample(7, string_from("drop-me"));
+    print(f"tuples: div_mod=({q}, {r}), nested.1.0={nested.1.0}, id={id}, ok={ok}");
+
+    // 4. Vec + closures (higher-order map, filter, fold)
+    var nums = vec_new<i32>();
+    nums.push(2);
+    nums.push(5);
+    nums.push(8);
+    nums.push(11);
+    nums.push(14);
+
+    let scale = 3;
+    let scaled = vec_map(&nums, |x: i32| x * scale);
+    let min_val = 15;
+    let big = vec_filter(&scaled, |x: i32| x >= min_val);
+    let bonus = 1;
+    let total = vec_fold(&big, 0, |acc: i32, x: i32| acc + x + bonus);
+    print(f"vec_closures: scaled_len={scaled.len()}, big_len={big.len()}, total={total}");
+
+    // 5. HashMap<String, i32> ownership and zero-leak drop
+    var cores = hashmap_new<String, i32>();
+    cores.insert(string_from("rpi4"), 4);
+    cores.insert(string_from("rpi5"), 4);
+    cores.insert(string_from("rpi5"), 8);
+    let k_rpi5 = string_from("rpi5");
+    let k_rpi4 = string_from("rpi4");
+    let k_missing = string_from("unknown");
+    let has_rpi5 = cores.contains_key(&k_rpi5);
+    let rpi5_val = cores.get_or(&k_rpi5, -1);
+    let miss_val = cores.get_or(&k_missing, -1);
+    let removed = cores.remove(&k_rpi4);
+    print(f"hashmap: has_rpi5={has_rpi5}, rpi5={rpi5_val}, miss={miss_val}, removed={removed}, len={cores.len()}");
+
+    // 6. std.math utilities
+    let g = gcd(48, 18);
+    let l = lcm(12, 18);
+    let p = pow_i64(2, 10);
+    print(f"math: gcd={g}, lcm={l}, pow2_10={p}");
+
+    print("RPI_ARM64_OK");
+}

@@ -166,6 +166,27 @@ fn compile_loaded_to_c(
     })
 }
 
+/// Compile an in-memory U source string to ISO C99 with explicit options, optional package roots,
+/// and target `#[cfg]` metadata (`target_arch`, `target_pointer_width`, `target_env`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_to_c_with_target_meta(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    package_roots: Option<HashMap<String, PathBuf>>,
+    target_arch: &str,
+    target_pointer_width: &str,
+    target_env: &str,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, package_roots).with_target_meta(
+        target_arch.to_string(),
+        target_pointer_width.to_string(),
+        target_env.to_string(),
+    );
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_c(program, loader.next_node_id(), options.optimize)
+}
+
 /// Compile an in-memory U source string to ISO C99 with explicit options and package roots.
 pub fn compile_to_c_with_package_roots(
     source: &str,

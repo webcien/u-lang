@@ -1363,10 +1363,15 @@ fn cmd_build(
             (true, None) => {
                 u_compiler::compile_to_wasm_c_with_options(&source, file.parent(), &options)
             }
-            (false, Some(roots)) => {
-                u_compiler::compile_to_c_with_package_roots(&source, file.parent(), &options, roots)
-            }
-            (false, None) => u_compiler::compile_to_c_with_options(&source, file.parent(), &options),
+            (false, roots) => u_compiler::compile_to_c_with_target_meta(
+                &source,
+                file.parent(),
+                &options,
+                roots,
+                target_arch,
+                target_ptr_width,
+                target_env,
+            ),
         }
     };
     let compiled = match compiled {
