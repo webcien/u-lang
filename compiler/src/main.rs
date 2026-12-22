@@ -215,9 +215,9 @@ enum Commands {
         subcommand: KeystoreCommands,
     },
 
-    /// Package an app for a distribution target (`android-apk`, `web`, `windows`, or `linux`)
+    /// Package an app for a distribution target (`android-apk`, `android-aab`, `web`, `windows`, `linux`, `macos`, `ios-sim`, or `ios`)
     Package {
-        /// Target package format (`android-apk`, `web`, `windows`, or `linux`)
+        /// Target package format (`android-apk`, `android-aab`, `web`, `windows`, `linux`, `macos`, `ios-sim`, or `ios`)
         #[arg(long)]
         target: String,
 
@@ -237,9 +237,33 @@ enum Commands {
         #[arg(long)]
         arch: Option<String>,
 
-        /// Application icon path (`.ico` for `windows`, `.png` for `linux`)
+        /// Application icon path (`.ico` for `windows`, `.png` for `linux`, `.icns` for Apple, `.png`/mipmap dir for Android)
         #[arg(long)]
         icon: Option<PathBuf>,
+
+        /// Increment `android:versionCode` in `AndroidManifest.xml` before packaging (Android targets)
+        #[arg(long)]
+        bump_version_code: bool,
+
+        /// Minimum OS version (used by Apple targets, e.g. `13.0` for macOS or `15.0` for iOS)
+        #[arg(long)]
+        min_os: Option<String>,
+
+        /// Create a `.dmg` disk image (used by `--target macos`)
+        #[arg(long)]
+        dmg: bool,
+
+        /// Apple `codesign` identity (used by Apple targets)
+        #[arg(long)]
+        sign_identity: Option<String>,
+
+        /// Path to `.mobileprovision` file (used by `--target ios`)
+        #[arg(long)]
+        provisioning_profile: Option<PathBuf>,
+
+        /// Notarytool keychain profile name for macOS notarization
+        #[arg(long)]
+        notarize_profile: Option<String>,
 
         /// Hide console window on Windows GUI apps (`-mwindows`)
         #[arg(long)]
@@ -650,6 +674,12 @@ fn main() -> ExitCode {
             entry,
             arch,
             icon,
+            bump_version_code,
+            min_os,
+            dmg,
+            sign_identity,
+            provisioning_profile,
+            notarize_profile,
             gui,
             zip,
             sign_pfx,
@@ -674,6 +704,12 @@ fn main() -> ExitCode {
             entry.as_deref(),
             arch.as_deref(),
             icon.as_deref(),
+            bump_version_code,
+            min_os.as_deref(),
+            dmg,
+            sign_identity.as_deref(),
+            provisioning_profile.as_deref(),
+            notarize_profile.as_deref(),
             gui,
             zip,
             sign_pfx.as_deref(),
@@ -2330,6 +2366,12 @@ fn cmd_package(
     entry: Option<&Path>,
     arch: Option<&str>,
     icon: Option<&Path>,
+    bump_version_code: bool,
+    min_os: Option<&str>,
+    dmg: bool,
+    sign_identity: Option<&str>,
+    provisioning_profile: Option<&Path>,
+    notarize_profile: Option<&str>,
     gui: bool,
     zip: bool,
     sign_pfx: Option<&Path>,
@@ -2353,7 +2395,46 @@ fn cmd_package(
         .unwrap_or_else(|| PathBuf::from("."));
 
     match target {
-        "android-apk" => {}
+        "android-apk" | "android-aab" => {}
+        "macos" | "ios-sim" | "ios" => {
+            let meta = resolve_desktop_meta(&app_dir, entry, package_id)?;
+            let apple_target = u_compiler::packager::apple::AppleTarget::parse(target)?;
+            let default_min = match apple_target {
+                u_compiler::packager::apple::AppleTarget::Macos => "13.0",
+                _ => "15.0",
+            };
+            let out_dir = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| app_dir.join(format!("dist-{target}")));
+            let cfg = u_compiler::packager::apple::ApplePackageConfig {
+                entry: meta.entry_path,
+                out_dir,
+                app_name: meta.app_name,
+                bundle_id: meta.app_id,
+                version: meta.version,
+                min_os: min_os.unwrap_or(default_min).to_string(),
+                icon_icns: icon.map(PathBuf::from),
+                target: apple_target,
+                optimize: !no_opt,
+                sign_identity: sign_identity.map(str::to_string),
+                provisioning_profile: provisioning_profile.map(PathBuf::from),
+                create_dmg: dmg,
+                notarize_profile: notarize_profile.map(str::to_string),
+            };
+            let res = u_compiler::packager::apple::package_apple(&cfg)?;
+            println!(
+                "Packaged Apple bundle ({target}): {} (signed: {})",
+                res.bundle_path.display(),
+                res.signed
+            );
+            if let Some(a) = &res.archive_path {
+                println!("Archive: {}", a.display());
+            }
+            for note in &res.notes {
+                println!("note: {}", note);
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         "web" => {
             let out_dir = out.map(PathBuf::from).unwrap_or_else(|| app_dir.join("dist"));
             let cfg = resolve_web_package_config(
@@ -2458,17 +2539,30 @@ fn cmd_package(
         }
         other => {
             return Err(format!(
-                "unsupported package target '{}' (expected 'android-apk', 'web', 'windows', or 'linux')",
+                "unsupported package target '{}' (expected 'android-apk', 'android-aab', 'web', 'windows', 'linux', 'macos', 'ios-sim', or 'ios')",
                 other
             ));
         }
     }
 
+    if let Some(icon_src) = icon {
+        let copied = u_compiler::packager::android::install_mipmap_icons(&app_dir, icon_src)?;
+        println!("Installed {} mipmap icon file(s).", copied.len());
+    }
+    if bump_version_code {
+        let manifest_path = app_dir.join("AndroidManifest.xml");
+        let new_code =
+            u_compiler::packager::android::bump_manifest_version_code(&manifest_path)?;
+        println!("Bumped android:versionCode to {new_code}.");
+    }
+
+    let is_aab = target == "android-aab";
     let out_apk = out.map(PathBuf::from).unwrap_or_else(|| {
+        let ext = if is_aab { "aab" } else { "apk" };
         let name = if release {
-            "app-release.apk"
+            format!("app-release.{ext}")
         } else {
-            "app-debug.apk"
+            format!("app-debug.{ext}")
         };
         app_dir.join(name)
     });
@@ -2510,8 +2604,23 @@ fn cmd_package(
         auto_create_debug_keystore,
     };
 
-    let apk = u_compiler::packager::android::package_android_apk(&cfg)?;
-    println!("Packaged: {}", apk.display());
+    if is_aab {
+        let res = u_compiler::packager::android::package_android_aab(&cfg)?;
+        if let Some(aab) = &res.aab_path {
+            println!("Packaged AAB: {} (signed: {})", aab.display(), res.signed);
+        } else {
+            println!(
+                "Staged AAB base module: {}",
+                res.staging_dir.display()
+            );
+        }
+        for note in &res.notes {
+            println!("note: {}", note);
+        }
+    } else {
+        let apk = u_compiler::packager::android::package_android_apk(&cfg)?;
+        println!("Packaged: {}", apk.display());
+    }
     Ok(ExitCode::SUCCESS)
 }
 
