@@ -246,8 +246,8 @@ Plan incremental para llevar U-Lang desde Linux `riscv64` hasta microcontrolador
 4. **Fase 5** (`ul ai` con API OpenAI-compatible + Ollama local + auto-fix guiado por `ul check`) — ✅ implementada.
 5. **Fase 3** (empaquetado `.exe`/`.msi` Windows y `.AppImage`/`.deb` Linux) — ✅ implementada.
 6. **RISC-V (RV-A → RV-D)** — ✅ implementada (`riscv64-linux-musl`, `riscv32`, `RV32I` bare-metal y `RV32E` `embedded-no-alloc`).
-7. **Fase 6 MVP** (**U-Lang Studio**: `ul studio`, backend Rust JSON-RPC en `127.0.0.1` + token `X-UL-Studio-Token` + UI offline `Simple ↔ Pro` + preview WASM + 7 targets + panel IA sin secretos en JS) — ✅ implementada (siguiente iteración: `u-lsp`/`u-dap` en vivo, ventana WebView nativa con `WebKitGTK` probado temprano en Linux y evaluación opcional de `keyring`).
-8. **Fase 4** (`.app`/`.dmg` macOS e `.ipa` iOS en runner macOS).
+7. **Fase 6 (U-Lang Studio)** — ✅ MVP e iteración 2 implementados (`ul studio`, backend Rust JSON-RPC en `127.0.0.1` + token `X-UL-Studio-Token` + UI offline `Simple ↔ Pro` con resaltado de sintaxis puro DOM, `lsp.{complete,hover,goto_def,symbols}`, `dap.{status,run_with_trace}` con breakpoints, preview WASM, 7 targets y panel IA sin secretos en JS; pendiente evaluar `keyring` opcional y probar `WebKitGTK` en Linux).
+8. **Fase 4 (Apple macOS e iOS)** — ✅ implementada en `compiler/src/packager/apple.rs` (`ul package --target macos|ios-sim|ios`, `Info.plist`, flujo `clang`/`codesign`/`hdiutil`/`.ipa`/`notarytool` en macOS y staging honesto fuera de macOS; requiere runner/entorno macOS con Xcode para firma/empaquetado final).
 9. **Fase 7** (HarmonyOS `.hap` cuando el SDK esté listo).
 
 ---

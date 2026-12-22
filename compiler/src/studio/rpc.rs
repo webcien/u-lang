@@ -10,6 +10,7 @@ use crate::ai_assistant::{
     explain_file, fix_file, generate_code, generate_tests, sanitize_child_command, AiRequestConfig,
     SECRET_ENV_VARS,
 };
+use crate::ast::{Declaration, FunctionDecl, Program, StmtKind, TuplePattern};
 use crate::codegen::wasm::FreestandingConfig;
 use crate::diagnostics::Diagnostic;
 use crate::formatter::{Formatter, FormatterConfig};
@@ -24,6 +25,7 @@ use crate::packager::windows::{package_windows, WindowsPackageConfig};
 use crate::parser::Parser;
 use crate::CompileOptions;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -245,6 +247,12 @@ pub fn handle_rpc(state: &StudioState, raw_json: &str) -> String {
         "ai.fix" => rpc_ai_fix(state, params),
         "ai.gen" => rpc_ai_gen(state, params),
         "ai.test" => rpc_ai_test(state, params),
+        "lsp.complete" => rpc_lsp_complete(state, params),
+        "lsp.hover" => rpc_lsp_hover(state, params),
+        "lsp.goto_def" => rpc_lsp_goto_def(state, params),
+        "lsp.symbols" => rpc_lsp_symbols(state, params),
+        "dap.status" => Ok(rpc_dap_status()),
+        "dap.run_with_trace" => rpc_dap_run_with_trace(state, params),
         other => Err(format!("Unknown RPC method: '{other}'")),
     };
 
@@ -1038,6 +1046,1089 @@ fn rpc_ai_test(state: &StudioState, params: &Value) -> Result<Value, String> {
     }))
 }
 
+// ============================================================================
+// Live IDE Intelligence: LSP & DAP Bridge
+// ============================================================================
+
+const MAX_COMPLETION_ITEMS: usize = 40;
+
+const STDLIB_MODULES: &[(&str, &str)] = &[
+    ("std.math", "Math utilities (abs, min, max, clamp, pow, gcd, lcm)"),
+    ("std.str", "String utilities (trim, split, replace, parse_i64, case conversion)"),
+    ("std.collections", "Collection helpers for Vec and HashMap"),
+    ("std.core", "Core assertions and panic helpers"),
+    ("std.option", "Generic Option<T> enum and unwrap/map helpers"),
+    ("std.result", "Generic Result<T, E> enum and error-handling helpers"),
+    ("std.fs", "File system operations (read, write, append, remove, exists)"),
+    ("std.io", "Standard I/O helpers (read_line, eprint)"),
+    ("std.env", "Environment variable access (env_var, env_set)"),
+    ("std.time", "Time and sleep utilities (now_ms, sleep_ms, elapsed_ms)"),
+    ("std.process", "Process arguments, exit codes, and command execution"),
+    ("std.json", "JSON serialization and field extraction helpers"),
+    ("std.net", "Portable TCP networking (TcpListener, TcpStream)"),
+    ("std.http", "Pure-U HTTP/1.1 client and server utilities built on std.net"),
+];
+
+const DOT_COMPLETIONS: &[(&str, &str, &str, &str)] = &[
+    (".0", "field", "Tuple element 0", "0"),
+    (".1", "field", "Tuple element 1", "1"),
+    ("len()", "fn", "Returns the number of elements or bytes", "len()"),
+    ("push()", "fn", "Appends an element to the end of a Vec", "push()"),
+    ("pop()", "fn", "Removes and returns the last element of a Vec", "pop()"),
+    ("clear()", "fn", "Removes all elements from a collection", "clear()"),
+    ("clone()", "fn", "Creates an owned deep copy of the value", "clone()"),
+    ("insert()", "fn", "Inserts a key-value pair into a HashMap", "insert()"),
+    ("contains_key()", "fn", "Returns true if a HashMap contains the given key", "contains_key()"),
+    ("get_or()", "fn", "Looks up a HashMap key or returns a fallback value", "get_or()"),
+    ("remove()", "fn", "Removes a key or element from a collection", "remove()"),
+];
+
+const KEYWORDS: &[&str] = &[
+    "fn", "async", "await", "let", "var", "const", "pub", "mut", "if", "else", "match", "while",
+    "for", "in", "return", "break", "continue", "true", "false", "null", "type", "struct", "enum",
+    "trait", "impl", "dyn", "macro_rules", "actor", "spawn", "extern", "unsafe", "ui", "import",
+    "as", "self",
+];
+
+const PRIMITIVE_TYPES: &[(&str, &str, &str)] = &[
+    ("i8", "i8", "8-bit signed integer (Copy)."),
+    ("i16", "i16", "16-bit signed integer (Copy)."),
+    ("i32", "i32", "32-bit signed integer (Copy)."),
+    ("i64", "i64", "64-bit signed integer (Copy)."),
+    ("u8", "u8", "8-bit unsigned integer (Copy)."),
+    ("u16", "u16", "16-bit unsigned integer (Copy)."),
+    ("u32", "u32", "32-bit unsigned integer (Copy)."),
+    ("usize", "usize", "Pointer-sized unsigned integer (Copy)."),
+    ("f32", "f32", "32-bit IEEE-754 floating-point number (Copy)."),
+    ("f64", "f64", "64-bit IEEE-754 floating-point number (Copy)."),
+    ("bool", "bool", "Boolean true / false (Copy)."),
+    ("void", "void", "Unit / empty return type (Copy)."),
+    ("str", "str", "Borrowed/static UTF-8 string slice (Copy)."),
+    ("String", "String", "Owned UTF-8 heap string (Move, auto-dropped at scope exit)."),
+    ("Vec", "Vec<T>", "Owned growable array (Move, bounds-checked indexing v[i])."),
+    ("HashMap", "HashMap<K, V>", "Owned hash map (Move, auto-drops keys and values)."),
+    ("Option", "Option<T>", "Generic optional value (Some(T) | None) from std.option."),
+    ("Result", "Result<T, E>", "Generic fallible value (Ok(T) | Err(E)) from std.result."),
+    ("Box", "Box<T>", "Owned heap allocation Box<T> (Move, auto-dropped)."),
+    ("Future", "Future<T>", "Owned handle to a concurrent async task (resolved with await)."),
+    ("ptr", "ptr", "Raw C pointer for unsafe FFI (Copy)."),
+];
+
+const BUILTINS: &[(&str, &str, &str)] = &[
+    ("print", "fn print(value)", "Prints a value to stdout followed by a newline."),
+    ("box_new", "fn box_new(value: T) -> Box<T>", "Allocates a value on the heap inside a Box<T>."),
+    ("vec_new", "fn vec_new<T>() -> Vec<T>", "Creates a new empty growable Vec<T>."),
+    ("hashmap_new", "fn hashmap_new<K, V>() -> HashMap<K, V>", "Creates a new empty HashMap<K, V>."),
+    ("string_from", "fn string_from(s: str) -> String", "Creates an owned String from a borrowed str slice."),
+    ("string_concat", "fn string_concat(a: &String, b: &String) -> String", "Concatenates two strings into a new owned String."),
+    ("string_len", "fn string_len(s: &String) -> i64", "Returns the byte length of a String."),
+    ("string_eq", "fn string_eq(a: &String, b: &String) -> bool", "Compares two String values for equality."),
+    ("int_to_string", "fn int_to_string(n: i64) -> String", "Converts an integer value to an owned String."),
+    ("float_to_string", "fn float_to_string(v: f64) -> String", "Converts an f64 value to an owned String."),
+    ("drop", "fn drop(value: T)", "Explicitly consumes and frees an owned value."),
+    ("str_parse_f64", "fn str_parse_f64(s: &String) -> f64", "Parses a String as f64 (check io_last_ok())."),
+    ("str_parse_float", "fn str_parse_float(s: &String) -> Result<f64, String>", "Parses a String as f64 returning Result (std.str)."),
+    ("str_replace", "fn str_replace(s: &String, from: &String, to: &String) -> String", "Replaces occurrences of `from` with `to`."),
+    ("str_replace_all", "fn str_replace_all(s: &String, from: &String, to: &String) -> String", "Replaces all occurrences of `from` with `to` (std.str)."),
+    ("str_to_upper", "fn str_to_upper(s: &String) -> String", "Converts an ASCII string to uppercase."),
+    ("str_to_uppercase", "fn str_to_uppercase(s: &String) -> String", "Converts an ASCII string to uppercase (std.str)."),
+    ("str_to_lower", "fn str_to_lower(s: &String) -> String", "Converts an ASCII string to lowercase."),
+    ("str_to_lowercase", "fn str_to_lowercase(s: &String) -> String", "Converts an ASCII string to lowercase (std.str)."),
+    ("str_slice", "fn str_slice(s: &String, start: i64, end: i64) -> String", "Returns a substring slice between byte offsets start and end."),
+    ("str_contains", "fn str_contains(haystack: &String, needle: &String) -> bool", "Returns true if haystack contains needle."),
+    ("str_starts_with", "fn str_starts_with(s: &String, prefix: &String) -> bool", "Returns true if s starts with prefix."),
+    ("str_ends_with", "fn str_ends_with(s: &String, suffix: &String) -> bool", "Returns true if s ends with suffix."),
+    ("str_byte_at", "fn str_byte_at(s: &String, idx: i64) -> i64", "Returns the byte value at byte index idx (or -1 if out of bounds)."),
+    ("str_utf8_len", "fn str_utf8_len(s: &String) -> i64", "Returns the number of UTF-8 Unicode scalar values in s."),
+    ("time_now_ms", "fn time_now_ms() -> i64", "Returns the current Unix timestamp in milliseconds."),
+    ("time_sleep_ms", "fn time_sleep_ms(ms: i64)", "Sleeps the current thread for ms milliseconds."),
+];
+
+struct LspCompletionItem {
+    label: String,
+    kind: &'static str,
+    detail: String,
+    insert: String,
+}
+
+impl LspCompletionItem {
+    fn into_json(self) -> Value {
+        json!({
+            "label": self.label,
+            "kind": self.kind,
+            "detail": self.detail,
+            "insert": self.insert,
+        })
+    }
+}
+
+fn load_lsp_source(state: &StudioState, params: &Value) -> Result<(String, String), String> {
+    let rel = optional_str(params, "path").unwrap_or("");
+    if let Some(content) = optional_str(params, "content") {
+        if !rel.is_empty() {
+            let _ = resolve_workspace_path(&state.workspace_root, rel)?;
+        }
+        return Ok((rel.to_string(), content.to_string()));
+    }
+    let rel_req = required_str(params, "path")?;
+    let full = resolve_workspace_path(&state.workspace_root, rel_req)?;
+    let content =
+        fs::read_to_string(&full).map_err(|e| format!("Failed to read '{rel_req}': {e}"))?;
+    Ok((rel_req.to_string(), content))
+}
+
+fn one_based_u32(params: &Value, key: &str) -> u32 {
+    params
+        .get(key)
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(1, u32::MAX as u64) as u32)
+        .unwrap_or(1)
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn line_prefix_at(src: &str, line: u32, col: u32) -> &str {
+    let line_idx = line.saturating_sub(1) as usize;
+    let Some(raw_line) = src.split('\n').nth(line_idx) else {
+        return "";
+    };
+    let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let target_chars = col.saturating_sub(1) as usize;
+    let byte_end = clean_line
+        .char_indices()
+        .nth(target_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(clean_line.len());
+    &clean_line[..byte_end]
+}
+
+fn extract_ident_at(src: &str, line: u32, col: u32) -> Option<String> {
+    let line_idx = line.saturating_sub(1) as usize;
+    let raw_line = src.split('\n').nth(line_idx)?;
+    let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let target_chars = col.saturating_sub(1) as usize;
+    let byte_idx = clean_line
+        .char_indices()
+        .nth(target_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(clean_line.len());
+
+    let mut start = byte_idx;
+    for (idx, ch) in clean_line[..byte_idx].char_indices().rev() {
+        if is_ident_char(ch) {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+
+    let mut end = byte_idx;
+    for (rel, ch) in clean_line[byte_idx..].char_indices() {
+        if is_ident_char(ch) {
+            end = byte_idx + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    if start < end {
+        Some(clean_line[start..end].to_string())
+    } else {
+        None
+    }
+}
+
+fn ident_prefix_at(line_prefix: &str) -> &str {
+    let start = line_prefix
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| is_ident_char(*ch))
+        .last()
+        .map(|(idx, _)| idx)
+        .unwrap_or(line_prefix.len());
+    &line_prefix[start..]
+}
+
+fn import_completion_prefix(line_prefix: &str) -> Option<&str> {
+    let trimmed = line_prefix.trim_start();
+    let rest = trimmed.strip_prefix("import")?;
+    if !rest.starts_with(|c: char| c == ' ' || c == '\t') {
+        return None;
+    }
+    let after = rest.trim_start();
+    if after.contains('"') || after.contains(';') {
+        return None;
+    }
+    Some(after)
+}
+
+fn dot_completion_prefix(line_prefix: &str) -> Option<&str> {
+    let dot_idx = line_prefix.rfind('.')?;
+    if dot_idx > 0 && line_prefix.as_bytes()[dot_idx - 1] == b'.' {
+        return None;
+    }
+    let after_dot = &line_prefix[dot_idx + 1..];
+    if after_dot.chars().all(is_ident_char) {
+        Some(after_dot)
+    } else {
+        None
+    }
+}
+
+fn parse_lenient_ast(src: &str) -> Option<Program> {
+    let tokens = Lexer::new(src).tokenize().ok()?;
+    Parser::new(tokens).parse().ok()
+}
+
+fn format_fn_signature(f: &FunctionDecl) -> String {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            if p.is_self {
+                p.ty.to_string()
+            } else {
+                format!("{}: {}", p.name, p.ty)
+            }
+        })
+        .collect();
+    let prefix = if f.is_async { "async fn" } else { "fn" };
+    format!("{prefix} {}({}) -> {}", f.name, params.join(", "), f.return_type)
+}
+
+fn push_tuple_pattern_names(
+    patterns: &[TuplePattern],
+    out: &mut Vec<LspCompletionItem>,
+    seen: &mut HashSet<String>,
+) {
+    for pat in patterns {
+        match pat {
+            TuplePattern::Ident { name, mutable } if name != "_" => {
+                if seen.insert(name.clone()) {
+                    let kw = if *mutable { "var" } else { "let" };
+                    out.push(LspCompletionItem {
+                        label: name.clone(),
+                        kind: "var",
+                        detail: format!("{kw} {name}"),
+                        insert: name.clone(),
+                    });
+                }
+            }
+            TuplePattern::Tuple(nested) => push_tuple_pattern_names(nested, out, seen),
+            _ => {}
+        }
+    }
+}
+
+fn collect_local_vars_for_completion(
+    stmts: &[crate::ast::Statement],
+    out: &mut Vec<LspCompletionItem>,
+    seen: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let { name, mutable, ty, .. } => {
+                if name != "_" && seen.insert(name.clone()) {
+                    let kw = if *mutable { "var" } else { "let" };
+                    let detail = match ty {
+                        Some(t) => format!("{kw} {name}: {t}"),
+                        None => format!("{kw} {name}"),
+                    };
+                    out.push(LspCompletionItem {
+                        label: name.clone(),
+                        kind: "var",
+                        detail,
+                        insert: name.clone(),
+                    });
+                }
+            }
+            StmtKind::LetTuple { bindings, .. } => {
+                push_tuple_pattern_names(bindings, out, seen);
+            }
+            StmtKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_local_vars_for_completion(then_branch, out, seen);
+                if let Some(eb) = else_branch {
+                    collect_local_vars_for_completion(eb, out, seen);
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    collect_local_vars_for_completion(&arm.body, out, seen);
+                }
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::ForRange { body, .. }
+            | StmtKind::ForEach { body, .. }
+            | StmtKind::Unsafe(body) => {
+                collect_local_vars_for_completion(body, out, seen);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_program_completion_items(
+    prog: &Program,
+    out: &mut Vec<LspCompletionItem>,
+    seen: &mut HashSet<String>,
+) {
+    for decl in &prog.declarations {
+        match decl {
+            Declaration::Function(f) => {
+                if seen.insert(f.name.clone()) {
+                    out.push(LspCompletionItem {
+                        label: f.name.clone(),
+                        kind: "fn",
+                        detail: format_fn_signature(f),
+                        insert: f.name.clone(),
+                    });
+                }
+                for p in &f.params {
+                    if !p.is_self && p.name != "_" && seen.insert(p.name.clone()) {
+                        out.push(LspCompletionItem {
+                            label: p.name.clone(),
+                            kind: "var",
+                            detail: format!("param {}: {}", p.name, p.ty),
+                            insert: p.name.clone(),
+                        });
+                    }
+                }
+                collect_local_vars_for_completion(&f.body, out, seen);
+            }
+            Declaration::Struct(s) => {
+                if seen.insert(s.name.clone()) {
+                    out.push(LspCompletionItem {
+                        label: s.name.clone(),
+                        kind: "struct",
+                        detail: format!("type {} ({} fields)", s.name, s.fields.len()),
+                        insert: s.name.clone(),
+                    });
+                }
+                for field in &s.fields {
+                    if seen.insert(field.name.clone()) {
+                        out.push(LspCompletionItem {
+                            label: field.name.clone(),
+                            kind: "field",
+                            detail: format!("{}.{}: {}", s.name, field.name, field.ty),
+                            insert: field.name.clone(),
+                        });
+                    }
+                }
+            }
+            Declaration::Enum(e) => {
+                if seen.insert(e.name.clone()) {
+                    out.push(LspCompletionItem {
+                        label: e.name.clone(),
+                        kind: "enum",
+                        detail: format!("enum {} ({} variants)", e.name, e.variants.len()),
+                        insert: e.name.clone(),
+                    });
+                }
+            }
+            Declaration::Trait(t) => {
+                if seen.insert(t.name.clone()) {
+                    out.push(LspCompletionItem {
+                        label: t.name.clone(),
+                        kind: "trait",
+                        detail: format!("trait {} ({} methods)", t.name, t.methods.len()),
+                        insert: t.name.clone(),
+                    });
+                }
+            }
+            Declaration::Const(c) => {
+                if seen.insert(c.name.clone()) {
+                    out.push(LspCompletionItem {
+                        label: c.name.clone(),
+                        kind: "const",
+                        detail: format!("const {}: {}", c.name, c.ty),
+                        insert: c.name.clone(),
+                    });
+                }
+            }
+            Declaration::Actor(a) => {
+                if seen.insert(a.name.clone()) {
+                    out.push(LspCompletionItem {
+                        label: a.name.clone(),
+                        kind: "struct",
+                        detail: format!("actor {} ({} handlers)", a.name, a.methods.len()),
+                        insert: a.name.clone(),
+                    });
+                }
+            }
+            Declaration::Impl(imp) => {
+                for m in &imp.methods {
+                    if seen.insert(m.name.clone()) {
+                        out.push(LspCompletionItem {
+                            label: m.name.clone(),
+                            kind: "fn",
+                            detail: format_fn_signature(m),
+                            insert: m.name.clone(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_buffer_symbols_fallback(
+    src: &str,
+    out: &mut Vec<LspCompletionItem>,
+    seen: &mut HashSet<String>,
+) {
+    for raw_line in src.lines() {
+        let line = raw_line.trim_start();
+        let line = line.strip_prefix("pub ").unwrap_or(line);
+        let line = line.strip_prefix("async ").unwrap_or(line);
+        for (kw, kind, label_prefix) in [
+            ("fn ", "fn", "fn"),
+            ("struct ", "struct", "struct"),
+            ("type ", "struct", "type"),
+            ("enum ", "enum", "enum"),
+            ("trait ", "trait", "trait"),
+            ("const ", "const", "const"),
+            ("actor ", "struct", "actor"),
+            ("let mut ", "var", "let mut"),
+            ("let ", "var", "let"),
+            ("var ", "var", "var"),
+        ] {
+            if let Some(rest) = line.strip_prefix(kw) {
+                let name: String = rest.chars().take_while(|c| is_ident_char(*c)).collect();
+                if !name.is_empty() && name != "_" && seen.insert(name.clone()) {
+                    out.push(LspCompletionItem {
+                        label: name.clone(),
+                        kind,
+                        detail: format!("{label_prefix} {name}"),
+                        insert: name,
+                    });
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn rpc_lsp_complete(state: &StudioState, params: &Value) -> Result<Value, String> {
+    let (_rel, src) = load_lsp_source(state, params)?;
+    let line = one_based_u32(params, "line");
+    let col = one_based_u32(params, "col");
+    let prefix_line = line_prefix_at(&src, line, col);
+
+    let mut items: Vec<LspCompletionItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(imp_prefix) = import_completion_prefix(prefix_line) {
+        let pfx_lower = imp_prefix.to_ascii_lowercase();
+        for &(module, detail) in STDLIB_MODULES {
+            if pfx_lower.is_empty() || module.to_ascii_lowercase().starts_with(&pfx_lower) {
+                if seen.insert(module.to_string()) {
+                    items.push(LspCompletionItem {
+                        label: module.to_string(),
+                        kind: "stdlib",
+                        detail: detail.to_string(),
+                        insert: module.to_string(),
+                    });
+                }
+            }
+        }
+    } else if let Some(dot_prefix) = dot_completion_prefix(prefix_line) {
+        let pfx_lower = dot_prefix.to_ascii_lowercase();
+        for &(label, kind, detail, insert) in DOT_COMPLETIONS {
+            let matches = pfx_lower.is_empty()
+                || insert.to_ascii_lowercase().starts_with(&pfx_lower)
+                || label.to_ascii_lowercase().starts_with(&pfx_lower);
+            if matches && seen.insert(label.to_string()) {
+                items.push(LspCompletionItem {
+                    label: label.to_string(),
+                    kind,
+                    detail: detail.to_string(),
+                    insert: insert.to_string(),
+                });
+            }
+        }
+    } else {
+        let ident_pfx = ident_prefix_at(prefix_line);
+        let pfx_lower = ident_pfx.to_ascii_lowercase();
+
+        let mut candidates: Vec<LspCompletionItem> = Vec::new();
+        if let Some(prog) = parse_lenient_ast(&src) {
+            collect_program_completion_items(&prog, &mut candidates, &mut seen);
+        } else {
+            scan_buffer_symbols_fallback(&src, &mut candidates, &mut seen);
+        }
+
+        for &kw in KEYWORDS {
+            if seen.insert(kw.to_string()) {
+                candidates.push(LspCompletionItem {
+                    label: kw.to_string(),
+                    kind: "keyword",
+                    detail: "keyword".to_string(),
+                    insert: kw.to_string(),
+                });
+            }
+        }
+        for &(ty, sig, doc) in PRIMITIVE_TYPES {
+            if seen.insert(ty.to_string()) {
+                candidates.push(LspCompletionItem {
+                    label: ty.to_string(),
+                    kind: "type",
+                    detail: format!("{sig} — {doc}"),
+                    insert: ty.to_string(),
+                });
+            }
+        }
+        for &(name, sig, _doc) in BUILTINS {
+            if seen.insert(name.to_string()) {
+                candidates.push(LspCompletionItem {
+                    label: name.to_string(),
+                    kind: "builtin",
+                    detail: sig.to_string(),
+                    insert: name.to_string(),
+                });
+            }
+        }
+
+        items = candidates
+            .into_iter()
+            .filter(|item| {
+                pfx_lower.is_empty() || item.label.to_ascii_lowercase().starts_with(&pfx_lower)
+            })
+            .collect();
+    }
+
+    items.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    items.truncate(MAX_COMPLETION_ITEMS);
+
+    let json_items: Vec<Value> = items.into_iter().map(LspCompletionItem::into_json).collect();
+    Ok(json!({ "items": json_items }))
+}
+
+fn hover_in_ast(prog: &Program, symbol: &str) -> Option<(String, String)> {
+    for decl in &prog.declarations {
+        match decl {
+            Declaration::Function(f) if f.name == symbol => {
+                let sig = format_fn_signature(f);
+                let vis = if f.is_pub { "Public function" } else { "Function" };
+                return Some((sig, format!("{vis} declared on line {}.", f.span.line)));
+            }
+            Declaration::Struct(s) if s.name == symbol => {
+                let fields: Vec<String> = s
+                    .fields
+                    .iter()
+                    .map(|f| format!("    {}: {},", f.name, f.ty))
+                    .collect();
+                let sig = if fields.is_empty() {
+                    format!("type {} {{}}", s.name)
+                } else {
+                    format!("type {} {{\n{}\n}}", s.name, fields.join("\n"))
+                };
+                return Some((
+                    sig,
+                    format!("Struct with {} field(s) declared on line {}.", s.fields.len(), s.span.line),
+                ));
+            }
+            Declaration::Enum(e) if e.name == symbol => {
+                let variants: Vec<String> = e
+                    .variants
+                    .iter()
+                    .map(|v| match &v.payload {
+                        Some(p) => format!("    {}({}),", v.name, p),
+                        None => format!("    {},", v.name),
+                    })
+                    .collect();
+                let sig = if variants.is_empty() {
+                    format!("enum {} {{}}", e.name)
+                } else {
+                    format!("enum {} {{\n{}\n}}", e.name, variants.join("\n"))
+                };
+                return Some((
+                    sig,
+                    format!("Enum with {} variant(s) declared on line {}.", e.variants.len(), e.span.line),
+                ));
+            }
+            Declaration::Trait(t) if t.name == symbol => {
+                let methods: Vec<String> = t.methods.iter().map(|m| m.name.clone()).collect();
+                let doc = if methods.is_empty() {
+                    format!("Trait declared on line {}.", t.span.line)
+                } else {
+                    format!("Trait declared on line {}. Methods: {}.", t.span.line, methods.join(", "))
+                };
+                return Some((format!("trait {}", t.name), doc));
+            }
+            Declaration::Const(c) if c.name == symbol => {
+                let vis = if c.is_pub { "pub " } else { "" };
+                return Some((
+                    format!("{vis}const {}: {}", c.name, c.ty),
+                    format!("Constant declared on line {}.", c.span.line),
+                ));
+            }
+            Declaration::Actor(a) if a.name == symbol => {
+                return Some((
+                    format!("actor {}", a.name),
+                    format!(
+                        "Actor with {} state var(s) and {} handler(s) declared on line {}.",
+                        a.state_vars.len(),
+                        a.methods.len(),
+                        a.span.line
+                    ),
+                ));
+            }
+            Declaration::Impl(imp) => {
+                for m in &imp.methods {
+                    if m.name == symbol {
+                        let sig = format_fn_signature(m);
+                        return Some((
+                            sig,
+                            format!("Method on `{}` declared on line {}.", imp.target_type, m.span.line),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn rpc_lsp_hover(state: &StudioState, params: &Value) -> Result<Value, String> {
+    let (_rel, src) = load_lsp_source(state, params)?;
+    let line = one_based_u32(params, "line");
+    let col = one_based_u32(params, "col");
+
+    let Some(symbol) = extract_ident_at(&src, line, col) else {
+        return Ok(json!({
+            "found": false,
+            "symbol": "",
+            "signature": "",
+            "doc": "",
+        }));
+    };
+
+    if let Some(prog) = parse_lenient_ast(&src) {
+        if let Some((sig, doc)) = hover_in_ast(&prog, &symbol) {
+            return Ok(json!({
+                "found": true,
+                "symbol": symbol,
+                "signature": sig,
+                "doc": doc,
+            }));
+        }
+    }
+
+    if let Some(&(_, sig, doc)) = BUILTINS.iter().find(|&&(name, _, _)| name == symbol) {
+        return Ok(json!({
+            "found": true,
+            "symbol": symbol,
+            "signature": sig,
+            "doc": doc,
+        }));
+    }
+
+    if let Some(&(_, sig, doc)) = PRIMITIVE_TYPES.iter().find(|&&(name, _, _)| name == symbol) {
+        return Ok(json!({
+            "found": true,
+            "symbol": symbol,
+            "signature": sig,
+            "doc": doc,
+        }));
+    }
+
+    Ok(json!({
+        "found": false,
+        "symbol": symbol,
+        "signature": "",
+        "doc": "",
+    }))
+}
+
+fn find_decl_location(prog: &Program, symbol: &str) -> Option<(u32, u32)> {
+    for decl in &prog.declarations {
+        let span = match decl {
+            Declaration::Const(c) if c.name == symbol => Some(c.span),
+            Declaration::Function(f) if f.name == symbol => Some(f.span),
+            Declaration::Struct(s) if s.name == symbol => Some(s.span),
+            Declaration::Enum(e) if e.name == symbol => Some(e.span),
+            Declaration::Trait(t) if t.name == symbol => Some(t.span),
+            Declaration::Actor(a) if a.name == symbol => Some(a.span),
+            Declaration::Impl(imp) => imp
+                .methods
+                .iter()
+                .find(|m| m.name == symbol)
+                .map(|m| m.span),
+            _ => None,
+        };
+        if let Some(sp) = span {
+            return Some((sp.line.max(1) as u32, sp.column.max(1) as u32));
+        }
+    }
+    None
+}
+
+fn normalize_relative_join(base_dir_rel: &str, import_path: &str) -> Result<String, String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in base_dir_rel.split(['/', '\\']) {
+        if !seg.is_empty() && seg != "." {
+            parts.push(seg);
+        }
+    }
+    let rel_with_ext = if import_path.ends_with(".ul") {
+        import_path.to_string()
+    } else {
+        format!("{}.ul", import_path.replace('.', "/"))
+    };
+    for seg in rel_with_ext.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!("Import escapes workspace root: '{import_path}'"));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("Invalid import path: '{import_path}'"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn rpc_lsp_goto_def(state: &StudioState, params: &Value) -> Result<Value, String> {
+    let (rel, src) = load_lsp_source(state, params)?;
+    let line = one_based_u32(params, "line");
+    let col = one_based_u32(params, "col");
+
+    let Some(symbol) = extract_ident_at(&src, line, col) else {
+        return Ok(json!({
+            "found": false,
+            "path": "",
+            "line": 0,
+            "col": 0,
+            "symbol": "",
+        }));
+    };
+
+    let Some(prog) = parse_lenient_ast(&src) else {
+        return Ok(json!({
+            "found": false,
+            "path": "",
+            "line": 0,
+            "col": 0,
+            "symbol": symbol,
+        }));
+    };
+
+    if let Some((def_line, def_col)) = find_decl_location(&prog, &symbol) {
+        return Ok(json!({
+            "found": true,
+            "path": rel,
+            "line": def_line,
+            "col": def_col,
+            "symbol": symbol,
+        }));
+    }
+
+    let base_dir_rel = Path::new(&rel)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+
+    for decl in &prog.declarations {
+        let Declaration::Import(imp) = decl else {
+            continue;
+        };
+        if imp.is_std {
+            continue;
+        }
+        let Ok(imp_rel) = normalize_relative_join(&base_dir_rel, &imp.path) else {
+            continue;
+        };
+        let Ok(imp_full) = resolve_workspace_path(&state.workspace_root, &imp_rel) else {
+            continue;
+        };
+        let Ok(imp_src) = fs::read_to_string(&imp_full) else {
+            continue;
+        };
+        let Some(imp_prog) = parse_lenient_ast(&imp_src) else {
+            continue;
+        };
+        if let Some((def_line, def_col)) = find_decl_location(&imp_prog, &symbol) {
+            return Ok(json!({
+                "found": true,
+                "path": imp_rel,
+                "line": def_line,
+                "col": def_col,
+                "symbol": symbol,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "found": false,
+        "path": "",
+        "line": 0,
+        "col": 0,
+        "symbol": symbol,
+    }))
+}
+
+fn rpc_lsp_symbols(state: &StudioState, params: &Value) -> Result<Value, String> {
+    let (_rel, src) = load_lsp_source(state, params)?;
+    let Some(prog) = parse_lenient_ast(&src) else {
+        return Ok(json!({ "symbols": [] }));
+    };
+
+    let mut symbols: Vec<Value> = Vec::new();
+    for decl in &prog.declarations {
+        match decl {
+            Declaration::Function(f) => {
+                symbols.push(json!({
+                    "name": f.name,
+                    "kind": "fn",
+                    "line": f.span.line.max(1) as u32,
+                    "detail": format_fn_signature(f),
+                }));
+            }
+            Declaration::Struct(s) => {
+                symbols.push(json!({
+                    "name": s.name,
+                    "kind": "struct",
+                    "line": s.span.line.max(1) as u32,
+                    "detail": format!("{} field(s)", s.fields.len()),
+                }));
+            }
+            Declaration::Enum(e) => {
+                symbols.push(json!({
+                    "name": e.name,
+                    "kind": "enum",
+                    "line": e.span.line.max(1) as u32,
+                    "detail": format!("{} variant(s)", e.variants.len()),
+                }));
+            }
+            Declaration::Trait(t) => {
+                symbols.push(json!({
+                    "name": t.name,
+                    "kind": "trait",
+                    "line": t.span.line.max(1) as u32,
+                    "detail": format!("{} method(s)", t.methods.len()),
+                }));
+            }
+            Declaration::Const(c) => {
+                symbols.push(json!({
+                    "name": c.name,
+                    "kind": "const",
+                    "line": c.span.line.max(1) as u32,
+                    "detail": format!("const {}: {}", c.name, c.ty),
+                }));
+            }
+            Declaration::Actor(a) => {
+                symbols.push(json!({
+                    "name": a.name,
+                    "kind": "actor",
+                    "line": a.span.line.max(1) as u32,
+                    "detail": format!("{} state var(s), {} handler(s)", a.state_vars.len(), a.methods.len()),
+                }));
+            }
+            Declaration::Impl(i) => {
+                let name = match &i.trait_name {
+                    Some(tr) => format!("{tr} for {}", i.target_type),
+                    None => i.target_type.clone(),
+                };
+                symbols.push(json!({
+                    "name": name,
+                    "kind": "impl",
+                    "line": i.span.line.max(1) as u32,
+                    "detail": format!("{} method(s)", i.methods.len()),
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(json!({ "symbols": symbols }))
+}
+
+fn find_u_dap_binary() -> bool {
+    let exe_name = if cfg!(target_os = "windows") {
+        "u-dap.exe"
+    } else {
+        "u-dap"
+    };
+    if let Ok(cur_exe) = env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            if dir.join(exe_name).is_file() {
+                return true;
+            }
+        }
+    }
+    find_in_path("u-dap").is_some()
+}
+
+fn detect_debug_backend() -> (bool, bool, bool, &'static str) {
+    let u_dap = find_u_dap_binary();
+    let gdb = find_in_path("gdb").is_some();
+    let lldb = find_in_path("lldb").is_some();
+    let backend = if gdb {
+        "gdb"
+    } else if lldb {
+        "lldb"
+    } else {
+        "direct"
+    };
+    (u_dap, gdb, lldb, backend)
+}
+
+fn rpc_dap_status() -> Value {
+    let (u_dap, gdb, lldb, backend) = detect_debug_backend();
+    json!({
+        "u_dap": u_dap,
+        "gdb": gdb,
+        "lldb": lldb,
+        "backend": backend,
+    })
+}
+
+fn filter_verified_breakpoints(src: &str, requested: &[u32]) -> Vec<u32> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut verified = BTreeSet::new();
+    for &line in requested {
+        if line == 0 {
+            continue;
+        }
+        let Some(text) = lines.get((line - 1) as usize) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        verified.insert(line);
+    }
+    verified.into_iter().collect()
+}
+
+fn rpc_dap_run_with_trace(state: &StudioState, params: &Value) -> Result<Value, String> {
+    let rel = required_str(params, "path")?;
+    let (src, _full, base_dir) = load_source_and_base(state, params)?;
+
+    let requested_bps: Vec<u32> = params
+        .get("breakpoints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .filter(|&v| v <= u32::MAX as u64)
+                .map(|v| v as u32)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let verified_bps = filter_verified_breakpoints(&src, &requested_bps);
+    let (_u_dap, _gdb, _lldb, backend) = detect_debug_backend();
+    let note = format!(
+        "Compiled with -g -O0 -DU_CHECK_LEAKS; verified {}/{} breakpoint(s); backend={backend}.",
+        verified_bps.len(),
+        requested_bps.len(),
+    );
+
+    let compiled = match crate::compile_to_c_with_dir(&src, base_dir.as_deref(), false) {
+        Ok(out) => out,
+        Err(diags) => {
+            return Ok(json!({
+                "exit_code": 1,
+                "stdout": "",
+                "stderr": format_diags(&diags, rel, &src),
+                "verified_breakpoints": verified_bps,
+                "debug_backend": backend,
+                "note": note,
+            }));
+        }
+    };
+
+    let (compiler, is_zig) = find_host_c_compiler()?;
+    let tmp_dir = make_temp_dir("ul_studio_dap_trace")?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+
+    let c_path = tmp_dir.join("main.c");
+    fs::write(&c_path, &compiled.c_code)
+        .map_err(|e| format!("Failed to write temporary C file: {e}"))?;
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "app_debug.exe"
+    } else {
+        "app_debug"
+    };
+    let bin_path = tmp_dir.join(bin_name);
+
+    let mut cc = Command::new(&compiler);
+    sanitize_child_command(&mut cc);
+    if is_zig {
+        cc.arg("cc");
+    }
+    cc.arg("-std=c99")
+        .arg("-g")
+        .arg("-O0")
+        .arg("-DU_CHECK_LEAKS")
+        .arg("-o")
+        .arg(&bin_path)
+        .arg(&c_path);
+
+    if (compiled.uses_async || compiled.uses_actors) && !cfg!(target_os = "windows") {
+        cc.arg("-pthread");
+    }
+    if compiled.uses_net && cfg!(target_os = "windows") {
+        cc.arg("-lws2_32");
+    }
+
+    let cc_out = cc
+        .output()
+        .map_err(|e| format!("Failed to invoke C compiler ({}): {e}", compiler.display()))?;
+    if !cc_out.status.success() {
+        let stderr = format!(
+            "Debug C compilation failed (exit {:?}):\n{}{}",
+            cc_out.status.code(),
+            String::from_utf8_lossy(&cc_out.stdout),
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+        return Ok(json!({
+            "exit_code": cc_out.status.code().unwrap_or(1),
+            "stdout": "",
+            "stderr": stderr,
+            "verified_breakpoints": verified_bps,
+            "debug_backend": backend,
+            "note": note,
+        }));
+    }
+
+    let mut run_cmd = Command::new(&bin_path);
+    sanitize_child_command(&mut run_cmd);
+    run_cmd.current_dir(&state.workspace_root);
+    let run_out = run_cmd
+        .output()
+        .map_err(|e| format!("Failed to execute debug binary: {e}"))?;
+
+    Ok(json!({
+        "exit_code": run_out.status.code().unwrap_or(1),
+        "stdout": String::from_utf8_lossy(&run_out.stdout).into_owned(),
+        "stderr": String::from_utf8_lossy(&run_out.stderr).into_owned(),
+        "verified_breakpoints": verified_bps,
+        "debug_backend": backend,
+        "note": note,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,5 +2382,266 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lsp_complete_supports_general_import_and_dot_contexts() {
+        let (root, _guard) = temp_workspace("lsp_complete");
+        let state = test_state(root);
+
+        let src = "fn compute_total(val: i32) -> i32 {\n    return val;\n}\nimport std.m\nvec.\ncomp\n";
+
+        // 1. General prefix match includes user fn.
+        let gen_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 1,
+                "method": "lsp.complete",
+                "params": { "path": "src/main.ul", "content": src, "line": 6, "col": 5 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(gen_resp["ok"], true);
+        let gen_items = gen_resp["result"]["items"].as_array().unwrap();
+        assert!(gen_items.len() <= 40);
+        assert!(gen_items.iter().any(|i| i["label"] == "compute_total" && i["kind"] == "fn"));
+
+        // 2. After `import ` returns all 14 stdlib modules.
+        let imp_src = "import \n";
+        let imp_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 2,
+                "method": "lsp.complete",
+                "params": { "path": "src/main.ul", "content": imp_src, "line": 1, "col": 8 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(imp_resp["ok"], true);
+        let imp_items = imp_resp["result"]["items"].as_array().unwrap();
+        assert_eq!(imp_items.len(), 14);
+        assert!(imp_items.iter().all(|i| i["kind"] == "stdlib"));
+        assert!(imp_items.iter().any(|i| i["label"] == "std.math"));
+        assert!(imp_items.iter().any(|i| i["label"] == "std.http"));
+
+        // 3. After `.` returns tuple indices and common collection/string methods.
+        let dot_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 3,
+                "method": "lsp.complete",
+                "params": { "path": "src/main.ul", "content": src, "line": 5, "col": 5 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(dot_resp["ok"], true);
+        let dot_items = dot_resp["result"]["items"].as_array().unwrap();
+        for expected in [".0", ".1", "len()", "push()", "pop()", "contains_key()", "get_or()"] {
+            assert!(
+                dot_items.iter().any(|i| i["label"] == expected),
+                "missing dot completion '{expected}'"
+            );
+        }
+
+        // 4. Empty prefix is capped at 40 unique sorted items.
+        let cap_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 4,
+                "method": "lsp.complete",
+                "params": { "path": "src/main.ul", "content": "", "line": 1, "col": 1 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let cap_items = cap_resp["result"]["items"].as_array().unwrap();
+        assert_eq!(cap_items.len(), 40);
+    }
+
+    #[test]
+    fn lsp_hover_resolves_user_fn_compact_type_and_unknown() {
+        let (root, _guard) = temp_workspace("lsp_hover");
+        let state = test_state(root);
+
+        let src = "fn add_nums(a: i32, b: u8) -> i32 {\n    return a + (b as i32);\n}\nfn main() {\n    let z = unknown_sym_xyz;\n}\n";
+
+        let fn_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 1,
+                "method": "lsp.hover",
+                "params": { "path": "src/main.ul", "content": src, "line": 1, "col": 5 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(fn_resp["ok"], true);
+        assert_eq!(fn_resp["result"]["found"], true);
+        assert_eq!(fn_resp["result"]["symbol"], "add_nums");
+        assert!(fn_resp["result"]["signature"].as_str().unwrap().contains("fn add_nums(a: i32, b: u8) -> i32"));
+
+        let ty_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 2,
+                "method": "lsp.hover",
+                "params": { "path": "src/main.ul", "content": src, "line": 1, "col": 25 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ty_resp["ok"], true);
+        assert_eq!(ty_resp["result"]["found"], true);
+        assert_eq!(ty_resp["result"]["symbol"], "u8");
+        assert!(ty_resp["result"]["doc"].as_str().unwrap().contains("8-bit unsigned"));
+
+        let unk_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 3,
+                "method": "lsp.hover",
+                "params": { "path": "src/main.ul", "content": src, "line": 5, "col": 15 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(unk_resp["ok"], true);
+        assert_eq!(unk_resp["result"]["found"], false);
+        assert_eq!(unk_resp["result"]["symbol"], "unknown_sym_xyz");
+    }
+
+    #[test]
+    fn lsp_goto_def_finds_in_file_and_relative_import() {
+        let (root, _guard) = temp_workspace("lsp_goto");
+        let state = test_state(root.clone());
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/helper.ul"),
+            "pub fn helper_fn() -> i32 {\n    return 7;\n}\n",
+        )
+        .unwrap();
+
+        let src = "import \"helper.ul\";\nfn local_fn() -> i32 {\n    return 1;\n}\nfn main() {\n    let a = local_fn();\n    let b = helper_fn();\n}\n";
+
+        let local_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 1,
+                "method": "lsp.goto_def",
+                "params": { "path": "src/main.ul", "content": src, "line": 6, "col": 14 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(local_resp["ok"], true);
+        assert_eq!(local_resp["result"]["found"], true);
+        assert_eq!(local_resp["result"]["path"], "src/main.ul");
+        assert_eq!(local_resp["result"]["line"], 2);
+        assert_eq!(local_resp["result"]["symbol"], "local_fn");
+
+        let imp_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 2,
+                "method": "lsp.goto_def",
+                "params": { "path": "src/main.ul", "content": src, "line": 7, "col": 14 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(imp_resp["ok"], true);
+        assert_eq!(imp_resp["result"]["found"], true);
+        assert_eq!(imp_resp["result"]["path"], "src/helper.ul");
+        assert_eq!(imp_resp["result"]["line"], 1);
+        assert_eq!(imp_resp["result"]["symbol"], "helper_fn");
+    }
+
+    #[test]
+    fn lsp_symbols_extracts_outline_and_handles_syntax_errors() {
+        let (root, _guard) = temp_workspace("lsp_symbols");
+        let state = test_state(root);
+
+        let src = "const MAX_N: i32 = 10;\ntype Point {\n    x: i32,\n    y: i32,\n}\nenum Color {\n    Red,\n    Blue,\n}\nfn main() {}\n";
+        let resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 1,
+                "method": "lsp.symbols",
+                "params": { "path": "src/main.ul", "content": src }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(resp["ok"], true);
+        let syms = resp["result"]["symbols"].as_array().unwrap();
+        assert!(syms.iter().any(|s| s["name"] == "MAX_N" && s["kind"] == "const" && s["line"] == 1));
+        assert!(syms.iter().any(|s| s["name"] == "Point" && s["kind"] == "struct" && s["line"] == 2));
+        assert!(syms.iter().any(|s| s["name"] == "Color" && s["kind"] == "enum" && s["line"] == 6));
+        assert!(syms.iter().any(|s| s["name"] == "main" && s["kind"] == "fn" && s["line"] == 10));
+
+        // Broken syntax returns empty list instead of failing or panicking.
+        let bad_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 2,
+                "method": "lsp.symbols",
+                "params": { "path": "src/bad.ul", "content": "fn {{{ broken" }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad_resp["ok"], true);
+        assert_eq!(bad_resp["result"]["symbols"], json!([]));
+    }
+
+    #[test]
+    fn dap_status_and_breakpoint_filtering_work() {
+        let (root, _guard) = temp_workspace("dap");
+        let state = test_state(root);
+
+        let status_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":1,"method":"dap.status","params":{}}"#,
+        ))
+        .unwrap();
+        assert_eq!(status_resp["ok"], true);
+        assert!(status_resp["result"]["u_dap"].is_boolean());
+        assert!(status_resp["result"]["gdb"].is_boolean());
+        assert!(status_resp["result"]["lldb"].is_boolean());
+        let backend = status_resp["result"]["backend"].as_str().unwrap();
+        assert!(matches!(backend, "gdb" | "lldb" | "direct"));
+
+        // Breakpoint filtering unit check directly + via dap.run_with_trace.
+        let sample = "// header comment\n\nfn main() {\n    let x: i32 = 1;\n    // inner comment\n    print(x);\n}\n";
+        assert_eq!(filter_verified_breakpoints(sample, &[0, 1, 2, 3, 4, 5, 6, 99]), vec![3, 4, 6]);
+
+        // Use a deliberate U-Lang compile error so this test never depends on an external C compiler.
+        let bad_src = "// comment\n\nfn main() {\n    let x: i32 = \"not_an_int\";\n}\n";
+        let trace_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 2,
+                "method": "dap.run_with_trace",
+                "params": {
+                    "path": "src/trace.ul",
+                    "content": bad_src,
+                    "breakpoints": [0, 1, 2, 3, 4, 5, 42]
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(trace_resp["ok"], true);
+        assert_eq!(trace_resp["result"]["verified_breakpoints"], json!([3, 4, 5]));
+        assert_ne!(trace_resp["result"]["exit_code"], 0);
+        assert!(trace_resp["result"]["note"].as_str().unwrap().contains("-DU_CHECK_LEAKS"));
+        assert!(matches!(
+            trace_resp["result"]["debug_backend"].as_str().unwrap(),
+            "gdb" | "lldb" | "direct"
+        ));
     }
 }

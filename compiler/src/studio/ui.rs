@@ -52,6 +52,18 @@ const INDEX_HTML: &str = r####"<!DOCTYPE html>
   --shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
   --radius: 8px;
   --radius-sm: 6px;
+  --syn-kw: #7c3aed;
+  --syn-type: #0284c7;
+  --syn-fn: #2563eb;
+  --syn-str: #059669;
+  --syn-num: #b45309;
+  --syn-comment: #6b7280;
+  --syn-attr: #c026d3;
+  --syn-punct: #475569;
+  --editor-selection: rgba(79, 70, 229, 0.22);
+  --bp-red: #dc2626;
+  --debug: #c2410c;
+  --debug-hover: #9a3412;
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
@@ -94,6 +106,18 @@ const INDEX_HTML: &str = r####"<!DOCTYPE html>
     --diff-del-fg: #ffa198;
     --diff-hunk-bg: rgba(99, 102, 241, 0.16);
     --diff-hunk-fg: #a5b4fc;
+    --syn-kw: #c084fc;
+    --syn-type: #38bdf8;
+    --syn-fn: #60a5fa;
+    --syn-str: #34d399;
+    --syn-num: #fbbf24;
+    --syn-comment: #8b949e;
+    --syn-attr: #e879f9;
+    --syn-punct: #94a3b8;
+    --editor-selection: rgba(99, 102, 241, 0.35);
+    --bp-red: #ef4444;
+    --debug: #d97706;
+    --debug-hover: #b45309;
     --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   }
 }
@@ -135,6 +159,18 @@ const INDEX_HTML: &str = r####"<!DOCTYPE html>
   --diff-del-fg: #ffa198;
   --diff-hunk-bg: rgba(99, 102, 241, 0.16);
   --diff-hunk-fg: #a5b4fc;
+  --syn-kw: #c084fc;
+  --syn-type: #38bdf8;
+  --syn-fn: #60a5fa;
+  --syn-str: #34d399;
+  --syn-num: #fbbf24;
+  --syn-comment: #8b949e;
+  --syn-attr: #e879f9;
+  --syn-punct: #94a3b8;
+  --editor-selection: rgba(99, 102, 241, 0.35);
+  --bp-red: #ef4444;
+  --debug: #d97706;
+  --debug-hover: #b45309;
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
@@ -339,6 +375,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .btn-run:hover:not(:disabled) {
   background: var(--run-hover);
   border-color: var(--run-hover);
+}
+
+.btn-debug {
+  background: var(--debug);
+  border-color: var(--debug);
+  color: #ffffff;
+}
+
+.btn-debug:hover:not(:disabled) {
+  background: var(--debug-hover);
+  border-color: var(--debug-hover);
 }
 
 .btn-ghost {
@@ -660,6 +707,68 @@ details.side-details[open] > summary::after {
   line-height: 1.4;
 }
 
+/* Outline list */
+.outline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 8px 10px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.outline-item {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text);
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.outline-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.outline-kind {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  text-transform: lowercase;
+}
+
+.outline-kind-fn { background: var(--info-bg); color: var(--info); }
+.outline-kind-struct, .outline-kind-enum, .outline-kind-trait { background: var(--accent-soft); color: var(--accent); }
+.outline-kind-const { background: var(--warn-bg); color: var(--warn); }
+.outline-kind-actor { background: var(--ok-bg); color: var(--ok); }
+
+.outline-name {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.outline-line {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-subtle);
+}
+
 /* Center column: Editor/Preview/Diff + Bottom panel */
 .center-col {
   display: grid;
@@ -778,44 +887,249 @@ details.side-details[open] > summary::after {
   display: flex;
   background: var(--bg-editor);
   overflow: hidden;
+  position: relative;
 }
 
 .gutter {
-  width: 52px;
-  min-width: 52px;
+  width: 56px;
+  min-width: 56px;
   background: var(--bg-gutter);
   border-right: 1px solid var(--border-subtle);
   color: var(--text-subtle);
   font-family: var(--font-mono);
   font-size: 13px;
-  line-height: 1.55;
-  padding: 12px 10px 12px 4px;
-  text-align: right;
+  line-height: 20px;
+  padding: 12px 0;
   user-select: none;
   overflow: hidden;
-  white-space: pre;
+  flex-shrink: 0;
 }
 
-.code-editor {
+.gutter-line {
+  height: 20px;
+  line-height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  padding: 0 8px 0 6px;
+  cursor: pointer;
+}
+
+.gutter-line:hover {
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.bp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background 0.1s ease, transform 0.1s ease;
+}
+
+.gutter-line:hover .bp-dot {
+  background: rgba(220, 38, 38, 0.3);
+}
+
+.gutter-line.has-bp .bp-dot {
+  background: var(--bp-red);
+  box-shadow: 0 0 0 1px rgba(220, 38, 38, 0.25);
+}
+
+.gutter-line.has-bp .line-num {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.editor-stage {
+  position: relative;
   flex: 1;
   min-width: 0;
   height: 100%;
-  border: 0;
-  outline: none;
-  resize: none;
+  overflow: hidden;
   background: var(--bg-editor);
-  color: var(--text);
+}
+
+.code-highlight,
+.code-editor {
+  margin: 0;
+  border: 0;
+  padding: 12px 14px;
   font-family: var(--font-mono);
   font-size: 13px;
-  line-height: 1.55;
-  padding: 12px 14px;
+  line-height: 20px;
+  letter-spacing: normal;
+  word-spacing: normal;
+  font-variant-ligatures: none;
   tab-size: 4;
   white-space: pre;
+  box-sizing: border-box;
+}
+
+.code-highlight {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  color: var(--text);
+  background: transparent;
+  z-index: 0;
+}
+
+.code-editor {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--text);
   overflow: auto;
+}
+
+.code-editor::selection {
+  background: var(--editor-selection);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
 .code-editor:focus-visible {
   outline: none;
+}
+
+/* Syntax tokens */
+.tok-kw { color: var(--syn-kw); font-weight: 600; }
+.tok-type { color: var(--syn-type); }
+.tok-fn { color: var(--syn-fn); }
+.tok-str { color: var(--syn-str); }
+.tok-num { color: var(--syn-num); }
+.tok-comment { color: var(--syn-comment); font-style: italic; }
+.tok-attr { color: var(--syn-attr); }
+.tok-punct { color: var(--syn-punct); }
+
+/* Autocomplete popup */
+.ac-popup {
+  position: absolute;
+  z-index: 40;
+  min-width: 240px;
+  max-width: 380px;
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ac-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 12px;
+}
+
+.ac-item:hover,
+.ac-item.selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ac-label {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ac-detail {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Hover info card */
+.hover-card {
+  position: absolute;
+  z-index: 45;
+  min-width: 240px;
+  max-width: 440px;
+  max-height: 240px;
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hover-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hover-symbol {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.hover-sig {
+  margin: 0;
+  padding: 5px 7px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hover-doc {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+.dap-status-subhead {
+  padding: 4px 12px 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-subtle);
 }
 
 .editor-empty {
@@ -1369,6 +1683,7 @@ dialog.modal::backdrop {
       <button id="btn-check" class="btn" type="button" title="Check & Lint current file">Check</button>
       <button id="btn-fmt" class="btn" type="button" title="Format current file">Format</button>
       <button id="btn-run" class="btn btn-run" type="button" title="Run current file (Ctrl+Enter)">Run</button>
+      <button id="btn-debug" class="btn btn-debug pro-only" type="button" title="Debug with breakpoints (DAP)">Debug</button>
       <button id="btn-package" class="btn btn-primary" type="button" title="Package for selected target">Package</button>
       <button id="btn-theme" class="btn btn-icon btn-ghost" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">
         <svg id="theme-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1427,10 +1742,21 @@ dialog.modal::backdrop {
         </div>
       </div>
 
+      <details id="outline-details" class="side-details pro-only" open>
+        <summary>Outline</summary>
+        <div id="outline-list" class="outline-list">
+          <div class="empty-state">No symbols yet.</div>
+        </div>
+      </details>
+
       <details class="side-details pro-only" open>
         <summary>Tooling</summary>
         <div id="tools-list" class="badge-list">
           <div class="empty-state">Loading…</div>
+        </div>
+        <div class="dap-status-subhead">Debugger (DAP)</div>
+        <div id="dap-status-wrap" class="badge-list">
+          <div class="empty-state">Checking DAP…</div>
         </div>
       </details>
 
@@ -1464,15 +1790,21 @@ dialog.modal::backdrop {
           </div>
           <div class="tab-actions">
             <span id="save-state" class="mono-chip hidden">Saved</span>
+            <button id="btn-hover" class="btn btn-sm" type="button" title="Show symbol hover info (F1 / Ctrl+K)">Hover</button>
             <button id="btn-save" class="btn btn-sm" type="button" title="Save file (Ctrl+S)">Save</button>
           </div>
         </div>
 
         <div id="panel-editor" class="tab-panel active">
           <div class="editor-shell">
-            <div id="editor-gutter" class="gutter" aria-hidden="true">1</div>
-            <textarea id="editor" class="code-editor" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="U-Lang code editor"></textarea>
+            <div id="editor-gutter" class="gutter" aria-label="Line numbers and breakpoints"></div>
+            <div id="editor-stage" class="editor-stage">
+              <pre id="editor-highlight" class="code-highlight" aria-hidden="true"></pre>
+              <textarea id="editor" class="code-editor" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label="U-Lang code editor"></textarea>
+            </div>
           </div>
+          <div id="autocomplete-popup" class="ac-popup hidden" role="listbox" aria-label="Code completions"></div>
+          <div id="hover-card" class="hover-card hidden" role="dialog" aria-label="Symbol info"></div>
           <div id="editor-empty" class="editor-empty">
             <h3>Start building in U-Lang</h3>
             <p>Pick a starter template or create a new <code>.ul</code> file to open the editor.</p>
@@ -1638,7 +1970,41 @@ dialog.modal::backdrop {
     lastPackage: null,
     workspace: null,
     busyCount: 0,
+    breakpointsByFile: new Map(),
+    gutterLineCount: 0,
+    symbols: [],
+    outlineReqId: 0,
+    outlineTimer: null,
+    acItems: [],
+    acIndex: 0,
+    acOpen: false,
+    acReqId: 0,
+    monoCharWidth: 0,
+    dapStatus: null,
   };
+
+  const UL_KEYWORDS = new Set([
+    "fn", "let", "var", "mut", "const", "return", "if", "else", "elif",
+    "while", "for", "in", "loop", "break", "continue", "match", "struct",
+    "enum", "trait", "impl", "type", "alias", "import", "use", "pub",
+    "priv", "mod", "as", "true", "false", "null", "none", "some", "async",
+    "await", "actor", "spawn", "send", "recv", "unsafe", "extern", "where",
+    "self", "Self", "try", "catch", "throw", "defer", "test", "assert",
+    "macro",
+  ]);
+
+  const UL_TYPES = new Set([
+    "i8", "i16", "i32", "i64", "i128", "isize",
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "f32", "f64", "bool", "char", "str", "void",
+    "String", "Vec", "HashMap", "BTreeMap", "HashSet",
+    "Option", "Result", "Box", "Arc", "Rc", "Any",
+  ]);
+
+  const MAX_HIGHLIGHT_CHARS = 120000;
+  const EDITOR_LINE_HEIGHT = 20;
+  const EDITOR_PAD_TOP = 12;
+  const EDITOR_PAD_LEFT = 14;
 
   // DOM helpers (no HTML string interpolation anywhere)
   const $ = (id) => document.getElementById(id);
@@ -1784,25 +2150,324 @@ dialog.modal::backdrop {
     }
   }
 
-  // Editor & Gutter
-  function updateGutter() {
+  // Editor, Syntax Highlighting, Breakpoints & Gutter
+  function getActiveBreakpoints() {
+    if (!state.activePath) return new Set();
+    let set = state.breakpointsByFile.get(state.activePath);
+    if (!set) {
+      set = new Set();
+      state.breakpointsByFile.set(state.activePath, set);
+    }
+    return set;
+  }
+
+  function toggleBreakpoint(lineNum, rowEl) {
+    if (!state.activePath) return;
+    const bps = getActiveBreakpoints();
+    if (bps.has(lineNum)) {
+      bps.delete(lineNum);
+      if (rowEl) rowEl.classList.remove("has-bp");
+    } else {
+      bps.add(lineNum);
+      if (rowEl) rowEl.classList.add("has-bp");
+    }
+  }
+
+  function syncEditorScroll() {
     const ed = $("editor");
+    const hl = $("editor-highlight");
     const gutter = $("editor-gutter");
-    const lines = ed.value.split("\n").length;
-    const out = [];
-    for (let i = 1; i <= Math.max(1, lines); i++) out.push(i);
-    gutter.textContent = out.join("\n");
+    hl.scrollTop = ed.scrollTop;
+    hl.scrollLeft = ed.scrollLeft;
     gutter.scrollTop = ed.scrollTop;
   }
 
-  function updateCursorStatus() {
+  function updateGutter(forceRebuild = false) {
+    const ed = $("editor");
+    const gutter = $("editor-gutter");
+    const lines = Math.max(1, ed.value.split("\n").length);
+    const bps = getActiveBreakpoints();
+
+    if (forceRebuild || lines !== state.gutterLineCount || gutter.childElementCount !== lines) {
+      const frag = document.createDocumentFragment();
+      for (let i = 1; i <= lines; i++) {
+        const row = el("div", bps.has(i) ? "gutter-line has-bp" : "gutter-line");
+        row.dataset.line = String(i);
+        row.title = `Toggle breakpoint on line ${i}`;
+        row.appendChild(el("span", "bp-dot"));
+        row.appendChild(el("span", "line-num", String(i)));
+        frag.appendChild(row);
+      }
+      gutter.replaceChildren(frag);
+      state.gutterLineCount = lines;
+    } else {
+      const children = gutter.children;
+      for (let i = 0; i < children.length; i++) {
+        const lineNum = i + 1;
+        children[i].classList.toggle("has-bp", bps.has(lineNum));
+      }
+    }
+    gutter.scrollTop = ed.scrollTop;
+  }
+
+  function isIdentStart(ch) {
+    const c = ch.charCodeAt(0);
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+  }
+
+  function isIdentChar(ch) {
+    const c = ch.charCodeAt(0);
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;
+  }
+
+  function isDigit(ch) {
+    const c = ch.charCodeAt(0);
+    return c >= 48 && c <= 57;
+  }
+
+  function updateSyntaxHighlight() {
+    const ed = $("editor");
+    const hl = $("editor-highlight");
+    const src = ed.value;
+
+    if (!src) {
+      hl.replaceChildren();
+      syncEditorScroll();
+      return;
+    }
+
+    if (src.length > MAX_HIGHLIGHT_CHARS) {
+      hl.replaceChildren(document.createTextNode(src + "\n"));
+      syncEditorScroll();
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    let plain = "";
+    const flushPlain = () => {
+      if (plain) {
+        frag.appendChild(document.createTextNode(plain));
+        plain = "";
+      }
+    };
+    const emit = (cls, text) => {
+      flushPlain();
+      frag.appendChild(el("span", cls, text));
+    };
+
+    const len = src.length;
+    let i = 0;
+    while (i < len) {
+      const ch = src[i];
+      const next = i + 1 < len ? src[i + 1] : "";
+
+      // Line comment //...
+      if (ch === "/" && next === "/") {
+        let end = i + 2;
+        while (end < len && src[end] !== "\n") end++;
+        emit("tok-comment", src.slice(i, end));
+        i = end;
+        continue;
+      }
+
+      // Block comment /* ... */
+      if (ch === "/" && next === "*") {
+        let end = i + 2;
+        while (end + 1 < len && !(src[end] === "*" && src[end + 1] === "/")) end++;
+        end = Math.min(len, end + 2);
+        emit("tok-comment", src.slice(i, end));
+        i = end;
+        continue;
+      }
+
+      // Attribute #[...]
+      if (ch === "#" && next === "[") {
+        let end = i + 2;
+        let depth = 1;
+        while (end < len && depth > 0) {
+          const c = src[end];
+          if (c === "[") depth++;
+          else if (c === "]") depth--;
+          else if (c === "\n") break;
+          end++;
+        }
+        emit("tok-attr", src.slice(i, end));
+        i = end;
+        continue;
+      }
+
+      // f-string f"..." or r"..."
+      if ((ch === "f" || ch === "r") && next === '"') {
+        let end = i + 2;
+        while (end < len) {
+          if (src[end] === "\\" && end + 1 < len) {
+            end += 2;
+            continue;
+          }
+          if (src[end] === '"') {
+            end++;
+            break;
+          }
+          end++;
+        }
+        emit("tok-str", src.slice(i, end));
+        i = end;
+        continue;
+      }
+
+      // String / char literals
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        let end = i + 1;
+        while (end < len) {
+          if (src[end] === "\\" && end + 1 < len) {
+            end += 2;
+            continue;
+          }
+          if (src[end] === quote) {
+            end++;
+            break;
+          }
+          if (quote === "'" && src[end] === "\n") break;
+          end++;
+        }
+        emit("tok-str", src.slice(i, end));
+        i = end;
+        continue;
+      }
+
+      // Numbers (hex, bin, oct, int, float, suffix)
+      if (isDigit(ch)) {
+        let end = i + 1;
+        if (ch === "0" && (src[end] === "x" || src[end] === "X" || src[end] === "b" || src[end] === "B" || src[end] === "o" || src[end] === "O")) {
+          end++;
+          while (end < len && (isIdentChar(src[end]))) end++;
+        } else {
+          while (end < len && (isDigit(src[end]) || src[end] === "_")) end++;
+          if (end < len && src[end] === "." && end + 1 < len && isDigit(src[end + 1])) {
+            end++;
+            while (end < len && (isDigit(src[end]) || src[end] === "_")) end++;
+          }
+          if (end < len && (src[end] === "e" || src[end] === "E")) {
+            end++;
+            if (end < len && (src[end] === "+" || src[end] === "-")) end++;
+            while (end < len && isDigit(src[end])) end++;
+          }
+          while (end < len && isIdentChar(src[end])) end++;
+        }
+        emit("tok-num", src.slice(i, end));
+        i = end;
+        continue;
+      }
+
+      // Identifiers / keywords / types / function calls
+      if (isIdentStart(ch)) {
+        let end = i + 1;
+        while (end < len && isIdentChar(src[end])) end++;
+        const word = src.slice(i, end);
+        if (UL_KEYWORDS.has(word)) {
+          emit("tok-kw", word);
+        } else if (UL_TYPES.has(word)) {
+          emit("tok-type", word);
+        } else {
+          let look = end;
+          while (look < len && (src[look] === " " || src[look] === "\t")) look++;
+          if (look < len && src[look] === "(") {
+            emit("tok-fn", word);
+          } else {
+            plain += word;
+          }
+        }
+        i = end;
+        continue;
+      }
+
+      // Punctuation & operators
+      if ("{}()[]:;,.+-*/%=<>!&|^?~@".includes(ch)) {
+        let end = i + 1;
+        const two = ch + next;
+        if (two === "->" || two === "=>" || two === "::" || two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||" || two === ".." || two === "+=" || two === "-=") {
+          end = i + 2;
+        }
+        emit("tok-punct", src.slice(i, end));
+        i = end;
+        continue;
+      }
+
+      plain += ch;
+      i++;
+    }
+
+    flushPlain();
+    // Keep trailing empty line height identical to textarea
+    if (src.endsWith("\n")) {
+      frag.appendChild(document.createTextNode("\n"));
+    }
+    hl.replaceChildren(frag);
+    syncEditorScroll();
+  }
+
+  function getCursorPosition() {
     const ed = $("editor");
     const pos = ed.selectionStart || 0;
     const before = ed.value.slice(0, pos);
     const parts = before.split("\n");
-    const line = parts.length;
-    const col = parts[parts.length - 1].length + 1;
-    $("status-cursor").textContent = `Ln ${line}, Col ${col}`;
+    return {
+      offset: pos,
+      line: parts.length,
+      col: parts[parts.length - 1].length + 1,
+      lineTextBefore: parts[parts.length - 1],
+    };
+  }
+
+  function measureMonoCharWidth() {
+    if (state.monoCharWidth > 0) return state.monoCharWidth;
+    const probe = el("span", "", "MMMMMMMMMM");
+    probe.style.position = "absolute";
+    probe.style.visibility = "hidden";
+    probe.style.fontFamily = "var(--font-mono)";
+    probe.style.fontSize = "13px";
+    probe.style.letterSpacing = "normal";
+    probe.style.fontVariantLigatures = "none";
+    probe.style.whiteSpace = "pre";
+    document.body.appendChild(probe);
+    const w = probe.getBoundingClientRect().width / 10;
+    document.body.removeChild(probe);
+    state.monoCharWidth = w > 0 ? w : 7.8;
+    return state.monoCharWidth;
+  }
+
+  function positionOverlayNearCursor(overlayEl, maxW, maxH) {
+    const ed = $("editor");
+    const panel = $("panel-editor");
+    const edRect = ed.getBoundingClientRect();
+    const panelRect = panel.getBoundingClientRect();
+    const cur = getCursorPosition();
+    const cw = measureMonoCharWidth();
+
+    let x = (edRect.left - panelRect.left) + EDITOR_PAD_LEFT + (cur.col - 1) * cw - ed.scrollLeft;
+    let y = (edRect.top - panelRect.top) + EDITOR_PAD_TOP + (cur.line - 1) * EDITOR_LINE_HEIGHT - ed.scrollTop + 22;
+
+    const availW = panelRect.width || 600;
+    const availH = panelRect.height || 360;
+    const widthHint = maxW || 320;
+    const heightHint = maxH || 200;
+
+    if (x + widthHint > availW - 10) x = Math.max(8, availW - widthHint - 10);
+    if (x < 8) x = 8;
+    if (y + heightHint > availH - 8) {
+      const aboveY = y - heightHint - 26;
+      y = aboveY >= 8 ? aboveY : Math.max(8, availH - heightHint - 8);
+    }
+    if (y < 8) y = 8;
+
+    overlayEl.style.left = `${Math.round(x)}px`;
+    overlayEl.style.top = `${Math.round(y)}px`;
+  }
+
+  function updateCursorStatus() {
+    const cur = getCursorPosition();
+    $("status-cursor").textContent = `Ln ${cur.line}, Col ${cur.col}`;
   }
 
   function setDirty(isDirty) {
@@ -1818,15 +2483,18 @@ dialog.modal::backdrop {
     renderFileList();
   }
 
-  function updateActiveEditorChrome() {
+  function updateActiveEditorChrome(forceGutterRebuild = false) {
     const hasFile = Boolean(state.activePath);
     $("editor-empty").classList.toggle("hidden", hasFile);
     $("editor").disabled = !hasFile;
     $("btn-save").disabled = !hasFile;
+    $("btn-hover").disabled = !hasFile;
+    $("btn-debug").disabled = !hasFile;
     $("editor-tab-label").textContent = hasFile ? basename(state.activePath) : "Editor";
     $("editor-tab-label").title = hasFile ? state.activePath : "";
     $("status-file").textContent = hasFile ? state.activePath : "No file open";
-    updateGutter();
+    updateGutter(forceGutterRebuild);
+    updateSyntaxHighlight();
     updateCursorStatus();
   }
 
@@ -1838,6 +2506,7 @@ dialog.modal::backdrop {
 
   function jumpToLine(lineNum, colNum) {
     if (!state.activePath) return;
+    hideAutocomplete();
     selectCenterTab("editor");
     const ed = $("editor");
     const targetLine = Math.max(1, parseInt(lineNum, 10) || 1);
@@ -1853,9 +2522,9 @@ dialog.modal::backdrop {
     const end = offset + maxCol;
     ed.focus();
     ed.setSelectionRange(start, Math.max(start, end));
-    const lineHeight = 20.15;
-    ed.scrollTop = Math.max(0, (clampedLine - 4) * lineHeight);
+    ed.scrollTop = Math.max(0, (clampedLine - 4) * EDITOR_LINE_HEIGHT);
     updateGutter();
+    syncEditorScroll();
     updateCursorStatus();
   }
 
@@ -1936,6 +2605,259 @@ dialog.modal::backdrop {
     if (data && data.keyring_note) {
       $("keyring-note").textContent = asString(data.keyring_note);
     }
+  }
+
+  function renderDapStatus(data) {
+    state.dapStatus = data || null;
+    const wrap = $("dap-status-wrap");
+    wrap.replaceChildren();
+    if (!data) {
+      wrap.appendChild(el("div", "empty-state", "DAP status unavailable."));
+      return;
+    }
+    const backend = asString(data.backend, "none");
+    const backendOk = Boolean(backend && backend !== "none" && backend !== "unavailable");
+    const headRow = el("div", "status-row");
+    headRow.appendChild(el("span", "status-row-name", "backend"));
+    headRow.appendChild(el("span", backendOk ? "pill pill-ok" : "pill pill-warn", backend));
+    wrap.appendChild(headRow);
+
+    for (const [label, key] of [["u-dap", "u_dap"], ["gdb", "gdb"], ["lldb", "lldb"]]) {
+      const found = Boolean(data[key]);
+      const row = el("div", "status-row");
+      row.appendChild(el("span", "status-row-name", label));
+      row.appendChild(el("span", found ? "pill pill-ok" : "pill pill-muted", found ? "Found" : "Missing"));
+      wrap.appendChild(row);
+    }
+  }
+
+  function renderOutline(symbols) {
+    state.symbols = asArray(symbols);
+    const list = $("outline-list");
+    list.replaceChildren();
+    if (!state.activePath) {
+      list.appendChild(el("div", "empty-state", "Open a file to view outline."));
+      return;
+    }
+    if (!state.symbols.length) {
+      list.appendChild(el("div", "empty-state", "No symbols found."));
+      return;
+    }
+    for (const sym of state.symbols) {
+      const kind = asString(sym.kind, "sym").toLowerCase();
+      const name = asString(sym.name, "?");
+      const line = parseInt(sym.line, 10) || 1;
+      const detail = asString(sym.detail, "");
+      const btn = el("button", "outline-item");
+      btn.type = "button";
+      btn.title = detail ? `${name} — ${detail}` : `${name} (L${line})`;
+      let kindCls = "outline-kind";
+      if (kind.includes("fn") || kind.includes("func")) kindCls += " outline-kind-fn";
+      else if (kind.includes("struct")) kindCls += " outline-kind-struct";
+      else if (kind.includes("enum")) kindCls += " outline-kind-enum";
+      else if (kind.includes("trait")) kindCls += " outline-kind-trait";
+      else if (kind.includes("const")) kindCls += " outline-kind-const";
+      else if (kind.includes("actor")) kindCls += " outline-kind-actor";
+      const shortKind = kind.replace("function", "fn").slice(0, 6);
+      btn.appendChild(el("span", kindCls, shortKind));
+      btn.appendChild(el("span", "outline-name", name));
+      btn.appendChild(el("span", "outline-line", `L${line}`));
+      btn.addEventListener("click", () => jumpToLine(line, 1));
+      list.appendChild(btn);
+    }
+  }
+
+  function scheduleOutlineRefresh(delayMs = 450) {
+    if (state.outlineTimer) {
+      window.clearTimeout(state.outlineTimer);
+      state.outlineTimer = null;
+    }
+    state.outlineTimer = window.setTimeout(() => {
+      state.outlineTimer = null;
+      refreshOutline().catch(() => {});
+    }, delayMs);
+  }
+
+  async function refreshOutline() {
+    if (!state.activePath) {
+      renderOutline([]);
+      return;
+    }
+    const reqId = ++state.outlineReqId;
+    const res = await rpc("lsp.symbols", {
+      path: state.activePath,
+      content: $("editor").value,
+    }, "Updating outline…");
+    if (reqId !== state.outlineReqId) return;
+    renderOutline(res && res.symbols);
+  }
+
+  function hideAutocomplete() {
+    state.acOpen = false;
+    state.acItems = [];
+    state.acIndex = 0;
+    $("autocomplete-popup").classList.add("hidden");
+  }
+
+  function renderAutocomplete() {
+    const popup = $("autocomplete-popup");
+    popup.replaceChildren();
+    if (!state.acItems.length) {
+      hideAutocomplete();
+      return;
+    }
+    for (let i = 0; i < state.acItems.length; i++) {
+      const item = state.acItems[i];
+      const row = el("button", i === state.acIndex ? "ac-item selected" : "ac-item");
+      row.type = "button";
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", String(i === state.acIndex));
+      const kind = asString(item.kind, "sym").toLowerCase().slice(0, 6);
+      row.appendChild(el("span", "outline-kind", kind));
+      row.appendChild(el("span", "ac-label", asString(item.label, item.insert || "")));
+      row.appendChild(el("span", "ac-detail", asString(item.detail, "")));
+      row.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        applyAutocompleteItem(item);
+      });
+      popup.appendChild(row);
+    }
+    state.acOpen = true;
+    popup.classList.remove("hidden");
+    positionOverlayNearCursor(popup, 300, 220);
+    const activeEl = popup.children[state.acIndex];
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function applyAutocompleteItem(item) {
+    const ed = $("editor");
+    const pos = ed.selectionStart || 0;
+    const before = ed.value.slice(0, pos);
+    const after = ed.value.slice(ed.selectionEnd || pos);
+    const insertText = asString(item.insert, asString(item.label, ""));
+    const match = before.match(/[A-Za-z0-9_]+$/);
+    const prefix = match ? match[0] : "";
+    const replaceStart = prefix && insertText.toLowerCase().startsWith(prefix.toLowerCase())
+      ? pos - prefix.length
+      : pos;
+    ed.value = ed.value.slice(0, replaceStart) + insertText + after;
+    const nextPos = replaceStart + insertText.length;
+    ed.focus();
+    ed.setSelectionRange(nextPos, nextPos);
+    hideAutocomplete();
+    updateGutter();
+    updateSyntaxHighlight();
+    updateCursorStatus();
+    if (state.activePath) {
+      setDirty(ed.value !== state.lastSavedContent);
+      scheduleOutlineRefresh(500);
+    }
+  }
+
+  async function triggerAutocomplete(explicit = false) {
+    if (!state.activePath) return;
+    const ed = $("editor");
+    const cur = getCursorPosition();
+    const reqId = ++state.acReqId;
+    try {
+      const res = await rpc("lsp.complete", {
+        path: state.activePath,
+        content: ed.value,
+        line: cur.line,
+        col: cur.col,
+      }, explicit ? "Completing…" : "");
+      if (reqId !== state.acReqId) return;
+      const items = asArray(res && res.items);
+      if (!items.length) {
+        hideAutocomplete();
+        if (explicit) toast("No completions at cursor.", "info");
+        return;
+      }
+      state.acItems = items;
+      state.acIndex = 0;
+      renderAutocomplete();
+    } catch (err) {
+      if (reqId !== state.acReqId) return;
+      hideAutocomplete();
+      if (explicit) appendOutputError("lsp.complete", err);
+    }
+  }
+
+  function hideHoverCard() {
+    $("hover-card").classList.add("hidden");
+  }
+
+  function renderHoverCard(info) {
+    const card = $("hover-card");
+    card.replaceChildren();
+    if (!info || !info.found) {
+      hideHoverCard();
+      toast("No hover info at cursor.", "info");
+      return;
+    }
+    const head = el("div", "hover-card-head");
+    head.appendChild(el("span", "hover-symbol", asString(info.symbol, "Symbol")));
+    const closeBtn = el("button", "btn btn-sm btn-ghost", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close hover info");
+    closeBtn.addEventListener("click", hideHoverCard);
+    head.appendChild(closeBtn);
+    card.appendChild(head);
+
+    if (info.signature) {
+      card.appendChild(el("pre", "hover-sig", asString(info.signature)));
+    }
+    if (info.doc) {
+      card.appendChild(el("div", "hover-doc", asString(info.doc)));
+    }
+    card.classList.remove("hidden");
+    positionOverlayNearCursor(card, 380, 220);
+  }
+
+  async function triggerHover() {
+    if (!state.activePath) {
+      toast("Open or create a .ul file first.", "err");
+      return;
+    }
+    hideAutocomplete();
+    const cur = getCursorPosition();
+    const res = await rpc("lsp.hover", {
+      path: state.activePath,
+      content: $("editor").value,
+      line: cur.line,
+      col: cur.col,
+    }, "Hover info…");
+    renderHoverCard(res);
+  }
+
+  async function triggerGotoDef() {
+    if (!state.activePath) {
+      toast("Open or create a .ul file first.", "err");
+      return;
+    }
+    hideAutocomplete();
+    hideHoverCard();
+    const cur = getCursorPosition();
+    const res = await rpc("lsp.goto_def", {
+      path: state.activePath,
+      content: $("editor").value,
+      line: cur.line,
+      col: cur.col,
+    }, "Go to definition…");
+    if (!res || !res.found) {
+      toast("No definition found at cursor.", "info");
+      return;
+    }
+    const targetPath = asString(res.path, "");
+    const line = parseInt(res.line, 10) || 1;
+    const col = parseInt(res.col, 10) || 1;
+    if (targetPath && targetPath !== state.activePath) {
+      await openFile(targetPath);
+    }
+    jumpToLine(line, col);
+    toast(`Jumped to ${asString(res.symbol, targetPath || "definition")} (L${line})`, "ok");
   }
 
   function renderFileList() {
@@ -2180,6 +3102,7 @@ dialog.modal::backdrop {
     const results = await Promise.allSettled([
       rpc("workspace.info", {}, "Loading workspace…"),
       rpc("secrets.status", {}, "Checking secrets…"),
+      rpc("dap.status", {}, "Checking DAP…"),
       refreshFiles(),
     ]);
     if (results[0].status === "fulfilled") {
@@ -2192,8 +3115,13 @@ dialog.modal::backdrop {
     } else {
       renderSecretsStatus({ vars: [], keyring_note: "Unable to query secret status from backend." });
     }
-    if (results[2].status === "rejected") {
-      appendOutputError("fs.list", results[2].reason);
+    if (results[2].status === "fulfilled") {
+      renderDapStatus(results[2].value);
+    } else {
+      renderDapStatus(null);
+    }
+    if (results[3].status === "rejected") {
+      appendOutputError("fs.list", results[3].reason);
     }
   }
 
@@ -2213,6 +3141,8 @@ dialog.modal::backdrop {
 
   async function openFile(path) {
     if (!path) return;
+    hideAutocomplete();
+    hideHoverCard();
     const res = await rpc("fs.read", { path }, `Opening ${basename(path)}…`);
     const resolvedPath = asString(res && res.path, path);
     const content = asString(res && res.content, "");
@@ -2220,8 +3150,9 @@ dialog.modal::backdrop {
     state.lastSavedContent = content;
     $("editor").value = content;
     setDirty(false);
-    updateActiveEditorChrome();
+    updateActiveEditorChrome(true);
     renderFileList();
+    scheduleOutlineRefresh(60);
   }
 
   async function saveActiveFile(silent = false) {
@@ -2231,6 +3162,7 @@ dialog.modal::backdrop {
     state.lastSavedContent = content;
     setDirty(false);
     if (!silent) toast(`Saved ${basename(state.activePath)}`, "ok");
+    scheduleOutlineRefresh(60);
     return true;
   }
 
@@ -2271,7 +3203,7 @@ dialog.modal::backdrop {
     state.lastSavedContent = content;
     $("editor").value = content;
     setDirty(false);
-    updateActiveEditorChrome();
+    updateActiveEditorChrome(true);
     renderFileList();
     selectCenterTab("editor");
     if (template === "web") {
@@ -2279,6 +3211,7 @@ dialog.modal::backdrop {
     } else if (template === "rv32e") {
       $("target-select").value = "rv32e-no-alloc";
     }
+    scheduleOutlineRefresh(60);
     toast(`Created ${createdPath}`, "ok");
   }
 
@@ -2366,7 +3299,9 @@ dialog.modal::backdrop {
       ed.scrollTop = top;
       setDirty(ed.value !== state.lastSavedContent);
       updateGutter();
+      updateSyntaxHighlight();
       updateCursorStatus();
+      scheduleOutlineRefresh(200);
       toast("Formatted", "ok");
     } else {
       toast("Already formatted", "ok");
@@ -2391,6 +3326,37 @@ dialog.modal::backdrop {
     writeOutput(segments, true);
     selectBottomTab("output");
     if (code === 0) toast("Run completed", "ok");
+  }
+
+  async function runDebugWithTrace() {
+    if (!state.activePath) {
+      toast("Open or create a .ul file first.", "err");
+      return;
+    }
+    const bps = Array.from(getActiveBreakpoints()).sort((a, b) => a - b);
+    const res = await rpc("dap.run_with_trace", {
+      path: state.activePath,
+      content: $("editor").value,
+      breakpoints: bps,
+    }, "Debugging…");
+    const code = res && typeof res.exit_code === "number" ? res.exit_code : 0;
+    const backend = asString(res && res.debug_backend, "none");
+    const verified = asArray(res && res.verified_breakpoints);
+    const note = asString(res && res.note, "");
+    const stdout = asString(res && res.stdout, "");
+    const stderr = asString(res && res.stderr, "");
+
+    const segments = [
+      { cls: "console-meta", text: `> debug ${state.activePath}  (exit ${code})  backend: ${backend}\n` },
+      { cls: "console-meta", text: `  breakpoints requested: [${bps.join(", ")}]  verified: [${verified.join(", ")}]\n` },
+    ];
+    if (note) segments.push({ cls: "console-meta", text: `  note: ${note}\n` });
+    if (stdout) segments.push(stdout.endsWith("\n") ? stdout : stdout + "\n");
+    if (stderr) segments.push({ cls: "console-err", text: stderr.endsWith("\n") ? stderr : stderr + "\n" });
+    if (!stdout && !stderr) segments.push({ cls: "console-meta", text: "(no output)\n" });
+    writeOutput(segments, true);
+    selectBottomTab("output");
+    toast(code === 0 ? `Debug finished (${backend})` : `Debug exited ${code}`, code === 0 ? "ok" : "err");
   }
 
   async function runPackage() {
@@ -2551,6 +3517,8 @@ dialog.modal::backdrop {
     bindSafe("btn-check", "click", runCheckAndLint, "Check");
     bindSafe("btn-fmt", "click", runFormat, "Format");
     bindSafe("btn-run", "click", runCode, "Run");
+    bindSafe("btn-debug", "click", runDebugWithTrace, "Debug");
+    bindSafe("btn-hover", "click", triggerHover, "Hover");
     bindSafe("btn-package", "click", runPackage, "Package");
     bindSafe("btn-save", "click", () => saveActiveFile(false), "Save");
     bindSafe("btn-refresh-files", "click", refreshFiles, "fs.list");
@@ -2601,21 +3569,108 @@ dialog.modal::backdrop {
     bindSafe("btn-ai-apply", "click", () => runAiFix(true), "Apply Fix");
     bindSafe("btn-diff-apply", "click", () => runAiFix(true), "Apply Fix");
 
-    // Editor input, scroll sync, Tab = 4 spaces, Ctrl+S, Ctrl+Enter
+    // Gutter breakpoint clicks
+    $("editor-gutter").addEventListener("click", (ev) => {
+      const row = ev.target && ev.target.closest ? ev.target.closest(".gutter-line") : null;
+      if (!row) return;
+      const lineNum = parseInt(row.dataset.line, 10);
+      if (lineNum > 0) toggleBreakpoint(lineNum, row);
+    });
+
+    // Editor input, scroll sync, syntax highlight, LSP shortcuts, Tab = 4 spaces, Ctrl+S, Ctrl+Enter
     const ed = $("editor");
-    ed.addEventListener("input", () => {
+    ed.addEventListener("input", (ev) => {
       updateGutter();
+      updateSyntaxHighlight();
       updateCursorStatus();
+      hideHoverCard();
       if (state.activePath) {
         setDirty(ed.value !== state.lastSavedContent);
+        scheduleOutlineRefresh(450);
+        const cur = getCursorPosition();
+        const data = ev && typeof ev.data === "string" ? ev.data : "";
+        if (data === "." || (data === " " && /\bimport $/.test(cur.lineTextBefore))) {
+          triggerAutocomplete(false);
+        } else if (state.acOpen) {
+          if (/[A-Za-z0-9_]$/.test(cur.lineTextBefore)) {
+            triggerAutocomplete(false);
+          } else {
+            hideAutocomplete();
+          }
+        }
       }
     });
     ed.addEventListener("scroll", () => {
-      $("editor-gutter").scrollTop = ed.scrollTop;
+      syncEditorScroll();
+      if (state.acOpen) hideAutocomplete();
     });
-    ed.addEventListener("click", updateCursorStatus);
-    ed.addEventListener("keyup", updateCursorStatus);
+    ed.addEventListener("blur", () => {
+      window.setTimeout(() => hideAutocomplete(), 120);
+    });
+    ed.addEventListener("click", () => {
+      updateCursorStatus();
+      hideAutocomplete();
+    });
+    ed.addEventListener("keyup", (ev) => {
+      updateCursorStatus();
+      if (state.acOpen && (ev.key === "ArrowLeft" || ev.key === "ArrowRight" || ev.key === "Home" || ev.key === "End")) {
+        hideAutocomplete();
+      }
+    });
     ed.addEventListener("keydown", (ev) => {
+      // Autocomplete navigation when open
+      if (state.acOpen) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          state.acIndex = (state.acIndex + 1) % state.acItems.length;
+          renderAutocomplete();
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          state.acIndex = (state.acIndex - 1 + state.acItems.length) % state.acItems.length;
+          renderAutocomplete();
+          return;
+        }
+        if (ev.key === "Enter" || ev.key === "Tab") {
+          ev.preventDefault();
+          const chosen = state.acItems[state.acIndex];
+          if (chosen) applyAutocompleteItem(chosen);
+          return;
+        }
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          hideAutocomplete();
+          return;
+        }
+      }
+
+      if (ev.key === "Escape") {
+        hideHoverCard();
+        return;
+      }
+
+      // Ctrl+Space -> lsp.complete
+      if (ev.ctrlKey && !ev.altKey && (ev.code === "Space" || ev.key === " ")) {
+        ev.preventDefault();
+        triggerAutocomplete(true);
+        return;
+      }
+
+      // F1 or Ctrl+K -> lsp.hover
+      if (ev.key === "F1" || ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k")) {
+        ev.preventDefault();
+        triggerHover().catch((err) => appendOutputError("lsp.hover", err));
+        return;
+      }
+
+      // F12 -> lsp.goto_def
+      if (ev.key === "F12") {
+        ev.preventDefault();
+        triggerGotoDef().catch((err) => appendOutputError("lsp.goto_def", err));
+        return;
+      }
+
       if (ev.key === "Tab") {
         ev.preventDefault();
         const start = ed.selectionStart;
@@ -2635,8 +3690,12 @@ dialog.modal::backdrop {
           ed.selectionEnd = start + 4;
         }
         updateGutter();
+        updateSyntaxHighlight();
         updateCursorStatus();
-        if (state.activePath) setDirty(ed.value !== state.lastSavedContent);
+        if (state.activePath) {
+          setDirty(ed.value !== state.lastSavedContent);
+          scheduleOutlineRefresh(450);
+        }
         return;
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
@@ -2654,6 +3713,9 @@ dialog.modal::backdrop {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && document.activeElement !== ed) {
         ev.preventDefault();
         saveActiveFile(false).catch((err) => appendOutputError("Save", err));
+      } else if (ev.key === "Escape") {
+        hideAutocomplete();
+        hideHoverCard();
       }
     });
   }
@@ -2696,6 +3758,12 @@ mod tests {
             "ai.fix",
             "ai.gen",
             "ai.test",
+            "lsp.complete",
+            "lsp.hover",
+            "lsp.goto_def",
+            "lsp.symbols",
+            "dap.status",
+            "dap.run_with_trace",
         ] {
             assert!(html.contains(method), "missing RPC method: {method}");
         }
@@ -2738,5 +3806,12 @@ mod tests {
         assert!(html.contains("Arreglar con IA"));
         assert!(html.contains("Calculadora"));
         assert!(html.contains("RV32E no-alloc"));
+        assert!(html.contains("id=\"editor-highlight\""));
+        assert!(html.contains("id=\"autocomplete-popup\""));
+        assert!(html.contains("id=\"hover-card\""));
+        assert!(html.contains("id=\"outline-list\""));
+        assert!(html.contains("id=\"dap-status-wrap\""));
+        assert!(html.contains("id=\"btn-debug\""));
+        assert!(html.contains("id=\"btn-hover\""));
     }
 }
