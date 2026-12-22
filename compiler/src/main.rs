@@ -351,6 +351,21 @@ enum Commands {
         subcommand: AiCommands,
     },
 
+    /// Launch U-Lang Studio (local Rust JSON-RPC backend + offline Simple/Pro WebView UI)
+    Studio {
+        /// Workspace root directory (defaults to current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Local loopback port on `127.0.0.1` (`0` chooses a free port automatically)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+
+        /// Do not auto-open the app window on startup
+        #[arg(long)]
+        no_open: bool,
+    },
+
     /// Deploy a packaged app to a target device or emulator
     Deploy {
         /// Deployment target (`android`)
@@ -693,6 +708,7 @@ fn main() -> ExitCode {
             html.as_deref(),
         ),
         Commands::Ai { subcommand } => cmd_ai(subcommand),
+        Commands::Studio { dir, port, no_open } => cmd_studio(dir.as_deref(), port, no_open),
         Commands::Deploy {
             target,
             apk,
@@ -2609,6 +2625,19 @@ fn cmd_ai(subcommand: AiCommands) -> Result<ExitCode, String> {
             }
         }
     }
+}
+
+fn cmd_studio(dir: Option<&Path>, port: u16, no_open: bool) -> Result<ExitCode, String> {
+    let workspace_root = dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config = u_compiler::studio::StudioConfig {
+        workspace_root,
+        port,
+        open_window: !no_open,
+    };
+    u_compiler::studio::serve_studio(config)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_deploy(target: &str, apk: &Path, package_id: Option<&str>) -> Result<ExitCode, String> {

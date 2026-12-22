@@ -23,6 +23,7 @@ pub mod package_manager;
 pub mod packager;
 pub mod parser;
 pub mod semver;
+pub mod studio;
 pub mod type_checker;
 
 use diagnostics::Diagnostic;
