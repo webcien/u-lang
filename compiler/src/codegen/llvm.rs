@@ -36,8 +36,58 @@ enum ConstVal {
     Null,
 }
 
+#[derive(Debug, Clone)]
+pub struct TargetLayout {
+    pub triple: Option<String>,
+    pub datalayout: Option<String>,
+    pub ptr_bits: u32, // 32 or 64
+}
+
+impl TargetLayout {
+    pub fn host_default() -> Self {
+        Self {
+            triple: None,
+            datalayout: None,
+            ptr_bits: 64,
+        }
+    }
+
+    pub fn riscv64_linux() -> Self {
+        Self {
+            triple: Some("riscv64-unknown-linux-musl".to_string()),
+            datalayout: Some("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128".to_string()),
+            ptr_bits: 64,
+        }
+    }
+
+    pub fn riscv32_linux() -> Self {
+        Self {
+            triple: Some("riscv32-unknown-linux-gnu".to_string()),
+            datalayout: Some("e-m:e-p:32:32-i64:64-n32-S128".to_string()),
+            ptr_bits: 32,
+        }
+    }
+
+    pub fn riscv32_freestanding() -> Self {
+        Self {
+            triple: Some("riscv32-unknown-none-elf".to_string()),
+            datalayout: Some("e-m:e-p:32:32-i64:64-n32-S128".to_string()),
+            ptr_bits: 32,
+        }
+    }
+
+    pub fn ptr_bytes(&self) -> u64 {
+        if self.ptr_bits == 32 { 4 } else { 8 }
+    }
+
+    pub fn size_ty(&self) -> &'static str {
+        if self.ptr_bits == 32 { "i32" } else { "i64" }
+    }
+}
+
 pub struct LlvmGenerator<'a> {
     type_info: &'a TypeInfo,
+    layout: TargetLayout,
     type_decls: Vec<String>,
     tuple_types: HashMap<String, String>,
     trait_method_order: HashMap<String, Vec<String>>,
@@ -67,8 +117,13 @@ pub struct LlvmGenerator<'a> {
 
 impl<'a> LlvmGenerator<'a> {
     pub fn new(type_info: &'a TypeInfo) -> Self {
+        Self::with_target_layout(type_info, TargetLayout::host_default())
+    }
+
+    pub fn with_target_layout(type_info: &'a TypeInfo, layout: TargetLayout) -> Self {
         Self {
             type_info,
+            layout,
             type_decls: Vec::new(),
             tuple_types: HashMap::new(),
             trait_method_order: HashMap::new(),
@@ -148,15 +203,23 @@ impl<'a> LlvmGenerator<'a> {
         }
 
         let mut out = String::new();
-        out.push_str("; U-Lang LLVM IR output\n\n");
+        out.push_str("; U-Lang LLVM IR output\n");
+        if let Some(dl) = &self.layout.datalayout {
+            let _ = writeln!(out, "target datalayout = \"{}\"", dl);
+        }
+        if let Some(triple) = &self.layout.triple {
+            let _ = writeln!(out, "target triple = \"{}\"", triple);
+        }
+        out.push('\n');
+        let size_ty = self.layout.size_ty();
         out.push_str("declare i32 @printf(ptr, ...)\n");
         out.push_str("declare i32 @puts(ptr)\n");
-        out.push_str("declare ptr @malloc(i64)\n");
+        let _ = writeln!(out, "declare ptr @malloc({})", size_ty);
         out.push_str("declare void @free(ptr)\n");
-        out.push_str("declare i64 @strlen(ptr)\n");
-        out.push_str("declare ptr @memcpy(ptr, ptr, i64)\n");
+        let _ = writeln!(out, "declare {} @strlen(ptr)", size_ty);
+        let _ = writeln!(out, "declare ptr @memcpy(ptr, ptr, {})", size_ty);
         if self.uses_snprintf {
-            out.push_str("declare i32 @snprintf(ptr, i64, ptr, ...)\n");
+            let _ = writeln!(out, "declare i32 @snprintf(ptr, {}, ptr, ...)", size_ty);
         }
         for ext in &self.extern_decls {
             out.push_str(ext);
@@ -386,15 +449,82 @@ impl<'a> LlvmGenerator<'a> {
         name
     }
 
-    fn llvm_type_size(ty: &Type) -> u64 {
+    fn size_ast_type(&self) -> Type {
+        if self.layout.ptr_bits == 32 {
+            Type::I32
+        } else {
+            Type::I64
+        }
+    }
+
+    fn vec_header_ty(&self) -> String {
+        let size_ty = self.layout.size_ty();
+        format!("{{ ptr, {}, {} }}", size_ty, size_ty)
+    }
+
+    fn vec_header_bytes(&self) -> u64 {
+        3 * self.layout.ptr_bytes()
+    }
+
+    fn llvm_type_size(&self, ty: &Type) -> u64 {
         match ty {
             Type::I32 => 4,
             Type::I64 => 8,
             Type::F64 => 8,
             Type::Bool => 1,
             Type::Void => 0,
-            _ => 8,
+            Type::Str
+            | Type::OwnedStr
+            | Type::Ptr
+            | Type::Box(_)
+            | Type::Vec(_)
+            | Type::HashMap(_, _)
+            | Type::Future(_)
+            | Type::Ref { .. }
+            | Type::Named(_)
+            | Type::Generic { .. }
+            | Type::ActorRef(_)
+            | Type::Function { .. }
+            | Type::Tuple(_)
+            | Type::DynTrait(_) => self.layout.ptr_bytes(),
         }
+    }
+
+    fn llvm_type_align(&self, ty: &Type) -> u64 {
+        match ty {
+            Type::I32 => 4,
+            Type::I64 | Type::F64 => 8,
+            Type::Bool | Type::Void => 1,
+            Type::Str
+            | Type::OwnedStr
+            | Type::Ptr
+            | Type::Box(_)
+            | Type::Vec(_)
+            | Type::HashMap(_, _)
+            | Type::Future(_)
+            | Type::Ref { .. }
+            | Type::Named(_)
+            | Type::Generic { .. }
+            | Type::ActorRef(_)
+            | Type::Function { .. }
+            | Type::Tuple(_)
+            | Type::DynTrait(_) => self.layout.ptr_bytes(),
+        }
+    }
+
+    fn aligned_aggregate_size(&self, tys: &[Type]) -> u64 {
+        let mut offset: u64 = 0;
+        let mut max_align: u64 = 1;
+        for ty in tys {
+            let align = self.llvm_type_align(ty);
+            let size = self.llvm_type_size(ty);
+            if align > max_align {
+                max_align = align;
+            }
+            offset = (offset + align - 1) & !(align - 1);
+            offset += size;
+        }
+        (offset + max_align - 1) & !(max_align - 1)
     }
 
     fn llvm_type(ty: &Type) -> &'static str {
@@ -845,20 +975,23 @@ impl<'a> LlvmGenerator<'a> {
         self.current_ret_type = Type::ActorRef(a.name.clone());
         self.current_is_main_void = false;
 
-        let mut total_size: u64 = 0;
+        let mut field_tys: Vec<Type> = Vec::with_capacity(a.state_vars.len());
         for (i, sv) in a.state_vars.iter().enumerate() {
             let sv_ty = actor_info
                 .as_ref()
                 .and_then(|ai| ai.state_vars.get(i).map(|(_, t, _)| t.clone()))
                 .or_else(|| sv.ty.clone())
                 .unwrap_or_else(|| self.expr_type(&sv.initializer));
-            total_size += Self::llvm_type_size(&sv_ty);
+            field_tys.push(sv_ty);
         }
+        let total_size = self.aligned_aggregate_size(&field_tys);
+        let size_ty = self.layout.size_ty();
         let self_ptr = self.next_tmp();
         self.emit_line(format!(
-            "{} = call ptr @malloc(i64 {})",
+            "{} = call ptr @malloc({} {})",
             self_ptr,
-            total_size.max(8)
+            size_ty,
+            total_size.max(self.layout.ptr_bytes())
         ));
 
         for (i, sv) in a.state_vars.iter().enumerate() {
@@ -1119,7 +1252,9 @@ impl<'a> LlvmGenerator<'a> {
                     let (val, val_ty) = self.gen_expr(value);
                     let (target_val, target_ty) = self.gen_expr(idx_target);
                     let (idx_val, idx_ty) = self.gen_expr(index);
-                    let idx_i64 = self.coerce_value(&idx_val, &idx_ty, &Type::I64);
+                    let size_ty = self.layout.size_ty();
+                    let size_ast = self.size_ast_type();
+                    let idx_sz = self.coerce_value(&idx_val, &idx_ty, &size_ast);
                     let elem_ty = match Self::unwrap_ref_type(&target_ty) {
                         Type::Vec(inner) => (**inner).clone(),
                         _ => self.expr_type(target),
@@ -1128,8 +1263,8 @@ impl<'a> LlvmGenerator<'a> {
                         let elem_llvm = Self::llvm_type(&elem_ty);
                         let gep = self.next_tmp();
                         self.emit_line(format!(
-                            "{} = getelementptr inbounds {}, ptr {}, i64 {}",
-                            gep, elem_llvm, target_val, idx_i64
+                            "{} = getelementptr inbounds {}, ptr {}, {} {}",
+                            gep, elem_llvm, target_val, size_ty, idx_sz
                         ));
                         let coerced = self.coerce_value(&val, &val_ty, &elem_ty);
                         self.emit_line(format!("store {} {}, ptr {}", elem_llvm, coerced, gep));
@@ -1311,26 +1446,28 @@ impl<'a> LlvmGenerator<'a> {
                     .unwrap_or(Type::I32);
                 let elem_llvm = Self::llvm_type(&elem_ty);
 
-                // Vec header layout: { ptr data, i64 len, i64 cap }
+                let size_ty = self.layout.size_ty();
+                let vec_hdr = self.vec_header_ty();
+                // Vec header layout: { ptr data, <size_ty> len, <size_ty> cap }
                 let data_gep = self.next_tmp();
                 self.emit_line(format!(
-                    "{} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {}, i32 0, i32 0",
-                    data_gep, iter_val
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 0",
+                    data_gep, vec_hdr, iter_val
                 ));
                 let data_ptr = self.next_tmp();
                 self.emit_line(format!("{} = load ptr, ptr {}", data_ptr, data_gep));
 
                 let len_gep = self.next_tmp();
                 self.emit_line(format!(
-                    "{} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {}, i32 0, i32 1",
-                    len_gep, iter_val
+                    "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 1",
+                    len_gep, vec_hdr, iter_val
                 ));
                 let len_val = self.next_tmp();
-                self.emit_line(format!("{} = load i64, ptr {}", len_val, len_gep));
+                self.emit_line(format!("{} = load {}, ptr {}", len_val, size_ty, len_gep));
 
                 self.scopes.push(HashMap::new());
-                let idx_addr = self.alloc_typed_slot("foreach.idx", "i64");
-                self.emit_line(format!("store i64 0, ptr {}", idx_addr));
+                let idx_addr = self.alloc_typed_slot("foreach.idx", size_ty);
+                self.emit_line(format!("store {} 0, ptr {}", size_ty, idx_addr));
                 let elem_addr = self.alloc_local(variable, &elem_ty);
 
                 let cond_lbl = self.next_label("foreach.cond");
@@ -1342,9 +1479,9 @@ impl<'a> LlvmGenerator<'a> {
 
                 self.emit_label(&cond_lbl);
                 let cur = self.next_tmp();
-                self.emit_line(format!("{} = load i64, ptr {}", cur, idx_addr));
+                self.emit_line(format!("{} = load {}, ptr {}", cur, size_ty, idx_addr));
                 let cmp = self.next_tmp();
-                self.emit_line(format!("{} = icmp slt i64 {}, {}", cmp, cur, len_val));
+                self.emit_line(format!("{} = icmp slt {} {}, {}", cmp, size_ty, cur, len_val));
                 self.emit_line(format!(
                     "br i1 {}, label %{}, label %{}",
                     cmp, body_lbl, after_lbl
@@ -1354,8 +1491,8 @@ impl<'a> LlvmGenerator<'a> {
                 if elem_ty != Type::Void {
                     let elem_gep = self.next_tmp();
                     self.emit_line(format!(
-                        "{} = getelementptr inbounds {}, ptr {}, i64 {}",
-                        elem_gep, elem_llvm, data_ptr, cur
+                        "{} = getelementptr inbounds {}, ptr {}, {} {}",
+                        elem_gep, elem_llvm, data_ptr, size_ty, cur
                     ));
                     let elem_val = self.next_tmp();
                     self.emit_line(format!(
@@ -1383,10 +1520,10 @@ impl<'a> LlvmGenerator<'a> {
 
                 self.emit_label(&step_lbl);
                 let cur2 = self.next_tmp();
-                self.emit_line(format!("{} = load i64, ptr {}", cur2, idx_addr));
+                self.emit_line(format!("{} = load {}, ptr {}", cur2, size_ty, idx_addr));
                 let next_val = self.next_tmp();
-                self.emit_line(format!("{} = add i64 {}, 1", next_val, cur2));
-                self.emit_line(format!("store i64 {}, ptr {}", next_val, idx_addr));
+                self.emit_line(format!("{} = add {} {}, 1", next_val, size_ty, cur2));
+                self.emit_line(format!("store {} {}, ptr {}", size_ty, next_val, idx_addr));
                 self.emit_line(format!("br label %{}", cond_lbl));
 
                 self.emit_label(&after_lbl);
@@ -2173,7 +2310,11 @@ impl<'a> LlvmGenerator<'a> {
                     .cloned()
                     .unwrap_or(Type::Ptr);
                 let ptr_tmp = self.next_tmp();
-                self.emit_line(format!("{} = call ptr @malloc(i64 8)", ptr_tmp));
+                self.emit_line(format!(
+                    "{} = call ptr @malloc({} 8)",
+                    ptr_tmp,
+                    self.layout.size_ty()
+                ));
                 if let Some(arg) = args.first() {
                     let (val, arg_ty) = self.gen_expr(arg);
                     if arg_ty != Type::Void {
@@ -2194,12 +2335,15 @@ impl<'a> LlvmGenerator<'a> {
                     .get(&node_id)
                     .cloned()
                     .unwrap_or(Type::Ptr);
+                let size_ty = self.layout.size_ty();
+                let vec_hdr = self.vec_header_ty();
+                let hdr_bytes = self.vec_header_bytes();
                 let ptr_tmp = self.next_tmp();
-                self.emit_line(format!("{} = call ptr @malloc(i64 24)", ptr_tmp));
                 self.emit_line(format!(
-                    "store {{ ptr, i64, i64 }} zeroinitializer, ptr {}",
-                    ptr_tmp
+                    "{} = call ptr @malloc({} {})",
+                    ptr_tmp, size_ty, hdr_bytes
                 ));
+                self.emit_line(format!("store {} zeroinitializer, ptr {}", vec_hdr, ptr_tmp));
                 return (ptr_tmp, ret_ty);
             }
             "drop" => {
@@ -2220,21 +2364,27 @@ impl<'a> LlvmGenerator<'a> {
                     ("%g", c, "double")
                 };
                 let (fmt_ptr, _) = self.intern_string(fmt);
+                let size_ty = self.layout.size_ty();
                 let len_tmp = self.next_tmp();
                 self.emit_line(format!(
-                    "{} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr null, i64 0, ptr {}, {} {})",
-                    len_tmp, fmt_ptr, llvm_ty, coerced
+                    "{} = call i32 (ptr, {}, ptr, ...) @snprintf(ptr null, {} 0, ptr {}, {} {})",
+                    len_tmp, size_ty, size_ty, fmt_ptr, llvm_ty, coerced
                 ));
-                let len64 = self.next_tmp();
-                self.emit_line(format!("{} = sext i32 {} to i64", len64, len_tmp));
+                let len_sz = if size_ty == "i64" {
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!("{} = sext i32 {} to i64", tmp, len_tmp));
+                    tmp
+                } else {
+                    len_tmp
+                };
                 let sz = self.next_tmp();
-                self.emit_line(format!("{} = add i64 {}, 1", sz, len64));
+                self.emit_line(format!("{} = add {} {}, 1", sz, size_ty, len_sz));
                 let buf = self.next_tmp();
-                self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, sz));
+                self.emit_line(format!("{} = call ptr @malloc({} {})", buf, size_ty, sz));
                 let _w = self.next_tmp();
                 self.emit_line(format!(
-                    "{} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {}, i64 {}, ptr {}, {} {})",
-                    _w, buf, sz, fmt_ptr, llvm_ty, coerced
+                    "{} = call i32 (ptr, {}, ptr, ...) @snprintf(ptr {}, {} {}, ptr {}, {} {})",
+                    _w, size_ty, buf, size_ty, sz, fmt_ptr, llvm_ty, coerced
                 ));
                 return (buf, Type::OwnedStr);
             }
@@ -2495,9 +2645,14 @@ impl<'a> LlvmGenerator<'a> {
         if let Some(p_expr) = payload {
             let (pval, pval_ty) = self.gen_expr(p_expr);
             let target_ty = expected_payload.unwrap_or_else(|| pval_ty.clone());
-            let size = Self::llvm_type_size(&target_ty).max(1);
+            let size = self.llvm_type_size(&target_ty).max(1);
             let heap_ptr = self.next_tmp();
-            self.emit_line(format!("{} = call ptr @malloc(i64 {})", heap_ptr, size));
+            self.emit_line(format!(
+                "{} = call ptr @malloc({} {})",
+                heap_ptr,
+                self.layout.size_ty(),
+                size
+            ));
             if target_ty != Type::Void {
                 let coerced = self.coerce_value(&pval, &pval_ty, &target_ty);
                 self.emit_line(format!(
@@ -2864,7 +3019,9 @@ impl<'a> LlvmGenerator<'a> {
     ) -> (String, Type) {
         let (target_val, target_ty) = self.gen_expr(target);
         let (idx_val, idx_ty) = self.gen_expr(index);
-        let idx_i64 = self.coerce_value(&idx_val, &idx_ty, &Type::I64);
+        let size_ty = self.layout.size_ty();
+        let size_ast = self.size_ast_type();
+        let idx_sz = self.coerce_value(&idx_val, &idx_ty, &size_ast);
         let elem_ty = match Self::unwrap_ref_type(&target_ty) {
             Type::Vec(inner) => (**inner).clone(),
             _ => self.expr_type(expr),
@@ -2872,8 +3029,8 @@ impl<'a> LlvmGenerator<'a> {
         let elem_llvm = Self::llvm_type(&elem_ty);
         let gep = self.next_tmp();
         self.emit_line(format!(
-            "{} = getelementptr inbounds {}, ptr {}, i64 {}",
-            gep, elem_llvm, target_val, idx_i64
+            "{} = getelementptr inbounds {}, ptr {}, {} {}",
+            gep, elem_llvm, target_val, size_ty, idx_sz
         ));
         if elem_ty == Type::Void {
             ("".to_string(), Type::Void)
@@ -2894,11 +3051,12 @@ impl<'a> LlvmGenerator<'a> {
                 }
             }
             let (sym, len) = self.intern_string(&lit);
+            let size_ty = self.layout.size_ty();
             let buf = self.next_tmp();
-            self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, len));
+            self.emit_line(format!("{} = call ptr @malloc({} {})", buf, size_ty, len));
             self.emit_line(format!(
-                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
-                buf, sym, len
+                "call ptr @memcpy(ptr {}, ptr {}, {} {})",
+                buf, sym, size_ty, len
             ));
             return (buf, Type::OwnedStr);
         }
@@ -2962,37 +3120,47 @@ impl<'a> LlvmGenerator<'a> {
         } else {
             format!("ptr {}, {}", fmt_sym, fmt_args.join(", "))
         };
+        let size_ty = self.layout.size_ty();
         let needed_i32 = self.next_tmp();
         self.emit_line(format!(
-            "{} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr null, i64 0, {})",
-            needed_i32, call_args
+            "{} = call i32 (ptr, {}, ptr, ...) @snprintf(ptr null, {} 0, {})",
+            needed_i32, size_ty, size_ty, call_args
         ));
-        let needed_i64 = self.next_tmp();
-        self.emit_line(format!("{} = sext i32 {} to i64", needed_i64, needed_i32));
+        let needed_sz = if size_ty == "i64" {
+            let tmp = self.next_tmp();
+            self.emit_line(format!("{} = sext i32 {} to i64", tmp, needed_i32));
+            tmp
+        } else {
+            needed_i32
+        };
         let buf_size = self.next_tmp();
-        self.emit_line(format!("{} = add i64 {}, 1", buf_size, needed_i64));
+        self.emit_line(format!("{} = add {} {}, 1", buf_size, size_ty, needed_sz));
         let buf = self.next_tmp();
-        self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, buf_size));
+        self.emit_line(format!(
+            "{} = call ptr @malloc({} {})",
+            buf, size_ty, buf_size
+        ));
         let written = self.next_tmp();
         self.emit_line(format!(
-            "{} = call i32 (ptr, i64, ptr, ...) @snprintf(ptr {}, i64 {}, {})",
-            written, buf, buf_size, call_args
+            "{} = call i32 (ptr, {}, ptr, ...) @snprintf(ptr {}, {} {}, {})",
+            written, size_ty, buf, size_ty, buf_size, call_args
         ));
         (buf, Type::OwnedStr)
     }
 
     fn gen_string_from(&mut self, args: &[Expression]) -> (String, Type) {
         if let Some(arg) = args.first() {
+            let size_ty = self.layout.size_ty();
             let (s_val, _) = self.gen_expr(arg);
             let len = self.next_tmp();
-            self.emit_line(format!("{} = call i64 @strlen(ptr {})", len, s_val));
+            self.emit_line(format!("{} = call {} @strlen(ptr {})", len, size_ty, s_val));
             let len1 = self.next_tmp();
-            self.emit_line(format!("{} = add i64 {}, 1", len1, len));
+            self.emit_line(format!("{} = add {} {}, 1", len1, size_ty, len));
             let buf = self.next_tmp();
-            self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, len1));
+            self.emit_line(format!("{} = call ptr @malloc({} {})", buf, size_ty, len1));
             self.emit_line(format!(
-                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
-                buf, s_val, len1
+                "call ptr @memcpy(ptr {}, ptr {}, {} {})",
+                buf, s_val, size_ty, len1
             ));
             (buf, Type::OwnedStr)
         } else {
@@ -3009,13 +3177,22 @@ impl<'a> LlvmGenerator<'a> {
             .cloned()
             .unwrap_or(Type::I64);
         if let Some(arg) = args.first() {
+            let size_ty = self.layout.size_ty();
             let (s_val, _) = self.gen_expr(arg);
             let len = self.next_tmp();
-            self.emit_line(format!("{} = call i64 @strlen(ptr {})", len, s_val));
+            self.emit_line(format!("{} = call {} @strlen(ptr {})", len, size_ty, s_val));
             if target_ty == Type::I32 {
+                if size_ty == "i64" {
+                    let res = self.next_tmp();
+                    self.emit_line(format!("{} = trunc i64 {} to i32", res, len));
+                    (res, Type::I32)
+                } else {
+                    (len, Type::I32)
+                }
+            } else if size_ty == "i32" {
                 let res = self.next_tmp();
-                self.emit_line(format!("{} = trunc i64 {} to i32", res, len));
-                (res, Type::I32)
+                self.emit_line(format!("{} = zext i32 {} to i64", res, len));
+                (res, Type::I64)
             } else {
                 (len, Type::I64)
             }
@@ -3026,32 +3203,33 @@ impl<'a> LlvmGenerator<'a> {
 
     fn gen_string_concat(&mut self, args: &[Expression]) -> (String, Type) {
         if args.len() >= 2 {
+            let size_ty = self.layout.size_ty();
             let (a_val, _) = self.gen_expr(&args[0]);
             let (b_val, _) = self.gen_expr(&args[1]);
             let la = self.next_tmp();
-            self.emit_line(format!("{} = call i64 @strlen(ptr {})", la, a_val));
+            self.emit_line(format!("{} = call {} @strlen(ptr {})", la, size_ty, a_val));
             let lb = self.next_tmp();
-            self.emit_line(format!("{} = call i64 @strlen(ptr {})", lb, b_val));
+            self.emit_line(format!("{} = call {} @strlen(ptr {})", lb, size_ty, b_val));
             let sum = self.next_tmp();
-            self.emit_line(format!("{} = add i64 {}, {}", sum, la, lb));
+            self.emit_line(format!("{} = add {} {}, {}", sum, size_ty, la, lb));
             let total = self.next_tmp();
-            self.emit_line(format!("{} = add i64 {}, 1", total, sum));
+            self.emit_line(format!("{} = add {} {}, 1", total, size_ty, sum));
             let buf = self.next_tmp();
-            self.emit_line(format!("{} = call ptr @malloc(i64 {})", buf, total));
+            self.emit_line(format!("{} = call ptr @malloc({} {})", buf, size_ty, total));
             self.emit_line(format!(
-                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
-                buf, a_val, la
+                "call ptr @memcpy(ptr {}, ptr {}, {} {})",
+                buf, a_val, size_ty, la
             ));
             let dst2 = self.next_tmp();
             self.emit_line(format!(
-                "{} = getelementptr inbounds i8, ptr {}, i64 {}",
-                dst2, buf, la
+                "{} = getelementptr inbounds i8, ptr {}, {} {}",
+                dst2, buf, size_ty, la
             ));
             let lb1 = self.next_tmp();
-            self.emit_line(format!("{} = add i64 {}, 1", lb1, lb));
+            self.emit_line(format!("{} = add {} {}, 1", lb1, size_ty, lb));
             self.emit_line(format!(
-                "call ptr @memcpy(ptr {}, ptr {}, i64 {})",
-                dst2, b_val, lb1
+                "call ptr @memcpy(ptr {}, ptr {}, {} {})",
+                dst2, b_val, size_ty, lb1
             ));
             (buf, Type::OwnedStr)
         } else {
@@ -3097,15 +3275,14 @@ impl<'a> LlvmGenerator<'a> {
 
         // Capture outer values BEFORE saving function state.
         let env_ptr = if !captures.is_empty() {
-            let mut env_size: u64 = 0;
-            for (_, t) in &captures {
-                env_size += Self::llvm_type_size(t);
-            }
+            let cap_tys: Vec<Type> = captures.iter().map(|(_, t)| t.clone()).collect();
+            let env_size = self.aligned_aggregate_size(&cap_tys);
             let ptr = self.next_tmp();
             self.emit_line(format!(
-                "{} = call ptr @malloc(i64 {})",
+                "{} = call ptr @malloc({} {})",
                 ptr,
-                env_size.max(8)
+                self.layout.size_ty(),
+                env_size.max(self.layout.ptr_bytes())
             ));
             for (i, (cname, cty)) in captures.iter().enumerate() {
                 let cval = if let Some((addr, local_ty)) = self.lookup_local(cname) {
@@ -4005,6 +4182,183 @@ async fn main_async() -> i32 {
         assert!(
             !ir.contains("; unsupported: await"),
             "unexpected unsupported await:\n{}",
+            ir
+        );
+    }
+
+    fn compile_with_layout(src: &str, layout: super::TargetLayout) -> String {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize().expect("tokenize failed");
+        let mut parser = crate::parser::Parser::new(tokens);
+        let program = parser.parse().expect("parse failed");
+        let type_info = crate::type_checker::TypeChecker::new()
+            .check(&program)
+            .expect("type check failed");
+        super::LlvmGenerator::with_target_layout(&type_info, layout).generate(&program)
+    }
+
+    #[test]
+    fn emits_riscv32_freestanding_layout_and_sizes() {
+        let src = r#"
+fn make_and_sum() -> i32 {
+    let v = vec_new<i32>();
+    var total: i32 = 0;
+    for x in v {
+        total = total + x;
+    }
+    let s = string_from("rv32");
+    let _len = string_len(&s);
+    let _msg = f"sum={total}";
+    return total;
+}
+"#;
+        let ir = compile_with_layout(src, super::TargetLayout::riscv32_freestanding());
+        assert!(
+            ir.contains("target triple = \"riscv32-unknown-none-elf\""),
+            "missing rv32 triple:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("target datalayout = \"e-m:e-p:32:32-i64:64-n32-S128\""),
+            "missing rv32 datalayout:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare ptr @malloc(i32)"),
+            "missing i32 malloc decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare i32 @strlen(ptr)"),
+            "missing i32 strlen decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare ptr @memcpy(ptr, ptr, i32)"),
+            "missing i32 memcpy decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare i32 @snprintf(ptr, i32, ptr, ...)"),
+            "missing i32 snprintf decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("call ptr @malloc(i32 12)"),
+            "missing 12-byte Vec allocation:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("store { ptr, i32, i32 } zeroinitializer, ptr"),
+            "missing {{ ptr, i32, i32 }} Vec header init:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("getelementptr inbounds { ptr, i32, i32 }, ptr"),
+            "missing {{ ptr, i32, i32 }} foreach header GEP:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("alloca i32"),
+            "missing i32 foreach index alloca:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("@malloc(i64"),
+            "unexpected i64 malloc in rv32 IR:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("call i64 @strlen("),
+            "unexpected i64 strlen call in rv32 IR:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("sext i32"),
+            "unexpected sext i32 in rv32 IR:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_riscv64_linux_layout_and_sizes() {
+        let src = r#"
+fn make_and_sum() -> i32 {
+    let v = vec_new<i32>();
+    var total: i32 = 0;
+    for x in v {
+        total = total + x;
+    }
+    let s = string_from("rv64");
+    let _len = string_len(&s);
+    return total;
+}
+"#;
+        let ir = compile_with_layout(src, super::TargetLayout::riscv64_linux());
+        assert!(
+            ir.contains("target triple = \"riscv64-unknown-linux-musl\""),
+            "missing rv64 triple:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("target datalayout = \"e-m:e-p:64:64-i64:64-i128:128-n32:64-S128\""),
+            "missing rv64 datalayout:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare ptr @malloc(i64)"),
+            "missing i64 malloc decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare i64 @strlen(ptr)"),
+            "missing i64 strlen decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare ptr @memcpy(ptr, ptr, i64)"),
+            "missing i64 memcpy decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("call ptr @malloc(i64 24)"),
+            "missing 24-byte Vec allocation:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("store { ptr, i64, i64 } zeroinitializer, ptr"),
+            "missing {{ ptr, i64, i64 }} Vec header init:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn host_default_omits_target_headers_and_preserves_64bit_decls() {
+        let src = r#"
+fn main() {
+    let v = vec_new<i32>();
+    let _v = v;
+}
+"#;
+        let ir = compile_with_layout(src, super::TargetLayout::host_default());
+        assert!(
+            !ir.contains("target triple ="),
+            "host_default should omit target triple:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("target datalayout ="),
+            "host_default should omit target datalayout:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("declare ptr @malloc(i64)"),
+            "missing i64 malloc decl:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("call ptr @malloc(i64 24)"),
+            "missing 24-byte Vec allocation:\n{}",
             ir
         );
     }

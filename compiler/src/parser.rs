@@ -19,6 +19,9 @@ pub struct Parser {
     pending_gt: bool,
     enabled_features: HashSet<String>,
     target_os: String,
+    target_arch: String,
+    target_pointer_width: String,
+    target_env: String,
 }
 
 impl Parser {
@@ -35,12 +38,30 @@ impl Parser {
             pending_gt: false,
             enabled_features: HashSet::new(),
             target_os: default_target_os().to_string(),
+            target_arch: default_target_arch().to_string(),
+            target_pointer_width: default_target_pointer_width().to_string(),
+            target_env: default_target_env().to_string(),
         }
     }
 
     pub fn with_cfg(mut self, features: HashSet<String>, target_os: impl Into<String>) -> Self {
         self.enabled_features = features;
         self.target_os = target_os.into();
+        if self.target_os == "wasm" && self.target_env == default_target_env() {
+            self.target_env = "wasm".to_string();
+        }
+        self
+    }
+
+    pub fn with_target_meta(
+        mut self,
+        target_arch: impl Into<String>,
+        target_pointer_width: impl Into<String>,
+        target_env: impl Into<String>,
+    ) -> Self {
+        self.target_arch = target_arch.into();
+        self.target_pointer_width = target_pointer_width.into();
+        self.target_env = target_env.into();
         self
     }
 
@@ -59,9 +80,15 @@ impl Parser {
         while !self.is_at_end() {
             let cfgs = self.parse_cfg_attributes()?;
             let decl = self.parse_declaration()?;
-            let active = cfgs
-                .iter()
-                .all(|cfg| cfg.eval(&self.enabled_features, &self.target_os));
+            let active = cfgs.iter().all(|cfg| {
+                cfg.eval_with_target(
+                    &self.enabled_features,
+                    &self.target_os,
+                    &self.target_arch,
+                    &self.target_pointer_width,
+                    &self.target_env,
+                )
+            });
             if active {
                 declarations.push(decl);
             }
@@ -241,7 +268,7 @@ impl Parser {
 
     fn parse_cfg_expr(&mut self) -> Result<CfgExpr, Diagnostic> {
         let (pred, span) = self.expect_ident(
-            "expected cfg predicate ('feature', 'target_os', 'not', 'all', or 'any')",
+            "expected cfg predicate ('feature', 'target_os', 'target_arch', 'target_pointer_width', 'target_env', 'not', 'all', or 'any')",
         )?;
         match pred.as_str() {
             "feature" => {
@@ -253,6 +280,26 @@ impl Parser {
                 self.expect(&TokenKind::Eq, "expected '=' after 'target_os' in cfg")?;
                 let val = self.expect_string("expected target OS string after 'target_os ='")?;
                 Ok(CfgExpr::TargetOs(val))
+            }
+            "target_arch" => {
+                self.expect(&TokenKind::Eq, "expected '=' after 'target_arch' in cfg")?;
+                let val = self.expect_string("expected target arch string after 'target_arch ='")?;
+                Ok(CfgExpr::TargetArch(val))
+            }
+            "target_pointer_width" => {
+                self.expect(
+                    &TokenKind::Eq,
+                    "expected '=' after 'target_pointer_width' in cfg",
+                )?;
+                let val = self.expect_string(
+                    "expected target pointer width string after 'target_pointer_width ='",
+                )?;
+                Ok(CfgExpr::TargetPointerWidth(val))
+            }
+            "target_env" => {
+                self.expect(&TokenKind::Eq, "expected '=' after 'target_env' in cfg")?;
+                let val = self.expect_string("expected target env string after 'target_env ='")?;
+                Ok(CfgExpr::TargetEnv(val))
             }
             "not" => {
                 self.expect(&TokenKind::LParen, "expected '(' after 'not' in cfg")?;
@@ -290,7 +337,7 @@ impl Parser {
             other => Err(Diagnostic::error(
                 "E0101",
                 format!(
-                    "unknown cfg predicate '{}'; expected 'feature', 'target_os', 'not', 'all', or 'any'",
+                    "unknown cfg predicate '{}'; expected 'feature', 'target_os', 'target_arch', 'target_pointer_width', 'target_env', 'not', 'all', or 'any'",
                     other
                 ),
                 Some(span),
@@ -2448,6 +2495,9 @@ impl Parser {
                         let mut sub = Parser::with_start_id(inner_tokens, self.next_id);
                         sub.enabled_features = self.enabled_features.clone();
                         sub.target_os = self.target_os.clone();
+                        sub.target_arch = self.target_arch.clone();
+                        sub.target_pointer_width = self.target_pointer_width.clone();
+                        sub.target_env = self.target_env.clone();
                         let expr = sub.parse_expression().map_err(|e| {
                             Diagnostic::error(
                                 "E0109",
@@ -2960,5 +3010,51 @@ mod tests {
         "#;
         let bad_tokens = Lexer::new(bad_inactive).tokenize().unwrap();
         assert!(Parser::new(bad_tokens).parse().is_err());
+    }
+
+    #[test]
+    fn test_parse_cfg_target_meta() {
+        let src = r#"
+            #[cfg(all(target_arch = "riscv32", target_pointer_width = "32", target_env = "freestanding"))]
+            fn rv32_bare() -> i32 { return 32; }
+
+            #[cfg(all(target_arch = "riscv64", target_pointer_width = "64"))]
+            fn rv64_only() -> i32 { return 64; }
+
+            #[cfg(not(target_env = "linux"))]
+            fn non_linux() -> i32 { return 1; }
+        "#;
+
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens)
+            .with_cfg(HashSet::new(), "none")
+            .with_target_meta("riscv32", "32", "freestanding")
+            .parse()
+            .unwrap();
+        let names: Vec<String> = prog
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Declaration::Function(f) => Some(f.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["rv32_bare", "non_linux"]);
+
+        let tokens2 = Lexer::new(src).tokenize().unwrap();
+        let prog2 = Parser::new(tokens2)
+            .with_cfg(HashSet::new(), "linux")
+            .with_target_meta("riscv64", "64", "linux")
+            .parse()
+            .unwrap();
+        let names2: Vec<String> = prog2
+            .declarations
+            .iter()
+            .filter_map(|d| match d {
+                Declaration::Function(f) => Some(f.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names2, vec!["rv64_only"]);
     }
 }

@@ -16,6 +16,9 @@ pub struct ModuleLoader {
     auto_discover_packages: bool,
     enabled_features: HashSet<String>,
     target_os: String,
+    target_arch: String,
+    target_pointer_width: String,
+    target_env: String,
     cfg_explicit: bool,
     visited: HashSet<PathBuf>,
     visiting: HashSet<PathBuf>,
@@ -45,6 +48,9 @@ impl ModuleLoader {
             auto_discover_packages: false,
             enabled_features: HashSet::new(),
             target_os: crate::ast::default_target_os().to_string(),
+            target_arch: crate::ast::default_target_arch().to_string(),
+            target_pointer_width: crate::ast::default_target_pointer_width().to_string(),
+            target_env: crate::ast::default_target_env().to_string(),
             cfg_explicit: false,
             visited: HashSet::new(),
             visiting: HashSet::new(),
@@ -57,7 +63,22 @@ impl ModuleLoader {
     pub fn with_cfg(mut self, features: HashSet<String>, target_os: impl Into<String>) -> Self {
         self.enabled_features = features;
         self.target_os = target_os.into();
+        if self.target_os == "wasm" && self.target_env == crate::ast::default_target_env() {
+            self.target_env = "wasm".to_string();
+        }
         self.cfg_explicit = true;
+        self
+    }
+
+    pub fn with_target_meta(
+        mut self,
+        target_arch: String,
+        target_pointer_width: String,
+        target_env: String,
+    ) -> Self {
+        self.target_arch = target_arch;
+        self.target_pointer_width = target_pointer_width;
+        self.target_env = target_env;
         self
     }
 
@@ -129,7 +150,12 @@ impl ModuleLoader {
         let tokens = Lexer::new(source).tokenize().map_err(|d| vec![d])?;
         let tokens = crate::macro_expander::expand_tokens(tokens, &mut self.macros)?;
         let mut parser = Parser::with_start_id(tokens, self.next_id)
-            .with_cfg(self.enabled_features.clone(), self.target_os.clone());
+            .with_cfg(self.enabled_features.clone(), self.target_os.clone())
+            .with_target_meta(
+                self.target_arch.clone(),
+                self.target_pointer_width.clone(),
+                self.target_env.clone(),
+            );
         let root_prog = parser.parse().map_err(|d| vec![d])?;
         self.next_id = parser.next_node_id();
 
@@ -214,7 +240,12 @@ impl ModuleLoader {
         let tokens = Lexer::new(&source).tokenize().map_err(|d| vec![d])?;
         let tokens = crate::macro_expander::expand_tokens(tokens, &mut self.macros)?;
         let mut parser = Parser::with_start_id(tokens, self.next_id)
-            .with_cfg(self.enabled_features.clone(), self.target_os.clone());
+            .with_cfg(self.enabled_features.clone(), self.target_os.clone())
+            .with_target_meta(
+                self.target_arch.clone(),
+                self.target_pointer_width.clone(),
+                self.target_env.clone(),
+            );
         let prog = parser.parse().map_err(|d| vec![d])?;
         self.next_id = parser.next_node_id();
 

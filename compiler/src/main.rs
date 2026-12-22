@@ -78,6 +78,10 @@ enum Commands {
         /// Disable the incremental build cache
         #[arg(long)]
         no_cache: bool,
+
+        /// Static heap size in bytes for bare-metal freestanding targets (e.g. `4096` or `0`)
+        #[arg(long)]
+        heap_bytes: Option<usize>,
     },
 
     /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
@@ -529,6 +533,7 @@ fn main() -> ExitCode {
             features,
             no_default_features,
             no_cache,
+            heap_bytes,
         } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
             if locked {
                 let start_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
@@ -553,6 +558,7 @@ fn main() -> ExitCode {
                 no_default_features,
                 no_cache,
                 false,
+                heap_bytes,
             )
         }),
         Commands::Run {
@@ -759,6 +765,17 @@ struct ProjectContext {
     package_roots: Option<HashMap<String, PathBuf>>,
 }
 
+fn is_bare_metal_target(target: Option<&str>) -> bool {
+    target
+        .map(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.contains("none-elf")
+                || lower.contains("freestanding")
+                || lower.contains("unknown-elf")
+        })
+        .unwrap_or(false)
+}
+
 fn target_os_from_triple(target: Option<&str>) -> String {
     match target {
         Some(t) => {
@@ -773,11 +790,90 @@ fn target_os_from_triple(target: Option<&str>) -> String {
                 "macos".to_string()
             } else if lower.contains("linux") {
                 "linux".to_string()
+            } else if lower.contains("none-elf")
+                || lower.contains("freestanding")
+                || lower.contains("unknown-elf")
+            {
+                "freestanding".to_string()
             } else {
                 u_compiler::ast::default_target_os().to_string()
             }
         }
         None => u_compiler::ast::default_target_os().to_string(),
+    }
+}
+
+fn target_meta_from_triple(target: Option<&str>) -> (&'static str, &'static str, &'static str) {
+    match target {
+        Some(t) => {
+            let lower = t.to_ascii_lowercase();
+            if lower.starts_with("riscv32") {
+                let env = if lower.contains("linux") {
+                    "linux"
+                } else {
+                    "freestanding"
+                };
+                ("riscv32", "32", env)
+            } else if lower.starts_with("riscv64") {
+                let env = if lower.contains("linux") {
+                    "linux"
+                } else {
+                    "freestanding"
+                };
+                ("riscv64", "64", env)
+            } else if lower.contains("wasm32") || lower.contains("wasm") {
+                ("wasm32", "32", "wasm")
+            } else if lower.starts_with("aarch64") || lower.starts_with("arm64") {
+                let env = if lower.contains("linux") {
+                    "linux"
+                } else if lower.contains("apple") || lower.contains("darwin") {
+                    "macos"
+                } else {
+                    u_compiler::ast::default_target_env()
+                };
+                ("aarch64", "64", env)
+            } else if lower.starts_with("x86_64") || lower.starts_with("amd64") {
+                let env = if lower.contains("windows") {
+                    "windows"
+                } else if lower.contains("linux") {
+                    "linux"
+                } else if lower.contains("apple") || lower.contains("darwin") {
+                    "macos"
+                } else {
+                    u_compiler::ast::default_target_env()
+                };
+                ("x86_64", "64", env)
+            } else {
+                (
+                    u_compiler::ast::default_target_arch(),
+                    u_compiler::ast::default_target_pointer_width(),
+                    u_compiler::ast::default_target_env(),
+                )
+            }
+        }
+        None => (
+            u_compiler::ast::default_target_arch(),
+            u_compiler::ast::default_target_pointer_width(),
+            u_compiler::ast::default_target_env(),
+        ),
+    }
+}
+
+fn llvm_layout_from_triple(target: Option<&str>) -> u_compiler::codegen::llvm::TargetLayout {
+    match target {
+        Some(t) => {
+            let lower = t.to_ascii_lowercase();
+            if lower.starts_with("riscv32") && lower.contains("linux") {
+                u_compiler::codegen::llvm::TargetLayout::riscv32_linux()
+            } else if lower.starts_with("riscv32") {
+                u_compiler::codegen::llvm::TargetLayout::riscv32_freestanding()
+            } else if lower.starts_with("riscv64") {
+                u_compiler::codegen::llvm::TargetLayout::riscv64_linux()
+            } else {
+                u_compiler::codegen::llvm::TargetLayout::host_default()
+            }
+        }
+        None => u_compiler::codegen::llvm::TargetLayout::host_default(),
     }
 }
 
@@ -986,6 +1082,7 @@ fn cmd_build(
     no_default_features: bool,
     no_cache: bool,
     quiet: bool,
+    heap_bytes: Option<usize>,
 ) -> Result<ExitCode, String> {
     let ctx = resolve_project_context(file, cli_features, no_default_features, target)?;
     if let (Some(manifest_dir), Some(manifest)) = (&ctx.manifest_dir, &ctx.manifest) {
@@ -997,10 +1094,12 @@ fn cmd_build(
     let display = file.display().to_string();
 
     let is_wasm_target = target.map(|t| t.contains("wasm")).unwrap_or(false);
+    let is_bare_metal = !is_wasm_target && is_bare_metal_target(target);
     let is_windows_target = target
         .map(|t| t.contains("windows"))
         .unwrap_or(cfg!(windows));
     let target_os = target_os_from_triple(target);
+    let (target_arch, target_ptr_width, target_env) = target_meta_from_triple(target);
 
     let stem = file
         .file_stem()
@@ -1014,10 +1113,15 @@ fn cmd_build(
             target_os,
             optimize,
         };
-        let ll_code = match u_compiler::compile_to_llvm_ir_with_options(
+        let layout = llvm_layout_from_triple(target);
+        let ll_code = match u_compiler::compile_to_llvm_ir_with_layout(
             &source,
             file.parent(),
             &options,
+            layout,
+            target_arch,
+            target_ptr_width,
+            target_env,
         ) {
             Ok(ir) => ir,
             Err(diags) => {
@@ -1111,20 +1215,35 @@ fn cmd_build(
         target_os,
         optimize,
     };
-    let compiled = match (is_wasm_target, ctx.package_roots) {
-        (true, Some(roots)) => u_compiler::compile_to_wasm_c_with_package_roots(
+    let compiled = if is_bare_metal {
+        let fs_cfg = u_compiler::codegen::wasm::FreestandingConfig::bare_metal(
+            heap_bytes.unwrap_or(4096),
+        );
+        u_compiler::compile_to_freestanding_c_with_options(
             &source,
             file.parent(),
             &options,
-            roots,
-        ),
-        (true, None) => {
-            u_compiler::compile_to_wasm_c_with_options(&source, file.parent(), &options)
+            fs_cfg,
+            target_arch,
+            target_ptr_width,
+            target_env,
+        )
+    } else {
+        match (is_wasm_target, ctx.package_roots) {
+            (true, Some(roots)) => u_compiler::compile_to_wasm_c_with_package_roots(
+                &source,
+                file.parent(),
+                &options,
+                roots,
+            ),
+            (true, None) => {
+                u_compiler::compile_to_wasm_c_with_options(&source, file.parent(), &options)
+            }
+            (false, Some(roots)) => {
+                u_compiler::compile_to_c_with_package_roots(&source, file.parent(), &options, roots)
+            }
+            (false, None) => u_compiler::compile_to_c_with_options(&source, file.parent(), &options),
         }
-        (false, Some(roots)) => {
-            u_compiler::compile_to_c_with_package_roots(&source, file.parent(), &options, roots)
-        }
-        (false, None) => u_compiler::compile_to_c_with_options(&source, file.parent(), &options),
     };
     let compiled = match compiled {
         Ok(c) => c,
@@ -1213,6 +1332,7 @@ fn cmd_run(
         no_default_features,
         false,
         true,
+        None,
     )?;
     if build_code != ExitCode::SUCCESS {
         let _ = std::fs::remove_dir_all(&tmp_dir);

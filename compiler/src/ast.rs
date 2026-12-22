@@ -12,15 +12,40 @@ pub type NodeId = usize;
 pub enum CfgExpr {
     Feature(String),
     TargetOs(String),
+    TargetArch(String),
+    TargetPointerWidth(String),
+    TargetEnv(String),
     Not(Box<CfgExpr>),
     All(Vec<CfgExpr>),
     Any(Vec<CfgExpr>),
 }
 
 impl CfgExpr {
-    pub fn eval(&self, features: &HashSet<String>, target_os: &str) -> bool {
+    pub fn eval(&self, enabled_features: &HashSet<String>, target_os: &str) -> bool {
+        let target_env = if target_os == "wasm" {
+            "wasm"
+        } else {
+            default_target_env()
+        };
+        self.eval_with_target(
+            enabled_features,
+            target_os,
+            default_target_arch(),
+            default_target_pointer_width(),
+            target_env,
+        )
+    }
+
+    pub fn eval_with_target(
+        &self,
+        enabled_features: &HashSet<String>,
+        target_os: &str,
+        target_arch: &str,
+        target_pointer_width: &str,
+        target_env: &str,
+    ) -> bool {
         match self {
-            CfgExpr::Feature(name) => features.contains(name),
+            CfgExpr::Feature(name) => enabled_features.contains(name),
             CfgExpr::TargetOs(os) => {
                 if os == "unix" {
                     matches!(target_os, "linux" | "macos" | "unix")
@@ -28,9 +53,34 @@ impl CfgExpr {
                     target_os == os
                 }
             }
-            CfgExpr::Not(inner) => !inner.eval(features, target_os),
-            CfgExpr::All(exprs) => exprs.iter().all(|e| e.eval(features, target_os)),
-            CfgExpr::Any(exprs) => exprs.iter().any(|e| e.eval(features, target_os)),
+            CfgExpr::TargetArch(arch) => target_arch == arch,
+            CfgExpr::TargetPointerWidth(width) => target_pointer_width == width,
+            CfgExpr::TargetEnv(env) => target_env == env,
+            CfgExpr::Not(inner) => !inner.eval_with_target(
+                enabled_features,
+                target_os,
+                target_arch,
+                target_pointer_width,
+                target_env,
+            ),
+            CfgExpr::All(exprs) => exprs.iter().all(|e| {
+                e.eval_with_target(
+                    enabled_features,
+                    target_os,
+                    target_arch,
+                    target_pointer_width,
+                    target_env,
+                )
+            }),
+            CfgExpr::Any(exprs) => exprs.iter().any(|e| {
+                e.eval_with_target(
+                    enabled_features,
+                    target_os,
+                    target_arch,
+                    target_pointer_width,
+                    target_env,
+                )
+            }),
         }
     }
 }
@@ -45,6 +95,44 @@ pub fn default_target_os() -> &'static str {
         "macos"
     } else {
         "unix"
+    }
+}
+
+/// Returns the default `target_arch` string for the host platform.
+pub fn default_target_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "riscv64" => "riscv64",
+        "riscv32" => "riscv32",
+        "wasm32" => "wasm32",
+        other => other,
+    }
+}
+
+/// Returns the default `target_pointer_width` string (`"32"` or `"64"`) for the host platform.
+pub fn default_target_pointer_width() -> &'static str {
+    if cfg!(target_pointer_width = "32") {
+        "32"
+    } else if cfg!(target_pointer_width = "64") {
+        "64"
+    } else if cfg!(target_pointer_width = "16") {
+        "16"
+    } else {
+        "64"
+    }
+}
+
+/// Returns the default `target_env` string for the host platform.
+pub fn default_target_env() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        ""
     }
 }
 
@@ -627,4 +715,45 @@ pub enum UnaryOp {
     Not,
     BitNot,
     Deref,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cfg_eval_with_target_predicates() {
+        let mut feats = HashSet::new();
+        feats.insert("bare_metal".to_string());
+
+        let expr = CfgExpr::All(vec![
+            CfgExpr::TargetArch("riscv32".to_string()),
+            CfgExpr::TargetPointerWidth("32".to_string()),
+            CfgExpr::TargetEnv("freestanding".to_string()),
+            CfgExpr::Feature("bare_metal".to_string()),
+        ]);
+
+        assert!(expr.eval_with_target(&feats, "none", "riscv32", "32", "freestanding"));
+        assert!(!expr.eval_with_target(&feats, "none", "riscv64", "64", "freestanding"));
+        assert!(!expr.eval_with_target(&feats, "none", "riscv32", "64", "freestanding"));
+        assert!(!expr.eval_with_target(&feats, "none", "riscv32", "32", "linux"));
+
+        let any_expr = CfgExpr::Any(vec![
+            CfgExpr::TargetArch("wasm32".to_string()),
+            CfgExpr::Not(Box::new(CfgExpr::TargetPointerWidth("64".to_string()))),
+        ]);
+        assert!(any_expr.eval_with_target(&feats, "none", "riscv32", "32", "freestanding"));
+        assert!(any_expr.eval_with_target(&feats, "wasm", "wasm32", "64", "wasm"));
+        assert!(!any_expr.eval_with_target(&feats, "linux", "x86_64", "64", "linux"));
+    }
+
+    #[test]
+    fn test_cfg_eval_backwards_compat() {
+        let feats = HashSet::new();
+        assert!(CfgExpr::TargetArch(default_target_arch().to_string()).eval(&feats, default_target_os()));
+        assert!(CfgExpr::TargetPointerWidth(default_target_pointer_width().to_string()).eval(&feats, default_target_os()));
+        assert!(CfgExpr::TargetEnv("wasm".to_string()).eval(&feats, "wasm"));
+        assert!(CfgExpr::TargetOs("unix".to_string()).eval(&feats, "linux"));
+        assert!(!CfgExpr::TargetOs("unix".to_string()).eval(&feats, "windows"));
+    }
 }

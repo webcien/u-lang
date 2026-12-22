@@ -274,6 +274,74 @@ pub fn compile_to_wasm_c(source: &str, optimize: bool) -> Result<CompileOutput, 
     compile_to_wasm_c_with_dir(source, None, optimize)
 }
 
+/// Compile an in-memory U source string to freestanding bare-metal or WASM32 C99 using an
+/// explicit [`codegen::wasm::FreestandingConfig`] and target `#[cfg]` metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_to_freestanding_c_with_options(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    config: codegen::wasm::FreestandingConfig,
+    target_arch: &str,
+    target_pointer_width: &str,
+    target_env: &str,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, Some(options.target_os.as_str()), None).with_target_meta(
+        target_arch.to_string(),
+        target_pointer_width.to_string(),
+        target_env.to_string(),
+    );
+    let program = loader.load_source(source, base_dir)?;
+    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    let program = if options.optimize {
+        optimizer::Optimizer::new().optimize(program)
+    } else {
+        program
+    };
+    let c_code =
+        codegen::wasm::WasmCGenerator::with_config(&type_info, &drop_plan, config).generate(&program);
+    Ok(CompileOutput {
+        c_code,
+        has_gui: false,
+        uses_async: false,
+        uses_actors: false,
+        uses_net: false,
+    })
+}
+
+/// Compile an in-memory U source string to textual LLVM IR (`.ll`) with an explicit
+/// [`codegen::llvm::TargetLayout`] and target `#[cfg]` metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_to_llvm_ir_with_layout(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    layout: codegen::llvm::TargetLayout,
+    target_arch: &str,
+    target_pointer_width: &str,
+    target_env: &str,
+) -> Result<String, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, Some(options.target_os.as_str()), None).with_target_meta(
+        target_arch.to_string(),
+        target_pointer_width.to_string(),
+        target_env.to_string(),
+    );
+    let program = loader.load_source(source, base_dir)?;
+    let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
+    let type_info = type_checker::TypeChecker::new().check(&program)?;
+    let _drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
+    concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
+    let program = if options.optimize {
+        optimizer::Optimizer::new().optimize(program)
+    } else {
+        program
+    };
+    Ok(codegen::llvm::LlvmGenerator::with_target_layout(&type_info, layout).generate(&program))
+}
+
 fn compile_loaded_to_llvm_ir(
     program: ast::Program,
     next_node_id: ast::NodeId,
