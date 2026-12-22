@@ -254,7 +254,7 @@ impl<'a> LlvmGenerator<'a> {
         for name in struct_names {
             if let Some(info) = self.type_info.structs.get(name) {
                 let safe = Self::sanitize_ident(name);
-                let fields: Vec<&str> = info.fields.iter().map(|(_, t)| Self::llvm_type(t)).collect();
+                let fields: Vec<&str> = info.fields.iter().map(|(_, t)| self.llvm_type(t)).collect();
                 if fields.is_empty() {
                     self.type_decls.push(format!("%struct.{} = type {{}}", safe));
                 } else {
@@ -282,7 +282,7 @@ impl<'a> LlvmGenerator<'a> {
                 let fields: Vec<&str> = info
                     .state_vars
                     .iter()
-                    .map(|(_, t, _)| Self::llvm_type(t))
+                    .map(|(_, t, _)| self.llvm_type(t))
                     .collect();
                 if fields.is_empty() {
                     self.type_decls.push(format!("%actor.{} = type {{}}", safe));
@@ -410,7 +410,7 @@ impl<'a> LlvmGenerator<'a> {
     fn tuple_type_name(&mut self, elems: &[Type]) -> String {
         let sig = elems
             .iter()
-            .map(Self::llvm_type)
+            .map(|t| self.llvm_type(t))
             .collect::<Vec<_>>()
             .join(", ");
         if let Some(existing) = self.tuple_types.get(&sig) {
@@ -421,7 +421,7 @@ impl<'a> LlvmGenerator<'a> {
         } else {
             elems
                 .iter()
-                .map(Self::llvm_type)
+                .map(|t| self.llvm_type(t))
                 .collect::<Vec<_>>()
                 .join("_")
         };
@@ -433,7 +433,7 @@ impl<'a> LlvmGenerator<'a> {
     fn ensure_tuple_type(&mut self, elems: &[Type]) -> String {
         let sig = elems
             .iter()
-            .map(Self::llvm_type)
+            .map(|t| self.llvm_type(t))
             .collect::<Vec<_>>()
             .join(", ");
         let existed = self.tuple_types.contains_key(&sig);
@@ -466,10 +466,65 @@ impl<'a> LlvmGenerator<'a> {
         3 * self.layout.ptr_bytes()
     }
 
+    fn is_unsigned_int(ty: &Type) -> bool {
+        matches!(ty, Type::U8 | Type::U16 | Type::U32 | Type::USize)
+    }
+
+    fn is_signed_int(ty: &Type) -> bool {
+        matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+    }
+
+    fn is_int(ty: &Type) -> bool {
+        Self::is_signed_int(ty) || Self::is_unsigned_int(ty)
+    }
+
+    fn is_float(ty: &Type) -> bool {
+        matches!(ty, Type::F32 | Type::F64)
+    }
+
+    fn int_bit_width(&self, ty: &Type) -> u32 {
+        match ty {
+            Type::Bool => 1,
+            Type::I8 | Type::U8 => 8,
+            Type::I16 | Type::U16 => 16,
+            Type::I32 | Type::U32 => 32,
+            Type::I64 => 64,
+            Type::USize => self.layout.ptr_bits,
+            _ => 0,
+        }
+    }
+
+    fn promote_int_type(&self, lt: &Type, rt: &Type) -> Type {
+        if lt == rt && Self::is_int(lt) {
+            return lt.clone();
+        }
+        let lw = self.int_bit_width(lt);
+        let rw = self.int_bit_width(rt);
+        if lw > rw && Self::is_int(lt) {
+            lt.clone()
+        } else if rw > lw && Self::is_int(rt) {
+            rt.clone()
+        } else if Self::is_unsigned_int(lt) {
+            lt.clone()
+        } else if Self::is_unsigned_int(rt) {
+            rt.clone()
+        } else if Self::is_int(lt) {
+            lt.clone()
+        } else if Self::is_int(rt) {
+            rt.clone()
+        } else {
+            Type::I32
+        }
+    }
+
     fn llvm_type_size(&self, ty: &Type) -> u64 {
         match ty {
-            Type::I32 => 4,
+            Type::I8 | Type::U8 => 1,
+            Type::I16 | Type::U16 => 2,
+            Type::I32 | Type::U32 => 4,
             Type::I64 => 8,
+            Type::USize => self.layout.ptr_bytes(),
+            Type::F32 => 4,
             Type::F64 => 8,
             Type::Bool => 1,
             Type::Void => 0,
@@ -492,8 +547,11 @@ impl<'a> LlvmGenerator<'a> {
 
     fn llvm_type_align(&self, ty: &Type) -> u64 {
         match ty {
-            Type::I32 => 4,
+            Type::I8 | Type::U8 => 1,
+            Type::I16 | Type::U16 => 2,
+            Type::I32 | Type::U32 | Type::F32 => 4,
             Type::I64 | Type::F64 => 8,
+            Type::USize => self.layout.ptr_bytes(),
             Type::Bool | Type::Void => 1,
             Type::Str
             | Type::OwnedStr
@@ -527,10 +585,14 @@ impl<'a> LlvmGenerator<'a> {
         (offset + max_align - 1) & !(max_align - 1)
     }
 
-    fn llvm_type(ty: &Type) -> &'static str {
+    fn llvm_type(&self, ty: &Type) -> &'static str {
         match ty {
-            Type::I32 => "i32",
+            Type::I8 | Type::U8 => "i8",
+            Type::I16 | Type::U16 => "i16",
+            Type::I32 | Type::U32 => "i32",
             Type::I64 => "i64",
+            Type::USize => self.layout.size_ty(),
+            Type::F32 => "float",
             Type::F64 => "double",
             Type::Bool => "i1",
             Type::Void => "void",
@@ -553,8 +615,15 @@ impl<'a> LlvmGenerator<'a> {
 
     fn zero_value(ty: &Type) -> &'static str {
         match ty {
-            Type::I32 | Type::I64 => "0",
-            Type::F64 => "0.0",
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::USize => "0",
+            Type::F32 | Type::F64 => "0.0",
             Type::Bool => "false",
             Type::Void => "",
             _ => "null",
@@ -572,6 +641,10 @@ impl<'a> LlvmGenerator<'a> {
         } else {
             format!("0x{:016X}", v.to_bits())
         }
+    }
+
+    fn format_float_f32(v: f64) -> String {
+        Self::format_float((v as f32) as f64)
     }
 
     fn sanitize_ident(name: &str) -> String {
@@ -642,11 +715,11 @@ impl<'a> LlvmGenerator<'a> {
         if !self.declared_externs.insert(efn.name.clone()) {
             return;
         }
-        let mut params: Vec<&str> = efn.params.iter().map(|p| Self::llvm_type(&p.ty)).collect();
+        let mut params: Vec<&str> = efn.params.iter().map(|p| self.llvm_type(&p.ty)).collect();
         if efn.is_variadic {
             params.push("...");
         }
-        let ret = Self::llvm_type(&efn.return_type);
+        let ret = self.llvm_type(&efn.return_type);
         self.extern_decls.push(format!(
             "declare {} @{}({})",
             ret,
@@ -678,7 +751,7 @@ impl<'a> LlvmGenerator<'a> {
             format!("%{}.addr.{}", safe, self.alloca_counter)
         };
         self.alloca_counter += 1;
-        let llvm_ty = Self::llvm_type(ty);
+        let llvm_ty = self.llvm_type(ty);
         self.entry_allocas
             .push(format!("  {} = alloca {}", reg, llvm_ty));
         if let Some(scope) = self.scopes.last_mut() {
@@ -688,7 +761,7 @@ impl<'a> LlvmGenerator<'a> {
     }
 
     fn alloc_temp_slot(&mut self, prefix: &str, ty: &Type) -> String {
-        let llvm_ty = Self::llvm_type(ty);
+        let llvm_ty = self.llvm_type(ty);
         self.alloc_typed_slot(prefix, llvm_ty)
     }
 
@@ -895,17 +968,45 @@ impl<'a> LlvmGenerator<'a> {
             ExprKind::Cast { expr: inner, ty } => {
                 let val = Self::eval_const_expr(inner)?;
                 match (val, ty) {
-                    (ConstVal::Int(v), Type::I32 | Type::I64) => Some(ConstVal::Int(v)),
-                    (ConstVal::Int(v), Type::F64) => Some(ConstVal::Float(v as f64)),
+                    (
+                        ConstVal::Int(v),
+                        Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::USize,
+                    ) => Some(ConstVal::Int(v)),
+                    (ConstVal::Int(v), Type::F32 | Type::F64) => Some(ConstVal::Float(v as f64)),
                     (ConstVal::Int(v), Type::Bool) => Some(ConstVal::Bool(v != 0)),
-                    (ConstVal::Float(v), Type::F64) => Some(ConstVal::Float(v)),
-                    (ConstVal::Float(v), Type::I32 | Type::I64) => Some(ConstVal::Int(v as i64)),
+                    (ConstVal::Float(v), Type::F32 | Type::F64) => Some(ConstVal::Float(v)),
+                    (
+                        ConstVal::Float(v),
+                        Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::USize,
+                    ) => Some(ConstVal::Int(v as i64)),
                     (ConstVal::Float(v), Type::Bool) => Some(ConstVal::Bool(v != 0.0)),
                     (ConstVal::Bool(b), Type::Bool) => Some(ConstVal::Bool(b)),
-                    (ConstVal::Bool(b), Type::I32 | Type::I64) => {
-                        Some(ConstVal::Int(if b { 1 } else { 0 }))
-                    }
-                    (ConstVal::Bool(b), Type::F64) => {
+                    (
+                        ConstVal::Bool(b),
+                        Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::USize,
+                    ) => Some(ConstVal::Int(if b { 1 } else { 0 })),
+                    (ConstVal::Bool(b), Type::F32 | Type::F64) => {
                         Some(ConstVal::Float(if b { 1.0 } else { 0.0 }))
                     }
                     _ => None,
@@ -920,14 +1021,18 @@ impl<'a> LlvmGenerator<'a> {
         let sym = format!("@const.{}", safe);
         let emitted = match Self::eval_const_expr(&c.value) {
             Some(ConstVal::Int(v)) => {
-                let ty = Self::llvm_type(&c.ty);
+                let ty = self.llvm_type(&c.ty);
                 self.globals
                     .push(format!("{} = private constant {} {}", sym, ty, v));
                 true
             }
             Some(ConstVal::Float(v)) => {
-                let ty = Self::llvm_type(&c.ty);
-                let lit_val = Self::format_float(v);
+                let ty = self.llvm_type(&c.ty);
+                let lit_val = if c.ty == Type::F32 {
+                    Self::format_float_f32(v)
+                } else {
+                    Self::format_float(v)
+                };
                 self.globals
                     .push(format!("{} = private constant {} {}", sym, ty, lit_val));
                 true
@@ -1010,7 +1115,7 @@ impl<'a> LlvmGenerator<'a> {
                 ));
                 self.emit_line(format!(
                     "store {} {}, ptr {}",
-                    Self::llvm_type(&target_ty),
+                    self.llvm_type(&target_ty),
                     coerced,
                     gep
                 ));
@@ -1070,12 +1175,12 @@ impl<'a> LlvmGenerator<'a> {
             f.return_type.clone()
         };
 
-        let ret_ty = Self::llvm_type(&self.current_ret_type);
+        let ret_ty = self.llvm_type(&self.current_ret_type);
         let mut sig_params = Vec::with_capacity(f.params.len());
         let mut param_stores = Vec::with_capacity(f.params.len());
 
         for p in &f.params {
-            let p_ty = Self::llvm_type(&p.ty);
+            let p_ty = self.llvm_type(&p.ty);
             let p_name = Self::sanitize_ident(&p.name);
             sig_params.push(format!("{} %{}", p_ty, p_name));
             let addr = format!("%{}.addr", p_name);
@@ -1142,7 +1247,7 @@ impl<'a> LlvmGenerator<'a> {
                     .unwrap_or_else(|| inferred_ty.clone());
                 let addr = self.alloc_local(name, &var_ty);
                 if var_ty != Type::Void {
-                    let llvm_ty = Self::llvm_type(&var_ty);
+                    let llvm_ty = self.llvm_type(&var_ty);
                     let coerced = self.coerce_value(&val, &inferred_ty, &var_ty);
                     self.emit_line(format!("store {} {}, ptr {}", llvm_ty, coerced, addr));
                 }
@@ -1167,7 +1272,7 @@ impl<'a> LlvmGenerator<'a> {
                     let (val, val_ty) = self.gen_expr(value);
                     if let Some((addr, target_ty)) = self.lookup_local(name) {
                         if target_ty != Type::Void {
-                            let llvm_ty = Self::llvm_type(&target_ty);
+                            let llvm_ty = self.llvm_type(&target_ty);
                             let coerced = self.coerce_value(&val, &val_ty, &target_ty);
                             self.emit_line(format!("store {} {}, ptr {}", llvm_ty, coerced, addr));
                         }
@@ -1199,7 +1304,7 @@ impl<'a> LlvmGenerator<'a> {
                                 let coerced = self.coerce_value(&val, &val_ty, &field_ty);
                                 self.emit_line(format!(
                                     "store {} {}, ptr {}",
-                                    Self::llvm_type(&field_ty),
+                                    self.llvm_type(&field_ty),
                                     coerced,
                                     gep
                                 ));
@@ -1233,7 +1338,7 @@ impl<'a> LlvmGenerator<'a> {
                             let coerced = self.coerce_value(&val, &val_ty, &elem_ty);
                             self.emit_line(format!(
                                 "store {} {}, ptr {}",
-                                Self::llvm_type(&elem_ty),
+                                self.llvm_type(&elem_ty),
                                 coerced,
                                 gep
                             ));
@@ -1260,7 +1365,7 @@ impl<'a> LlvmGenerator<'a> {
                         _ => self.expr_type(target),
                     };
                     if elem_ty != Type::Void {
-                        let elem_llvm = Self::llvm_type(&elem_ty);
+                        let elem_llvm = self.llvm_type(&elem_ty);
                         let gep = self.next_tmp();
                         self.emit_line(format!(
                             "{} = getelementptr inbounds {}, ptr {}, {} {}",
@@ -1377,7 +1482,7 @@ impl<'a> LlvmGenerator<'a> {
                     .get(&stmt.id)
                     .cloned()
                     .unwrap_or(Type::I32);
-                let llvm_ty = Self::llvm_type(&loop_ty);
+                let llvm_ty = self.llvm_type(&loop_ty);
                 let start_c = self.coerce_value(&start_val, &start_ty, &loop_ty);
                 let end_c = self.coerce_value(&end_val, &end_ty, &loop_ty);
 
@@ -1396,7 +1501,15 @@ impl<'a> LlvmGenerator<'a> {
                 let cur = self.next_tmp();
                 self.emit_line(format!("{} = load {}, ptr {}", cur, llvm_ty, idx_addr));
                 let cmp = self.next_tmp();
-                self.emit_line(format!("{} = icmp slt {} {}, {}", cmp, llvm_ty, cur, end_c));
+                let pred = if Self::is_unsigned_int(&loop_ty) {
+                    "ult"
+                } else {
+                    "slt"
+                };
+                self.emit_line(format!(
+                    "{} = icmp {} {} {}, {}",
+                    cmp, pred, llvm_ty, cur, end_c
+                ));
                 self.emit_line(format!(
                     "br i1 {}, label %{}, label %{}",
                     cmp, body_lbl, after_lbl
@@ -1444,7 +1557,7 @@ impl<'a> LlvmGenerator<'a> {
                         _ => None,
                     })
                     .unwrap_or(Type::I32);
-                let elem_llvm = Self::llvm_type(&elem_ty);
+                let elem_llvm = self.llvm_type(&elem_ty);
 
                 let size_ty = self.layout.size_ty();
                 let vec_hdr = self.vec_header_ty();
@@ -1542,7 +1655,7 @@ impl<'a> LlvmGenerator<'a> {
                         self.emit_line("ret void");
                     } else {
                         let coerced = self.coerce_value(&val, &val_ty, &ret_ty);
-                        self.emit_line(format!("ret {} {}", Self::llvm_type(&ret_ty), coerced));
+                        self.emit_line(format!("ret {} {}", self.llvm_type(&ret_ty), coerced));
                     }
                 } else if self.current_ret_type == Type::Void {
                     self.emit_line("ret void");
@@ -1550,7 +1663,7 @@ impl<'a> LlvmGenerator<'a> {
                     let ret_ty = self.current_ret_type.clone();
                     self.emit_line(format!(
                         "ret {} {}",
-                        Self::llvm_type(&ret_ty),
+                        self.llvm_type(&ret_ty),
                         Self::zero_value(&ret_ty)
                     ));
                 }
@@ -1609,7 +1722,19 @@ impl<'a> LlvmGenerator<'a> {
                         .unwrap_or(Type::I32);
                     (v.to_string(), ty)
                 }
-                Literal::Float(v) => (Self::format_float(*v), Type::F64),
+                Literal::Float(v) => {
+                    let ty = self
+                        .type_info
+                        .expr_types
+                        .get(&expr.id)
+                        .cloned()
+                        .unwrap_or(Type::F64);
+                    if ty == Type::F32 {
+                        (Self::format_float_f32(*v), Type::F32)
+                    } else {
+                        (Self::format_float(*v), Type::F64)
+                    }
+                }
                 Literal::Bool(b) => (if *b { "true" } else { "false" }.to_string(), Type::Bool),
                 Literal::Str(s) => {
                     let (sym, _len) = self.intern_string(s);
@@ -1626,7 +1751,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = load {}, ptr {}",
                         tmp,
-                        Self::llvm_type(&ty),
+                        self.llvm_type(&ty),
                         addr
                     ));
                     (tmp, ty)
@@ -1638,7 +1763,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = load {}, ptr {}",
                         tmp,
-                        Self::llvm_type(&ty),
+                        self.llvm_type(&ty),
                         sym
                     ));
                     (tmp, ty)
@@ -1677,7 +1802,7 @@ impl<'a> LlvmGenerator<'a> {
                 else_expr,
             } => {
                 let res_ty = self.expr_type(expr);
-                let llvm_res_ty = Self::llvm_type(&res_ty);
+                let llvm_res_ty = self.llvm_type(&res_ty);
                 let (cond_val, cond_ty) = self.gen_expr(condition);
                 let cond_i1 = self.coerce_to_bool(&cond_val, &cond_ty);
 
@@ -1736,7 +1861,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = load {}, ptr {}",
                         tmp,
-                        Self::llvm_type(&ty),
+                        self.llvm_type(&ty),
                         addr
                     ));
                     (tmp, ty)
@@ -1754,7 +1879,7 @@ impl<'a> LlvmGenerator<'a> {
             ExprKind::Borrow { operand, mutable } => {
                 if let ExprKind::Ident(name) = &operand.kind {
                     if let Some((addr, ty)) = self.lookup_local(name) {
-                        if Self::llvm_type(&ty) == "ptr" {
+                        if self.llvm_type(&ty) == "ptr" {
                             let tmp = self.next_tmp();
                             self.emit_line(format!("{} = load ptr, ptr {}", tmp, addr));
                             return (
@@ -1776,7 +1901,7 @@ impl<'a> LlvmGenerator<'a> {
                     }
                 }
                 let (val, ty) = self.gen_expr(operand);
-                if Self::llvm_type(&ty) == "ptr" {
+                if self.llvm_type(&ty) == "ptr" {
                     (
                         val,
                         Type::Ref {
@@ -1788,7 +1913,7 @@ impl<'a> LlvmGenerator<'a> {
                     let slot = self.alloc_temp_slot("borrow", &ty);
                     self.emit_line(format!(
                         "store {} {}, ptr {}",
-                        Self::llvm_type(&ty),
+                        self.llvm_type(&ty),
                         val,
                         slot
                     ));
@@ -1881,7 +2006,7 @@ impl<'a> LlvmGenerator<'a> {
             self.emit_line("ret void");
         } else {
             let coerced = self.coerce_value(&op_val, &op_ty, &ret_ty);
-            self.emit_line(format!("ret {} {}", Self::llvm_type(&ret_ty), coerced));
+            self.emit_line(format!("ret {} {}", self.llvm_type(&ret_ty), coerced));
         }
         self.terminated = true;
 
@@ -1900,7 +2025,7 @@ impl<'a> LlvmGenerator<'a> {
             self.emit_line(format!(
                 "{} = load {}, ptr {}",
                 out,
-                Self::llvm_type(&ok_ty),
+                self.llvm_type(&ok_ty),
                 pay_ptr
             ));
             (out, ok_ty)
@@ -1922,7 +2047,12 @@ impl<'a> LlvmGenerator<'a> {
     ) -> (String, Type) {
         let (lv, lt) = self.gen_expr(left);
         let (rv, rt) = self.gen_expr(right);
-        let is_float = matches!(lt, Type::F64) || matches!(rt, Type::F64);
+        let is_float = Self::is_float(&lt) || Self::is_float(&rt);
+        let float_ty = if matches!(lt, Type::F64) || matches!(rt, Type::F64) {
+            Type::F64
+        } else {
+            Type::F32
+        };
         let out_ty = self
             .type_info
             .expr_types
@@ -1939,11 +2069,9 @@ impl<'a> LlvmGenerator<'a> {
                 | BinaryOp::Or => Type::Bool,
                 _ => {
                     if is_float {
-                        Type::F64
-                    } else if matches!(lt, Type::I64) || matches!(rt, Type::I64) {
-                        Type::I64
+                        float_ty.clone()
                     } else {
-                        Type::I32
+                        self.promote_int_type(&lt, &rt)
                     }
                 }
             });
@@ -1952,8 +2080,9 @@ impl<'a> LlvmGenerator<'a> {
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 if is_float {
-                    let lc = self.coerce_value(&lv, &lt, &Type::F64);
-                    let rc = self.coerce_value(&rv, &rt, &Type::F64);
+                    let lc = self.coerce_value(&lv, &lt, &float_ty);
+                    let rc = self.coerce_value(&rv, &rt, &float_ty);
+                    let float_llvm = self.llvm_type(&float_ty);
                     let inst = match op {
                         BinaryOp::Add => "fadd",
                         BinaryOp::Sub => "fsub",
@@ -1962,33 +2091,35 @@ impl<'a> LlvmGenerator<'a> {
                         BinaryOp::Mod => "frem",
                         _ => unreachable!(),
                     };
-                    self.emit_line(format!("{} = {} double {}, {}", tmp, inst, lc, rc));
-                    (tmp, Type::F64)
+                    self.emit_line(format!("{} = {} {} {}, {}", tmp, inst, float_llvm, lc, rc));
+                    (tmp, float_ty)
                 } else {
-                    let op_ty = if matches!(lt, Type::I64) || matches!(rt, Type::I64) {
-                        Type::I64
-                    } else {
-                        Type::I32
-                    };
+                    let op_ty = self.promote_int_type(&lt, &rt);
                     let lc = self.coerce_value(&lv, &lt, &op_ty);
                     let rc = self.coerce_value(&rv, &rt, &op_ty);
+                    let unsigned = Self::is_unsigned_int(&op_ty);
                     let inst = match op {
                         BinaryOp::Add => "add",
                         BinaryOp::Sub => "sub",
                         BinaryOp::Mul => "mul",
-                        BinaryOp::Div => "sdiv",
-                        BinaryOp::Mod => "srem",
+                        BinaryOp::Div => if unsigned { "udiv" } else { "sdiv" },
+                        BinaryOp::Mod => if unsigned { "urem" } else { "srem" },
                         _ => unreachable!(),
                     };
                     self.emit_line(format!(
                         "{} = {} {} {}, {}",
                         tmp,
                         inst,
-                        Self::llvm_type(&op_ty),
+                        self.llvm_type(&op_ty),
                         lc,
                         rc
                     ));
-                    (tmp, out_ty)
+                    if Self::is_int(&out_ty) && self.llvm_type(&op_ty) != self.llvm_type(&out_ty) {
+                        let res = self.coerce_value(&tmp, &op_ty, &out_ty);
+                        (res, out_ty)
+                    } else {
+                        (tmp, out_ty)
+                    }
                 }
             }
             BinaryOp::Eq
@@ -1998,8 +2129,9 @@ impl<'a> LlvmGenerator<'a> {
             | BinaryOp::Gt
             | BinaryOp::Ge => {
                 if is_float {
-                    let lc = self.coerce_value(&lv, &lt, &Type::F64);
-                    let rc = self.coerce_value(&rv, &rt, &Type::F64);
+                    let lc = self.coerce_value(&lv, &lt, &float_ty);
+                    let rc = self.coerce_value(&rv, &rt, &float_ty);
+                    let float_llvm = self.llvm_type(&float_ty);
                     let pred = match op {
                         BinaryOp::Eq => "oeq",
                         BinaryOp::Ne => "one",
@@ -2009,33 +2141,35 @@ impl<'a> LlvmGenerator<'a> {
                         BinaryOp::Ge => "oge",
                         _ => unreachable!(),
                     };
-                    self.emit_line(format!("{} = fcmp {} double {}, {}", tmp, pred, lc, rc));
+                    self.emit_line(format!(
+                        "{} = fcmp {} {} {}, {}",
+                        tmp, pred, float_llvm, lc, rc
+                    ));
                 } else {
-                    let cmp_ty = if matches!(lt, Type::I64) || matches!(rt, Type::I64) {
-                        Type::I64
-                    } else if matches!(lt, Type::Bool) && matches!(rt, Type::Bool) {
+                    let cmp_ty = if matches!(lt, Type::Bool) && matches!(rt, Type::Bool) {
                         Type::Bool
-                    } else if matches!(Self::llvm_type(&lt), "ptr") {
+                    } else if matches!(self.llvm_type(&lt), "ptr") {
                         Type::Ptr
                     } else {
-                        Type::I32
+                        self.promote_int_type(&lt, &rt)
                     };
                     let lc = self.coerce_value(&lv, &lt, &cmp_ty);
                     let rc = self.coerce_value(&rv, &rt, &cmp_ty);
+                    let unsigned = Self::is_unsigned_int(&cmp_ty);
                     let pred = match op {
                         BinaryOp::Eq => "eq",
                         BinaryOp::Ne => "ne",
-                        BinaryOp::Lt => "slt",
-                        BinaryOp::Le => "sle",
-                        BinaryOp::Gt => "sgt",
-                        BinaryOp::Ge => "sge",
+                        BinaryOp::Lt => if unsigned { "ult" } else { "slt" },
+                        BinaryOp::Le => if unsigned { "ule" } else { "sle" },
+                        BinaryOp::Gt => if unsigned { "ugt" } else { "sgt" },
+                        BinaryOp::Ge => if unsigned { "uge" } else { "sge" },
                         _ => unreachable!(),
                     };
                     self.emit_line(format!(
                         "{} = icmp {} {} {}, {}",
                         tmp,
                         pred,
-                        Self::llvm_type(&cmp_ty),
+                        self.llvm_type(&cmp_ty),
                         lc,
                         rc
                     ));
@@ -2054,26 +2188,23 @@ impl<'a> LlvmGenerator<'a> {
             | BinaryOp::BitXor
             | BinaryOp::Shl
             | BinaryOp::Shr => {
-                let op_ty = if matches!(lt, Type::I64) || matches!(rt, Type::I64) {
-                    Type::I64
-                } else {
-                    Type::I32
-                };
+                let op_ty = self.promote_int_type(&lt, &rt);
                 let lc = self.coerce_value(&lv, &lt, &op_ty);
                 let rc = self.coerce_value(&rv, &rt, &op_ty);
+                let unsigned = Self::is_unsigned_int(&op_ty);
                 let inst = match op {
                     BinaryOp::BitAnd => "and",
                     BinaryOp::BitOr => "or",
                     BinaryOp::BitXor => "xor",
                     BinaryOp::Shl => "shl",
-                    BinaryOp::Shr => "ashr",
+                    BinaryOp::Shr => if unsigned { "lshr" } else { "ashr" },
                     _ => unreachable!(),
                 };
                 self.emit_line(format!(
                     "{} = {} {} {}, {}",
                     tmp,
                     inst,
-                    Self::llvm_type(&op_ty),
+                    self.llvm_type(&op_ty),
                     lc,
                     rc
                 ));
@@ -2092,12 +2223,15 @@ impl<'a> LlvmGenerator<'a> {
         let tmp = self.next_tmp();
         match op {
             UnaryOp::Neg => {
-                if ty == Type::F64 {
+                if ty == Type::F32 {
+                    self.emit_line(format!("{} = fneg float {}", tmp, val));
+                    (tmp, Type::F32)
+                } else if ty == Type::F64 {
                     self.emit_line(format!("{} = fneg double {}", tmp, val));
                     (tmp, Type::F64)
                 } else {
-                    let int_ty = if ty == Type::I64 {
-                        Type::I64
+                    let int_ty = if Self::is_int(&ty) {
+                        ty.clone()
                     } else {
                         Type::I32
                     };
@@ -2105,7 +2239,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = sub {} 0, {}",
                         tmp,
-                        Self::llvm_type(&int_ty),
+                        self.llvm_type(&int_ty),
                         coerced
                     ));
                     (tmp, int_ty)
@@ -2117,8 +2251,8 @@ impl<'a> LlvmGenerator<'a> {
                 (tmp, Type::Bool)
             }
             UnaryOp::BitNot => {
-                let int_ty = if ty == Type::I64 {
-                    Type::I64
+                let int_ty = if Self::is_int(&ty) {
+                    ty.clone()
                 } else {
                     Type::I32
                 };
@@ -2126,7 +2260,7 @@ impl<'a> LlvmGenerator<'a> {
                 self.emit_line(format!(
                     "{} = xor {} {}, -1",
                     tmp,
-                    Self::llvm_type(&int_ty),
+                    self.llvm_type(&int_ty),
                     coerced
                 ));
                 (tmp, int_ty)
@@ -2147,7 +2281,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = load {}, ptr {}",
                         tmp,
-                        Self::llvm_type(&out_ty),
+                        self.llvm_type(&out_ty),
                         val
                     ));
                     (tmp, out_ty)
@@ -2169,13 +2303,54 @@ impl<'a> LlvmGenerator<'a> {
                 Type::Str | Type::OwnedStr => {
                     self.emit_line(format!("call i32 @puts(ptr {})", val));
                 }
+                Type::I8 | Type::I16 => {
+                    let promoted = self.coerce_value(&val, &ty, &Type::I32);
+                    let (fmt, _) = self.intern_string("%d\n");
+                    self.emit_line(format!(
+                        "call i32 (ptr, ...) @printf(ptr {}, i32 {})",
+                        fmt, promoted
+                    ));
+                }
+                Type::U8 | Type::U16 => {
+                    let promoted = self.coerce_value(&val, &ty, &Type::U32);
+                    let (fmt, _) = self.intern_string("%u\n");
+                    self.emit_line(format!(
+                        "call i32 (ptr, ...) @printf(ptr {}, i32 {})",
+                        fmt, promoted
+                    ));
+                }
                 Type::I32 => {
                     let (fmt, _) = self.intern_string("%d\n");
+                    self.emit_line(format!("call i32 (ptr, ...) @printf(ptr {}, i32 {})", fmt, val));
+                }
+                Type::U32 => {
+                    let (fmt, _) = self.intern_string("%u\n");
                     self.emit_line(format!("call i32 (ptr, ...) @printf(ptr {}, i32 {})", fmt, val));
                 }
                 Type::I64 => {
                     let (fmt, _) = self.intern_string("%lld\n");
                     self.emit_line(format!("call i32 (ptr, ...) @printf(ptr {}, i64 {})", fmt, val));
+                }
+                Type::USize => {
+                    let size_ty = self.layout.size_ty();
+                    let fmt_lit = if self.layout.ptr_bits == 32 {
+                        "%u\n"
+                    } else {
+                        "%llu\n"
+                    };
+                    let (fmt, _) = self.intern_string(fmt_lit);
+                    self.emit_line(format!(
+                        "call i32 (ptr, ...) @printf(ptr {}, {} {})",
+                        fmt, size_ty, val
+                    ));
+                }
+                Type::F32 => {
+                    let promoted = self.coerce_value(&val, &ty, &Type::F64);
+                    let (fmt, _) = self.intern_string("%g\n");
+                    self.emit_line(format!(
+                        "call i32 (ptr, ...) @printf(ptr {}, double {})",
+                        fmt, promoted
+                    ));
                 }
                 Type::F64 => {
                     let (fmt, _) = self.intern_string("%g\n");
@@ -2216,13 +2391,41 @@ impl<'a> LlvmGenerator<'a> {
                     fmt_str.push_str("%s");
                     printf_args.push(format!("ptr {}", val));
                 }
+                Type::I8 | Type::I16 => {
+                    let promoted = self.coerce_value(&val, &ty, &Type::I32);
+                    fmt_str.push_str("%d");
+                    printf_args.push(format!("i32 {}", promoted));
+                }
+                Type::U8 | Type::U16 => {
+                    let promoted = self.coerce_value(&val, &ty, &Type::U32);
+                    fmt_str.push_str("%u");
+                    printf_args.push(format!("i32 {}", promoted));
+                }
                 Type::I32 => {
                     fmt_str.push_str("%d");
+                    printf_args.push(format!("i32 {}", val));
+                }
+                Type::U32 => {
+                    fmt_str.push_str("%u");
                     printf_args.push(format!("i32 {}", val));
                 }
                 Type::I64 => {
                     fmt_str.push_str("%lld");
                     printf_args.push(format!("i64 {}", val));
+                }
+                Type::USize => {
+                    let size_ty = self.layout.size_ty();
+                    fmt_str.push_str(if self.layout.ptr_bits == 32 {
+                        "%u"
+                    } else {
+                        "%llu"
+                    });
+                    printf_args.push(format!("{} {}", size_ty, val));
+                }
+                Type::F32 => {
+                    let promoted = self.coerce_value(&val, &ty, &Type::F64);
+                    fmt_str.push_str("%g");
+                    printf_args.push(format!("double {}", promoted));
                 }
                 Type::F64 => {
                     fmt_str.push_str("%g");
@@ -2281,14 +2484,14 @@ impl<'a> LlvmGenerator<'a> {
                 let (val, arg_ty) = self.gen_expr(arg);
                 let target_ty = params.get(i).cloned().unwrap_or_else(|| arg_ty.clone());
                 let coerced = self.coerce_value(&val, &arg_ty, &target_ty);
-                typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+                typed_args.push(format!("{} {}", self.llvm_type(&target_ty), coerced));
             }
             let ret_ty = *ret;
             if ret_ty == Type::Void {
                 self.emit_line(format!("call void {}({})", fn_ptr, typed_args.join(", ")));
                 return ("".to_string(), Type::Void);
             }
-            let ret_llvm = Self::llvm_type(&ret_ty);
+            let ret_llvm = self.llvm_type(&ret_ty);
             let tmp = self.next_tmp();
             self.emit_line(format!(
                 "{} = call {} {}({})",
@@ -2320,7 +2523,7 @@ impl<'a> LlvmGenerator<'a> {
                     if arg_ty != Type::Void {
                         self.emit_line(format!(
                             "store {} {}, ptr {}",
-                            Self::llvm_type(&arg_ty),
+                            self.llvm_type(&arg_ty),
                             val,
                             ptr_tmp
                         ));
@@ -2407,11 +2610,11 @@ impl<'a> LlvmGenerator<'a> {
                 .cloned()
                 .unwrap_or(arg_ty.clone());
             let coerced = self.coerce_value(&val, &arg_ty, &target_ty);
-            typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+            typed_args.push(format!("{} {}", self.llvm_type(&target_ty), coerced));
         }
 
         let sym = Self::sanitize_ident(callee);
-        let ret_llvm = Self::llvm_type(&ret_ty);
+        let ret_llvm = self.llvm_type(&ret_ty);
         if ret_ty == Type::Void {
             self.emit_line(format!("call void @{}({})", sym, typed_args.join(", ")));
             ("".to_string(), Type::Void)
@@ -2458,7 +2661,7 @@ impl<'a> LlvmGenerator<'a> {
                 ));
                 self.emit_line(format!(
                     "store {} {}, ptr {}",
-                    Self::llvm_type(&target_ty),
+                    self.llvm_type(&target_ty),
                     coerced,
                     gep
                 ));
@@ -2505,7 +2708,7 @@ impl<'a> LlvmGenerator<'a> {
             self.emit_line(format!(
                 "{} = load {}, ptr {}",
                 tmp,
-                Self::llvm_type(&field_ty),
+                self.llvm_type(&field_ty),
                 gep
             ));
             (tmp, field_ty)
@@ -2529,7 +2732,7 @@ impl<'a> LlvmGenerator<'a> {
                     "{} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
                     gep, tup_llvm, slot, i
                 ));
-                self.emit_line(format!("store {} {}, ptr {}", Self::llvm_type(t), v, gep));
+                self.emit_line(format!("store {} {}, ptr {}", self.llvm_type(t), v, gep));
             }
         }
         (slot, Type::Tuple(elem_tys))
@@ -2562,7 +2765,7 @@ impl<'a> LlvmGenerator<'a> {
             self.emit_line(format!(
                 "{} = load {}, ptr {}",
                 tmp,
-                Self::llvm_type(&elem_ty),
+                self.llvm_type(&elem_ty),
                 gep
             ));
             (tmp, elem_ty)
@@ -2591,7 +2794,7 @@ impl<'a> LlvmGenerator<'a> {
                             gep, tup_llvm, tup_ptr, i
                         ));
                         let loaded = self.next_tmp();
-                        let llvm_ty = Self::llvm_type(&elem_ty);
+                        let llvm_ty = self.llvm_type(&elem_ty);
                         self.emit_line(format!("{} = load {}, ptr {}", loaded, llvm_ty, gep));
                         self.emit_line(format!("store {} {}, ptr {}", llvm_ty, loaded, addr));
                     }
@@ -2657,7 +2860,7 @@ impl<'a> LlvmGenerator<'a> {
                 let coerced = self.coerce_value(&pval, &pval_ty, &target_ty);
                 self.emit_line(format!(
                     "store {} {}, ptr {}",
-                    Self::llvm_type(&target_ty),
+                    self.llvm_type(&target_ty),
                     coerced,
                     heap_ptr
                 ));
@@ -2708,8 +2911,8 @@ impl<'a> LlvmGenerator<'a> {
             MatchPattern::Wildcard | MatchPattern::Ident(_) => "true".to_string(),
             MatchPattern::Literal(lit) => match lit {
                 Literal::Int(v) => {
-                    let cmp_ty = if matches!(scrut_ty, Type::I64) {
-                        Type::I64
+                    let cmp_ty = if Self::is_int(scrut_ty) {
+                        scrut_ty.clone()
                     } else {
                         Type::I32
                     };
@@ -2718,7 +2921,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = icmp eq {} {}, {}",
                         tmp,
-                        Self::llvm_type(&cmp_ty),
+                        self.llvm_type(&cmp_ty),
                         sc,
                         v
                     ));
@@ -2747,13 +2950,24 @@ impl<'a> LlvmGenerator<'a> {
                     tmp
                 }
                 Literal::Float(v) => {
-                    let sc = self.coerce_value(scrut_val, scrut_ty, &Type::F64);
+                    let cmp_ty = if *scrut_ty == Type::F32 {
+                        Type::F32
+                    } else {
+                        Type::F64
+                    };
+                    let sc = self.coerce_value(scrut_val, scrut_ty, &cmp_ty);
+                    let lit_val = if cmp_ty == Type::F32 {
+                        Self::format_float_f32(*v)
+                    } else {
+                        Self::format_float(*v)
+                    };
                     let tmp = self.next_tmp();
                     self.emit_line(format!(
-                        "{} = fcmp oeq double {}, {}",
+                        "{} = fcmp oeq {} {}, {}",
                         tmp,
+                        self.llvm_type(&cmp_ty),
                         sc,
-                        Self::format_float(*v)
+                        lit_val
                     ));
                     tmp
                 }
@@ -2802,7 +3016,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = load {}, ptr {}",
                         ev,
-                        Self::llvm_type(&elem_ty),
+                        self.llvm_type(&elem_ty),
                         gep
                     ));
                     let sub_cond = self.gen_pattern_match_cond(&ev, &elem_ty, sub_pat, None);
@@ -2837,7 +3051,7 @@ impl<'a> LlvmGenerator<'a> {
                 if *scrut_ty != Type::Void {
                     self.emit_line(format!(
                         "store {} {}, ptr {}",
-                        Self::llvm_type(scrut_ty),
+                        self.llvm_type(scrut_ty),
                         scrut_val,
                         addr
                     ));
@@ -2860,7 +3074,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!("{} = load ptr, ptr {}", pay_ptr, pay_gep));
                     let addr = self.alloc_local(bname, &bind_ty);
                     if bind_ty != Type::Void {
-                        let llvm_ty = Self::llvm_type(&bind_ty);
+                        let llvm_ty = self.llvm_type(&bind_ty);
                         let loaded = self.next_tmp();
                         self.emit_line(format!("{} = load {}, ptr {}", loaded, llvm_ty, pay_ptr));
                         self.emit_line(format!("store {} {}, ptr {}", llvm_ty, loaded, addr));
@@ -2886,7 +3100,7 @@ impl<'a> LlvmGenerator<'a> {
                         self.emit_line(format!(
                             "{} = load {}, ptr {}",
                             ev,
-                            Self::llvm_type(&elem_ty),
+                            self.llvm_type(&elem_ty),
                             gep
                         ));
                         self.bind_match_pattern(&ev, &elem_ty, sub_pat, None);
@@ -2949,7 +3163,7 @@ impl<'a> LlvmGenerator<'a> {
         arms: &[MatchExprArm],
     ) -> (String, Type) {
         let res_ty = self.expr_type(expr);
-        let llvm_res_ty = Self::llvm_type(&res_ty);
+        let llvm_res_ty = self.llvm_type(&res_ty);
         let (scrut_val, scrut_ty) = self.gen_expr(scrutinee);
         let slot = if res_ty != Type::Void {
             Some(self.alloc_temp_slot("match", &res_ty))
@@ -3026,7 +3240,7 @@ impl<'a> LlvmGenerator<'a> {
             Type::Vec(inner) => (**inner).clone(),
             _ => self.expr_type(expr),
         };
-        let elem_llvm = Self::llvm_type(&elem_ty);
+        let elem_llvm = self.llvm_type(&elem_ty);
         let gep = self.next_tmp();
         self.emit_line(format!(
             "{} = getelementptr inbounds {}, ptr {}, {} {}",
@@ -3081,13 +3295,41 @@ impl<'a> LlvmGenerator<'a> {
                             fmt_str.push_str("%s");
                             fmt_args.push(format!("ptr {}", val));
                         }
+                        Type::I8 | Type::I16 => {
+                            let promoted = self.coerce_value(&val, &ty, &Type::I32);
+                            fmt_str.push_str("%d");
+                            fmt_args.push(format!("i32 {}", promoted));
+                        }
+                        Type::U8 | Type::U16 => {
+                            let promoted = self.coerce_value(&val, &ty, &Type::U32);
+                            fmt_str.push_str("%u");
+                            fmt_args.push(format!("i32 {}", promoted));
+                        }
                         Type::I32 => {
                             fmt_str.push_str("%d");
+                            fmt_args.push(format!("i32 {}", val));
+                        }
+                        Type::U32 => {
+                            fmt_str.push_str("%u");
                             fmt_args.push(format!("i32 {}", val));
                         }
                         Type::I64 => {
                             fmt_str.push_str("%lld");
                             fmt_args.push(format!("i64 {}", val));
+                        }
+                        Type::USize => {
+                            let size_ty = self.layout.size_ty();
+                            fmt_str.push_str(if self.layout.ptr_bits == 32 {
+                                "%u"
+                            } else {
+                                "%llu"
+                            });
+                            fmt_args.push(format!("{} {}", size_ty, val));
+                        }
+                        Type::F32 => {
+                            let promoted = self.coerce_value(&val, &ty, &Type::F64);
+                            fmt_str.push_str("%g");
+                            fmt_args.push(format!("double {}", promoted));
                         }
                         Type::F64 => {
                             fmt_str.push_str("%g");
@@ -3181,13 +3423,15 @@ impl<'a> LlvmGenerator<'a> {
             let (s_val, _) = self.gen_expr(arg);
             let len = self.next_tmp();
             self.emit_line(format!("{} = call {} @strlen(ptr {})", len, size_ty, s_val));
-            if target_ty == Type::I32 {
+            if target_ty == Type::USize {
+                (len, Type::USize)
+            } else if target_ty == Type::I32 || target_ty == Type::U32 {
                 if size_ty == "i64" {
                     let res = self.next_tmp();
                     self.emit_line(format!("{} = trunc i64 {} to i32", res, len));
-                    (res, Type::I32)
+                    (res, target_ty)
                 } else {
-                    (len, Type::I32)
+                    (len, target_ty)
                 }
             } else if size_ty == "i32" {
                 let res = self.next_tmp();
@@ -3268,7 +3512,7 @@ impl<'a> LlvmGenerator<'a> {
 
         let env_ty_name = format!("%env.{}", sym);
         if !captures.is_empty() {
-            let cap_fields: Vec<&str> = captures.iter().map(|(_, t)| Self::llvm_type(t)).collect();
+            let cap_fields: Vec<&str> = captures.iter().map(|(_, t)| self.llvm_type(t)).collect();
             self.type_decls
                 .push(format!("{} = type {{ {} }}", env_ty_name, cap_fields.join(", ")));
         }
@@ -3290,7 +3534,7 @@ impl<'a> LlvmGenerator<'a> {
                     self.emit_line(format!(
                         "{} = load {}, ptr {}",
                         loaded,
-                        Self::llvm_type(&local_ty),
+                        self.llvm_type(&local_ty),
                         addr
                     ));
                     self.coerce_value(&loaded, &local_ty, cty)
@@ -3305,7 +3549,7 @@ impl<'a> LlvmGenerator<'a> {
                     ));
                     self.emit_line(format!(
                         "store {} {}, ptr {}",
-                        Self::llvm_type(cty),
+                        self.llvm_type(cty),
                         cval,
                         gep
                     ));
@@ -3330,7 +3574,7 @@ impl<'a> LlvmGenerator<'a> {
         for (i, (cname, cty)) in captures.iter().enumerate() {
             let addr = self.alloc_local(cname, cty);
             if *cty != Type::Void {
-                let llvm_ty = Self::llvm_type(cty);
+                let llvm_ty = self.llvm_type(cty);
                 let gep = self.next_tmp();
                 let loaded = self.next_tmp();
                 preamble.push(format!(
@@ -3342,7 +3586,7 @@ impl<'a> LlvmGenerator<'a> {
             }
         }
         for p in &resolved_params {
-            let p_ty = Self::llvm_type(&p.ty);
+            let p_ty = self.llvm_type(&p.ty);
             let p_name = Self::sanitize_ident(&p.name);
             sig_params.push(format!("{} %{}", p_ty, p_name));
             let addr = self.alloc_local(&p.name, &p.ty);
@@ -3358,14 +3602,14 @@ impl<'a> LlvmGenerator<'a> {
                 let coerced = self.coerce_value(&bval, &bty, &resolved_ret);
                 self.emit_line(format!(
                     "ret {} {}",
-                    Self::llvm_type(&resolved_ret),
+                    self.llvm_type(&resolved_ret),
                     coerced
                 ));
             }
             self.terminated = true;
         }
 
-        let ret_llvm = Self::llvm_type(&resolved_ret);
+        let ret_llvm = self.llvm_type(&resolved_ret);
         let _ = writeln!(
             self.lifted_fns,
             "define {} @{}({}) {{",
@@ -3448,10 +3692,10 @@ impl<'a> LlvmGenerator<'a> {
             let (av, at) = self.gen_expr(arg);
             let target_ty = param_tys.get(i).cloned().unwrap_or_else(|| at.clone());
             let coerced = self.coerce_value(&av, &at, &target_ty);
-            typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+            typed_args.push(format!("{} {}", self.llvm_type(&target_ty), coerced));
         }
 
-        let ret_llvm = Self::llvm_type(&ret_ty);
+        let ret_llvm = self.llvm_type(&ret_ty);
         if ret_ty == Type::Void {
             self.emit_line(format!("call void {}({})", fn_ptr, typed_args.join(", ")));
             ("".to_string(), Type::Void)
@@ -3514,12 +3758,12 @@ impl<'a> LlvmGenerator<'a> {
             let mut sig_params = vec!["ptr %self".to_string()];
             let mut call_args = vec!["ptr %self".to_string()];
             for p in &non_self_params {
-                let p_ty = Self::llvm_type(&p.ty);
+                let p_ty = self.llvm_type(&p.ty);
                 let p_name = Self::sanitize_ident(&p.name);
                 sig_params.push(format!("{} %{}", p_ty, p_name));
                 call_args.push(format!("{} %{}", p_ty, p_name));
             }
-            let ret_llvm = Self::llvm_type(&ret_ty);
+            let ret_llvm = self.llvm_type(&ret_ty);
             let _ = writeln!(
                 self.lifted_fns,
                 "define {} @{}({}) {{",
@@ -3675,10 +3919,10 @@ impl<'a> LlvmGenerator<'a> {
                     let (av, at) = self.gen_expr(arg);
                     let target_ty = param_tys.get(i).cloned().unwrap_or_else(|| at.clone());
                     let coerced = self.coerce_value(&av, &at, &target_ty);
-                    typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+                    typed_args.push(format!("{} {}", self.llvm_type(&target_ty), coerced));
                 }
 
-                let ret_llvm = Self::llvm_type(&ret_ty);
+                let ret_llvm = self.llvm_type(&ret_ty);
                 if ret_ty == Type::Void {
                     self.emit_line(format!("call void {}({})", fn_ptr, typed_args.join(", ")));
                     ("".to_string(), Type::Void)
@@ -3718,7 +3962,7 @@ impl<'a> LlvmGenerator<'a> {
                 let mut typed_args = Vec::new();
                 if has_self {
                     let (rv, rt) = self.gen_expr(receiver);
-                    typed_args.push(format!("{} {}", Self::llvm_type(&rt), rv));
+                    typed_args.push(format!("{} {}", self.llvm_type(&rt), rv));
                 }
                 let non_self = mi
                     .as_ref()
@@ -3731,9 +3975,9 @@ impl<'a> LlvmGenerator<'a> {
                         .map(|p| p.ty.clone())
                         .unwrap_or_else(|| at.clone());
                     let coerced = self.coerce_value(&av, &at, &target_ty);
-                    typed_args.push(format!("{} {}", Self::llvm_type(&target_ty), coerced));
+                    typed_args.push(format!("{} {}", self.llvm_type(&target_ty), coerced));
                 }
-                let ret_llvm = Self::llvm_type(&ret_ty);
+                let ret_llvm = self.llvm_type(&ret_ty);
                 if ret_ty == Type::Void {
                     self.emit_line(format!("call void @{}({})", sym, typed_args.join(", ")));
                     ("".to_string(), Type::Void)
@@ -3770,28 +4014,69 @@ impl<'a> LlvmGenerator<'a> {
     }
 
     fn coerce_value(&mut self, val: &str, from_ty: &Type, to_ty: &Type) -> String {
-        let from_llvm = Self::llvm_type(from_ty);
-        let to_llvm = Self::llvm_type(to_ty);
+        let from_llvm = self.llvm_type(from_ty);
+        let to_llvm = self.llvm_type(to_ty);
         if from_llvm == to_llvm {
             return val.to_string();
         }
+        let is_int_llvm = |t: &str| matches!(t, "i1" | "i8" | "i16" | "i32" | "i64");
+        let is_float_llvm = |t: &str| matches!(t, "float" | "double");
         let tmp = self.next_tmp();
         match (from_llvm, to_llvm) {
-            ("i32", "i64") => self.emit_line(format!("{} = sext i32 {} to i64", tmp, val)),
-            ("i64", "i32") => self.emit_line(format!("{} = trunc i64 {} to i32", tmp, val)),
-            ("i32", "double") => self.emit_line(format!("{} = sitofp i32 {} to double", tmp, val)),
-            ("i64", "double") => self.emit_line(format!("{} = sitofp i64 {} to double", tmp, val)),
-            ("double", "i32") => self.emit_line(format!("{} = fptosi double {} to i32", tmp, val)),
-            ("double", "i64") => self.emit_line(format!("{} = fptosi double {} to i64", tmp, val)),
-            ("i1", "i32") => self.emit_line(format!("{} = zext i1 {} to i32", tmp, val)),
-            ("i1", "i64") => self.emit_line(format!("{} = zext i1 {} to i64", tmp, val)),
-            ("i32", "i1") => self.emit_line(format!("{} = icmp ne i32 {}, 0", tmp, val)),
-            ("i64", "i1") => self.emit_line(format!("{} = icmp ne i64 {}, 0", tmp, val)),
-            ("double", "i1") => self.emit_line(format!("{} = fcmp one double {}, 0.0", tmp, val)),
-            ("ptr", "i64") => self.emit_line(format!("{} = ptrtoint ptr {} to i64", tmp, val)),
-            ("ptr", "i32") => self.emit_line(format!("{} = ptrtoint ptr {} to i32", tmp, val)),
-            ("i64", "ptr") => self.emit_line(format!("{} = inttoptr i64 {} to ptr", tmp, val)),
-            ("i32", "ptr") => self.emit_line(format!("{} = inttoptr i32 {} to ptr", tmp, val)),
+            ("float", "double") => {
+                self.emit_line(format!("{} = fpext float {} to double", tmp, val))
+            }
+            ("double", "float") => {
+                self.emit_line(format!("{} = fptrunc double {} to float", tmp, val))
+            }
+            ("i1", to) if is_int_llvm(to) => {
+                self.emit_line(format!("{} = zext i1 {} to {}", tmp, val, to))
+            }
+            (from, "i1") if is_int_llvm(from) => {
+                self.emit_line(format!("{} = icmp ne {} {}, 0", tmp, from, val))
+            }
+            (from, "i1") if is_float_llvm(from) => {
+                self.emit_line(format!("{} = fcmp one {} {}, 0.0", tmp, from, val))
+            }
+            ("i1", to) if is_float_llvm(to) => {
+                self.emit_line(format!("{} = uitofp i1 {} to {}", tmp, val, to))
+            }
+            (from, to) if is_int_llvm(from) && is_int_llvm(to) => {
+                let from_bits = self.int_bit_width(from_ty);
+                let to_bits = self.int_bit_width(to_ty);
+                if from_bits < to_bits {
+                    let op = if Self::is_unsigned_int(from_ty) {
+                        "zext"
+                    } else {
+                        "sext"
+                    };
+                    self.emit_line(format!("{} = {} {} {} to {}", tmp, op, from, val, to));
+                } else {
+                    self.emit_line(format!("{} = trunc {} {} to {}", tmp, from, val, to));
+                }
+            }
+            (from, to) if is_int_llvm(from) && is_float_llvm(to) => {
+                let op = if Self::is_unsigned_int(from_ty) {
+                    "uitofp"
+                } else {
+                    "sitofp"
+                };
+                self.emit_line(format!("{} = {} {} {} to {}", tmp, op, from, val, to));
+            }
+            (from, to) if is_float_llvm(from) && is_int_llvm(to) => {
+                let op = if Self::is_unsigned_int(to_ty) {
+                    "fptoui"
+                } else {
+                    "fptosi"
+                };
+                self.emit_line(format!("{} = {} {} {} to {}", tmp, op, from, val, to));
+            }
+            ("ptr", to) if is_int_llvm(to) => {
+                self.emit_line(format!("{} = ptrtoint ptr {} to {}", tmp, val, to))
+            }
+            (from, "ptr") if is_int_llvm(from) => {
+                self.emit_line(format!("{} = inttoptr {} {} to ptr", tmp, from, val))
+            }
             _ => {
                 self.emit_comment(format!(
                     "unsupported: cast {} to {}",
@@ -4361,5 +4646,42 @@ fn main() {
             "missing 24-byte Vec allocation:\n{}",
             ir
         );
+    }
+
+    #[test]
+    fn emits_compact_primitives_under_riscv32_freestanding() {
+        let src = r#"
+fn compact(a: i8, b: i16, c: u8, d: u16, e: u32, f: usize, g: f32) -> u32 {
+    let widen_s: i32 = a as i32;
+    let widen_u: u32 = c as u32;
+    let sum16: i16 = b + (a as i16);
+    let q: u16 = d / (2 as u16);
+    let sh: u8 = c >> (1 as u8);
+    let cmp: bool = c < (10 as u8);
+    let dbl: f64 = g as f64;
+    let _back: f32 = dbl as f32;
+    let _g2: f32 = g + (1.0 as f32);
+    let _sz: usize = f + (1 as usize);
+    let _x: i32 = widen_s + (sum16 as i32);
+    if cmp {
+        return e + widen_u + (q as u32) + (sh as u32);
+    }
+    return e;
+}
+"#;
+        let ir = compile_with_layout(src, super::TargetLayout::riscv32_freestanding());
+        assert!(
+            ir.contains("define i32 @compact(i8 %a, i16 %b, i8 %c, i16 %d, i32 %e, i32 %f, float %g)"),
+            "unexpected signature for compact primitives:\n{}",
+            ir
+        );
+        assert!(ir.contains("sext i8 "), "missing sext i8:\n{}", ir);
+        assert!(ir.contains("zext i8 "), "missing zext i8:\n{}", ir);
+        assert!(ir.contains("udiv i16 "), "missing udiv i16:\n{}", ir);
+        assert!(ir.contains("lshr i8 "), "missing lshr i8:\n{}", ir);
+        assert!(ir.contains("icmp ult i8 "), "missing icmp ult i8:\n{}", ir);
+        assert!(ir.contains("fpext float "), "missing fpext float:\n{}", ir);
+        assert!(ir.contains("fptrunc double "), "missing fptrunc double:\n{}", ir);
+        assert!(ir.contains("fadd float "), "missing fadd float:\n{}", ir);
     }
 }

@@ -234,7 +234,7 @@ Plan incremental para llevar U-Lang desde Linux `riscv64` hasta microcontrolador
 | **RV-A** | `riscv64-linux-musl` Tier-1 en el packager (`LinuxArch::Riscv64`, `doctor.rs`, endurecimiento de CI) | ✅ Implementada |
 | **RV-B** | `riscv32` Linux + portabilidad de 32 bits (`#[cfg(target_arch / target_pointer_width / target_env)]` en `ast.rs`/`parser.rs`/`module_loader.rs` y `TargetLayout` en `llvm.rs`) | ✅ Implementada |
 | **RV-C** | Bare-metal / `RV32I` vía `FreestandingConfig` (`codegen/wasm.rs`), `*-unknown-none-elf`, `--heap-bytes`, `examples/riscv32-baremetal/` (`crt0.S` + `link.ld`) y compilación cruzada verificada con `zig 0.11.0` y `clang 23.1.7` | ✅ Implementada |
-| **RV-D** | Perfil embebido `RV32E`: tipos enteros/flotantes compactos (`u8`/`u16`/`u32`/`i8`/`i16`/`usize`/`f32`), `--profile embedded-no-alloc`, `U_CLOSURE_ENV_BYTES` configurable y compilación `rv32e`/`ilp32e` vía Clang/GCC | 🔄 En curso |
+| **RV-D** | Perfil embebido `RV32E`: tipos enteros/flotantes compactos (`u8`/`u16`/`u32`/`i8`/`i16`/`usize`/`f32`), `--profile embedded-no-alloc` (`E0701`), `U_CLOSURE_ENV_BYTES` configurable (`16` bare-metal / `64` WASM) y compilación `rv32e`/`ilp32e` verificada (`1,080` bytes con Clang 23.1.7) | ✅ Implementada |
 
 ---
 
@@ -245,8 +245,8 @@ Plan incremental para llevar U-Lang desde Linux `riscv64` hasta microcontrolador
 3. **Fase 2** (`ul package --target web` + `ul dev` para sitios web y PWAs en Apache/Pages) — ✅ implementada.
 4. **Fase 5** (`ul ai` con API OpenAI-compatible + Ollama local + auto-fix guiado por `ul check`) — ✅ implementada.
 5. **Fase 3** (empaquetado `.exe`/`.msi` Windows y `.AppImage`/`.deb` Linux) — ✅ implementada.
-6. **RISC-V (RV-A → RV-D)** (`RV-A`/`RV-B`/`RV-C` ✅ implementadas; `RV-D` 🔄 en curso).
-7. **Fase 6 MVP** (**U-Lang Studio**: editor `u-lsp` + preview + botón 1-clic Android/Web + panel IA).
+6. **RISC-V (RV-A → RV-D)** — ✅ implementada (`riscv64-linux-musl`, `riscv32`, `RV32I` bare-metal y `RV32E` `embedded-no-alloc`).
+7. **Fase 6 MVP** (**U-Lang Studio**: backend Rust JSON-RPC + UI WebView `Simple ↔ Pro` + preview + botón 1-clic multiplataforma + panel IA sin secretos en JS) — 🔄 en curso.
 8. **Fase 4** (`.app`/`.dmg` macOS e `.ipa` iOS en runner macOS).
 9. **Fase 7** (HarmonyOS `.hap` cuando el SDK esté listo).
 

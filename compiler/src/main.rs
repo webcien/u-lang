@@ -82,6 +82,14 @@ enum Commands {
         /// Static heap size in bytes for bare-metal freestanding targets (e.g. `4096` or `0`)
         #[arg(long)]
         heap_bytes: Option<usize>,
+
+        /// Embedded build profile (e.g. `embedded-no-alloc` to forbid heap/async/actors)
+        #[arg(long)]
+        profile: Option<String>,
+
+        /// Closure inline capture buffer size in bytes (`U_CLOSURE_ENV_BYTES`, e.g. `16` for RV32E)
+        #[arg(long)]
+        closure_env_bytes: Option<usize>,
     },
 
     /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
@@ -534,7 +542,19 @@ fn main() -> ExitCode {
             no_default_features,
             no_cache,
             heap_bytes,
+            profile,
+            closure_env_bytes,
         } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
+            let no_alloc = match profile.as_deref() {
+                None => false,
+                Some("embedded-no-alloc") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "unsupported --profile '{}' (expected 'embedded-no-alloc')",
+                        other
+                    ));
+                }
+            };
             if locked {
                 let start_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
                 let manifest = u_compiler::package_manager::discover_manifest(start_dir)
@@ -559,6 +579,8 @@ fn main() -> ExitCode {
                 no_cache,
                 false,
                 heap_bytes,
+                no_alloc,
+                closure_env_bytes,
             )
         }),
         Commands::Run {
@@ -1083,6 +1105,8 @@ fn cmd_build(
     no_cache: bool,
     quiet: bool,
     heap_bytes: Option<usize>,
+    no_alloc: bool,
+    closure_env_bytes: Option<usize>,
 ) -> Result<ExitCode, String> {
     let ctx = resolve_project_context(file, cli_features, no_default_features, target)?;
     if let (Some(manifest_dir), Some(manifest)) = (&ctx.manifest_dir, &ctx.manifest) {
@@ -1216,9 +1240,13 @@ fn cmd_build(
         optimize,
     };
     let compiled = if is_bare_metal {
-        let fs_cfg = u_compiler::codegen::wasm::FreestandingConfig::bare_metal(
-            heap_bytes.unwrap_or(4096),
+        let default_heap = if no_alloc { 0 } else { 4096 };
+        let mut fs_cfg = u_compiler::codegen::wasm::FreestandingConfig::bare_metal(
+            heap_bytes.unwrap_or(default_heap),
         );
+        if let Some(env_bytes) = closure_env_bytes {
+            fs_cfg.closure_env_bytes = env_bytes;
+        }
         u_compiler::compile_to_freestanding_c_with_options(
             &source,
             file.parent(),
@@ -1227,6 +1255,7 @@ fn cmd_build(
             target_arch,
             target_ptr_width,
             target_env,
+            no_alloc,
         )
     } else {
         match (is_wasm_target, ctx.package_roots) {
@@ -1332,6 +1361,8 @@ fn cmd_run(
         no_default_features,
         false,
         true,
+        None,
+        false,
         None,
     )?;
     if build_code != ExitCode::SUCCESS {

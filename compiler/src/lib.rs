@@ -9,6 +9,7 @@ pub mod ast;
 pub mod codegen;
 pub mod concurrency_checker;
 pub mod diagnostics;
+pub mod embedded;
 pub mod formatter;
 pub mod lexer;
 pub mod linter;
@@ -285,6 +286,7 @@ pub fn compile_to_freestanding_c_with_options(
     target_arch: &str,
     target_pointer_width: &str,
     target_env: &str,
+    no_alloc: bool,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
     let mut loader = make_loader(options, Some(options.target_os.as_str()), None).with_target_meta(
         target_arch.to_string(),
@@ -294,6 +296,9 @@ pub fn compile_to_freestanding_c_with_options(
     let program = loader.load_source(source, base_dir)?;
     let program = monomorphize::Monomorphizer::new(loader.next_node_id()).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
+    if no_alloc {
+        embedded::check_no_alloc(&program)?;
+    }
     let drop_plan = ownership_checker::OwnershipChecker::new(&type_info).check(&program)?;
     concurrency_checker::ConcurrencyChecker::new(&type_info).check(&program)?;
     let program = if options.optimize {

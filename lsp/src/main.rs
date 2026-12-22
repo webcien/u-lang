@@ -247,8 +247,8 @@ impl ULanguageServer {
             }
         }
         for ty in [
-            "i32", "i64", "f64", "bool", "str", "String", "Box", "Vec", "HashMap", "Future",
-            "Option", "Result", "ptr", "void",
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "usize", "f32", "f64", "bool", "str",
+            "String", "Box", "Vec", "HashMap", "Future", "Option", "Result", "ptr", "void",
         ] {
             if seen.insert(ty.to_string()) {
                 items.push(CompletionItem {
@@ -1399,8 +1399,15 @@ fn hover_for_word(text: &str, word: &str) -> Option<String> {
         "Future" => "Owned handle `Future<T>` to a concurrent `async` task (`Move`; resolved with `await`, auto-joined & dropped if unawaited).",
         "Option" => "Generic optional value `Option<T>` (`Some(T)` | `None`) from `std.option`.",
         "Result" => "Generic fallible value `Result<T, E>` (`Ok(T)` | `Err(E)`) from `std.result`.",
+        "i8" => "8-bit signed integer (`Copy`).",
+        "i16" => "16-bit signed integer (`Copy`).",
         "i32" => "32-bit signed integer (`Copy`).",
         "i64" => "64-bit signed integer (`Copy`).",
+        "u8" => "8-bit unsigned integer (`Copy`).",
+        "u16" => "16-bit unsigned integer (`Copy`).",
+        "u32" => "32-bit unsigned integer (`Copy`).",
+        "usize" => "Pointer-sized unsigned integer (`Copy`).",
+        "f32" => "32-bit IEEE-754 floating-point number (`Copy`).",
         "f64" => "64-bit IEEE-754 floating-point number (`Copy`).",
         "bool" => "Boolean `true` / `false` (`Copy`).",
         "str" => "Borrowed string slice (`Copy`).",

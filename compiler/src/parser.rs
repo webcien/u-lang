@@ -1013,8 +1013,15 @@ impl Parser {
 
         let (name, span) = self.expect_ident("expected type name")?;
         match name.as_str() {
+            "i8" => Ok(Type::I8),
+            "i16" => Ok(Type::I16),
             "i32" | "int" => Ok(Type::I32),
             "i64" => Ok(Type::I64),
+            "u8" => Ok(Type::U8),
+            "u16" => Ok(Type::U16),
+            "u32" => Ok(Type::U32),
+            "usize" => Ok(Type::USize),
+            "f32" => Ok(Type::F32),
             "f64" | "float" => Ok(Type::F64),
             "bool" => Ok(Type::Bool),
             "void" => Ok(Type::Void),

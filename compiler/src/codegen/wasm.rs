@@ -24,6 +24,7 @@ pub struct FreestandingConfig {
     pub heap_bytes: usize,
     pub entry_symbol: String,
     pub enable_float_fmt: bool,
+    pub closure_env_bytes: usize,
 }
 
 impl FreestandingConfig {
@@ -33,6 +34,7 @@ impl FreestandingConfig {
             heap_bytes: 1024 * 1024,
             entry_symbol: "u_main".to_string(),
             enable_float_fmt: true,
+            closure_env_bytes: 64,
         }
     }
 
@@ -42,6 +44,7 @@ impl FreestandingConfig {
             heap_bytes,
             entry_symbol: "main".to_string(),
             enable_float_fmt: false,
+            closure_env_bytes: 16,
         }
     }
 }
@@ -355,6 +358,12 @@ U_UNUSED static inline bool u_cstr_eq(const char* a, const char* b) {
             heap_bytes
         ));
 
+        let closure_env_bytes = self.config.closure_env_bytes;
+        self.out.push_str(&format!(
+            "#ifndef U_CLOSURE_ENV_BYTES\n#define U_CLOSURE_ENV_BYTES {}u\n#endif\n\n",
+            closure_env_bytes
+        ));
+
         let export_alloc = if is_bare_metal {
             ""
         } else {
@@ -559,9 +568,38 @@ U_UNUSED static inline size_t u_i64_to_buf(int64_t v, char* buf, size_t buf_size
     return len;
 }
 
+U_UNUSED static inline size_t u_u64_to_buf(uint64_t v, char* buf, size_t buf_size) {
+    char tmp[24];
+    size_t idx = sizeof(tmp);
+    if (v == 0u) {
+        tmp[--idx] = '0';
+    } else {
+        while (v > 0u) {
+            tmp[--idx] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    size_t len = sizeof(tmp) - idx;
+    if (buf_size == 0u) {
+        return 0u;
+    }
+    if (len >= buf_size) {
+        len = buf_size - 1u;
+    }
+    u_memcpy(buf, &tmp[idx], len);
+    buf[len] = '\0';
+    return len;
+}
+
 U_UNUSED static inline void u_print_i64(int64_t v) {
     char buf[32];
     size_t len = u_i64_to_buf(v, buf, sizeof(buf));
+    U_HOST_LOG(buf, (uint32_t)len);
+}
+
+U_UNUSED static inline void u_print_u64(uint64_t v) {
+    char buf[32];
+    size_t len = u_u64_to_buf(v, buf, sizeof(buf));
     U_HOST_LOG(buf, (uint32_t)len);
 }
 
@@ -770,6 +808,12 @@ U_UNUSED static inline void u_print_string(const u_string_t* s) {
 U_UNUSED static inline u_string_t u_int_to_string(int64_t n) {
     char buf[32];
     u_i64_to_buf(n, buf, sizeof(buf));
+    return u_string_from(buf);
+}
+
+U_UNUSED static inline u_string_t u_uint_to_string(uint64_t n) {
+    char buf[32];
+    u_u64_to_buf(n, buf, sizeof(buf));
     return u_string_from(buf);
 }
 
@@ -1129,22 +1173,29 @@ U_UNUSED static inline uint64_t u_hash_string(const u_string_t* s) {
     return h;
 }
 
-U_UNUSED static inline uint64_t u_hash_i32(const int32_t* v) {
-    uint64_t x = (uint64_t)(uint32_t)(*v);
+U_UNUSED static inline uint64_t u_mix_u64(uint64_t x) {
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
 }
 
-U_UNUSED static inline uint64_t u_hash_i64(const int64_t* v) {
-    uint64_t x = (uint64_t)(*v);
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-}
+U_UNUSED static inline uint64_t u_hash_i8(const int8_t* v) { return u_mix_u64((uint64_t)(uint8_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_i16(const int16_t* v) { return u_mix_u64((uint64_t)(uint16_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_i32(const int32_t* v) { return u_mix_u64((uint64_t)(uint32_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_i64(const int64_t* v) { return u_mix_u64((uint64_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_u8(const uint8_t* v) { return u_mix_u64((uint64_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_u16(const uint16_t* v) { return u_mix_u64((uint64_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_u32(const uint32_t* v) { return u_mix_u64((uint64_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_usize(const size_t* v) { return u_mix_u64((uint64_t)(*v)); }
 
+U_UNUSED static inline bool u_eq_i8(const int8_t* a, const int8_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_i16(const int16_t* a, const int16_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_i32(const int32_t* a, const int32_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_u8(const uint8_t* a, const uint8_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_u16(const uint16_t* a, const uint16_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_u32(const uint32_t* a, const uint32_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_usize(const size_t* a, const size_t* b) { return *a == *b; }
 
 "#,
         );
@@ -1248,11 +1299,17 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
             for p in params {
                 c_params.push(self.type_to_c(p));
             }
+            let env_words = if self.config.closure_env_bytes == 0 {
+                "1u"
+            } else {
+                "(U_CLOSURE_ENV_BYTES + 7u) / 8u"
+            };
             self.emit_line(&format!(
-                "struct u_fn_{} {{ {} (*call)({}); uint64_t env[8]; }};",
+                "struct u_fn_{} {{ {} (*call)({}); uint64_t env[{}]; }};",
                 m,
                 ret_c,
-                c_params.join(", ")
+                c_params.join(", "),
+                env_words
             ));
         }
         for elem in &vec_types {
@@ -1888,8 +1945,14 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
 
             let (hash_fn, eq_fn) = match k {
                 Type::OwnedStr => ("u_hash_string", "u_string_eq"),
+                Type::I8 => ("u_hash_i8", "u_eq_i8"),
+                Type::I16 => ("u_hash_i16", "u_eq_i16"),
                 Type::I32 => ("u_hash_i32", "u_eq_i32"),
                 Type::I64 => ("u_hash_i64", "u_eq_i64"),
+                Type::U8 => ("u_hash_u8", "u_eq_u8"),
+                Type::U16 => ("u_hash_u16", "u_eq_u16"),
+                Type::U32 => ("u_hash_u32", "u_eq_u32"),
+                Type::USize => ("u_hash_usize", "u_eq_usize"),
                 _ => ("u_hash_i64", "u_eq_i64"),
             };
 
@@ -3346,7 +3409,14 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 let cvar = c_ident(variable);
 
                 match &iter_ty {
-                    Type::I32 | Type::I64 => {
+                    Type::I8
+                    | Type::I16
+                    | Type::I32
+                    | Type::I64
+                    | Type::U8
+                    | Type::U16
+                    | Type::U32
+                    | Type::USize => {
                         let cty = self.type_to_c(&iter_ty);
                         let e_expr = self.emit_expr(iterable);
                         self.flush_pre_stmts();
@@ -3787,19 +3857,27 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
     fn emit_expr(&mut self, expr: &Expression) -> String {
         let raw = match &expr.kind {
             ExprKind::Literal(lit) => match lit {
-                Literal::Int(n) => {
-                    if matches!(self.type_info.expr_types.get(&expr.id), Some(Type::I64)) {
-                        format!("{}LL", n)
-                    } else {
-                        format!("{}", n)
-                    }
-                }
+                Literal::Int(n) => match self.type_info.expr_types.get(&expr.id) {
+                    Some(Type::I64) => format!("{}LL", n),
+                    Some(Type::I8) => format!("(int8_t)({})", n),
+                    Some(Type::I16) => format!("(int16_t)({})", n),
+                    Some(Type::U8) if *n >= 0 => format!("(uint8_t)({}u)", n),
+                    Some(Type::U16) if *n >= 0 => format!("(uint16_t)({}u)", n),
+                    Some(Type::U32) if *n >= 0 => format!("{}u", n),
+                    Some(Type::USize) if *n >= 0 => format!("(size_t){}u", n),
+                    _ => format!("{}", n),
+                },
                 Literal::Float(f) => {
                     let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                    let base = if s.contains('.') || s.contains('e') || s.contains('E') {
                         s
                     } else {
                         format!("{}.0", s)
+                    };
+                    if matches!(self.type_info.expr_types.get(&expr.id), Some(Type::F32)) {
+                        format!("{}f", base)
+                    } else {
+                        base
                     }
                 }
                 Literal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
@@ -4747,8 +4825,13 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     .unwrap_or(Type::I32);
                 let v = self.emit_expr(arg);
                 match arg_ty {
+                    Type::I8 | Type::I16 => format!("u_print_i64((int64_t)({}))", v),
                     Type::I32 => format!("u_print_i32({})", v),
                     Type::I64 => format!("u_print_i64({})", v),
+                    Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                        format!("u_print_u64((uint64_t)({}))", v)
+                    }
+                    Type::F32 => format!("u_print_f64((double)({}))", v),
                     Type::F64 => format!("u_print_f64({})", v),
                     Type::Bool => format!("u_print_bool({})", v),
                     Type::Str => format!("u_print_str({})", v),
@@ -4756,8 +4839,13 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     Type::Ptr => format!("u_print_ptr({})", v),
                     Type::Ref { inner, .. } => match *inner {
                         Type::OwnedStr => format!("u_print_string({})", v),
+                        Type::I8 | Type::I16 => format!("u_print_i64((int64_t)(*({})))", v),
                         Type::I32 => format!("u_print_i32(*({}))", v),
                         Type::I64 => format!("u_print_i64(*({}))", v),
+                        Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                            format!("u_print_u64((uint64_t)(*({})))", v)
+                        }
+                        Type::F32 => format!("u_print_f64((double)(*({})))", v),
                         Type::F64 => format!("u_print_f64(*({}))", v),
                         Type::Bool => format!("u_print_bool(*({}))", v),
                         _ => format!("u_print_ptr({})", v),
@@ -4773,10 +4861,12 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     .cloned()
                     .unwrap_or(Type::I32);
                 let v = self.emit_expr(&args[0]);
-                if arg_ty == Type::I64 {
-                    format!("u_print_i64({})", v)
-                } else {
-                    format!("u_print_i32({})", v)
+                match arg_ty {
+                    Type::I8 | Type::I16 | Type::I64 => format!("u_print_i64((int64_t)({}))", v),
+                    Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                        format!("u_print_u64((uint64_t)({}))", v)
+                    }
+                    _ => format!("u_print_i32({})", v),
                 }
             }
             "print_str" => {
@@ -4812,7 +4902,21 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                 self.emit_expr(&args[1])
             ),
             "io_last_ok" => "u_io_last_ok()".to_string(),
-            "int_to_string" => format!("u_int_to_string((int64_t)({}))", self.emit_expr(&args[0])),
+            "int_to_string" => {
+                let arg_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&args[0].id)
+                    .cloned()
+                    .unwrap_or(Type::I32);
+                let v = self.emit_expr(&args[0]);
+                match arg_ty {
+                    Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                        format!("u_uint_to_string((uint64_t)({}))", v)
+                    }
+                    _ => format!("u_int_to_string((int64_t)({}))", v),
+                }
+            }
             "float_to_string" => {
                 format!("u_float_to_string((double)({}))", self.emit_expr(&args[0]))
             }
@@ -5271,7 +5375,7 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
         is_place: bool,
     ) {
         match ty {
-            Type::I32 | Type::I64 => {
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
                 let piece = self.next_tmp("fp");
                 self.pre_stmts.push(format!(
                     "u_string_t {} = u_int_to_string((int64_t)({}));",
@@ -5281,7 +5385,17 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
                     .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
                 self.pre_stmts.push(format!("u_string_drop(&{});", piece));
             }
-            Type::F64 => {
+            Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                let piece = self.next_tmp("fp");
+                self.pre_stmts.push(format!(
+                    "u_string_t {} = u_uint_to_string((uint64_t)({}));",
+                    piece, expr_code
+                ));
+                self.pre_stmts
+                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
+                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+            }
+            Type::F32 | Type::F64 => {
                 let piece = self.next_tmp("fp");
                 self.pre_stmts.push(format!(
                     "u_string_t {} = u_float_to_string((double)({}));",
@@ -5363,8 +5477,15 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
 
     fn type_to_c(&self, ty: &Type) -> String {
         match ty {
+            Type::I8 => "int8_t".to_string(),
+            Type::I16 => "int16_t".to_string(),
             Type::I32 => "int32_t".to_string(),
             Type::I64 => "int64_t".to_string(),
+            Type::U8 => "uint8_t".to_string(),
+            Type::U16 => "uint16_t".to_string(),
+            Type::U32 => "uint32_t".to_string(),
+            Type::USize => "size_t".to_string(),
+            Type::F32 => "float".to_string(),
             Type::F64 => "double".to_string(),
             Type::Bool => "bool".to_string(),
             Type::Void => "void".to_string(),
@@ -5439,8 +5560,15 @@ fn is_place_expr(expr: &Expression) -> bool {
 
 fn mangle_type(ty: &Type) -> String {
     match ty {
+        Type::I8 => "i8".to_string(),
+        Type::I16 => "i16".to_string(),
         Type::I32 => "i32".to_string(),
         Type::I64 => "i64".to_string(),
+        Type::U8 => "u8".to_string(),
+        Type::U16 => "u16".to_string(),
+        Type::U32 => "u32".to_string(),
+        Type::USize => "usize".to_string(),
+        Type::F32 => "f32".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Bool => "bool".to_string(),
         Type::Void => "void".to_string(),
@@ -5509,6 +5637,8 @@ fn strip_outer_parens(mut s: &str) -> &str {
 
 fn emit_literal_match_cond_wasm(mtmp: &str, scr_ty: &Type, lit: &Literal) -> String {
     match (scr_ty, lit) {
+        (Type::I8, Literal::Int(n)) => format!("({} == (int8_t)({}))", mtmp, n),
+        (Type::I16, Literal::Int(n)) => format!("({} == (int16_t)({}))", mtmp, n),
         (Type::I32, Literal::Int(n)) => {
             if *n == i32::MIN as i64 {
                 format!("({} == (-2147483647 - 1))", mtmp)
@@ -5521,6 +5651,34 @@ fn emit_literal_match_cond_wasm(mtmp: &str, scr_ty: &Type, lit: &Literal) -> Str
                 format!("({} == (-9223372036854775807LL - 1LL))", mtmp)
             } else {
                 format!("({} == {}LL)", mtmp, n)
+            }
+        }
+        (Type::U8, Literal::Int(n)) => {
+            if *n >= 0 {
+                format!("({} == (uint8_t)({}u))", mtmp, n)
+            } else {
+                "false".to_string()
+            }
+        }
+        (Type::U16, Literal::Int(n)) => {
+            if *n >= 0 {
+                format!("({} == (uint16_t)({}u))", mtmp, n)
+            } else {
+                "false".to_string()
+            }
+        }
+        (Type::U32, Literal::Int(n)) => {
+            if *n >= 0 {
+                format!("({} == {}u)", mtmp, n)
+            } else {
+                "false".to_string()
+            }
+        }
+        (Type::USize, Literal::Int(n)) => {
+            if *n >= 0 {
+                format!("({} == (size_t){}u)", mtmp, n)
+            } else {
+                "false".to_string()
             }
         }
         (Type::Bool, Literal::Bool(b)) => {
@@ -6051,5 +6209,83 @@ mod tests {
         assert!(c.contains("int32_t main(void)"));
         assert!(!c.contains("import_module(\"env\")"));
         assert!(!c.contains("export_name(\"u_main\")"));
+    }
+
+    #[test]
+    fn test_bare_metal_closure_env_bytes_and_compact_types() {
+        let c = compile_with_config(
+            r#"
+            fn apply(f: fn(u8) -> u8, x: u8) -> u8 {
+                return f(x);
+            }
+
+            fn take_compact(a: i8, b: i16, c_val: u8, d: u16, e: u32, n: usize, x: f32) {
+                let inc = |v: u8| v;
+                let r = apply(inc, c_val);
+                let s = f"{a} {b} {r} {d} {e} {n} {x}";
+                print(a);
+                print(b);
+                print(r);
+                print(d);
+                print(e);
+                print(n);
+                print(x);
+                print(&s);
+            }
+
+            fn main() {
+                take_compact(-4 as i8, 300 as i16, 7 as u8, 500 as u16, 100000 as u32, 16 as usize, 1.5 as f32);
+            }
+            "#,
+            FreestandingConfig::bare_metal(0),
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(c.contains("#define U_CLOSURE_ENV_BYTES 16u"));
+        assert!(c.contains("uint64_t env[(U_CLOSURE_ENV_BYTES + 7u) / 8u];"));
+        assert!(c.contains("int8_t"));
+        assert!(c.contains("int16_t"));
+        assert!(c.contains("uint8_t"));
+        assert!(c.contains("uint16_t"));
+        assert!(c.contains("uint32_t"));
+        assert!(c.contains("size_t"));
+        assert!(c.contains("float"));
+        assert!(c.contains("u_print_i64("));
+        assert!(c.contains("u_print_u64("));
+        assert!(c.contains("u_print_f64("));
+        assert!(c.contains("u_uint_to_string("));
+        assert!(c.contains("u_int_to_string("));
+        assert!(c.contains("u_float_to_string("));
+    }
+
+    #[test]
+    fn test_wasm32_default_closure_env_bytes() {
+        let c = compile_with_config(
+            r#"
+            fn main() {
+                let f = |x: i32| x + 1;
+                print(f(41));
+            }
+            "#,
+            FreestandingConfig::wasm32(),
+        );
+        assert!(c.contains("#define U_CLOSURE_ENV_BYTES 64u"));
+        assert!(c.contains("uint64_t env[(U_CLOSURE_ENV_BYTES + 7u) / 8u];"));
+    }
+
+    #[test]
+    fn test_zero_closure_env_bytes_clamps_array_length() {
+        let mut cfg = FreestandingConfig::bare_metal(0);
+        cfg.closure_env_bytes = 0;
+        let c = compile_with_config(
+            r#"
+            fn main() {
+                let f = |x: i32| x + 1;
+                print(f(41));
+            }
+            "#,
+            cfg,
+        );
+        assert!(c.contains("#define U_CLOSURE_ENV_BYTES 0u"));
+        assert!(c.contains("uint64_t env[1u];"));
     }
 }

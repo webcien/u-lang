@@ -474,14 +474,11 @@ impl TypeChecker {
                         );
                         continue;
                     }
-                    if !matches!(
-                        c.ty,
-                        Type::I32 | Type::I64 | Type::F64 | Type::Bool | Type::Str
-                    ) {
+                    if !(c.ty.is_numeric() || matches!(c.ty, Type::Bool | Type::Str)) {
                         self.error(
                             "E0301",
                             format!(
-                                "constant '{}' must have type i32, i64, f64, bool, or str (found '{}')",
+                                "constant '{}' must have type i8, i16, i32, i64, u8, u16, u32, usize, f32, f64, bool, or str (found '{}')",
                                 c.name, c.ty
                             ),
                             c.span,
@@ -1559,6 +1556,8 @@ impl TypeChecker {
                 }
                 let iter_ty = if s_ty == Type::I64 || e_ty == Type::I64 {
                     Type::I64
+                } else if s_ty == e_ty && s_ty.is_integer() {
+                    s_ty
                 } else {
                     Type::I32
                 };
@@ -1593,8 +1592,7 @@ impl TypeChecker {
                         }
                     },
                     Type::Vec(elem) => (**elem).clone(),
-                    Type::I32 => Type::I32,
-                    Type::I64 => Type::I64,
+                    t if t.is_integer() => t.clone(),
                     other => {
                         self.error(
                             "E0305",
@@ -1833,13 +1831,29 @@ impl TypeChecker {
         let ty = match &expr.kind {
             ExprKind::Literal(lit) => match lit {
                 Literal::Int(v) => {
-                    if matches!(expected, Some(Type::I64)) || *v > i32::MAX as i64 || *v < i32::MIN as i64 {
+                    if matches!(
+                        expected,
+                        Some(
+                            Type::I8
+                                | Type::I16
+                                | Type::I64
+                                | Type::U8
+                                | Type::U16
+                                | Type::U32
+                                | Type::USize
+                        )
+                    ) {
+                        expected.unwrap().clone()
+                    } else if *v > i32::MAX as i64 || *v < i32::MIN as i64 {
                         Type::I64
                     } else {
                         Type::I32
                     }
                 }
-                Literal::Float(_) => Type::F64,
+                Literal::Float(_) => match expected {
+                    Some(Type::F32) => Type::F32,
+                    _ => Type::F64,
+                },
                 Literal::Bool(_) => Type::Bool,
                 Literal::Str(_) => Type::Str,
                 Literal::Null => Type::Ptr,
@@ -2062,6 +2076,11 @@ impl TypeChecker {
                         | BinaryOp::Shr
                 ) {
                     expected.filter(|t| t.is_integer())
+                } else if matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                ) {
+                    expected.filter(|t| t.is_numeric())
                 } else {
                     None
                 };
@@ -2089,7 +2108,7 @@ impl TypeChecker {
                                 expr.span,
                             );
                             l_ty
-                        } else if *op == BinaryOp::Mod && l_ty == Type::F64 {
+                        } else if *op == BinaryOp::Mod && l_ty.is_float() {
                             self.error(
                                 "E0301",
                                 "modulo operator '%' is only valid for integer types",
@@ -2109,16 +2128,28 @@ impl TypeChecker {
                             self.error(
                                 "E0301",
                                 format!(
-                                    "bitwise operator '{}' requires integer operands (i32 or i64), found '{}' and '{}'",
+                                    "bitwise operator '{}' requires integer operands, found '{}' and '{}'",
                                     op, l_ty, r_ty
                                 ),
                                 expr.span,
                             );
                             Type::I32
+                        } else if l_ty == r_ty {
+                            l_ty
                         } else if l_ty == Type::I64 || r_ty == Type::I64 {
                             Type::I64
+                        } else if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+                            l_ty
                         } else {
-                            Type::I32
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "mismatched operand types for '{}': '{}' and '{}'",
+                                    op, l_ty, r_ty
+                                ),
+                                expr.span,
+                            );
+                            l_ty
                         }
                     }
                     BinaryOp::Eq | BinaryOp::Ne => {
@@ -2165,10 +2196,10 @@ impl TypeChecker {
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::Neg => {
                     let t = self.check_expr(operand, expected, ctx);
-                    if !t.is_numeric() {
+                    if !(t.is_signed_integer() || t.is_float()) {
                         self.error(
                             "E0301",
-                            format!("unary '-' requires a numeric type, found '{}'", t),
+                            format!("unary '-' requires a signed numeric type, found '{}'", t),
                             expr.span,
                         );
                     }
@@ -2191,7 +2222,7 @@ impl TypeChecker {
                         self.error(
                             "E0301",
                             format!(
-                                "unary '~' requires an integer type (i32 or i64), found '{}'",
+                                "unary '~' requires an integer type, found '{}'",
                                 t
                             ),
                             expr.span,
@@ -2556,7 +2587,7 @@ impl TypeChecker {
         seen_false: &mut bool,
     ) {
         let ok = match (lit, scr_ty) {
-            (Literal::Int(_), Type::I32 | Type::I64) => true,
+            (Literal::Int(_), t) if t.is_integer() => true,
             (Literal::Bool(b), Type::Bool) => {
                 if *b {
                     *seen_true = true;
@@ -3308,16 +3339,9 @@ impl TypeChecker {
                 }
                 for a in args {
                     let t = self.check_expr(a, None, ctx);
-                    let ok = matches!(
-                        t,
-                        Type::I32
-                            | Type::I64
-                            | Type::F64
-                            | Type::Bool
-                            | Type::Str
-                            | Type::OwnedStr
-                            | Type::Ptr
-                    ) || matches!(&t, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::OwnedStr | Type::I32 | Type::I64 | Type::F64 | Type::Bool));
+                    let ok = t.is_numeric()
+                        || matches!(t, Type::Bool | Type::Str | Type::OwnedStr | Type::Ptr)
+                        || matches!(&t, Type::Ref { inner, .. } if inner.is_numeric() || matches!(inner.as_ref(), Type::OwnedStr | Type::Bool));
                     if !ok {
                         self.error(
                             "E0301",
@@ -4718,12 +4742,8 @@ impl TypeChecker {
 
     fn is_formattable_type(&self, ty: &Type) -> bool {
         match ty {
-            Type::I32
-            | Type::I64
-            | Type::F64
-            | Type::Bool
-            | Type::Str
-            | Type::OwnedStr => true,
+            t if t.is_numeric() => true,
+            Type::Bool | Type::Str | Type::OwnedStr => true,
             Type::Ref { inner, .. } => **inner == Type::OwnedStr,
             Type::Tuple(elems) => elems.iter().all(|e| self.is_formattable_type(e)),
             _ => false,
@@ -4882,10 +4902,9 @@ fn capture_slot_bytes(ty: &Type) -> usize {
 }
 
 pub(crate) fn is_literal_match_type(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::I32 | Type::I64 | Type::Bool | Type::Str | Type::OwnedStr
-    ) || matches!(ty, Type::Ref { inner, .. } if **inner == Type::OwnedStr)
+    ty.is_integer()
+        || matches!(ty, Type::Bool | Type::Str | Type::OwnedStr)
+        || matches!(ty, Type::Ref { inner, .. } if **inner == Type::OwnedStr)
 }
 
 fn is_irrefutable_pattern(pat: &MatchPattern) -> bool {

@@ -138,8 +138,15 @@ pub fn default_target_env() -> &'static str {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
+    I8,
+    I16,
     I32,
     I64,
+    U8,
+    U16,
+    U32,
+    USize,
+    F32,
     F64,
     Bool,
     Void,
@@ -187,8 +194,15 @@ impl Type {
     /// Owned heap types (`String`, `Box<T>`), user structs (`Named`), and `&mut T` are Move.
     pub fn is_copy(&self) -> bool {
         match self {
-            Type::I32
+            Type::I8
+            | Type::I16
+            | Type::I32
             | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::USize
+            | Type::F32
             | Type::F64
             | Type::Bool
             | Type::Void
@@ -211,19 +225,38 @@ impl Type {
     }
 
     pub fn is_numeric(&self) -> bool {
-        matches!(self, Type::I32 | Type::I64 | Type::F64)
+        self.is_integer() || self.is_float()
     }
 
     pub fn is_integer(&self) -> bool {
-        matches!(self, Type::I32 | Type::I64)
+        self.is_signed_integer() || self.is_unsigned_integer()
+    }
+
+    pub fn is_signed_integer(&self) -> bool {
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+    }
+
+    pub fn is_unsigned_integer(&self) -> bool {
+        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::USize)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::F32 | Type::F64)
     }
 }
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Type::I8 => write!(f, "i8"),
+            Type::I16 => write!(f, "i16"),
             Type::I32 => write!(f, "i32"),
             Type::I64 => write!(f, "i64"),
+            Type::U8 => write!(f, "u8"),
+            Type::U16 => write!(f, "u16"),
+            Type::U32 => write!(f, "u32"),
+            Type::USize => write!(f, "usize"),
+            Type::F32 => write!(f, "f32"),
             Type::F64 => write!(f, "f64"),
             Type::Bool => write!(f, "bool"),
             Type::Void => write!(f, "void"),

@@ -956,10 +956,14 @@ impl Monomorphizer {
                 | BinaryOp::Shr => {
                     let lt = self.infer_expr_type(left, env);
                     let rt = self.infer_expr_type(right, env);
-                    if lt == Some(Type::I64) || rt == Some(Type::I64) {
+                    if lt == rt {
+                        lt
+                    } else if lt == Some(Type::I64) || rt == Some(Type::I64) {
                         Some(Type::I64)
+                    } else if lt.as_ref().map(|t| t.is_integer()).unwrap_or(false) {
+                        lt
                     } else {
-                        lt.or(rt)
+                        rt
                     }
                 }
                 _ => self.infer_expr_type(left, env),
@@ -1396,6 +1400,8 @@ impl Monomorphizer {
                     self.infer_expr_type(&e_expr, env),
                 ) {
                     (Some(Type::I64), _) | (_, Some(Type::I64)) => Type::I64,
+                    (Some(s), Some(e)) if s == e && s.is_integer() => s,
+                    (Some(s), _) if s.is_integer() && s != Type::I32 => s,
                     _ => Type::I32,
                 };
                 env.enter();
@@ -1427,8 +1433,7 @@ impl Monomorphizer {
                         _ => None,
                     },
                     Type::Vec(elem) => Some(*elem),
-                    Type::I32 => Some(Type::I32),
-                    Type::I64 => Some(Type::I64),
+                    t if t.is_integer() => Some(t),
                     _ => None,
                 });
                 env.enter();
@@ -1834,8 +1839,15 @@ pub fn mangle_instance(base: &str, args: &[Type]) -> String {
 
 fn mangle_arg(ty: &Type) -> String {
     match ty {
+        Type::I8 => "i8".to_string(),
+        Type::I16 => "i16".to_string(),
         Type::I32 => "i32".to_string(),
         Type::I64 => "i64".to_string(),
+        Type::U8 => "u8".to_string(),
+        Type::U16 => "u16".to_string(),
+        Type::U32 => "u32".to_string(),
+        Type::USize => "usize".to_string(),
+        Type::F32 => "f32".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Bool => "bool".to_string(),
         Type::Void => "void".to_string(),
