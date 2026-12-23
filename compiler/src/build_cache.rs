@@ -5,7 +5,9 @@
 //! `<project_dir_or_cwd>/target/u-cache/` (falling back to the OS temp directory).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const FNV_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_OFFSET_2: u64 = 0xaf63_dc4c_8601_ec8c;
@@ -86,6 +88,74 @@ fn hash_bytes_64(bytes: &[u8]) -> u64 {
     splitmix64(h)
 }
 
+static COMPILER_BINARY_FINGERPRINT: OnceLock<String> = OnceLock::new();
+
+/// Return a deterministic hex fingerprint of the running compiler binary, cached per process.
+///
+/// Hashes the contents of `std::env::current_exe()` so rebuilding `ul` at the same package
+/// version (including same-second or same-size rebuilds) invalidates stale cache entries.
+/// If the executable cannot be read, falls back to `CARGO_PKG_VERSION` plus available
+/// file metadata (`len` and modification time).
+pub fn compiler_binary_fingerprint() -> &'static str {
+    COMPILER_BINARY_FINGERPRINT
+        .get_or_init(compute_compiler_binary_fingerprint)
+        .as_str()
+}
+
+fn compute_compiler_binary_fingerprint() -> String {
+    let mut h = Hasher128::new();
+    match std::env::current_exe() {
+        Ok(exe_path) => {
+            if hash_file_into(&exe_path, &mut h) {
+                return h.finish_hex();
+            }
+            h = Hasher128::new();
+            h.write_str("exe-meta-v1");
+            h.write_str(env!("CARGO_PKG_VERSION"));
+            if let Ok(meta) = std::fs::metadata(&exe_path) {
+                h.write_u8(1);
+                h.write_bytes(&meta.len().to_le_bytes());
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                        h.write_u8(1);
+                        h.write_bytes(&dur.as_secs().to_le_bytes());
+                        h.write_bytes(&dur.subsec_nanos().to_le_bytes());
+                    } else {
+                        h.write_u8(0);
+                    }
+                } else {
+                    h.write_u8(0);
+                }
+            } else {
+                h.write_u8(0);
+            }
+            h.finish_hex()
+        }
+        Err(_) => {
+            h.write_str("exe-ver-v1");
+            h.write_str(env!("CARGO_PKG_VERSION"));
+            h.finish_hex()
+        }
+    }
+}
+
+fn hash_file_into(path: &Path, hasher: &mut Hasher128) -> bool {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    hasher.write_str("exe-content-v1");
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => hasher.write_bytes(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Inputs that uniquely determine the build output for a single compilation unit.
 pub struct BuildCacheInput<'a> {
     pub root_file: &'a Path,
@@ -133,11 +203,21 @@ impl BuildCacheKey {
 
     /// Compute a cache key storing artifacts in an explicit `cache_dir`.
     pub fn compute_in_dir(input: &BuildCacheInput<'_>, cache_dir: PathBuf) -> Self {
+        Self::compute_in_dir_with_fingerprint(input, cache_dir, compiler_binary_fingerprint())
+    }
+
+    /// Compute a cache key using an explicit compiler fingerprint.
+    fn compute_in_dir_with_fingerprint(
+        input: &BuildCacheInput<'_>,
+        cache_dir: PathBuf,
+        compiler_fingerprint: &str,
+    ) -> Self {
         let mut h = Hasher128::new();
 
-        // Compiler version
-        h.write_str("u-build-cache-v1");
+        // Compiler version & binary fingerprint
+        h.write_str("u-build-cache-v2");
         h.write_str(env!("CARGO_PKG_VERSION"));
+        h.write_str(compiler_fingerprint);
 
         // Target & compilation flags
         h.write_opt_str(input.target);
@@ -620,5 +700,94 @@ mod tests {
         assert!(key_after.lookup_cached_bin().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_fingerprint_invalidates_cache_key() {
+        let dir = make_temp_dir("fp_invalidate");
+        let root = dir.join("main.ul");
+        let features = HashSet::new();
+        let cache_dir = dir.join("cache");
+
+        let input = BuildCacheInput {
+            root_file: &root,
+            source: "fn main() {}",
+            manifest_dir: None,
+            target: None,
+            cpu: None,
+            target_os: "windows",
+            is_wasm_target: false,
+            is_windows_target: true,
+            opt_level: 2,
+            optimize: true,
+            debug_info: false,
+            check_leaks: false,
+            enabled_features: &features,
+            package_roots: None,
+        };
+
+        let k1 = BuildCacheKey::compute_in_dir_with_fingerprint(
+            &input,
+            cache_dir.clone(),
+            "00000000000000000000000000000001",
+        );
+        let k2 = BuildCacheKey::compute_in_dir_with_fingerprint(
+            &input,
+            cache_dir,
+            "00000000000000000000000000000002",
+        );
+
+        let fake_c = "int main(void) { return 0; }\n";
+        k1.store_c(fake_c);
+        assert_ne!(k1.as_str(), k2.as_str());
+        assert_eq!(k1.lookup_cached_c().as_deref(), Some(fake_c));
+        assert!(k2.lookup_cached_c().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_fingerprint_same_value_hits_cache() {
+        let dir = make_temp_dir("fp_hit");
+        let root = dir.join("main.ul");
+        let features = HashSet::new();
+        let cache_dir = dir.join("cache");
+
+        let input = BuildCacheInput {
+            root_file: &root,
+            source: "fn main() {}",
+            manifest_dir: None,
+            target: None,
+            cpu: None,
+            target_os: "windows",
+            is_wasm_target: false,
+            is_windows_target: true,
+            opt_level: 2,
+            optimize: true,
+            debug_info: false,
+            check_leaks: false,
+            enabled_features: &features,
+            package_roots: None,
+        };
+
+        let fp = "deadbeefcafebabe0123456789abcdef";
+        let k1 = BuildCacheKey::compute_in_dir_with_fingerprint(&input, cache_dir.clone(), fp);
+        let k2 = BuildCacheKey::compute_in_dir_with_fingerprint(&input, cache_dir, fp);
+
+        let fake_c = "int main(void) { return 0; }\n";
+        k1.store_c(fake_c);
+        assert_eq!(k1.as_str(), k2.as_str());
+        assert_eq!(k2.lookup_cached_c().as_deref(), Some(fake_c));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_binary_fingerprint_is_stable_hex() {
+        let fp1 = compiler_binary_fingerprint();
+        let fp2 = compiler_binary_fingerprint();
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 32);
+        assert!(fp1.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
