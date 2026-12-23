@@ -290,12 +290,19 @@ Calling any `extern "C"` function or performing unchecked raw pointer (`ptr`) op
 
 - Declarative `ui App { Window { ... } }` blocks lower directly into C99 render/launch functions targeting `runtime/gui/u_gui.h`.
 - Built-in widgets: `Window`, `Container`, `Column`, `Row`, `ScrollView`, `Text` (including reactive `stateSlot`), `Button` (wired to zero-arg U functions), and interactive `TextField` (focus, keyboard input, caret, `syncSlot`).
-- Backends: Win32 HWND/GDI, dynamic Linux X11 (`libX11.so.6`), dynamic macOS Cocoa (`AppKit`/`CoreGraphics`), and headless software RGB24/PPM framebuffer rendering (`U_GUI_HEADLESS=1`).
+- Backends: Win32 HWND/GDI (double-buffered painting, UTF-8 text, `readonly` `TextField`, `onChange` callback), dynamic Linux X11 (`libX11.so.6`), dynamic macOS Cocoa (`AppKit`/`CoreGraphics`), and headless software RGB24/PPM framebuffer rendering (`U_GUI_HEADLESS=1`).
+- Optional one-shot initialization hook: declaring a zero-arg void `fn ui_init()` runs once before the first `u_render_ui_*` clear call.
+- Active-context GUI builtins (`u_gui_active_*`):
+  - `ui_get_state(slot: i32) -> String` / `ui_set_state(slot: i32, text: str | String | &String)`
+  - `ui_get_textfield(id: i32) -> String` / `ui_set_textfield(id: i32, text: str | String | &String)`
+  - `ui_set_textfield_readonly(id: i32, readonly: bool)`
+  - `ui_on_change(cb: fn() -> void)` (top-level zero-arg `void` callback)
 
 ### 7.4 Ecosystem Tools
 
-- **`ul` CLI:** `build`, `run`, `test` (discovers `fn test_*()` with `-DU_CHECK_LEAKS`), `check`, `fmt`, `lint`, `doc` (Markdown/HTML), `repl`, `profile`, `pkg` (`init`, `install`, `add`, `search`, `publish`, `update`), `app doctor`, `keystore` (`create`, `info`), `package`, `deploy`, `dev`, `ai` (`explain`, `fix`, `gen`, `test`), and `studio`.
-- **`u-lsp`:** Import-aware Language Server (diagnostics, hover, go-to-definition, completion including tuple `.0`/`.1`, rename, formatting).
+- **`ul` CLI:** `build`, `run`, `test` (discovers `fn test_*()` with `-DU_CHECK_LEAKS`), `check`, `fmt` (`--check`), `lint`, `fix` (`--dry-run`, `--json`), `clean`, `explain` (`<CODE>`), `new` (`--template cli|lib|web-app|gui|embedded`), `mcp` (stdio JSON-RPC 2.0 server: 8 tools + 4 embedded `ulang://` resources), `doc` (Markdown/HTML/`--format json`; `14/14` stdlib modules, `150/150` items with `///` doc comments), `repl`, `profile`, `pkg` (`init`, `install`, `add`, `search`, `publish`, `update`), `app doctor`, `keystore` (`create`, `info`), `package`, `deploy`, `dev`, `ai` (`explain`, `fix`, `gen`, `test`), and `studio`.
+- **Diagnostics & quickfixes:** `--json` / `--message-format=json` is supported on `check`, `build`, `lint`, `test`, `fmt`, `fix`, `new`, `clean`, and `explain`. Offline lookup covers 87 cataloged `E0xxx`/`W0xxx` codes (`docs/ERROR_CODES.md`, zero uncoded frontend sites), and deterministic non-overlapping `SuggestedEdit` quickfixes cover `W0102`, `E0409`, and `E0310`.
+- **`u-lsp`:** Import-aware Language Server (diagnostics, `textDocument/codeAction` quickfixes for `W0102`/`E0409`/`E0310`, hover, go-to-definition, completion including tuple `.0`/`.1`, rename, formatting).
 - **`u-dap`:** Debug Adapter Protocol server (DWARF + GDB/MI2 & LLDB-MI, tuple/enum pretty formatting) integrated with the VS Code extension (`editors/vscode/`).
 
 ### 7.5 Multiplatform Packaging, `ul ai` & U-Lang Studio

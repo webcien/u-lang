@@ -3777,6 +3777,39 @@ impl TypeChecker {
                 }
                 return Type::Bool;
             }
+            "actor_send_timeout" | "actor_call_timeout" => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 2 arguments (actor, timeout_ms)", callee),
+                        span,
+                    );
+                } else {
+                    let actor_ty = self.check_expr(&args[0], None, ctx);
+                    if !matches!(actor_ty, Type::ActorRef(_)) {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "{}() expects an actor reference as first argument, found '{}'",
+                                callee, actor_ty
+                            ),
+                            args[0].span,
+                        );
+                    }
+                    let timeout_ty = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !timeout_ty.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "{}() expects integer timeout_ms as second argument, found '{}'",
+                                callee, timeout_ty
+                            ),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
             "int_to_string" => {
                 if args.len() != 1 {
                     self.error("E0315", "int_to_string() expects 1 integer argument", span);

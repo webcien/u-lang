@@ -475,3 +475,215 @@ jobs:
           done
 
           rm -rf /tmp/ul-deb-x64 /tmp/ul-deb-arm64
+
+  # Automation, docs, MCP server, scaffolding, and quickfix verification.
+  ai-tooling-verify:
+    name: Automation & Scaffolding Tooling Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Validate JSON Schema and documentation links
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m json.tool docs/ul.toml.schema.json > /dev/null
+          python3 - <<'PY'
+          import pathlib, re
+          for md in ("llms.txt", "docs/README.md"):
+              p = pathlib.Path(md)
+              text = p.read_text(encoding="utf-8")
+              for link in re.findall(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)", text):
+                  if link.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  target = (p.parent / link).resolve()
+                  if not target.exists():
+                      raise SystemExit(f"BROKEN LINK in {md}: {link} -> {target}")
+          print("All relative links in llms.txt and docs/README.md resolved.")
+          PY
+
+      - name: Build ul compiler
+        run: cargo build -p u --bin ul
+
+      - name: Verify ul explain and ul doc stdlib JSON outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/debug/ul explain E0410 --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("code") == "E0410", data
+          print("Verified ul explain E0410 --json")
+          '
+          ./target/debug/ul explain --list --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert isinstance(data, list) and len(data) >= 80, f"expected >= 80 codes, got {len(data)}"
+          print(f"Verified ul explain --list --json ({len(data)} codes)")
+          '
+          ./target/debug/ul doc stdlib --format json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("schema_version") == 1, data.get("schema_version")
+          modules = data.get("modules", [])
+          assert len(modules) == 14, f"expected 14 modules, got {len(modules)}"
+          total_items = 0
+          missing = []
+          for mod in modules:
+              for item in mod.get("items", []):
+                  total_items += 1
+                  doc = item.get("doc")
+                  if not isinstance(doc, str) or not doc.strip():
+                      missing.append(str(mod.get("name")) + "::" + str(item.get("name")))
+          assert not missing, f"items missing doc: {missing[:10]}"
+          print(f"Verified ul doc stdlib --format json (14 modules, {total_items} documented items)")
+          '
+
+      - name: Verify ul mcp stdio server
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess
+
+          requests = [
+              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1.0"}}},
+              {"jsonrpc": "2.0", "method": "notifications/initialized"},
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+              {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+              {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ulang://cheatsheet"}},
+              {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "explain_error", "arguments": {"code": "E0410"}}},
+          ]
+          payload = "".join(json.dumps(r) + "\n" for r in requests)
+          proc = subprocess.run(
+              ["./target/debug/ul", "mcp"],
+              input=payload,
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+          responses = {}
+          for line in proc.stdout.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              msg = json.loads(line)
+              assert "error" not in msg or msg["error"] is None, f"MCP error: {msg}"
+              if "id" in msg:
+                  responses[msg["id"]] = msg["result"]
+
+          assert set(responses.keys()) == {1, 2, 3, 4, 5}, f"unexpected IDs: {sorted(responses.keys())}"
+          assert responses[1]["protocolVersion"] == "2024-11-05", responses[1]
+
+          tools = {t["name"] for t in responses[2]["tools"]}
+          expected_tools = {"check", "build", "test", "fmt", "lint", "explain_error", "stdlib_lookup", "doc"}
+          assert tools == expected_tools, f"tools mismatch: {tools}"
+
+          resources = {r["uri"] for r in responses[3]["resources"]}
+          expected_resources = {"ulang://cheatsheet", "ulang://error-codes", "ulang://llms", "ulang://ul-toml-schema"}
+          assert resources == expected_resources, f"resources mismatch: {resources}"
+
+          contents = responses[4]["contents"]
+          assert len(contents) >= 1 and contents[0].get("text", "").strip(), "empty cheatsheet resource"
+
+          call_res = responses[5]
+          assert not call_res.get("isError", False), call_res
+          parsed = json.loads(call_res["content"][0]["text"])
+          assert parsed.get("code") == "E0410", parsed
+          print("Verified ul mcp (initialize, 8 tools, 4 resources, cheatsheet read, explain_error call)")
+          PY
+
+      - name: Verify ul new templates, ul fix quickfixes, and ul clean
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCAFFOLD_DIR="/tmp/ul-scaffold-ci"
+          FIX_DIR="/tmp/ul-fix-ci"
+          trap 'rm -rf "${SCAFFOLD_DIR}" "${FIX_DIR}"' EXIT
+          rm -rf "${SCAFFOLD_DIR}" "${FIX_DIR}"
+          mkdir -p "${SCAFFOLD_DIR}" "${FIX_DIR}"
+
+          for tpl in cli lib web-app gui embedded; do
+            name="app-${tpl}"
+            ./target/debug/ul new "${name}" --template "${tpl}" --dir "${SCAFFOLD_DIR}" --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True and data.get("success") is True, data
+          '
+            if [ "${tpl}" = "lib" ]; then
+              entry="${SCAFFOLD_DIR}/${name}/src/lib.ul"
+            else
+              entry="${SCAFFOLD_DIR}/${name}/src/main.ul"
+            fi
+            test -s "${entry}"
+
+            ./target/debug/ul check --json "${entry}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True and data.get("error_count") == 0, data
+          '
+            ./target/debug/ul fmt --check "${entry}"
+
+            if [ "${tpl}" = "embedded" ]; then
+              ./target/debug/ul build --profile embedded-no-alloc --no-link "${entry}" -o "${SCAFFOLD_DIR}/embedded.c"
+              test -s "${SCAFFOLD_DIR}/embedded.c"
+            fi
+
+            if [ "${tpl}" = "cli" ] || [ "${tpl}" = "lib" ]; then
+              ./target/debug/ul test --json "${entry}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True and data.get("failed") == 0 and data.get("passed", 0) >= 1, data
+          '
+            fi
+            echo "Verified template: ${tpl}"
+          done
+
+          FIX_FILE="${FIX_DIR}/fix_sample.ul"
+          printf 'fn demo(items: Vec<String>) {   \n    for item in items {\n        let _ = &item;\n    }\n}\n' > "${FIX_FILE}"
+
+          ./target/debug/ul fix --dry-run --json "${FIX_FILE}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True and data.get("dry_run") is True, data
+          assert data.get("applied_count") == 2 and data.get("skipped_count") == 0, data
+          '
+          ./target/debug/ul fix --json "${FIX_FILE}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True and data.get("dry_run") is False, data
+          assert data.get("applied_count") == 2 and data.get("skipped_count") == 0, data
+          '
+          ./target/debug/ul fmt --check "${FIX_FILE}"
+          ./target/debug/ul check --json "${FIX_FILE}" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True and data.get("error_count") == 0 and data.get("warning_count") == 0, data
+          '
+          echo "Verified ul fix --dry-run and --json (W0102 + E0409)"
+
+          for run_idx in 1 2; do
+            ./target/debug/ul clean --dir "${SCAFFOLD_DIR}" --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert data.get("ok") is True and data.get("success") is True, data
+          '
+          done
+          echo "Verified ul clean idempotency"

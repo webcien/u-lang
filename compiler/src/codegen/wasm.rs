@@ -1025,6 +1025,12 @@ U_UNUSED static inline u_string_t u_str_trim(const u_string_t* s) {
 
 static bool u__io_last_ok = true;
 U_UNUSED static inline bool u_io_last_ok(void) { return u__io_last_ok; }
+U_UNUSED static inline bool u_actor_send_timeout_ms(void* actor, int64_t timeout_ms) {
+    return actor != NULL && timeout_ms >= 0;
+}
+U_UNUSED static inline bool u_actor_call_timeout_ms(void* actor, int64_t timeout_ms) {
+    return actor != NULL && timeout_ms >= 0;
+}
 
 U_UNUSED static inline int64_t u_str_parse_i64(const u_string_t* s) {
     u__io_last_ok = false;
@@ -4953,6 +4959,16 @@ U_UNUSED static inline bool u_eq_ptr(const void* const* a, const void* const* b)
                 self.emit_expr(&args[1])
             ),
             "io_last_ok" => "u_io_last_ok()".to_string(),
+            "actor_send_timeout" => format!(
+                "u_actor_send_timeout_ms((void*)({}), (int64_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "actor_call_timeout" => format!(
+                "u_actor_call_timeout_ms((void*)({}), (int64_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
             "int_to_string" => {
                 let arg_ty = self
                     .type_info

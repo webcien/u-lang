@@ -1083,6 +1083,27 @@ static inline U_MAYBE_UNUSED void u_async_signal_work(void) { WakeConditionVaria
 static inline U_MAYBE_UNUSED void u_async_broadcast_work(void) { WakeAllConditionVariable(&u__async_pool.work_cv); }
 static inline U_MAYBE_UNUSED void u_async_wait_done(void) { SleepConditionVariableCS(&u__async_pool.done_cv, &u__async_pool.lock, INFINITE); }
 static inline U_MAYBE_UNUSED void u_async_broadcast_done(void) { WakeAllConditionVariable(&u__async_pool.done_cv); }
+typedef ULONGLONG u_async_deadline_t;
+static inline U_MAYBE_UNUSED u_async_deadline_t u_async_deadline_init(uint64_t timeout_ms) {
+    ULONGLONG now = GetTickCount64();
+    if ((ULONGLONG)timeout_ms > ((ULONGLONG)UINT64_MAX - now)) {
+        return (ULONGLONG)UINT64_MAX;
+    }
+    return now + (ULONGLONG)timeout_ms;
+}
+static inline U_MAYBE_UNUSED bool u_async_deadline_expired(u_async_deadline_t dl) {
+    return GetTickCount64() >= dl;
+}
+static inline U_MAYBE_UNUSED bool u_async_timedwait_done(u_async_deadline_t dl) {
+    ULONGLONG now = GetTickCount64();
+    if (now >= dl) return false;
+    ULONGLONG diff = dl - now;
+    DWORD ms = (diff > (ULONGLONG)0xFFFFFFFEUL) ? (DWORD)0xFFFFFFFEUL : (DWORD)diff;
+    if (!SleepConditionVariableCS(&u__async_pool.done_cv, &u__async_pool.lock, ms)) {
+        if (GetLastError() == ERROR_TIMEOUT) return false;
+    }
+    return true;
+}
 
 static U_MAYBE_UNUSED DWORD WINAPI u_async_worker_main(LPVOID unused) {
     (void)unused;
@@ -1163,6 +1184,19 @@ static inline U_MAYBE_UNUSED void u_async_signal_work(void) {}
 static inline U_MAYBE_UNUSED void u_async_broadcast_work(void) {}
 static inline U_MAYBE_UNUSED void u_async_wait_done(void) {}
 static inline U_MAYBE_UNUSED void u_async_broadcast_done(void) {}
+typedef uint64_t u_async_deadline_t;
+static inline U_MAYBE_UNUSED u_async_deadline_t u_async_deadline_init(uint64_t timeout_ms) {
+    (void)timeout_ms;
+    return 0;
+}
+static inline U_MAYBE_UNUSED bool u_async_deadline_expired(u_async_deadline_t dl) {
+    (void)dl;
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_async_timedwait_done(u_async_deadline_t dl) {
+    (void)dl;
+    return false;
+}
 
 static U_MAYBE_UNUSED void u_async_pool_shutdown(void) {
     if (!u__async_pool.initialized) return;
@@ -1187,6 +1221,7 @@ static inline U_MAYBE_UNUSED void u_async_pool_ensure_init(void) {
 }
 #else
 #include <pthread.h>
+#include <time.h>
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t work_cv;
@@ -1209,6 +1244,28 @@ static inline U_MAYBE_UNUSED void u_async_signal_work(void) { pthread_cond_signa
 static inline U_MAYBE_UNUSED void u_async_broadcast_work(void) { pthread_cond_broadcast(&u__async_pool.work_cv); }
 static inline U_MAYBE_UNUSED void u_async_wait_done(void) { pthread_cond_wait(&u__async_pool.done_cv, &u__async_pool.lock); }
 static inline U_MAYBE_UNUSED void u_async_broadcast_done(void) { pthread_cond_broadcast(&u__async_pool.done_cv); }
+typedef struct timespec u_async_deadline_t;
+static inline U_MAYBE_UNUSED u_async_deadline_t u_async_deadline_init(uint64_t timeout_ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(timeout_ms / 1000ULL);
+    ts.tv_nsec += (long)((timeout_ms % 1000ULL) * 1000000ULL);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return ts;
+}
+static inline U_MAYBE_UNUSED bool u_async_deadline_expired(u_async_deadline_t dl) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (now.tv_sec != dl.tv_sec) return now.tv_sec > dl.tv_sec;
+    return now.tv_nsec >= dl.tv_nsec;
+}
+static inline U_MAYBE_UNUSED bool u_async_timedwait_done(u_async_deadline_t dl) {
+    int rc = pthread_cond_timedwait(&u__async_pool.done_cv, &u__async_pool.lock, &dl);
+    return rc != ETIMEDOUT;
+}
 
 static U_MAYBE_UNUSED void* u_async_worker_main(void* unused) {
     (void)unused;
@@ -1335,12 +1392,17 @@ static inline U_MAYBE_UNUSED void u_async_await_flag(volatile bool* done_flag) {
             if self.uses_actors {
                 self.out.push_str(
                     r#"/* Thread-safe FIFO Actor Mailboxes & Actor Registry on the Shared Worker Pool */
+#ifndef U_ACTOR_MBOX_CAPACITY
+#define U_ACTOR_MBOX_CAPACITY 1024u
+#endif
+
 typedef struct u_actor_msg {
     void (*dispatch)(void* actor, void* msg);
     void* actor;
     struct u_actor_msg* next;
     bool has_reply;
     volatile bool done;
+    bool timed_out;
 } u_actor_msg_t;
 
 /* Note: c.rs intentionally emits an inline, self-contained actor runtime so
@@ -1350,6 +1412,8 @@ typedef struct u_actor_msg {
 typedef struct {
     u_actor_msg_t* head;
     u_actor_msg_t* tail;
+    size_t count;
+    size_t full_waiters;
     bool scheduled;
     int cancelled;
     int terminated;
@@ -1362,6 +1426,11 @@ typedef struct u_actor_reg_node {
 } u_actor_reg_node_t;
 
 static u_actor_reg_node_t* u__actor_reg_head = NULL;
+
+static U_MAYBE_UNUSED void u_actor_noop_dispatch(void* actor, void* msg) {
+    (void)actor;
+    (void)msg;
+}
 
 static U_MAYBE_UNUSED void u_actor_mbox_pump(void* raw_mbox) {
     u_actor_mbox_t* mbox = (u_actor_mbox_t*)raw_mbox;
@@ -1378,6 +1447,12 @@ static U_MAYBE_UNUSED void u_actor_mbox_pump(void* raw_mbox) {
         if (!mbox->head) {
             mbox->tail = NULL;
         }
+        if (mbox->count > 0) {
+            mbox->count--;
+        }
+        if (mbox->full_waiters > 0) {
+            u_async_broadcast_done();
+        }
         msg->next = NULL;
         u_async_unlock();
 
@@ -1386,9 +1461,13 @@ static U_MAYBE_UNUSED void u_actor_mbox_pump(void* raw_mbox) {
 
         if (has_reply) {
             u_async_lock();
+            bool abandoned = msg->timed_out;
             msg->done = true;
             u_async_broadcast_done();
             u_async_unlock();
+            if (abandoned) {
+                u_dealloc(msg);
+            }
         } else {
             u_dealloc(msg);
         }
@@ -1407,6 +1486,7 @@ static inline U_MAYBE_UNUSED void u_actor_enqueue_mbox(u_actor_mbox_t* mbox, u_a
         mbox->head = msg;
         mbox->tail = msg;
     }
+    mbox->count++;
     if (!mbox->scheduled) {
         mbox->scheduled = true;
         need_schedule = true;
@@ -1420,14 +1500,107 @@ static inline U_MAYBE_UNUSED void u_actor_enqueue_mbox(u_actor_mbox_t* mbox, u_a
 static inline U_MAYBE_UNUSED void u_actor_post(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
     msg->has_reply = false;
     msg->done = false;
+    msg->timed_out = false;
     u_actor_enqueue_mbox(mbox, msg);
 }
 
 static inline U_MAYBE_UNUSED void u_actor_call(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
     msg->has_reply = true;
     msg->done = false;
+    msg->timed_out = false;
     u_actor_enqueue_mbox(mbox, msg);
     u_async_await_flag(&msg->done);
+}
+
+static inline U_MAYBE_UNUSED bool u_actor_send_timeout_ms(void* actor, int64_t timeout_ms) {
+    if (!actor || timeout_ms < 0) return false;
+    u_async_pool_ensure_init();
+    u_actor_mbox_t* mbox = (u_actor_mbox_t*)actor;
+    u_async_deadline_t dl = u_async_deadline_init((uint64_t)timeout_ms);
+    u_async_lock();
+    for (;;) {
+        if (mbox->cancelled || mbox->terminated) {
+            u_async_unlock();
+            return false;
+        }
+        if (mbox->count < U_ACTOR_MBOX_CAPACITY) {
+            u_async_unlock();
+            return true;
+        }
+        if (timeout_ms == 0 || u_async_deadline_expired(dl)) {
+            u_async_unlock();
+            return false;
+        }
+        mbox->full_waiters++;
+        (void)u_async_timedwait_done(dl);
+        mbox->full_waiters--;
+    }
+}
+
+static inline U_MAYBE_UNUSED bool u_actor_call_timeout_ms(void* actor, int64_t timeout_ms) {
+    if (!actor || timeout_ms < 0) return false;
+    u_async_pool_ensure_init();
+    u_actor_mbox_t* mbox = (u_actor_mbox_t*)actor;
+    u_async_deadline_t dl = u_async_deadline_init((uint64_t)timeout_ms);
+    u_actor_msg_t* msg = (u_actor_msg_t*)u_alloc(sizeof(u_actor_msg_t));
+    memset(msg, 0, sizeof(*msg));
+    msg->dispatch = u_actor_noop_dispatch;
+    msg->actor = actor;
+    msg->has_reply = true;
+    msg->done = false;
+    msg->timed_out = false;
+
+    u_async_lock();
+    for (;;) {
+        if (mbox->cancelled || mbox->terminated) {
+            u_async_unlock();
+            u_dealloc(msg);
+            return false;
+        }
+        if (mbox->count < U_ACTOR_MBOX_CAPACITY) {
+            break;
+        }
+        if (timeout_ms == 0 || u_async_deadline_expired(dl)) {
+            u_async_unlock();
+            u_dealloc(msg);
+            return false;
+        }
+        mbox->full_waiters++;
+        (void)u_async_timedwait_done(dl);
+        mbox->full_waiters--;
+    }
+
+    bool need_schedule = false;
+    msg->next = NULL;
+    if (mbox->tail) {
+        mbox->tail->next = msg;
+        mbox->tail = msg;
+    } else {
+        mbox->head = msg;
+        mbox->tail = msg;
+    }
+    mbox->count++;
+    if (!mbox->scheduled) {
+        mbox->scheduled = true;
+        need_schedule = true;
+    }
+    u_async_unlock();
+    if (need_schedule) {
+        u_async_pool_submit(u_actor_mbox_pump, mbox);
+    }
+
+    u_async_lock();
+    while (!msg->done) {
+        if (mbox->cancelled || mbox->terminated || timeout_ms == 0 || u_async_deadline_expired(dl)) {
+            msg->timed_out = true;
+            u_async_unlock();
+            return false;
+        }
+        (void)u_async_timedwait_done(dl);
+    }
+    u_async_unlock();
+    u_dealloc(msg);
+    return true;
 }
 
 static inline U_MAYBE_UNUSED void u_actor_cancel(void* actor) {
@@ -5939,6 +6112,16 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                     self.emit_expr(&args[0])
                 )
             }
+            "actor_send_timeout" => format!(
+                "u_actor_send_timeout_ms((void*)({}), (int64_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
+            "actor_call_timeout" => format!(
+                "u_actor_call_timeout_ms((void*)({}), (int64_t)({}))",
+                self.emit_expr(&args[0]),
+                self.emit_expr(&args[1])
+            ),
             "int_to_string" => format!("u_int_to_string((int64_t)({}))", self.emit_expr(&args[0])),
             "float_to_string" => {
                 format!("u_float_to_string((double)({}))", self.emit_expr(&args[0]))

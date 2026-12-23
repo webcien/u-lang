@@ -2621,6 +2621,13 @@ impl<'a> LlvmGenerator<'a> {
             "drop" => {
                 return ("".to_string(), Type::Void);
             }
+            "actor_send_timeout" | "actor_call_timeout" => {
+                for arg in args {
+                    let _ = self.gen_expr(arg);
+                }
+                self.emit_line(format!("; unsupported: {}", callee));
+                return ("false".to_string(), Type::Bool);
+            }
             "int_to_string" | "float_to_string" => {
                 self.uses_snprintf = true;
                 let (val, arg_ty) = if let Some(arg) = args.first() {

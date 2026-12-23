@@ -92,7 +92,7 @@ fn call_c() {
 - **Dynamic dispatch:** `&dyn Trait` / `&mut dyn Trait` require object-safe traits (`self` receiver, no `Self` in params/return, `E0326`).
 - **Tuples:** `let t = (1, "ok");`, index `t.0`, `t.1`, nested `t.0.1`, destructure `let (a, b) = t;`.
 - **Macros:** `macro_rules! name { ($x:expr) => { ... }; }` with `expr`, `ident`, `lit`, `ty`, `tt`.
-- **Concurrency:** `async fn f() -> T` returns `Future<T>`, consumed by `await fut`. Isolated `actor Name { var count: i32 = 0; fn inc(&self) { ... } }` instantiated via `let a = spawn Name;` (`E0501`–`E0503`).
+- **Concurrency:** `async fn f() -> T` returns `Future<T>`, consumed by `await fut`. Isolated `actor Name { var count: i32 = 0; fn inc(&self) { ... } }` instantiated via `let a = spawn Name;` (`E0501`–`E0503`), with `actor_cancel`, `actor_is_cancelled`, `actor_send_timeout(a, ms) -> bool`, and `actor_call_timeout(a, ms) -> bool`.
 - **Conditional compilation:** `#[cfg(...)]` supports `feature = "..."`, `target_os = "..."`, `target_arch = "..."`, `target_pointer_width = "..."`, `target_env = "..."`, `not(...)`, `all(...)`, `any(...)`.
 
 ## Testing & Native GUI DSL

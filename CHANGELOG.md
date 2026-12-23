@@ -26,9 +26,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `ul studio` (Phase 6 MVP): local JSON-RPC backend bound strictly to `127.0.0.1` with per-session `X-UL-Studio-Token` authentication and an embedded offline Simple/Pro WebView UI with zero secrets exposed in JS.
   - Added `apps/percentage-calc-android/` (`calc_core.ul`, `AndroidManifest.xml`, `MainActivity.java`, `assets/index.html`, `build_apk.ps1`).
 - **LLVM IR & Emulation CI:** Completed LLVM IR lowering for examples verified with Clang/`llc` in CI, and added `qemu-riscv64` and iOS Simulator SDK CI verification jobs.
+- **Actor Timeout Builtins & Automation CI:**
+  - Added `actor_send_timeout(actor, timeout_ms) -> bool` and `actor_call_timeout(actor, timeout_ms) -> bool` backed by portable C99 condvar timed waits (`SleepConditionVariableCS` on Win32, `pthread_cond_timedwait` on POSIX, cooperative WASM stubs), mailbox capacity backpressure (`U_ACTOR_MBOX_CAPACITY`), safe abandoned-reply cleanup, and `-Wall -Wextra -Werror -DU_CHECK_LEAKS` E2E verification (`e2e_actor_timeout_builtins_zero_leaks`, `e2e_c99_actor_runtime_timeout_api`).
+  - Added the `ai-tooling-verify` CI job in `.github/workflows/test.yml` checking `docs/ul.toml.schema.json`, relative doc links, `ul explain`, `ul doc stdlib --format json`, `ul mcp`, all 5 `ul new` templates, `ul fix`, and `ul clean`.
+- **CLI Scaffolding, Quickfixes & MCP Server (`4d7a089`):**
+  - Added `ul new <name> --template cli|lib|web-app|gui|embedded [--dir <path>] [--json]` generating valid `ul.toml`, starter `.ul` source, tests (for `cli`/`lib`), `.gitignore`, and `README.md`.
+  - Added deterministic, non-overlapping `SuggestedEdit` quickfixes, `ul fix <file> [--dry-run] [--json]`, and `u-lsp` `textDocument/codeAction` integration (currently `W0102`, `E0409`, `E0310`).
+  - Added built-in stdio JSON-RPC 2.0 MCP server (`ul mcp`, `protocolVersion: "2024-11-05"`) exposing 8 tools (`check`, `build`, `test`, `fmt`, `lint`, `explain_error`, `stdlib_lookup`, `doc`) and 4 embedded resources (`ulang://cheatsheet`, `ulang://error-codes`, `ulang://llms`, `ulang://ul-toml-schema`).
+- **JSON Diagnostics, Offline Error Reference & Stdlib Docs (`7bd39df`):**
+  - Added `--json` / `--message-format=json` output on `ul check`, `build`, `lint`, `test`, `fmt`, `clean`, and `explain`.
+  - Added `ul explain <CODE>` backed by 87 cataloged `E0xxx`/`W0xxx` codes in `compiler/src/error_codes.rs` (zero uncoded frontend sites), plus `ul fmt --check` and `ul clean`.
+  - Added `ul doc <path> --format json` and `///` doc comments across `14/14` stdlib modules (`150/150` indexed items).
+  - Added machine-readable references: `AGENTS.md`, `llms.txt`, `docs/CHEATSHEET.md`, `docs/ERROR_CODES.md`, and `docs/ul.toml.schema.json`.
+- **GUI Callback Builtins & Windows Calculators (`bd192e0`):**
+  - Added the optional one-shot zero-arg void `fn ui_init()` render hook and GUI builtins (`ui_get_state`, `ui_set_state`, `ui_get_textfield`, `ui_set_textfield`, `ui_set_textfield_readonly`, `ui_on_change`) backed by `u_gui_active_*` runtime helpers.
+  - Added `apps/percentage-calc-windows/` (`calc_native.ul`, `app.ico`) and `apps/percentage-calc-windows-webview2/`.
 
 ### Changed
 - **Build Cache & C99 Warning Hygiene:** Keyed `BuildCacheInput.cpu` into incremental build cache hashes (`compiler/src/build_cache.rs`) so `--cpu`/`--march` changes invalidate cached builds, and added `U_MAYBE_UNUSED` (`__attribute__((unused))`) annotations in generated C99 (`compiler/src/codegen/c.rs`) for clean `-Wall -Wextra -Werror` compilation across host, `wasm32-wasi`, and cross-targets.
+
+### Fixed
+- **Win32 GUI & Codegen (`bd192e0`):** Added Win32 double-buffered painting, UTF-8 text handling, `readonly` `TextField`, and `onChange` callback dispatch in `runtime/gui/u_gui_native.c`; made `String` cloning binary-safe in `codegen/c.rs` and `codegen/wasm.rs`; and added missing compact-type `HashMap` hash/equality helpers.
 
 ## [1.0.0-rc.1] - 2026-12-21
 

@@ -1,7 +1,7 @@
 # U-Lang Development Roadmap
 
 **Version**: `1.0.0-rc.1`  
-**Last Updated**: December 21, 2026  
+**Last Updated**: December 22, 2026  
 **Current Status**: Release Candidate 1 (`1.0.0-rc.1`) — Core Language, Stdlib, C99/WASM32 Backends, ABI Spec & Tooling Implemented
 
 ---
@@ -48,20 +48,23 @@ All 14 core modules are implemented in `stdlib/`:
 - **Native C99 backend**: ISO C99 code generation compiled to static/native binaries (Linux, Windows, macOS)
 - **LLVM IR backend**: textual LLVM IR emitter (`--emit-llvm`, `.ll`) with lowering for functions, control flow, `const` folding, structs, tuples, enums/`match`, `FormatString`, `Index` (read/assign), `for-each`, `?`, `UnaryOp::Deref`, `SelfValue`, heap/`String`, closures, `dyn Trait`, `actor`/`spawn`, `await`, `ui` init stub, and builtins (`box_new`/`vec_new`/`hashmap_new`/`int_to_string`/`float_to_string`/`drop`). Verified 10/10 examples compiling to native `.o` with **Clang 23.1.7**; strict `llc -filetype=obj` check enabled in CI
 - **WebAssembly backend**: freestanding `wasm32` target via `zig cc` with coalescing free-list allocator and `__builtin_wasm_memory_grow`
-- **Actor runtime**: FIFO actor mailboxes, actor scheduling, and cancellation/timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`) plus U-Lang builtins (`actor_cancel`, `actor_is_cancelled`)
+- **Actor runtime**: FIFO actor mailboxes, actor scheduling, and cancellation/timeout APIs (`u_actor_cancel`, `u_actor_is_cancelled`, `u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`) plus U-Lang builtins (`actor_cancel`, `actor_is_cancelled`, `actor_send_timeout`, `actor_call_timeout`)
 - **Async & concurrency**: stackless async state machines and cooperative thread pool
-- **Native GUI DSL**: GUI widget DSL with native platform backends
+- **Native GUI DSL**: GUI widget DSL with native platform backends (including Win32 double-buffered rendering, UTF-8 text, `readonly` `TextField`, `onChange`, and `ui_init()` hook) and reference Windows calculators (`apps/percentage-calc-windows/`, `apps/percentage-calc-windows-webview2/`)
 - **C FFI**: interop with C libraries (e.g., `printf`, `malloc`)
 - **ABI Stability Specification**: formal v1.0 ABI spec completed in [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)
 
 ### Tooling & Ecosystem (✅ Implemented)
 
 - **Package management**: `ul.toml` / `ul.lock` manifests and `u-registry`
-- **Language server**: `u-lsp` (including tuple `.0`/`.1` completions)
+- **Language server**: `u-lsp` (including tuple `.0`/`.1` completions and `textDocument/codeAction` quickfixes for `W0102`, `E0409`, `E0310`)
 - **Debugger**: `u-dap` (Debug Adapter Protocol, including tuple/enum pretty formatting)
-- **Docs, REPL & profiling**: `ul doc` (Markdown/HTML), `ul repl`, and `ul profile`
-- **Code quality**: formatter and static linter
+- **Diagnostics & quickfixes**: JSON diagnostics (`--json` / `--message-format=json`) on `ul check`/`build`/`lint`/`test`/`fmt`/`clean`/`explain`, offline `ul explain <CODE>` (87 `E0xxx`/`W0xxx` codes, zero uncoded frontend sites), and `SuggestedEdit` quickfixes via `ul fix [--dry-run] [--json]` (`W0102`, `E0409`, `E0310`)
+- **Docs, REPL & profiling**: `ul doc` (Markdown/HTML and `--format json` covering `14/14` stdlib modules, `150/150` indexed items with `///` doc comments), `ul repl`, and `ul profile`
+- **Scaffolding & MCP**: `ul new <name> --template cli|lib|web-app|gui|embedded [--dir <path>] [--json]` and built-in stdio JSON-RPC 2.0 MCP server (`ul mcp`: 8 tools + 4 embedded `ulang://` resources)
+- **Code quality**: formatter (`ul fmt --check`), `ul clean`, and static linter
 - **Testing**: `ul test` harness, deterministic lexer/parser fuzzing, and cross-feature e2e regression suite
+- **Machine-readable references**: `llms.txt`, `AGENTS.md`, `docs/CHEATSHEET.md`, `docs/ERROR_CODES.md`, and `docs/ul.toml.schema.json`
 - **Editor support**: VS Code extension with `.vsix` packaging script (`npm run package`)
 
 ---
@@ -86,32 +89,36 @@ All 14 core modules are implemented in `stdlib/`:
 | **Stdlib** | `fs`, `io`, `env`, `time`, `process`, `net`, `http`, `json` | ✅ Complete |
 | **Stdlib** | `vec_zip`, `vec_enumerate`, `vec_flat_map`, `vec_sort_by`, `HashMap` combinators (`keys()`/`entries()`) | ✅ Complete |
 | **Stdlib** | Actor cancellation U-Lang builtins (`actor_cancel`, `actor_is_cancelled`) | ✅ Complete |
-| **Stdlib** | U-Lang wrappers for actor timeouts | Planned |
+| **Stdlib** | U-Lang wrappers for actor timeouts (`actor_send_timeout`, `actor_call_timeout`) | ✅ Complete |
 | **Runtime** | ISO C99 native backend | ✅ Complete |
 | **Runtime** | WASM32 freestanding backend (`zig cc`) & coalescing free-list growable allocator | ✅ Complete |
 | **Runtime** | WASM32 > 1 MiB allocator stress test | ✅ Complete |
 | **Runtime** | FIFO actor mailboxes, cancellation & timeouts (C runtime API) | ✅ Complete |
 | **Runtime** | Stackless async state machines & cooperative thread pool | ✅ Complete |
-| **Runtime** | Native GUI DSL backends | ✅ Complete |
+| **Runtime** | Native GUI DSL backends (Win32 double-buffer/UTF-8/`readonly`/`onChange` + Windows calculators) | ✅ Complete |
 | **Runtime** | Textual LLVM IR backend (`--emit-llvm`, `.ll`) | ✅ Complete (10/10 examples verified with Clang 23.1.7; strict `llc -filetype=obj` CI check enabled) |
 | **Runtime** | Formal v1.0 ABI stability specification ([docs/ABI_STABILITY.md](docs/ABI_STABILITY.md)) | ✅ Complete |
 | **Tooling** | `ul.toml` / `ul.lock` + `u-registry` | ✅ Complete |
-| **Tooling** | `u-lsp` (tuple `.0`/`.1` completions), `u-dap` (tuple/enum pretty formatting), VS Code extension | ✅ Complete |
-| **Tooling** | `ul doc` (Markdown/HTML), `ul repl`, `ul profile` | ✅ Complete |
-| **Tooling** | Formatter, linter, `ul test`, deterministic lexer/parser fuzzing & regression suite | ✅ Complete |
+| **Tooling** | `u-lsp` (tuple `.0`/`.1` completions, `textDocument/codeAction` quickfixes), `u-dap` (tuple/enum pretty formatting), VS Code extension | ✅ Complete |
+| **Tooling** | JSON diagnostics (`--json` / `--message-format=json`) on `check`/`build`/`lint`/`test`/`fmt`/`clean`/`explain` + `ul explain <CODE>` (87 codes, zero uncoded frontend sites) | ✅ Complete |
+| **Tooling** | `SuggestedEdit` + `ul fix [--dry-run] [--json]` quickfixes (`W0102`, `E0409`, `E0310`) | ✅ Complete |
+| **Tooling** | `ul new <name> --template cli\|lib\|web-app\|gui\|embedded` scaffolding | ✅ Complete |
+| **Tooling** | `ul mcp` stdio JSON-RPC 2.0 MCP server (8 tools + 4 `ulang://` resources) | ✅ Complete |
+| **Tooling** | `ul doc` (Markdown/HTML, `--format json`: `14/14` stdlib modules, `150/150` items with `///` docs), `ul repl`, `ul profile` | ✅ Complete |
+| **Tooling** | Formatter (`ul fmt --check`), `ul clean`, linter, `ul test`, deterministic lexer/parser fuzzing & regression suite | ✅ Complete |
 | **Tooling** | VS Code `.vsix` packaging script (`npm run package`) | ✅ Complete |
 | **Compiler** | Incremental build cache (`target/u-cache/`, `--no-cache`) & parallel C TU compilation | ✅ Complete |
 | **Platforms** | Linux, Windows, macOS, WASM32 | ✅ Complete |
 | **Platforms** | Cross-target CI (`wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-linux-android`) | ✅ Complete |
 | **Platforms** | Real hardware/SDK validation for mobile (Android/iOS), ARM Linux & RISC-V | Pending (v1.0.0 blocker — checklist in [docs/MOBILE_AND_WASM_GUIDE.md](docs/MOBILE_AND_WASM_GUIDE.md)) |
+| **Docs & Hygiene** | Machine-readable references (`llms.txt`, `AGENTS.md`, `docs/CHEATSHEET.md`, `docs/ERROR_CODES.md`, `docs/ul.toml.schema.json`) | ✅ Complete |
 | **Docs & Hygiene** | `wasm32-freestanding` limitations documented, hardware/SDK validation checklist, stale sub-crate lockfiles removed, legacy example names cleaned up | ✅ Complete |
 
 ---
 
 ## Upcoming Roadmap
 
-### Near-Term (Runtime & Stdlib Ergonomics)
-- U-Lang wrappers for actor timeouts (`u_actor_send_timeout_ms`, `u_actor_call_timeout_ms`)
+### Near-Term (Ecosystem Release Automation)
 - Automated VS Code `.vsix` release artifact publishing
 
 ### Long-Term (Targets & Final v1.0.0 Release)

@@ -4805,6 +4805,292 @@ fn e2e_p1_stdlib_and_actor_terminate_zero_leaks() {
     );
 }
 
+#[test]
+fn e2e_actor_timeout_builtins_zero_leaks() {
+    let (code, out) = compile_and_run(
+        r#"
+        actor Worker {
+            var total: i32 = 0;
+            fn add(&mut self, n: i32) {
+                self.total += n;
+            }
+            fn noop(&mut self) {
+                self.total += 0;
+            }
+            fn block(&mut self, ms: i64) {
+                time_sleep_ms(ms);
+            }
+            fn get(&self) -> i32 {
+                return self.total;
+            }
+        }
+
+        fn main() {
+            // 1. Happy path: send and call succeed before deadline in FIFO order
+            let w = spawn Worker;
+            print(actor_send_timeout(w, 500));
+            w.add(10);
+            print(actor_call_timeout(w, 500));
+            print(w.get());
+
+            // 2. Negative timeout returns false cleanly
+            print(actor_send_timeout(w, -1));
+            print(actor_call_timeout(w, -1));
+
+            // 3. Cancelled actor fails immediately
+            let c = spawn Worker;
+            actor_cancel(c);
+            print(actor_send_timeout(c, 500));
+            print(actor_call_timeout(c, 500));
+
+            // 4. Terminated actor fails immediately
+            let t = spawn Worker;
+            actor_terminate(t);
+            print(actor_send_timeout(t, 500));
+            print(actor_call_timeout(t, 500));
+
+            // 5. Genuine timeout on actor_call_timeout while worker is blocked
+            let s = spawn Worker;
+            s.block(400);
+            let t0 = time_now_ms();
+            let call_timed_ok = actor_call_timeout(s, 30);
+            let call_elapsed = time_now_ms() - t0;
+            print(call_timed_ok);
+            print(call_elapsed < 350);
+            print(actor_call_timeout(s, 2000));
+
+            // 6. Genuine timeout on actor_send_timeout when mailbox exceeds capacity (1024)
+            let f = spawn Worker;
+            f.block(400);
+            var i: i32 = 0;
+            while i < 1050 {
+                f.noop();
+                i += 1;
+            }
+            let t1 = time_now_ms();
+            let send_timed_ok = actor_send_timeout(f, 30);
+            let send_elapsed = time_now_ms() - t1;
+            print(send_timed_ok);
+            print(send_elapsed < 350);
+            print(actor_send_timeout(f, 2000));
+        }
+        "#,
+    );
+    assert_eq!(code, 0, "unexpected exit code {code}, stdout:\n{out}");
+    assert_eq!(
+        out.trim(),
+        [
+            "true",  // w send happy path
+            "true",  // w call happy path
+            "10",    // w.get()
+            "false", // negative send timeout
+            "false", // negative call timeout
+            "false", // cancelled send timeout
+            "false", // cancelled call timeout
+            "false", // terminated send timeout
+            "false", // terminated call timeout
+            "false", // s call timed out
+            "true",  // s call elapsed < 350ms
+            "true",  // s call recovers after block
+            "false", // f send timed out on full mailbox
+            "true",  // f send elapsed < 350ms
+            "true",  // f send recovers once drained
+        ]
+        .join("\n")
+    );
+
+    // Type-checker diagnostics
+    expect_error_code(
+        r#"
+        fn main() {
+            let x = 42;
+            let _ok = actor_send_timeout(x, 100);
+        }
+        "#,
+        "E0301",
+    );
+    expect_error_code(
+        r#"
+        actor A {
+            fn ping(&mut self) {}
+        }
+        fn main() {
+            let a = spawn A;
+            let _ok = actor_call_timeout(a, "soon");
+        }
+        "#,
+        "E0301",
+    );
+    expect_error_code(
+        r#"
+        actor A {
+            fn ping(&mut self) {}
+        }
+        fn main() {
+            let a = spawn A;
+            let _ok = actor_send_timeout(a);
+        }
+        "#,
+        "E0315",
+    );
+    expect_error_code(
+        r#"
+        actor A {
+            fn ping(&mut self) {}
+        }
+        fn main() {
+            let a = spawn A;
+            let _ok = actor_call_timeout(a);
+        }
+        "#,
+        "E0315",
+    );
+}
+
+#[test]
+fn e2e_c99_actor_runtime_timeout_api() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let rt_dir = repo_root.join("runtime");
+    let rt_c = rt_dir.join("actor_runtime.c");
+
+    let harness_c = r#"
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+#include "actor_runtime.h"
+#include <stdio.h>
+#include <stdint.h>
+#ifdef _WIN32
+#include <windows.h>
+static void sleep_ms(int ms) { Sleep((DWORD)ms); }
+#else
+#include <time.h>
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+#endif
+
+static void slow_send(u_actor_t* actor, u_message_t msg) {
+    (void)actor;
+    if (msg.type == U_MSG_INTEGER && msg.data.integer > 0) {
+        sleep_ms(msg.data.integer);
+    }
+}
+
+static void* slow_call(void* state, int32_t msg_type, void* payload) {
+    (void)state;
+    (void)payload;
+    if (msg_type == 1) {
+        return (void*)(intptr_t)42;
+    }
+    if (msg_type == 2) {
+        sleep_ms(300);
+        return (void*)(intptr_t)99;
+    }
+    return NULL;
+}
+
+int main(void) {
+    u_runtime_init_threads(2);
+    u_actor_id_t aid = u_actor_spawn_with_reply(NULL, slow_send, slow_call);
+    u_actor_t* actor = u_actor_find(aid);
+
+    int send_ok = u_actor_send_timeout_ms(actor, 10, NULL, 500);
+    void* reply = NULL;
+    int call_ok = u_actor_call_timeout_ms(actor, 1, NULL, &reply, 500);
+    int call_val = (int)(intptr_t)reply;
+
+    /* Trigger genuine call timeout */
+    void* slow_reply = NULL;
+    int call_to = u_actor_call_timeout_ms(actor, 2, NULL, &slow_reply, 30);
+
+    /* Fill mailbox while handler sleeps to trigger genuine send timeout */
+    u_actor_id_t bid = u_actor_spawn_with_reply(NULL, slow_send, slow_call);
+    u_actor_t* blocker = u_actor_find(bid);
+    (void)u_actor_send(blocker, u_msg_integer(300));
+    int sent = 0;
+    while (u_actor_send(blocker, u_msg_integer(0)) && sent < U_ACTOR_MAX_MAILBOX_SIZE + 16) {
+        sent++;
+    }
+    int send_to = u_actor_send_timeout_ms(blocker, 11, NULL, 30);
+
+    /* Cancelled actor returns -1 */
+    u_actor_cancel(actor);
+    int send_cancel = u_actor_send_timeout_ms(actor, 12, NULL, 500);
+    int call_cancel = u_actor_call_timeout_ms(actor, 1, NULL, &reply, 500);
+
+    printf("SEND_OK=%d CALL_OK=%d VAL=%d CALL_TO=%d SEND_TO=%d SEND_C=%d CALL_C=%d\n",
+           send_ok, call_ok, call_val, call_to, send_to, send_cancel, call_cancel);
+
+    u_runtime_shutdown();
+    return (send_ok == 0 && call_ok == 0 && call_val == 42 &&
+            call_to == -2 && send_to == -2 &&
+            send_cancel == -1 && call_cancel == -1) ? 0 : 1;
+}
+"#;
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_dir = std::env::temp_dir().join(format!("u-e2e-rt-to-{}-{}", std::process::id(), id));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let harness_path = tmp_dir.join("harness.c");
+    let bin_path = tmp_dir.join(if cfg!(windows) {
+        "rt_timeout.exe"
+    } else {
+        "rt_timeout"
+    });
+    std::fs::write(&harness_path, harness_c).unwrap();
+
+    let (cc, prefix_args) = find_cc();
+    let mut cmd = Command::new(&cc);
+    for a in prefix_args {
+        cmd.arg(a);
+    }
+    cmd.args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", rt_dir.display()))
+        .arg(&harness_path)
+        .arg(&rt_c)
+        .arg("-o")
+        .arg(&bin_path);
+    if !cfg!(windows) {
+        cmd.arg("-pthread");
+    }
+
+    let cc_out = cmd
+        .output()
+        .expect("failed to invoke C compiler for actor_runtime timeout test");
+    if !cc_out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        panic!(
+            "actor_runtime.c timeout test C compile failed:\n{}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+    }
+
+    let run_out = Command::new(&bin_path)
+        .output()
+        .expect("failed to run actor_runtime timeout test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "actor_runtime.c timeout test failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(
+        stdout.contains("SEND_OK=0 CALL_OK=0 VAL=42 CALL_TO=-2 SEND_TO=-2 SEND_C=-1 CALL_C=-1"),
+        "unexpected timeout test output: {stdout}"
+    );
+}
+
 
 
 
