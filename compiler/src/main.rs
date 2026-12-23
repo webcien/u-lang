@@ -1591,6 +1591,9 @@ fn cmd_build(
             optimize,
             debug_info,
             check_leaks,
+            no_alloc,
+            heap_bytes,
+            closure_env_bytes,
             enabled_features: &ctx.enabled_features,
             package_roots: ctx.package_roots.as_ref(),
         };

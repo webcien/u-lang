@@ -65,6 +65,16 @@ impl Hasher128 {
         }
     }
 
+    fn write_opt_usize(&mut self, v: Option<usize>) {
+        match v {
+            Some(val) => {
+                self.write_u8(1);
+                self.write_bytes(&(val as u64).to_le_bytes());
+            }
+            None => self.write_u8(0),
+        }
+    }
+
     fn finish_hex(&self) -> String {
         let h1 = splitmix64(self.lane1 ^ self.lane2.rotate_left(17));
         let h2 = splitmix64(self.lane2 ^ self.lane1.rotate_right(23) ^ 0x9e37_79b9_7f4a_7c15);
@@ -170,6 +180,9 @@ pub struct BuildCacheInput<'a> {
     pub optimize: bool,
     pub debug_info: bool,
     pub check_leaks: bool,
+    pub no_alloc: bool,
+    pub heap_bytes: Option<usize>,
+    pub closure_env_bytes: Option<usize>,
     pub enabled_features: &'a HashSet<String>,
     pub package_roots: Option<&'a HashMap<String, PathBuf>>,
 }
@@ -215,7 +228,7 @@ impl BuildCacheKey {
         let mut h = Hasher128::new();
 
         // Compiler version & binary fingerprint
-        h.write_str("u-build-cache-v2");
+        h.write_str("u-build-cache-v3");
         h.write_str(env!("CARGO_PKG_VERSION"));
         h.write_str(compiler_fingerprint);
 
@@ -229,6 +242,9 @@ impl BuildCacheKey {
         h.write_bool(input.optimize);
         h.write_bool(input.debug_info);
         h.write_bool(input.check_leaks);
+        h.write_bool(input.no_alloc);
+        h.write_opt_usize(input.heap_bytes);
+        h.write_opt_usize(input.closure_env_bytes);
 
         // Sorted enabled features
         let mut features: Vec<&str> = input.enabled_features.iter().map(String::as_str).collect();
@@ -537,6 +553,9 @@ mod tests {
             optimize: true,
             debug_info: false,
             check_leaks: false,
+            no_alloc: false,
+            heap_bytes: None,
+            closure_env_bytes: None,
             enabled_features: &features,
             package_roots: None,
         };
@@ -574,6 +593,9 @@ mod tests {
             optimize: true,
             debug_info: false,
             check_leaks: false,
+            no_alloc: false,
+            heap_bytes: None,
+            closure_env_bytes: None,
             enabled_features: &empty,
             package_roots: None,
         };
@@ -634,6 +656,34 @@ mod tests {
                 cpu: Some("x86-64-v4"),
                 ..base
             },
+            cache_dir.clone(),
+        );
+        let diff_no_alloc = BuildCacheKey::compute_in_dir(
+            &BuildCacheInput {
+                no_alloc: true,
+                ..base
+            },
+            cache_dir.clone(),
+        );
+        let diff_heap = BuildCacheKey::compute_in_dir(
+            &BuildCacheInput {
+                heap_bytes: Some(8192),
+                ..base
+            },
+            cache_dir.clone(),
+        );
+        let diff_heap_zero = BuildCacheKey::compute_in_dir(
+            &BuildCacheInput {
+                heap_bytes: Some(0),
+                ..base
+            },
+            cache_dir.clone(),
+        );
+        let diff_closure_env = BuildCacheKey::compute_in_dir(
+            &BuildCacheInput {
+                closure_env_bytes: Some(16),
+                ..base
+            },
             cache_dir,
         );
 
@@ -648,6 +698,11 @@ mod tests {
         assert_ne!(diff_cpu_empty.as_str(), diff_cpu_v3.as_str());
         assert_ne!(diff_cpu_empty.as_str(), diff_cpu_v4.as_str());
         assert_ne!(diff_cpu_v3.as_str(), diff_cpu_v4.as_str());
+        assert_ne!(base_key.as_str(), diff_no_alloc.as_str());
+        assert_ne!(base_key.as_str(), diff_heap.as_str());
+        assert_ne!(base_key.as_str(), diff_heap_zero.as_str());
+        assert_ne!(diff_heap.as_str(), diff_heap_zero.as_str());
+        assert_ne!(base_key.as_str(), diff_closure_env.as_str());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -675,6 +730,9 @@ mod tests {
             optimize: true,
             debug_info: false,
             check_leaks: false,
+            no_alloc: false,
+            heap_bytes: None,
+            closure_env_bytes: None,
             enabled_features: &features,
             package_roots: None,
         };
@@ -722,6 +780,9 @@ mod tests {
             optimize: true,
             debug_info: false,
             check_leaks: false,
+            no_alloc: false,
+            heap_bytes: None,
+            closure_env_bytes: None,
             enabled_features: &features,
             package_roots: None,
         };
@@ -766,6 +827,9 @@ mod tests {
             optimize: true,
             debug_info: false,
             check_leaks: false,
+            no_alloc: false,
+            heap_bytes: None,
+            closure_env_bytes: None,
             enabled_features: &features,
             package_roots: None,
         };
