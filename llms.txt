@@ -7,7 +7,10 @@ Key differentiators:
 - Portable ISO C99 (`-std=c99 -Wall -Wextra -Werror`), hosted `wasm32-wasi`, zero-libc `wasm32-freestanding`, bare-metal `riscv32-unknown-none-elf`, `riscv64-linux-musl`, and experimental LLVM IR.
 - Zero-heap `--profile embedded-no-alloc` static verification (`E0701`).
 - Native desktop GUI DSL (`ui` blocks) targeting Win32, X11, Cocoa, and headless software rendering.
-- Built-in package manager (`ul.toml` / `ul.lock`), LSP (`u-lsp`), DAP (`u-dap`), test runner (`ul test`), and multiplatform packager (`ul package`).
+- Built-in package manager (`ul.toml` / `ul.lock`), LSP (`u-lsp` with `textDocument/codeAction` quickfixes), DAP (`u-dap`), test runner (`ul test`), and multiplatform packager (`ul package`).
+- Project scaffolding (`ul new <name> --template cli|lib|web-app|gui|embedded [--dir <path>] [--json]`) generating valid `ul.toml`, starter `.ul` source, tests (`cli`/`lib`), `.gitignore`, and `README.md`.
+- Deterministic quickfixes (`ul fix <file> [--dry-run] [--json]`) applying non-overlapping `SuggestedEdit` fixes (currently `W0102`, `E0409`, `E0310`).
+- Built-in MCP server (`ul mcp`): stdio JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`) exposing 8 tools (`check`, `build`, `test`, `fmt`, `lint`, `explain_error`, `stdlib_lookup`, `doc`) and 4 embedded resources (`ulang://cheatsheet`, `ulang://error-codes`, `ulang://llms`, `ulang://ul-toml-schema`).
 
 ## Essential References
 

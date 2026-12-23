@@ -7,7 +7,7 @@
 //!         and C codegen.
 
 use crate::ast::*;
-use crate::diagnostics::{Diagnostic, DiagnosticBag, Span};
+use crate::diagnostics::{Diagnostic, DiagnosticBag, Span, SuggestedEdit};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -1670,7 +1670,50 @@ impl TypeChecker {
                 r
             }
             StmtKind::Expr(expr) => {
+                let diag_start = self.diagnostics.len();
                 self.check_expr(expr, None, ctx);
+                if ctx.unsafe_depth == 0
+                    && stmt.span.start == expr.span.start
+                    && stmt.span.end > expr.span.end
+                {
+                    if let ExprKind::Call { callee, args, .. } = &expr.kind {
+                        let is_extern = self
+                            .info
+                            .functions
+                            .get(callee)
+                            .is_some_and(|s| s.is_extern);
+                        let single_line = args.iter().all(|a| a.span.line == expr.span.line);
+                        if is_extern && single_line {
+                            let start_ins = Span::new(
+                                stmt.span.start,
+                                stmt.span.start,
+                                stmt.span.line,
+                                stmt.span.column,
+                            );
+                            let end_ins = Span::new(
+                                stmt.span.end,
+                                stmt.span.end,
+                                stmt.span.line,
+                                stmt.span.column + (stmt.span.end - stmt.span.start),
+                            );
+                            if let Some(diag) = self.diagnostics.diagnostics_mut()[diag_start..]
+                                .iter_mut()
+                                .find(|d| d.code == "E0310" && d.span == Some(expr.span))
+                            {
+                                diag.suggestions.push(SuggestedEdit {
+                                    span: start_ins,
+                                    replacement: "unsafe { ".to_string(),
+                                    description: "wrap extern call in unsafe block".to_string(),
+                                });
+                                diag.suggestions.push(SuggestedEdit {
+                                    span: end_ins,
+                                    replacement: " }".to_string(),
+                                    description: "close unsafe block".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
                 false
             }
         }
@@ -5056,7 +5099,14 @@ mod tests {
             fn main() { puts("hi"); }
         "#;
         let err = check_src(src).unwrap_err();
-        assert!(err.iter().any(|d| d.code == "E0310"));
+        let diag = err
+            .iter()
+            .find(|d| d.code == "E0310")
+            .expect("expected E0310");
+        assert_eq!(diag.suggestions.len(), 2);
+        let fixed = crate::diagnostics::apply_suggested_edits(src, &diag.suggestions).unwrap();
+        assert!(fixed.contains("unsafe { puts(\"hi\"); }"));
+        assert!(check_src(&fixed).is_ok());
     }
 
     #[test]

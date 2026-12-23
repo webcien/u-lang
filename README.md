@@ -98,7 +98,9 @@ U-Lang ships compact, structured documentation and deterministic CLI output desi
 
 - **References:** [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [docs/CHEATSHEET.md](docs/CHEATSHEET.md) · [docs/ERROR_CODES.md](docs/ERROR_CODES.md) · [docs/ul.toml.schema.json](docs/ul.toml.schema.json)
 - **Structured CLI output & checks:** `ul check --json`, `ul build --json`, `ul lint --json`, `ul test --json`, `ul doc --format json`
-- **Diagnostics & hygiene:** `ul explain <CODE>`, `ul fmt --check`, `ul clean`
+- **Diagnostics & hygiene:** `ul explain <CODE>`, `ul fix <file> [--dry-run] [--json]` (deterministic, non-overlapping `SuggestedEdit` quickfixes for `W0102`, `E0409`, `E0310`; also exposed via `u-lsp` `textDocument/codeAction`), `ul fmt --check`, `ul clean`
+- **Project scaffolding:** `ul new <name> --template cli|lib|web-app|gui|embedded [--dir <path>] [--json]` — generates valid `ul.toml`, starter `.ul` source, tests (for `cli`/`lib`), `.gitignore`, and `README.md`.
+- **Built-in MCP server:** `ul mcp` — stdio JSON-RPC 2.0 server (`protocolVersion: "2024-11-05"`) exposing 8 tools (`check`, `build`, `test`, `fmt`, `lint`, `explain_error`, `stdlib_lookup`, `doc`) and 4 embedded resources (`ulang://cheatsheet`, `ulang://error-codes`, `ulang://llms`, `ulang://ul-toml-schema`).
 
 ### When to Pick U-Lang
 

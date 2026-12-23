@@ -11,7 +11,7 @@
 //! - Exact LIFO drop elaboration for normal scope exits and `return`/`break`/`continue`
 
 use crate::ast::*;
-use crate::diagnostics::{Diagnostic, DiagnosticBag, Span};
+use crate::diagnostics::{Diagnostic, DiagnosticBag, Span, SuggestedEdit};
 use crate::type_checker::{ResolvedMethod, TypeInfo};
 use std::collections::{HashMap, HashSet};
 
@@ -947,18 +947,39 @@ impl<'a> OwnershipChecker<'a> {
                 // Reject moving non-Copy Vec elements in `for x in vec` (require `for x in &vec`)
                 if let Type::Vec(elem) = &iter_ty {
                     if !elem.is_copy() {
-                        self.error_with_hint(
+                        let mut diag = Diagnostic::error(
                             "E0409",
                             format!(
                                 "cannot iterate by value over Vec<{}> of non-Copy elements; use 'for {} in &vec' to borrow",
                                 elem, variable
                             ),
-                            iterable.span,
-                            format!(
-                                "borrow the collection with 'for {} in &vec' or clone elements inside the loop",
-                                variable
-                            ),
-                        );
+                            Some(iterable.span),
+                        )
+                        .with_hint(format!(
+                            "borrow the collection with 'for {} in &vec' or clone elements inside the loop",
+                            variable
+                        ));
+                        let safe_to_borrow = matches!(
+                            iterable.kind,
+                            ExprKind::Ident(_)
+                                | ExprKind::FieldAccess { .. }
+                                | ExprKind::TupleIndex { .. }
+                                | ExprKind::Index { .. }
+                        ) && iterable.span.start < iterable.span.end;
+                        if safe_to_borrow {
+                            diag = diag.with_suggestion(SuggestedEdit {
+                                span: Span::new(
+                                    iterable.span.start,
+                                    iterable.span.start,
+                                    iterable.span.line,
+                                    iterable.span.column,
+                                ),
+                                replacement: "&".to_string(),
+                                description: "borrow the Vec instead of iterating by value"
+                                    .to_string(),
+                            });
+                        }
+                        self.diagnostics.push(diag);
                     }
                 }
                 // Borrow the iterable for the duration of the loop if it's a reference borrow
@@ -2221,5 +2242,26 @@ mod tests {
             }
         "#;
         assert!(run_ownership(src).is_ok());
+    }
+
+    #[test]
+    fn test_e0409_foreach_non_copy_vec_suggests_borrow() {
+        let src = r#"
+            fn show(items: Vec<String>) {
+                for s in items {
+                    print(s);
+                }
+            }
+            fn main() {}
+        "#;
+        let err = run_ownership(src).unwrap_err();
+        let diag = err
+            .iter()
+            .find(|d| d.code == "E0409")
+            .expect("expected E0409");
+        assert_eq!(diag.suggestions.len(), 1);
+        let fixed = crate::diagnostics::apply_suggested_edits(src, &diag.suggestions).unwrap();
+        assert!(fixed.contains("for s in &items"));
+        assert!(run_ownership(&fixed).is_ok());
     }
 }

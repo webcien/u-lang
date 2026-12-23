@@ -145,6 +145,7 @@ fn call_c() {
 - Freestanding / embedded flags: `--profile embedded-no-alloc` (forbids heap/`async`/actors, `E0701`), `--heap-bytes <N>`, `--closure-env-bytes <N>`.
 - Tuning / backend flags: `--cpu <arch>` / `--march <arch>` (e.g. `x86-64-v3`, `x86-64-v4`, `native`), `--release`, `--debug`, `--check-leaks`, `--emit-c`, `--emit-llvm`, `--no-cache`, `--no-link`, `--locked`, `--features <f1,f2>`, `--no-default-features`.
 - Diagnostics & tooling: `ul check --json <file>`, `ul explain <CODE>`, `ul fmt --check <file>`, `ul lint <file>`, `ul test [file]`, `ul clean`, `ul doc <path> --format json|md|html`.
+- Automation & scaffolding: `ul mcp` (stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`: 8 tools, 4 `ulang://` resources), `ul new <name> --template cli|lib|web-app|gui|embedded [--dir <path>] [--json]`, `ul fix <file> [--dry-run] [--json]` (`W0102`, `E0409`, `E0310`; also in `u-lsp` code actions).
 
 ## Common Rust-vs-U-Lang Traps
 

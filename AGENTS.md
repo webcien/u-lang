@@ -7,9 +7,13 @@ This guide summarizes the preferred verification loop, key language traps, repos
 ### When writing or editing `.ul` files
 1. `ul check --json <file.ul>` — parse, type-check, ownership-check, and concurrency-check with machine-readable diagnostics.
 2. `ul explain <CODE>` — inspect offline explanation and remediation for any `E0xxx` / `W0xxx` code (see also [docs/ERROR_CODES.md](docs/ERROR_CODES.md)).
-3. `ul fmt --check <file.ul>` — verify canonical formatting before finishing.
-4. `ul test [file.ul]` — run all top-level zero-arg void `fn test_*()` functions with runtime heap-leak checking (`-DU_CHECK_LEAKS`).
-5. `ul doc stdlib --format json` — inspect standard library API signatures when needed.
+3. `ul fix --dry-run <file.ul>` — preview deterministic, non-overlapping `SuggestedEdit` quickfixes (currently `W0102`, `E0409`, `E0310`); omit `--dry-run` to apply and add `--json` for structured output (also exposed via `u-lsp` `textDocument/codeAction`).
+4. `ul fmt --check <file.ul>` — verify canonical formatting before finishing.
+5. `ul test [file.ul]` — run all top-level zero-arg void `fn test_*()` functions with runtime heap-leak checking (`-DU_CHECK_LEAKS`).
+6. `ul doc stdlib --format json` — inspect standard library API signatures when needed.
+
+- **Scaffolding:** `ul new <name> --template cli|lib|web-app|gui|embedded [--dir <path>] [--json]` generates valid `ul.toml`, starter `.ul` source, tests (for `cli`/`lib`), `.gitignore`, and `README.md`.
+- **MCP server:** `ul mcp` runs a built-in stdio JSON-RPC 2.0 server (`protocolVersion: "2024-11-05"`) exposing 8 tools (`check`, `build`, `test`, `fmt`, `lint`, `explain_error`, `stdlib_lookup`, `doc`) and 4 embedded resources (`ulang://cheatsheet`, `ulang://error-codes`, `ulang://llms`, `ulang://ul-toml-schema`).
 
 ### When modifying the Rust compiler or tools
 - Run `cargo test --workspace` (and verify targeted crate tests, e.g., `cargo test -p u --lib`).

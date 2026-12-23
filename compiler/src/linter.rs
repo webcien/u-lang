@@ -1,7 +1,7 @@
 //! AST/token-aware Linter for U-Lang using unified `Diagnostics`.
 
 use crate::ast::*;
-use crate::diagnostics::{Diagnostic, DiagnosticBag, Span};
+use crate::diagnostics::{Diagnostic, DiagnosticBag, Span, SuggestedEdit};
 use std::collections::HashSet;
 
 pub struct LinterConfig {
@@ -33,7 +33,10 @@ impl Linter {
         let mut bag = DiagnosticBag::new();
 
         // Line-level style checks
-        for (idx, line) in source.lines().enumerate() {
+        let mut line_start = 0usize;
+        for (idx, raw_line) in source.split_inclusive('\n').enumerate() {
+            let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+            let line = line.strip_suffix('\r').unwrap_or(line);
             let line_num = idx + 1;
             let char_len = line.chars().count();
             if char_len > self.config.max_line_length {
@@ -46,13 +49,24 @@ impl Linter {
                     Some(Span::new(0, 0, line_num, self.config.max_line_length + 1)),
                 ));
             }
-            if line.ends_with(' ') || line.ends_with('\t') {
-                bag.push(Diagnostic::warning(
-                    "W0102",
-                    "trailing whitespace",
-                    Some(Span::new(0, 0, line_num, char_len)),
-                ));
+            let trimmed = line.trim_end_matches(|c| c == ' ' || c == '\t');
+            if trimmed.len() < line.len() {
+                let ws_span = Span::new(
+                    line_start + trimmed.len(),
+                    line_start + line.len(),
+                    line_num,
+                    trimmed.chars().count() + 1,
+                );
+                bag.push(
+                    Diagnostic::warning("W0102", "trailing whitespace", Some(ws_span))
+                        .with_suggestion(SuggestedEdit {
+                            span: ws_span,
+                            replacement: String::new(),
+                            description: "remove trailing whitespace".to_string(),
+                        }),
+                );
             }
+            line_start += raw_line.len();
         }
 
         // AST-level checks
@@ -452,5 +466,20 @@ mod tests {
             "expected W0205 for duplicate binding 'dup', got: {:?}",
             bag.diagnostics()
         );
+    }
+
+    #[test]
+    fn test_linter_trailing_whitespace_suggested_edit() {
+        let src = "fn demo() {   \n    let s = \"café\";\t \r\n}\n";
+        let bag = Linter::new(LinterConfig::default()).lint(src, None);
+        let edits: Vec<SuggestedEdit> = bag
+            .diagnostics()
+            .iter()
+            .filter(|d| d.code == "W0102")
+            .flat_map(|d| d.suggestions.iter().cloned())
+            .collect();
+        assert_eq!(edits.len(), 2);
+        let fixed = crate::diagnostics::apply_suggested_edits(src, &edits).unwrap();
+        assert_eq!(fixed, "fn demo() {\n    let s = \"café\";\r\n}\n");
     }
 }

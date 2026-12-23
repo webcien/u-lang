@@ -10,15 +10,17 @@
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
-    Diagnostic as LspDiagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentFormattingParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
-    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
-    HoverProviderCapability, Location, MarkupContent, MarkupKind, NumberOrString, OneOf, Position,
-    PrepareRenameResponse, PublishDiagnosticsParams, Range, RenameOptions, RenameParams,
-    ServerCapabilities, SymbolKind, TextDocumentPositionParams, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit,
+    CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand,
+    CodeActionProviderCapability, CompletionItem, CompletionItemKind, CompletionOptions,
+    CompletionParams, CompletionResponse, Diagnostic as LspDiagnostic, DiagnosticSeverity,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentFormattingParams, DocumentSymbol, DocumentSymbolParams,
+    DocumentSymbolResponse, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
+    HoverParams, HoverProviderCapability, Location, MarkupContent, MarkupKind, NumberOrString,
+    OneOf, Position, PrepareRenameResponse, PublishDiagnosticsParams, Range, RenameOptions,
+    RenameParams, ServerCapabilities, SymbolKind, TextDocumentIdentifier,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
+    WorkspaceEdit,
 };
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -171,6 +173,15 @@ impl ULanguageServer {
                     serde_json::to_value(edit)
                         .map_err(|e| (ErrorCode::InternalError, e.to_string()))
                 }),
+            "textDocument/codeAction" => {
+                serde_json::from_value::<CodeActionRequestParams>(req.params)
+                    .map_err(|e| (ErrorCode::InvalidParams, e.to_string()))
+                    .and_then(|p| {
+                        let actions = self.compute_code_actions(&p);
+                        serde_json::to_value(actions)
+                            .map_err(|e| (ErrorCode::InternalError, e.to_string()))
+                    })
+            }
             other => Err((
                 ErrorCode::MethodNotFound,
                 format!("unsupported LSP method '{}'", other),
@@ -480,6 +491,71 @@ impl ULanguageServer {
             new_text: formatted,
         }]
     }
+
+    fn compute_code_actions(&self, params: &CodeActionRequestParams) -> Vec<CodeActionOrCommand> {
+        let uri = &params.text_document.uri;
+        let Some(text) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        let base_dir = uri
+            .to_file_path()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from));
+        let diags = collect_compiler_and_lint_diagnostics(text, base_dir.as_deref());
+        let mut actions = Vec::new();
+
+        for d in diags {
+            if d.suggestions.is_empty() {
+                continue;
+            }
+            let lsp_diag = compiler_diag_to_lsp(text, &d);
+            if let Some(req_range) = params.range {
+                let diag_hits = ranges_intersect(lsp_diag.range, req_range);
+                let any_edit_hits = d
+                    .suggestions
+                    .iter()
+                    .any(|s| ranges_intersect(edit_span_to_lsp_range(text, s.span), req_range));
+                if !diag_hits && !any_edit_hits {
+                    continue;
+                }
+            }
+
+            let text_edits: Vec<TextEdit> = d
+                .suggestions
+                .iter()
+                .map(|edit| TextEdit {
+                    range: edit_span_to_lsp_range(text, edit.span),
+                    new_text: edit.replacement.clone(),
+                })
+                .collect();
+
+            let mut changes = HashMap::new();
+            changes.insert(uri.clone(), text_edits);
+
+            let action = CodeAction {
+                title: d.suggestions[0].description.clone(),
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![lsp_diag]),
+                edit: Some(WorkspaceEdit {
+                    changes: Some(changes),
+                    ..Default::default()
+                }),
+                is_preferred: Some(true),
+                ..Default::default()
+            };
+            actions.push(CodeActionOrCommand::CodeAction(action));
+        }
+
+        actions
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CodeActionRequestParams {
+    #[serde(rename = "textDocument")]
+    text_document: TextDocumentIdentifier,
+    #[serde(default)]
+    range: Option<Range>,
 }
 
 fn server_capabilities() -> ServerCapabilities {
@@ -493,12 +569,31 @@ fn server_capabilities() -> ServerCapabilities {
         definition_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         document_formatting_provider: Some(OneOf::Left(true)),
+        code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+            ..Default::default()
+        })),
         rename_provider: Some(OneOf::Right(RenameOptions {
             prepare_provider: Some(true),
             work_done_progress_options: Default::default(),
         })),
         ..Default::default()
     }
+}
+
+fn collect_compiler_and_lint_diagnostics(
+    text: &str,
+    base_dir: Option<&Path>,
+) -> Vec<CompilerDiag> {
+    let mut diags = match u_compiler::check_source_with_dir(text, base_dir) {
+        Ok(()) => Vec::new(),
+        Err(errs) => errs,
+    };
+    let prog = parse_lenient(text);
+    let lint_bag = u_compiler::linter::Linter::new(u_compiler::linter::LinterConfig::default())
+        .lint(text, prog.as_ref());
+    diags.extend(lint_bag.into_vec());
+    diags
 }
 
 fn analyze_source(text: &str, base_dir: Option<&Path>) -> Vec<LspDiagnostic> {
@@ -1784,6 +1879,17 @@ fn span_to_lsp_range(text: &str, span: Span) -> Range {
     Range::new(start, end)
 }
 
+fn edit_span_to_lsp_range(text: &str, span: Span) -> Range {
+    let start = byte_offset_to_utf16_pos(text, span.start);
+    let end = byte_offset_to_utf16_pos(text, span.end.max(span.start));
+    Range::new(start, end)
+}
+
+fn ranges_intersect(a: Range, b: Range) -> bool {
+    let pos_le = |p1: Position, p2: Position| (p1.line, p1.character) <= (p2.line, p2.character);
+    pos_le(a.start, b.end) && pos_le(b.start, a.end)
+}
+
 fn word_at_utf16_position(text: &str, pos: Position) -> Option<String> {
     let line_str = text.lines().nth(pos.line as usize)?;
     let target_utf16 = pos.character as usize;
@@ -2054,7 +2160,23 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lsp_types::TextDocumentIdentifier;
+
+    fn apply_lsp_text_edits(text: &str, edits: &[TextEdit]) -> String {
+        let mut byte_edits: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                let s = utf16_pos_to_byte_offset(text, e.range.start).unwrap();
+                let end = utf16_pos_to_byte_offset(text, e.range.end).unwrap();
+                (s, end, e.new_text.as_str())
+            })
+            .collect();
+        byte_edits.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        let mut out = text.to_string();
+        for (start, end, replacement) in byte_edits {
+            out.replace_range(start..end, replacement);
+        }
+        out
+    }
 
     #[test]
     fn test_utf16_conversion_with_multibyte_and_emoji() {
@@ -2619,5 +2741,201 @@ mod tests {
         assert_eq!(nested_items.len(), 2);
         assert_eq!(nested_items[0].detail.as_deref(), Some("tuple field 0: i32"));
         assert_eq!(nested_items[1].detail.as_deref(), Some("tuple field 1: i32"));
+    }
+
+    #[test]
+    fn test_initialize_advertises_code_action_provider() {
+        let caps_json = serde_json::to_value(server_capabilities()).unwrap();
+        let cap = caps_json
+            .get("codeActionProvider")
+            .expect("codeActionProvider must be advertised");
+        assert!(
+            cap == &serde_json::json!(true)
+                || cap.get("codeActionKinds") == Some(&serde_json::json!(["quickfix"])),
+            "unexpected codeActionProvider capability: {}",
+            cap
+        );
+    }
+
+    #[test]
+    fn test_code_action_w0102_trailing_whitespace() {
+        let src = "fn main() {   \n    print(1);\n}\n";
+        let uri = Url::parse("file:///test_w0102.ul").unwrap();
+        let mut server = ULanguageServer::new();
+        server.documents.insert(uri.clone(), src.to_string());
+
+        let resp = server.handle_request(Request::new(
+            lsp_server::RequestId::from(1),
+            "textDocument/codeAction".to_string(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 14 }
+                }
+            }),
+        ));
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        let actions: Vec<CodeAction> = serde_json::from_value(resp.result.unwrap()).unwrap();
+        let action = actions
+            .iter()
+            .find(|a| {
+                a.diagnostics.as_ref().is_some_and(|ds| {
+                    ds.iter()
+                        .any(|d| d.code == Some(NumberOrString::String("W0102".to_string())))
+                })
+            })
+            .expect("expected W0102 quickfix action");
+        assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
+        assert_eq!(action.is_preferred, Some(true));
+        let edits = action
+            .edit
+            .as_ref()
+            .unwrap()
+            .changes
+            .as_ref()
+            .unwrap()
+            .get(&uri)
+            .unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(apply_lsp_text_edits(src, edits), "fn main() {\n    print(1);\n}\n");
+
+        // Out-of-range request filters out line 0 diagnostic
+        let resp_other = server.handle_request(Request::new(
+            lsp_server::RequestId::from(2),
+            "textDocument/codeAction".to_string(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 2, "character": 0 },
+                    "end": { "line": 2, "character": 1 }
+                }
+            }),
+        ));
+        let other_actions: Vec<CodeAction> =
+            serde_json::from_value(resp_other.result.unwrap()).unwrap();
+        assert!(other_actions.is_empty());
+    }
+
+    #[test]
+    fn test_code_action_e0409_borrow_vec_iteration() {
+        let src = concat!(
+            "fn show(items: Vec<String>) {\n",
+            "    for x in items {\n",
+            "        print(x);\n",
+            "    }\n",
+            "}\n",
+            "fn main() {}\n",
+        );
+        let uri = Url::parse("file:///test_e0409.ul").unwrap();
+        let mut server = ULanguageServer::new();
+        server.documents.insert(uri.clone(), src.to_string());
+
+        // Omit optional range to verify all actions are returned
+        let resp = server.handle_request(Request::new(
+            lsp_server::RequestId::from(3),
+            "textDocument/codeAction".to_string(),
+            serde_json::json!({
+                "textDocument": { "uri": uri }
+            }),
+        ));
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        let actions: Vec<CodeAction> = serde_json::from_value(resp.result.unwrap()).unwrap();
+        let action = actions
+            .iter()
+            .find(|a| {
+                a.diagnostics.as_ref().is_some_and(|ds| {
+                    ds.iter()
+                        .any(|d| d.code == Some(NumberOrString::String("E0409".to_string())))
+                })
+            })
+            .unwrap_or_else(|| panic!("expected E0409 quickfix action, got {:?}", actions));
+        assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
+        assert_eq!(action.is_preferred, Some(true));
+        let edits = action
+            .edit
+            .as_ref()
+            .unwrap()
+            .changes
+            .as_ref()
+            .unwrap()
+            .get(&uri)
+            .unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "&");
+        assert_eq!(edits[0].range.start, edits[0].range.end);
+        let fixed = apply_lsp_text_edits(src, edits);
+        assert!(
+            fixed.contains("for x in &items {"),
+            "expected borrowed iteration, got:\n{}",
+            fixed
+        );
+    }
+
+    #[test]
+    fn test_code_action_e0310_atomic_unsafe_wrap() {
+        let src = concat!(
+            "extern \"C\" {\n",
+            "    fn ext_noop();\n",
+            "}\n",
+            "fn main() {\n",
+            "    ext_noop();\n",
+            "}\n",
+        );
+        let uri = Url::parse("file:///test_e0310.ul").unwrap();
+        let mut server = ULanguageServer::new();
+        server.documents.insert(uri.clone(), src.to_string());
+
+        let resp = server.handle_request(Request::new(
+            lsp_server::RequestId::from(4),
+            "textDocument/codeAction".to_string(),
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 4, "character": 4 },
+                    "end": { "line": 4, "character": 14 }
+                }
+            }),
+        ));
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        let actions: Vec<CodeAction> = serde_json::from_value(resp.result.unwrap()).unwrap();
+        let e0310_actions: Vec<&CodeAction> = actions
+            .iter()
+            .filter(|a| {
+                a.diagnostics.as_ref().is_some_and(|ds| {
+                    ds.iter()
+                        .any(|d| d.code == Some(NumberOrString::String("E0310".to_string())))
+                })
+            })
+            .collect();
+        assert_eq!(
+            e0310_actions.len(),
+            1,
+            "expected a single atomic CodeAction for E0310, got {:?}",
+            e0310_actions
+        );
+        let action = e0310_actions[0];
+        assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
+        assert_eq!(action.is_preferred, Some(true));
+        let edits = action
+            .edit
+            .as_ref()
+            .unwrap()
+            .changes
+            .as_ref()
+            .unwrap()
+            .get(&uri)
+            .unwrap();
+        assert_eq!(edits.len(), 2, "expected 2 paired TextEdits, got {:?}", edits);
+        assert_eq!(edits[0].new_text, "unsafe { ");
+        assert_eq!(edits[1].new_text, " }");
+        assert_eq!(edits[0].range.start, edits[0].range.end);
+        assert_eq!(edits[1].range.start, edits[1].range.end);
+        let fixed = apply_lsp_text_edits(src, edits);
+        assert!(
+            fixed.contains("    unsafe { ext_noop(); }\n"),
+            "expected wrapped unsafe call, got:\n{}",
+            fixed
+        );
     }
 }

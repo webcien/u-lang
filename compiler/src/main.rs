@@ -5,11 +5,12 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use u_compiler::diagnostics::{Diagnostic, Severity};
+use u_compiler::diagnostics::{apply_suggested_edits, Diagnostic, Severity, SuggestedEdit};
 use u_compiler::error_codes;
 use u_compiler::formatter::{Formatter, FormatterConfig};
 use u_compiler::linter::{Linter, LinterConfig};
 use u_compiler::package_manager::{Package, PackageManager};
+use u_compiler::scaffold::{scaffold_project, ProjectTemplate};
 use u_compiler::CompileOptions;
 
 mod build_cache;
@@ -242,6 +243,39 @@ enum Commands {
         #[command(flatten)]
         output_format: OutputFormatArgs,
     },
+
+    /// Automatically apply suggested fixes from compiler checks and lint warnings
+    Fix {
+        /// Input `.ul` source file
+        file: PathBuf,
+
+        /// Preview edits without modifying the file
+        #[arg(long)]
+        dry_run: bool,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
+    },
+
+    /// Scaffold a new U-Lang project directory from a template
+    New {
+        /// Package / directory name (lowercase ASCII, digits, `-`, `_`)
+        name: String,
+
+        /// Project template (`cli`, `lib`, `web-app`/`web`, `gui`, `embedded`)
+        #[arg(long, default_value = "cli")]
+        template: String,
+
+        /// Parent directory where `<name>/` will be created (defaults to current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
+    },
+
+    /// Start the built-in Model Context Protocol (MCP) server over stdio
+    Mcp,
 
     /// Remove the incremental build cache directory (`target/u-cache`)
     Clean {
@@ -674,6 +708,8 @@ fn main() -> ExitCode {
         | Commands::Check { output_format, .. }
         | Commands::Fmt { output_format, .. }
         | Commands::Lint { output_format, .. }
+        | Commands::Fix { output_format, .. }
+        | Commands::New { output_format, .. }
         | Commands::Clean { output_format, .. }
         | Commands::Explain { output_format, .. } => output_format.is_json_lenient(),
         _ => false,
@@ -790,6 +826,22 @@ fn main() -> ExitCode {
         } => output_format
             .is_json()
             .and_then(|json_mode| cmd_lint(&file, json_mode)),
+        Commands::Fix {
+            file,
+            dry_run,
+            output_format,
+        } => output_format
+            .is_json()
+            .and_then(|json_mode| cmd_fix(&file, dry_run, json_mode)),
+        Commands::New {
+            name,
+            template,
+            dir,
+            output_format,
+        } => output_format
+            .is_json()
+            .and_then(|json_mode| cmd_new(&name, &template, dir.as_deref(), json_mode)),
+        Commands::Mcp => u_compiler::mcp::run_mcp_stdio().map(|()| ExitCode::SUCCESS),
         Commands::Clean { dir, output_format } => output_format
             .is_json()
             .and_then(|json_mode| cmd_clean(dir.as_deref(), json_mode)),
@@ -2069,6 +2121,151 @@ fn cmd_lint(file: &Path, json_mode: bool) -> Result<ExitCode, String> {
         }
         Ok(ExitCode::FAILURE)
     }
+}
+
+fn cmd_new(
+    name: &str,
+    template: &str,
+    dir: Option<&Path>,
+    json_mode: bool,
+) -> Result<ExitCode, String> {
+    let tpl = ProjectTemplate::parse(template)?;
+    let res = scaffold_project(name, dir, tpl)?;
+    if json_mode {
+        let payload = serde_json::json!({
+            "ok": true,
+            "success": true,
+            "command": "new",
+            "name": res.name,
+            "template": res.template,
+            "root": res.root,
+            "files_created": res.files_created,
+        });
+        print_json(&payload)?;
+    } else {
+        println!("Created {} project at {}", res.template, res.root);
+        for rel in &res.files_created {
+            println!("  created {}", rel);
+        }
+        let entry = if tpl == ProjectTemplate::Lib {
+            "src/lib.ul"
+        } else {
+            "src/main.ul"
+        };
+        println!("Next step:\n  cd {} && ul check {}", res.name, entry);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn is_valid_edit_span(source: &str, edit: &SuggestedEdit) -> bool {
+    let s = edit.span.start;
+    let e = edit.span.end;
+    s <= e && e <= source.len() && source.is_char_boundary(s) && source.is_char_boundary(e)
+}
+
+fn edits_conflict(a: &SuggestedEdit, b: &SuggestedEdit) -> bool {
+    let (earlier, later) = if (a.span.start, a.span.end) <= (b.span.start, b.span.end) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    earlier.span.end > later.span.start || earlier.span.start == later.span.start
+}
+
+fn partition_non_overlapping_edits(
+    source: &str,
+    candidates: Vec<SuggestedEdit>,
+) -> (Vec<SuggestedEdit>, Vec<SuggestedEdit>) {
+    let mut accepted: Vec<SuggestedEdit> = Vec::new();
+    let mut skipped: Vec<SuggestedEdit> = Vec::new();
+    for edit in candidates {
+        if !is_valid_edit_span(source, &edit)
+            || accepted.iter().any(|existing| edits_conflict(existing, &edit))
+        {
+            skipped.push(edit);
+        } else {
+            accepted.push(edit);
+        }
+    }
+    (accepted, skipped)
+}
+
+fn cmd_fix(file: &Path, dry_run: bool, json_mode: bool) -> Result<ExitCode, String> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+    let display = file.display().to_string();
+
+    let ctx = resolve_project_context(file, &[], false, None)?;
+    let options = CompileOptions {
+        enabled_features: ctx.enabled_features,
+        target_os: u_compiler::ast::default_target_os().to_string(),
+        optimize: false,
+    };
+
+    let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
+    let check_res = match ctx.package_roots {
+        Some(roots) => u_compiler::check_source_with_package_roots(
+            &source,
+            file.parent(),
+            &options,
+            roots,
+        ),
+        None => u_compiler::check_source_with_options(&source, file.parent(), &options),
+    };
+    if let Err(diags) = check_res {
+        all_diagnostics.extend(diags);
+    }
+
+    let program = u_compiler::lexer::Lexer::new(&source)
+        .tokenize()
+        .ok()
+        .and_then(|t| u_compiler::parser::Parser::new(t).parse().ok());
+    let lint_bag = Linter::new(LinterConfig::default()).lint(&source, program.as_ref());
+    all_diagnostics.extend(lint_bag.into_vec());
+
+    let candidates: Vec<SuggestedEdit> = all_diagnostics
+        .into_iter()
+        .flat_map(|d| d.suggestions)
+        .collect();
+    let (applied, skipped) = partition_non_overlapping_edits(&source, candidates);
+
+    if !dry_run && !applied.is_empty() {
+        let updated = apply_suggested_edits(&source, &applied)?;
+        std::fs::write(file, updated)
+            .map_err(|e| format!("failed to write '{}': {}", file.display(), e))?;
+    }
+
+    if json_mode {
+        let payload = serde_json::json!({
+            "ok": true,
+            "file": display,
+            "dry_run": dry_run,
+            "applied_count": applied.len(),
+            "skipped_count": skipped.len(),
+            "applied": applied,
+            "skipped": skipped,
+        });
+        print_json(&payload)?;
+    } else if applied.is_empty() {
+        println!("No auto-fixable issues found in {}", display);
+        if !skipped.is_empty() {
+            println!("Skipped {} conflicting edit(s).", skipped.len());
+        }
+    } else {
+        let verb = if dry_run { "Would apply" } else { "Applied" };
+        println!("{} {} fix(es) in {}:", verb, applied.len(), display);
+        for edit in &applied {
+            println!("  line {}: {}", edit.span.line, edit.description);
+        }
+        if !skipped.is_empty() {
+            println!("Skipped {} conflicting edit(s):", skipped.len());
+            for edit in &skipped {
+                println!("  line {}: {}", edit.span.line, edit.description);
+            }
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_clean(dir: Option<&Path>, json_mode: bool) -> Result<ExitCode, String> {
@@ -3762,9 +3959,9 @@ fn invoke_c_compiler(
 #[cfg(test)]
 mod tests {
     use super::{
-        cpu_flag_for_toolchain, is_freestanding_wasm_target, is_wasi_target,
-        normalize_zig_target_triple, partition_c_flags, target_meta_from_triple,
-        target_os_from_triple, validate_cpu_flag,
+        apply_suggested_edits, cpu_flag_for_toolchain, is_freestanding_wasm_target, is_wasi_target,
+        normalize_zig_target_triple, partition_c_flags, partition_non_overlapping_edits,
+        target_meta_from_triple, target_os_from_triple, validate_cpu_flag, SuggestedEdit,
     };
 
     #[test]
@@ -3971,5 +4168,46 @@ mod tests {
             assert!(cpu_flag_for_toolchain(bad, true).is_err());
             assert!(cpu_flag_for_toolchain(bad, false).is_err());
         }
+    }
+
+    #[test]
+    fn test_partition_non_overlapping_edits() {
+        use u_compiler::diagnostics::Span;
+
+        let src = "let x = 1;   \nfor i in items {}";
+        let edit_ws = SuggestedEdit {
+            span: Span::new(10, 13, 1, 11),
+            replacement: String::new(),
+            description: "remove trailing whitespace".to_string(),
+        };
+        let edit_ws_dup = SuggestedEdit {
+            span: Span::new(11, 13, 1, 12),
+            replacement: String::new(),
+            description: "overlapping whitespace".to_string(),
+        };
+        let edit_borrow = SuggestedEdit {
+            span: Span::new(23, 23, 2, 10),
+            replacement: "&".to_string(),
+            description: "borrow Vec".to_string(),
+        };
+        let edit_borrow_dup = SuggestedEdit {
+            span: Span::new(23, 23, 2, 10),
+            replacement: "&".to_string(),
+            description: "duplicate borrow Vec".to_string(),
+        };
+        let edit_oob = SuggestedEdit {
+            span: Span::new(900, 905, 9, 1),
+            replacement: "x".to_string(),
+            description: "out of bounds".to_string(),
+        };
+
+        let (applied, skipped) = partition_non_overlapping_edits(
+            src,
+            vec![edit_ws, edit_ws_dup, edit_borrow, edit_borrow_dup, edit_oob],
+        );
+        assert_eq!(applied.len(), 2);
+        assert_eq!(skipped.len(), 3);
+        let updated = apply_suggested_edits(src, &applied).expect("apply non-overlapping edits");
+        assert_eq!(updated, "let x = 1;\nfor i in &items {}");
     }
 }
