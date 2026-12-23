@@ -1,11 +1,15 @@
 // std.net — Portable TCP networking (Winsock2 on Windows, POSIX sockets on Unix)
 import std.result;
 
+/// Connected TCP stream handle wrapping an OS socket descriptor.
 pub type TcpStream {
+    /// Underlying OS socket descriptor.
     fd: i64,
 }
 
+/// Operations on an open TCP stream.
 impl TcpStream {
+    /// Writes the borrowed string `data` to the stream, returning bytes written or `Err` on failure.
     pub fn write_str(&self, data: &String) -> Result<i64, String> {
         let written = net_tcp_write(self.fd, data);
         if written >= 0 {
@@ -14,6 +18,7 @@ impl TcpStream {
         return Result<i64, String>::Err(string_from("tcp write failed"));
     }
 
+    /// Reads up to `max_bytes` from the stream as a `String`, returning `Err` on read failure.
     pub fn read_str(&self, max_bytes: i64) -> Result<String, String> {
         let chunk = net_tcp_read(self.fd, max_bytes);
         if io_last_ok() {
@@ -22,20 +27,26 @@ impl TcpStream {
         return Result<String, String>::Err(string_from("tcp read failed"));
     }
 
+    /// Closes the underlying TCP socket descriptor.
     pub fn close(&self) {
         net_tcp_close(self.fd);
     }
 }
 
+/// Bound TCP listening socket handle wrapping an OS socket descriptor.
 pub type TcpListener {
+    /// Underlying OS listening socket descriptor.
     fd: i64,
 }
 
+/// Operations on a bound TCP listener.
 impl TcpListener {
+    /// Returns the local port number bound by this listener.
     pub fn local_port(&self) -> i32 {
         return net_tcp_local_port(self.fd);
     }
 
+    /// Accepts an incoming TCP connection and returns its `TcpStream`, or `Err` on failure.
     pub fn accept(&self) -> Result<TcpStream, String> {
         let cfd = net_tcp_accept(self.fd);
         if cfd >= 0 {
@@ -44,11 +55,13 @@ impl TcpListener {
         return Result<TcpStream, String>::Err(string_from("tcp accept failed"));
     }
 
+    /// Closes the underlying listening socket descriptor.
     pub fn close(&self) {
         net_tcp_close(self.fd);
     }
 }
 
+/// Binds and listens for incoming TCP connections on `host:port`, returning `Err` naming `host` on failure.
 pub fn tcp_listen(host: &String, port: i32) -> Result<TcpListener, String> {
     let lfd = net_tcp_listen(host, port);
     if lfd >= 0 {
@@ -58,6 +71,7 @@ pub fn tcp_listen(host: &String, port: i32) -> Result<TcpListener, String> {
     return Result<TcpListener, String>::Err(string_concat(&prefix, host));
 }
 
+/// Connects to a remote TCP endpoint at `host:port`, returning `Err` naming `host` on failure.
 pub fn tcp_connect(host: &String, port: i32) -> Result<TcpStream, String> {
     let sfd = net_tcp_connect(host, port);
     if sfd >= 0 {

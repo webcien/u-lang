@@ -1,37 +1,46 @@
 // U-Lang Standard Library: Time utilities
 
+/// Returns the current timestamp in milliseconds.
 pub fn now_ms() -> i64 {
     return time_now_ms();
 }
 
+/// Returns the number of milliseconds elapsed since `start_ms`.
 pub fn elapsed_ms(start_ms: i64) -> i64 {
     return time_now_ms() - start_ms;
 }
 
+/// Suspends execution for `ms` milliseconds.
 pub fn sleep_ms(ms: i64) {
     time_sleep_ms(ms);
 }
 
+/// Converts a duration from seconds to milliseconds.
 pub fn seconds_to_ms(s: i64) -> i64 {
     return s * 1000;
 }
 
+/// Converts a duration from minutes to milliseconds.
 pub fn minutes_to_ms(m: i64) -> i64 {
     return m * 60000;
 }
 
+/// Converts a duration from hours to milliseconds.
 pub fn hours_to_ms(h: i64) -> i64 {
     return h * 3600000;
 }
 
+/// Converts a duration from milliseconds to whole seconds (truncating toward zero).
 pub fn ms_to_seconds(ms: i64) -> i64 {
     return ms / 1000;
 }
 
+/// Returns a millisecond timestamp equal to `now_ms() + timeout_ms`.
 pub fn deadline_ms(timeout_ms: i64) -> i64 {
     return now_ms() + timeout_ms;
 }
 
+/// Returns `true` if at least `duration_ms` milliseconds have elapsed since `start_ms`.
 pub fn has_elapsed_ms(start_ms: i64, duration_ms: i64) -> bool {
     return elapsed_ms(start_ms) >= duration_ms;
 }

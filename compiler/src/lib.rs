@@ -10,6 +10,7 @@ pub mod codegen;
 pub mod concurrency_checker;
 pub mod diagnostics;
 pub mod embedded;
+pub mod error_codes;
 pub mod formatter;
 pub mod lexer;
 pub mod linter;

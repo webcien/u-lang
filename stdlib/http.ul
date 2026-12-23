@@ -4,23 +4,36 @@ import std.net;
 import std.result;
 import std.str;
 
+/// HTTP 200 OK status code.
 pub const HTTP_OK: i32 = 200;
+/// HTTP 201 Created status code.
 pub const HTTP_CREATED: i32 = 201;
+/// HTTP 400 Bad Request status code.
 pub const HTTP_BAD_REQUEST: i32 = 400;
+/// HTTP 404 Not Found status code.
 pub const HTTP_NOT_FOUND: i32 = 404;
 
+/// Parsed HTTP/1.1 request containing the request line fields and raw body.
 pub type HttpRequest {
+    /// HTTP method token (for example, `"GET"` or `"POST"`).
     method: String,
+    /// Request target path from the request line.
     path: String,
+    /// Body substring following `\r\n\r\n`, or empty if no header terminator is present.
     body: String,
 }
 
+/// Parsed HTTP/1.1 response containing the status line fields and raw body.
 pub type HttpResponse {
+    /// Numeric HTTP status code.
     status: i32,
+    /// Reason phrase token from the status line, or empty if omitted.
     status_text: String,
+    /// Body substring following `\r\n\r\n`, or empty if no header terminator is present.
     body: String,
 }
 
+/// Returns the reason phrase for `200`, `201`, `400`, and `404`; defaults to `"OK"` for other codes.
 pub fn http_status_reason(status: i32) -> String {
     return if status == HTTP_OK {
         string_from("OK")
@@ -35,6 +48,7 @@ pub fn http_status_reason(status: i32) -> String {
     };
 }
 
+/// Formats an HTTP/1.1 response with `Content-Type`, `Content-Length`, and `Connection: close` headers.
 pub fn http_format_response(status: i32, content_type: &String, body: &String) -> String {
     let reason = http_status_reason(status);
     let status_num = int_to_string(status as i64);
@@ -64,6 +78,7 @@ pub fn http_format_response(status: i32, content_type: &String, body: &String) -
     return out;
 }
 
+/// Parses an HTTP/1.1 request line and body from `raw`; returns `Err` if fewer than two tokens appear on the first line.
 pub fn http_parse_request(raw: &String) -> Result<HttpRequest, String> {
     let sep = string_from("\r\n\r\n");
     let sep_pos = str_find(raw, &sep);
@@ -100,6 +115,8 @@ pub fn http_parse_request(raw: &String) -> Result<HttpRequest, String> {
     });
 }
 
+/// Parses an HTTP/1.1 status line and body from `raw`; returns `Err` on a malformed line or non-integer status code.
+/// Captures only the first reason-phrase token after the status code.
 pub fn http_parse_response(raw: &String) -> Result<HttpResponse, String> {
     let sep = string_from("\r\n\r\n");
     let sep_pos = str_find(raw, &sep);
@@ -140,6 +157,7 @@ pub fn http_parse_response(raw: &String) -> Result<HttpResponse, String> {
     });
 }
 
+/// Reads from `stream` in 4096-byte chunks until EOF or 256 reads, returning `Err` on read failure.
 fn http_read_all(stream: &TcpStream) -> Result<String, String> {
     var acc = string_from("");
     var reads = 0;
@@ -154,6 +172,7 @@ fn http_read_all(stream: &TcpStream) -> Result<String, String> {
     return Result<String, String>::Ok(acc);
 }
 
+/// Sends an HTTP/1.1 `GET` request with `Connection: close` to `host:port` and returns the parsed response or an `Err`.
 pub fn http_get(host: &String, port: i32, path: &String) -> Result<HttpResponse, String> {
     let stream = tcp_connect(host, port)?;
     var req = string_from("GET ");
@@ -170,6 +189,8 @@ pub fn http_get(host: &String, port: i32, path: &String) -> Result<HttpResponse,
     return http_parse_response(&raw);
 }
 
+/// Sends an HTTP/1.1 `POST` request with `Content-Type`, `Content-Length`, and `Connection: close` to `host:port`.
+/// Returns the parsed response, or an `Err` on connection, write, read, or parse failure.
 pub fn http_post(
     host: &String,
     port: i32,

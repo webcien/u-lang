@@ -1,0 +1,428 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://u-lang.dev/schemas/ul.toml.schema.json",
+  "title": "U-Lang Package Manifest (ul.toml)",
+  "description": "JSON Schema derived from compiler/src/package_manager.rs for validating U-Lang ul.toml manifests. Note: plaintext secrets in [ai] (api_key, api-key, secret, password) and [app.android] (store_pass, store_password, key_pass, key_password) are rejected unless formatted as env:<VAR_NAME>.",
+  "type": "object",
+  "required": ["package"],
+  "additionalProperties": false,
+  "properties": {
+    "package": {
+      "$ref": "#/$defs/PackageMetadata"
+    },
+    "dependencies": {
+      "type": "object",
+      "description": "Runtime package dependencies.",
+      "additionalProperties": {
+        "$ref": "#/$defs/Dependency"
+      }
+    },
+    "dev-dependencies": {
+      "type": "object",
+      "description": "Development and test-only dependencies.",
+      "additionalProperties": {
+        "$ref": "#/$defs/Dependency"
+      }
+    },
+    "build-dependencies": {
+      "type": "object",
+      "description": "Dependencies available exclusively to build.ul scripts.",
+      "additionalProperties": {
+        "$ref": "#/$defs/Dependency"
+      }
+    },
+    "features": {
+      "type": "object",
+      "description": "Named conditional compilation features mapping to other features, optional dependency names, 'dep:<name>', or '<dep>/<feat>' entries.",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "profile": {
+      "$ref": "#/$defs/Profiles"
+    },
+    "target": {
+      "type": "object",
+      "description": "Target-specific configuration keyed by target triple (e.g., 'x86_64-unknown-linux-gnu', 'wasm32-freestanding').",
+      "additionalProperties": {
+        "$ref": "#/$defs/TargetConfig"
+      }
+    },
+    "lib": {
+      "$ref": "#/$defs/LibTarget"
+    },
+    "bin": {
+      "type": "array",
+      "description": "Binary targets ([[bin]]).",
+      "items": {
+        "$ref": "#/$defs/BinTarget"
+      }
+    },
+    "app": {
+      "$ref": "#/$defs/AppConfig"
+    },
+    "ai": {
+      "$ref": "#/$defs/AiConfig"
+    }
+  },
+  "$defs": {
+    "PackageMetadata": {
+      "type": "object",
+      "required": ["name", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Package identifier."
+        },
+        "version": {
+          "type": "string",
+          "description": "Strict SemVer 2.0.0 package version."
+        },
+        "authors": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Package authors."
+        },
+        "edition": {
+          "type": "string",
+          "default": "",
+          "description": "U-Lang edition (e.g., '2025')."
+        },
+        "description": {
+          "type": "string",
+          "default": "",
+          "description": "Short package summary."
+        },
+        "license": {
+          "type": "string",
+          "default": "",
+          "description": "SPDX license identifier."
+        },
+        "repository": {
+          "type": "string",
+          "default": "",
+          "description": "Source repository URL."
+        },
+        "homepage": {
+          "type": "string",
+          "default": "",
+          "description": "Project homepage URL."
+        },
+        "documentation": {
+          "type": "string",
+          "default": "",
+          "description": "Documentation URL."
+        },
+        "keywords": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Registry search keywords."
+        },
+        "categories": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Package categories."
+        }
+      }
+    },
+    "Dependency": {
+      "oneOf": [
+        {
+          "type": "string",
+          "description": "Simple SemVer version requirement (e.g., '^1.2.0')."
+        },
+        {
+          "$ref": "#/$defs/DetailedDependency"
+        }
+      ]
+    },
+    "DetailedDependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string",
+          "description": "SemVer 2.0.0 requirement."
+        },
+        "path": {
+          "type": "string",
+          "description": "Local filesystem path relative to ul.toml."
+        },
+        "git": {
+          "type": "string",
+          "description": "Git repository URL."
+        },
+        "tag": {
+          "type": "string",
+          "description": "Git tag to check out."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Git branch to check out."
+        },
+        "rev": {
+          "type": "string",
+          "description": "Git commit revision to check out."
+        },
+        "features": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Features to enable on this dependency."
+        },
+        "optional": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this dependency is optional and gated by [features]."
+        }
+      }
+    },
+    "LibTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Optional library target name."
+        },
+        "path": {
+          "type": "string",
+          "default": "src/lib.ul",
+          "description": "Library entry file path."
+        }
+      }
+    },
+    "BinTarget": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Binary target name."
+        },
+        "path": {
+          "type": "string",
+          "default": "src/main.ul",
+          "description": "Binary entry file path."
+        }
+      }
+    },
+    "Profiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dev": {
+          "$ref": "#/$defs/ProfileConfig"
+        },
+        "release": {
+          "$ref": "#/$defs/ProfileConfig"
+        }
+      }
+    },
+    "ProfileConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opt-level": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Optimization level (0-3), mapped to -O0..-O3."
+        },
+        "debug": {
+          "type": "boolean",
+          "description": "Emit debug symbols (-g) when true."
+        }
+      }
+    },
+    "TargetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dependencies": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Dependency"
+          },
+          "description": "Target-specific dependencies merged when building for this triple."
+        }
+      }
+    },
+    "AppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Multiplatform application packaging metadata.",
+      "properties": {
+        "display_name": {
+          "type": "string",
+          "description": "Human-readable application display name."
+        },
+        "id": {
+          "type": "string",
+          "description": "Reverse-DNS application identifier (e.g., 'com.example.app')."
+        },
+        "icon": {
+          "type": "string",
+          "description": "Path to application icon asset."
+        },
+        "entry": {
+          "type": "string",
+          "description": "Entry .ul source file for packaging."
+        },
+        "android": {
+          "$ref": "#/$defs/AndroidAppConfig"
+        },
+        "ios": {
+          "$ref": "#/$defs/IosAppConfig"
+        },
+        "web": {
+          "$ref": "#/$defs/WebAppConfig"
+        },
+        "windows": {
+          "$ref": "#/$defs/WindowsAppConfig"
+        },
+        "linux": {
+          "$ref": "#/$defs/LinuxAppConfig"
+        },
+        "harmonyos": {
+          "$ref": "#/$defs/HarmonyAppConfig"
+        }
+      }
+    },
+    "AndroidAppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_sdk": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Minimum Android SDK API level."
+        },
+        "target_sdk": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Target Android SDK API level."
+        },
+        "version_code": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Android integer versionCode."
+        },
+        "keystore": {
+          "type": "string",
+          "description": "Keystore path or env:<VAR_NAME> reference."
+        },
+        "alias": {
+          "type": "string",
+          "description": "Key alias or env:<VAR_NAME> reference."
+        }
+      }
+    },
+    "IosAppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bundle_id": {
+          "type": "string",
+          "description": "iOS bundle identifier."
+        },
+        "min_ios": {
+          "type": "string",
+          "description": "Minimum iOS deployment version (e.g., '15.0')."
+        }
+      }
+    },
+    "WebAppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "base_path": {
+          "type": "string",
+          "description": "Public URL base path (e.g., '/')."
+        },
+        "pwa": {
+          "type": "boolean",
+          "description": "Generate PWA manifest and offline service worker."
+        },
+        "mode": {
+          "type": "string",
+          "description": "Web packaging mode (e.g., 'wasm-ui' or 'static-site')."
+        }
+      }
+    },
+    "WindowsAppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "icon": {
+          "type": "string",
+          "description": "Path to Windows .ico icon."
+        },
+        "subsystem": {
+          "type": "string",
+          "description": "Windows subsystem (e.g., 'console' or 'windows')."
+        }
+      }
+    },
+    "LinuxAppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "categories": {
+          "type": "string",
+          "description": "FreeDesktop .desktop categories string."
+        },
+        "appimage": {
+          "type": "boolean",
+          "description": "Generate an AppImage bundle."
+        }
+      }
+    },
+    "HarmonyAppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bundle_name": {
+          "type": "string",
+          "description": "HarmonyOS bundle name."
+        },
+        "api_version": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Target HarmonyOS API version."
+        }
+      }
+    },
+    "AiConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "OpenAI-compatible AI provider settings for `ul ai` commands. Plaintext secrets are forbidden; use api_key_env.",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "description": "Provider identifier (default: 'openai-compatible')."
+        },
+        "endpoint": {
+          "type": "string",
+          "description": "Base API endpoint URL (default: 'https://api.openai.com/v1')."
+        },
+        "model": {
+          "type": "string",
+          "description": "Model name (default: 'gpt-4o-mini')."
+        },
+        "api_key_env": {
+          "type": "string",
+          "description": "Environment variable holding the API key (default: 'UL_AI_API_KEY')."
+        }
+      }
+    }
+  }
+}

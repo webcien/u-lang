@@ -1,9 +1,10 @@
 //! Unified compiler diagnostics with byte spans, line/column info, and formatted snippets.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Source span using UTF-8 byte offsets and 1-based line/column coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -38,7 +39,8 @@ impl Span {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
     Warning,
@@ -55,7 +57,7 @@ impl fmt::Display for Severity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: String,
@@ -125,6 +127,16 @@ impl Diagnostic {
         }
         out
     }
+
+    /// Serialize this diagnostic as a compact JSON object.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("Diagnostic serialization should not fail")
+    }
+}
+
+/// Serialize a slice of diagnostics as a JSON array string.
+pub fn format_diagnostics_json(diagnostics: &[Diagnostic]) -> String {
+    serde_json::to_string(diagnostics).expect("Diagnostic slice serialization should not fail")
 }
 
 impl fmt::Display for Diagnostic {
@@ -184,6 +196,11 @@ impl DiagnosticBag {
             .collect::<Vec<_>>()
             .join("")
     }
+
+    /// Serialize all diagnostics in this bag as a JSON array string.
+    pub fn to_json(&self) -> String {
+        format_diagnostics_json(&self.items)
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +216,25 @@ mod tests {
         assert!(rendered.contains("test.ul:2:16: error[E0301]"));
         assert!(rendered.contains("^^^^^^"));
         assert!(rendered.contains("help: change the literal"));
+    }
+
+    #[test]
+    fn test_diagnostic_json_roundtrip() {
+        let diag = Diagnostic::error(
+            "E0301",
+            "type mismatch: expected i32, found str",
+            Some(Span::new(27, 33, 2, 16)),
+        )
+        .with_hint("change the literal to an integer");
+        let json = diag.to_json();
+        let parsed: Diagnostic = serde_json::from_str(&json).expect("valid JSON diagnostic");
+        assert_eq!(parsed, diag);
+        assert!(json.contains("\"severity\":\"error\""));
+        assert!(json.contains("\"code\":\"E0301\""));
+        assert!(json.contains("\"line\":2"));
+
+        let arr_json = format_diagnostics_json(&[diag.clone()]);
+        let arr: Vec<Diagnostic> = serde_json::from_str(&arr_json).expect("valid JSON array");
+        assert_eq!(arr, vec![diag]);
     }
 }

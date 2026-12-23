@@ -4,6 +4,7 @@ extern "C" {
     fn abort();
 }
 
+/// Prints `msg` and aborts the process if `cond` is `false`.
 pub fn assert_true(cond: bool, msg: str) {
     if !cond {
         print("ASSERTION FAILED:");
@@ -14,6 +15,7 @@ pub fn assert_true(cond: bool, msg: str) {
     }
 }
 
+/// Prints `msg`, `actual`, and `expected`, then aborts if `actual != expected`.
 pub fn assert_eq_i32(actual: i32, expected: i32, msg: str) {
     if actual != expected {
         print("ASSERT_EQ FAILED:");
@@ -26,6 +28,7 @@ pub fn assert_eq_i32(actual: i32, expected: i32, msg: str) {
     }
 }
 
+/// Prints `msg` and aborts the process if `cond` is `true`.
 pub fn assert_false(cond: bool, msg: str) {
     if cond {
         print("ASSERT_FALSE FAILED:");
@@ -36,6 +39,7 @@ pub fn assert_false(cond: bool, msg: str) {
     }
 }
 
+/// Prints `msg`, `actual`, and `unexpected`, then aborts if `actual == unexpected`.
 pub fn assert_ne_i32(actual: i32, unexpected: i32, msg: str) {
     if actual == unexpected {
         print("ASSERT_NE FAILED:");
@@ -48,6 +52,7 @@ pub fn assert_ne_i32(actual: i32, unexpected: i32, msg: str) {
     }
 }
 
+/// Prints `msg`, `actual`, and `expected`, then aborts if `actual != expected`.
 pub fn assert_eq_i64(actual: i64, expected: i64, msg: str) {
     if actual != expected {
         print("ASSERT_EQ_I64 FAILED:");
@@ -60,6 +65,7 @@ pub fn assert_eq_i64(actual: i64, expected: i64, msg: str) {
     }
 }
 
+/// Prints `msg`, `actual`, and `unexpected`, then aborts if `actual == unexpected`.
 pub fn assert_ne_i64(actual: i64, unexpected: i64, msg: str) {
     if actual == unexpected {
         print("ASSERT_NE_I64 FAILED:");
@@ -72,6 +78,7 @@ pub fn assert_ne_i64(actual: i64, unexpected: i64, msg: str) {
     }
 }
 
+/// Prints `msg`, `actual`, and `expected`, then aborts if `actual != expected`.
 pub fn assert_eq_bool(actual: bool, expected: bool, msg: str) {
     if actual != expected {
         print("ASSERT_EQ_BOOL FAILED:");
@@ -84,6 +91,7 @@ pub fn assert_eq_bool(actual: bool, expected: bool, msg: str) {
     }
 }
 
+/// Compares two borrowed strings; prints `msg`, `actual`, and `expected`, then aborts if they differ.
 pub fn assert_eq_str(actual: &String, expected: &String, msg: str) {
     if !string_eq(actual, expected) {
         print("ASSERT_EQ_STR FAILED:");
@@ -96,6 +104,7 @@ pub fn assert_eq_str(actual: &String, expected: &String, msg: str) {
     }
 }
 
+/// Prints `msg`, values, and `tol`, then aborts unless `|actual - expected| <= tol` (fails on `NaN` or negative `tol`).
 pub fn assert_approx_f64(actual: f64, expected: f64, tol: f64, msg: str) {
     var diff = actual - expected;
     if diff < 0.0 {

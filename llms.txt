@@ -1,0 +1,26 @@
+# U-Lang
+
+> U-Lang (`1.0.0-rc.1`) is a safe, lightweight systems programming language with static `Copy`/`Move` ownership, CFG borrow checking, zero-GC deterministic LIFO drop, native ISO C99 / WASM32 / RISC-V / experimental LLVM IR backends, structured `async`/`await`, isolated actors, and a built-in native GUI DSL.
+
+Key differentiators:
+- Memory safety without garbage collection (`Copy` vs `Move`, `&T`/`&mut T`, `-DU_CHECK_LEAKS` leak verification).
+- Portable ISO C99 (`-std=c99 -Wall -Wextra -Werror`), hosted `wasm32-wasi`, zero-libc `wasm32-freestanding`, bare-metal `riscv32-unknown-none-elf`, `riscv64-linux-musl`, and experimental LLVM IR.
+- Zero-heap `--profile embedded-no-alloc` static verification (`E0701`).
+- Native desktop GUI DSL (`ui` blocks) targeting Win32, X11, Cocoa, and headless software rendering.
+- Built-in package manager (`ul.toml` / `ul.lock`), LSP (`u-lsp`), DAP (`u-dap`), test runner (`ul test`), and multiplatform packager (`ul package`).
+
+## Essential References
+
+- [Cheat Sheet](docs/CHEATSHEET.md): Single-page syntax, types, ownership, stdlib, CLI targets, and Rust-vs-U-Lang traps.
+- [Language Specification](docs/SPEC.md): Complete syntax, type system, ownership rules, stdlib inventory, concurrency, and backends.
+- [Error Codes](docs/ERROR_CODES.md): Catalog of compiler diagnostic codes (`E0xxx`, `W0xxx`) with fixes for common errors.
+- [ABI Stability](docs/ABI_STABILITY.md): Formal `v1.0` C99/WASM32 ABI layout, fat pointers, and `extern "C"` FFI boundary rules.
+- [ul.toml JSON Schema](docs/ul.toml.schema.json): JSON Schema (Draft 2020-12) for validating `ul.toml` manifests.
+- [Agent Guide](AGENTS.md): Verification loop, repository layout, invariants, and contributor conventions.
+
+## Ecosystem & Examples
+
+- [Standard Library](stdlib/): 14 `std.*` modules (`core`, `math`, `str`, `collections`, `option`, `result`, `fs`, `io`, `env`, `time`, `process`, `json`, `net`, `http`).
+- [Examples](examples/): Runnable `.ul` programs covering CLI, ownership, closures, generics, traits, tuples, `async`/`await`, actors, FFI, GUI, WASM32, and bare-metal RISC-V.
+- [Documentation Index](docs/README.md): Platform guides, `ul.toml` spec, and Windows/mobile/WASM documentation.
+- [Multiplatform CLI & Studio Roadmap](docs/STUDIO_AND_MULTIPLATFORM_ROADMAP.md): Phased plan for `ul package`, `ul ai`, and `ul studio`.

@@ -1,9 +1,12 @@
 //! U-Lang CLI (`ul`) — build, run, check, format, lint, and package management.
 
-use clap::{Parser as ClapParser, Subcommand};
+use clap::{Args, Parser as ClapParser, Subcommand};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use u_compiler::diagnostics::{Diagnostic, Severity};
+use u_compiler::error_codes;
 use u_compiler::formatter::{Formatter, FormatterConfig};
 use u_compiler::linter::{Linter, LinterConfig};
 use u_compiler::package_manager::{Package, PackageManager};
@@ -11,6 +14,61 @@ use u_compiler::CompileOptions;
 
 mod build_cache;
 mod doc_gen;
+
+#[derive(Args, Clone, Default)]
+struct OutputFormatArgs {
+    /// Emit machine-readable JSON output to stdout
+    #[arg(long)]
+    json: bool,
+
+    /// Output message format (`text` or `json`)
+    #[arg(long, value_name = "FORMAT")]
+    message_format: Option<String>,
+}
+
+impl OutputFormatArgs {
+    fn is_json(&self) -> Result<bool, String> {
+        match self.message_format.as_deref() {
+            None => Ok(self.json),
+            Some(fmt) => match fmt.to_ascii_lowercase().as_str() {
+                "json" => Ok(true),
+                "text" | "human" => Ok(self.json),
+                other => Err(format!(
+                    "unsupported --message-format '{}' (expected 'text' or 'json')",
+                    other
+                )),
+            },
+        }
+    }
+
+    fn is_json_lenient(&self) -> bool {
+        self.json
+            || self
+                .message_format
+                .as_deref()
+                .map(|f| f.eq_ignore_ascii_case("json"))
+                .unwrap_or(false)
+    }
+}
+
+fn count_diagnostics(diags: &[Diagnostic]) -> (usize, usize) {
+    let errors = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let warnings = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+    (errors, warnings)
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("failed to serialize JSON output: {}", e))?;
+    println!("{}", json);
+    Ok(())
+}
 
 #[derive(ClapParser)]
 #[command(name = "ul", version = env!("CARGO_PKG_VERSION"))]
@@ -94,6 +152,9 @@ enum Commands {
         /// Closure inline capture buffer size in bytes (`U_CLOSURE_ENV_BYTES`, e.g. `16` for RV32E)
         #[arg(long)]
         closure_env_bytes: Option<usize>,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
     },
 
     /// Compile a `.ul` file (or project via `ul.toml`) to a temporary binary and execute it
@@ -134,6 +195,9 @@ enum Commands {
         /// Do not activate the `default` feature in `ul.toml`
         #[arg(long)]
         no_default_features: bool,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
     },
 
     /// Lex, parse, type-check, ownership-check, and concurrency-check a `.ul` file
@@ -148,25 +212,61 @@ enum Commands {
         /// Do not activate the `default` feature in `ul.toml`
         #[arg(long)]
         no_default_features: bool,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
     },
 
-    /// Format a `.ul` source file
+    /// Format a `.ul` source file (or check formatting of a file/directory)
     Fmt {
-        /// Input `.ul` source file
+        /// Input `.ul` source file or directory (directory supported with --check)
         file: PathBuf,
 
         /// Overwrite the file in place
         #[arg(long)]
         write: bool,
+
+        /// Check formatting without modifying files (exit 1 if changes are needed)
+        #[arg(long)]
+        check: bool,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
     },
 
     /// Lint a `.ul` source file for style issues
     Lint {
         /// Input `.ul` source file
         file: PathBuf,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
     },
 
-    /// Generate Markdown or HTML documentation from `.ul` source files
+    /// Remove the incremental build cache directory (`target/u-cache`)
+    Clean {
+        /// Project directory containing `target/u-cache` (defaults to current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
+    },
+
+    /// Explain a compiler error or warning code (e.g. `ul explain E0301`)
+    Explain {
+        /// Diagnostic code to explain (e.g. `E0301`, `W0202`)
+        code: Option<String>,
+
+        /// List all documented diagnostic codes
+        #[arg(long)]
+        list: bool,
+
+        #[command(flatten)]
+        output_format: OutputFormatArgs,
+    },
+
+    /// Generate Markdown, HTML, or JSON documentation from `.ul` source files
     Doc {
         /// Input `.ul` file or directory of `.ul` files
         input: PathBuf,
@@ -175,7 +275,7 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
 
-        /// Output format (`md` or `html`)
+        /// Output format (`md`, `html`, or `json`)
         #[arg(long, default_value = "md")]
         format: String,
     },
@@ -568,6 +668,16 @@ enum PkgCommands {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json_on_error = match &cli.command {
+        Commands::Build { output_format, .. }
+        | Commands::Test { output_format, .. }
+        | Commands::Check { output_format, .. }
+        | Commands::Fmt { output_format, .. }
+        | Commands::Lint { output_format, .. }
+        | Commands::Clean { output_format, .. }
+        | Commands::Explain { output_format, .. } => output_format.is_json_lenient(),
+        _ => false,
+    };
     let result = match cli.command {
         Commands::Build {
             file,
@@ -588,45 +698,49 @@ fn main() -> ExitCode {
             heap_bytes,
             profile,
             closure_env_bytes,
-        } => resolve_entry_file(file.as_deref()).and_then(|resolved| {
-            let no_alloc = match profile.as_deref() {
-                None => false,
-                Some("embedded-no-alloc") => true,
-                Some(other) => {
-                    return Err(format!(
-                        "unsupported --profile '{}' (expected 'embedded-no-alloc')",
-                        other
-                    ));
+            output_format,
+        } => output_format.is_json().and_then(|json_mode| {
+            resolve_entry_file(file.as_deref()).and_then(|resolved| {
+                let no_alloc = match profile.as_deref() {
+                    None => false,
+                    Some("embedded-no-alloc") => true,
+                    Some(other) => {
+                        return Err(format!(
+                            "unsupported --profile '{}' (expected 'embedded-no-alloc')",
+                            other
+                        ));
+                    }
+                };
+                if locked {
+                    let start_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
+                    let manifest = u_compiler::package_manager::discover_manifest(start_dir)
+                        .ok_or_else(|| "--locked requires a 'ul.toml' manifest".to_string())?;
+                    PackageManager::new().verify_lockfile(&manifest)?;
                 }
-            };
-            if locked {
-                let start_dir = resolved.parent().unwrap_or_else(|| Path::new("."));
-                let manifest = u_compiler::package_manager::discover_manifest(start_dir)
-                    .ok_or_else(|| "--locked requires a 'ul.toml' manifest".to_string())?;
-                PackageManager::new().verify_lockfile(&manifest)?;
-            }
-            let (prof_opt, prof_debug) = resolve_build_profile(&resolved, release, debug);
-            let opt_level = if no_opt { 0 } else { prof_opt };
-            cmd_build(
-                &resolved,
-                output.as_deref(),
-                target.as_deref(),
-                cpu.as_deref(),
-                no_link,
-                emit_c,
-                emit_llvm,
-                !no_opt && opt_level > 0,
-                opt_level,
-                prof_debug,
-                check_leaks,
-                &features,
-                no_default_features,
-                no_cache,
-                false,
-                heap_bytes,
-                no_alloc,
-                closure_env_bytes,
-            )
+                let (prof_opt, prof_debug) = resolve_build_profile(&resolved, release, debug);
+                let opt_level = if no_opt { 0 } else { prof_opt };
+                cmd_build(
+                    &resolved,
+                    output.as_deref(),
+                    target.as_deref(),
+                    cpu.as_deref(),
+                    no_link,
+                    emit_c,
+                    emit_llvm,
+                    !no_opt && opt_level > 0,
+                    opt_level,
+                    prof_debug,
+                    check_leaks,
+                    &features,
+                    no_default_features,
+                    no_cache,
+                    json_mode,
+                    json_mode,
+                    heap_bytes,
+                    no_alloc,
+                    closure_env_bytes,
+                )
+            })
         }),
         Commands::Run {
             file,
@@ -641,22 +755,51 @@ fn main() -> ExitCode {
             no_check_leaks,
             features,
             no_default_features,
-        } => resolve_test_file(file.as_deref()).and_then(|resolved| {
-            cmd_test(
-                &resolved,
-                filter.as_deref(),
-                !no_check_leaks,
-                &features,
-                no_default_features,
-            )
+            output_format,
+        } => output_format.is_json().and_then(|json_mode| {
+            resolve_test_file(file.as_deref()).and_then(|resolved| {
+                cmd_test(
+                    &resolved,
+                    filter.as_deref(),
+                    !no_check_leaks,
+                    &features,
+                    no_default_features,
+                    json_mode,
+                )
+            })
         }),
         Commands::Check {
             file,
             features,
             no_default_features,
-        } => cmd_check(&file, &features, no_default_features),
-        Commands::Fmt { file, write } => cmd_fmt(&file, write),
-        Commands::Lint { file } => cmd_lint(&file),
+            output_format,
+        } => output_format
+            .is_json()
+            .and_then(|json_mode| cmd_check(&file, &features, no_default_features, json_mode)),
+        Commands::Fmt {
+            file,
+            write,
+            check,
+            output_format,
+        } => output_format
+            .is_json()
+            .and_then(|json_mode| cmd_fmt(&file, write, check, json_mode)),
+        Commands::Lint {
+            file,
+            output_format,
+        } => output_format
+            .is_json()
+            .and_then(|json_mode| cmd_lint(&file, json_mode)),
+        Commands::Clean { dir, output_format } => output_format
+            .is_json()
+            .and_then(|json_mode| cmd_clean(dir.as_deref(), json_mode)),
+        Commands::Explain {
+            code,
+            list,
+            output_format,
+        } => output_format
+            .is_json()
+            .and_then(|json_mode| cmd_explain(code.as_deref(), list, json_mode)),
         Commands::Doc { input, out, format } => cmd_doc(&input, out.as_deref(), &format),
         Commands::Repl => cmd_repl(),
         Commands::Profile {
@@ -761,7 +904,17 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("error: {}", msg);
+            if json_on_error {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "success": false,
+                    "error": msg,
+                    "diagnostics": []
+                });
+                let _ = print_json(&payload);
+            } else {
+                eprintln!("error: {}", msg);
+            }
             ExitCode::FAILURE
         }
     }
@@ -1179,6 +1332,7 @@ fn cmd_check(
     file: &Path,
     cli_features: &[String],
     no_default_features: bool,
+    json_mode: bool,
 ) -> Result<ExitCode, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
@@ -1200,12 +1354,39 @@ fn cmd_check(
     };
     match check_res {
         Ok(()) => {
-            println!("OK: {} passed all checks", display);
+            if json_mode {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "success": true,
+                    "command": "check",
+                    "file": display,
+                    "error_count": 0,
+                    "warning_count": 0,
+                    "diagnostics": []
+                });
+                print_json(&payload)?;
+            } else {
+                println!("OK: {} passed all checks", display);
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(diags) => {
-            for d in &diags {
-                eprint!("{}", d.format_with_source(&display, Some(&source)));
+            if json_mode {
+                let (error_count, warning_count) = count_diagnostics(&diags);
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "success": false,
+                    "command": "check",
+                    "file": display,
+                    "error_count": error_count,
+                    "warning_count": warning_count,
+                    "diagnostics": diags
+                });
+                print_json(&payload)?;
+            } else {
+                for d in &diags {
+                    eprint!("{}", d.format_with_source(&display, Some(&source)));
+                }
             }
             Ok(ExitCode::FAILURE)
         }
@@ -1229,13 +1410,20 @@ fn cmd_build(
     no_default_features: bool,
     no_cache: bool,
     quiet: bool,
+    json_mode: bool,
     heap_bytes: Option<usize>,
     no_alloc: bool,
     closure_env_bytes: Option<usize>,
 ) -> Result<ExitCode, String> {
     let ctx = resolve_project_context(file, cli_features, no_default_features, target)?;
     if let (Some(manifest_dir), Some(manifest)) = (&ctx.manifest_dir, &ctx.manifest) {
-        run_build_script(manifest_dir, manifest, &ctx.enabled_features, file, quiet)?;
+        run_build_script(
+            manifest_dir,
+            manifest,
+            &ctx.enabled_features,
+            file,
+            quiet || json_mode,
+        )?;
     }
 
     let source = std::fs::read_to_string(file)
@@ -1261,6 +1449,47 @@ fn cmd_build(
         .filter(|s| !s.is_empty() && !s.starts_with('-'))
         .ok_or_else(|| format!("invalid input file name '{}'", file.display()))?;
 
+    let emit_build_ok = |out_path: &Path, cached: bool| -> Result<(), String> {
+        if json_mode {
+            let payload = serde_json::json!({
+                "ok": true,
+                "success": true,
+                "command": "build",
+                "file": display,
+                "output": out_path.display().to_string(),
+                "cached": cached,
+                "error_count": 0,
+                "warning_count": 0,
+                "diagnostics": []
+            });
+            print_json(&payload)?;
+        }
+        Ok(())
+    };
+
+    let emit_build_err = |diags: &[Diagnostic]| -> Result<(), String> {
+        if json_mode {
+            let (error_count, warning_count) = count_diagnostics(diags);
+            let payload = serde_json::json!({
+                "ok": false,
+                "success": false,
+                "command": "build",
+                "file": display,
+                "output": serde_json::Value::Null,
+                "cached": false,
+                "error_count": error_count,
+                "warning_count": warning_count,
+                "diagnostics": diags
+            });
+            print_json(&payload)?;
+        } else {
+            for d in diags {
+                eprint!("{}", d.format_with_source(&display, Some(&source)));
+            }
+        }
+        Ok(())
+    };
+
     if emit_llvm {
         let options = CompileOptions {
             enabled_features: ctx.enabled_features,
@@ -1279,9 +1508,7 @@ fn cmd_build(
         ) {
             Ok(ir) => ir,
             Err(diags) => {
-                for d in &diags {
-                    eprint!("{}", d.format_with_source(&display, Some(&source)));
-                }
+                emit_build_err(&diags)?;
                 return Ok(ExitCode::FAILURE);
             }
         };
@@ -1290,7 +1517,11 @@ fn cmd_build(
             .unwrap_or_else(|| PathBuf::from(format!("{}.ll", stem)));
         std::fs::write(&ll_out, &ll_code)
             .map_err(|e| format!("failed to write '{}': {}", ll_out.display(), e))?;
-        println!("Generated LLVM IR: {}", ll_out.display());
+        if json_mode {
+            emit_build_ok(&ll_out, false)?;
+        } else {
+            println!("Generated LLVM IR: {}", ll_out.display());
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1324,7 +1555,11 @@ fn cmd_build(
             if let Some(cached_c) = key.lookup_cached_c() {
                 std::fs::write(&c_out, &cached_c)
                     .map_err(|e| format!("failed to write '{}': {}", c_out.display(), e))?;
-                println!("Generated C: {}", c_out.display());
+                if json_mode {
+                    emit_build_ok(&c_out, true)?;
+                } else {
+                    println!("Generated C: {}", c_out.display());
+                }
                 return Ok(ExitCode::SUCCESS);
             }
         }
@@ -1355,7 +1590,9 @@ fn cmd_build(
                             let c_copy = bin_out.with_extension("c");
                             let _ = std::fs::write(&c_copy, c_code);
                         }
-                        if !quiet {
+                        if json_mode {
+                            emit_build_ok(&bin_out, true)?;
+                        } else if !quiet {
                             println!("Built: {}", bin_out.display());
                         }
                         return Ok(ExitCode::SUCCESS);
@@ -1413,9 +1650,7 @@ fn cmd_build(
     let compiled = match compiled {
         Ok(c) => c,
         Err(diags) => {
-            for d in &diags {
-                eprint!("{}", d.format_with_source(&display, Some(&source)));
-            }
+            emit_build_err(&diags)?;
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -1430,7 +1665,11 @@ fn cmd_build(
             .unwrap_or_else(|| PathBuf::from(format!("{}.c", stem)));
         std::fs::write(&c_out, &compiled.c_code)
             .map_err(|e| format!("failed to write '{}': {}", c_out.display(), e))?;
-        println!("Generated C: {}", c_out.display());
+        if json_mode {
+            emit_build_ok(&c_out, false)?;
+        } else {
+            println!("Generated C: {}", c_out.display());
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1468,7 +1707,9 @@ fn cmd_build(
         key.store_bin(&bin_out);
     }
 
-    if !quiet {
+    if json_mode {
+        emit_build_ok(&bin_out, false)?;
+    } else if !quiet {
         println!("Built: {}", bin_out.display());
     }
     Ok(ExitCode::SUCCESS)
@@ -1500,6 +1741,7 @@ fn cmd_run(
         no_default_features,
         false,
         true,
+        false,
         None,
         false,
         None,
@@ -1526,6 +1768,7 @@ fn cmd_test(
     check_leaks: bool,
     cli_features: &[String],
     no_default_features: bool,
+    json_mode: bool,
 ) -> Result<ExitCode, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
@@ -1553,16 +1796,53 @@ fn cmd_test(
     let (compiled, tests) = match compiled_res {
         Ok(res) => res,
         Err(diags) => {
-            for d in &diags {
-                eprint!("{}", d.format_with_source(&display, Some(&source)));
+            if json_mode {
+                let (error_count, warning_count) = count_diagnostics(&diags);
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "success": false,
+                    "command": "test",
+                    "file": display,
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "tests": [],
+                    "error_count": error_count,
+                    "warning_count": warning_count,
+                    "diagnostics": diags
+                });
+                print_json(&payload)?;
+            } else {
+                for d in &diags {
+                    eprint!("{}", d.format_with_source(&display, Some(&source)));
+                }
             }
             return Ok(ExitCode::FAILURE);
         }
     };
 
-    println!("running {} test(s) from {}", tests.len(), display);
+    if !json_mode {
+        println!("running {} test(s) from {}", tests.len(), display);
+    }
     if tests.is_empty() {
-        println!("test result: ok. 0 passed; 0 failed");
+        if json_mode {
+            let payload = serde_json::json!({
+                "ok": true,
+                "success": true,
+                "command": "test",
+                "file": display,
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "tests": [],
+                "error_count": 0,
+                "warning_count": 0,
+                "diagnostics": []
+            });
+            print_json(&payload)?;
+        } else {
+            println!("test result: ok. 0 passed; 0 failed");
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1600,33 +1880,152 @@ fn cmd_test(
 
     let mut test_cmd = Command::new(&bin_path);
     u_compiler::ai_assistant::sanitize_child_command(&mut test_cmd);
-    let status = test_cmd
-        .status()
-        .map_err(|e| format!("failed to run test harness '{}': {}", bin_path.display(), e))?;
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    if status.success() {
-        Ok(ExitCode::SUCCESS)
+    if json_mode {
+        let output = test_cmd
+            .output()
+            .map_err(|e| format!("failed to run test harness '{}': {}", bin_path.display(), e))?;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let stderr_str = String::from_utf8_lossy(&output.stderr);
+        let ok = output.status.success();
+        let mut passed_names: HashSet<String> = HashSet::new();
+        for line in stdout_str.lines() {
+            if let Some(rest) = line.strip_prefix("test ") {
+                if let Some(name) = rest.strip_suffix(" ... ok") {
+                    passed_names.insert(name.to_string());
+                }
+            }
+        }
+        let test_results: Vec<serde_json::Value> = tests
+            .iter()
+            .map(|name| {
+                let status = if passed_names.contains(name) || ok {
+                    "ok"
+                } else {
+                    "failed"
+                };
+                serde_json::json!({ "name": name, "status": status })
+            })
+            .collect();
+        let passed = test_results
+            .iter()
+            .filter(|t| t["status"] == "ok")
+            .count();
+        let failed = tests.len().saturating_sub(passed);
+        let payload = serde_json::json!({
+            "ok": ok,
+            "success": ok,
+            "command": "test",
+            "file": display,
+            "total": tests.len(),
+            "passed": passed,
+            "failed": failed,
+            "tests": test_results,
+            "stdout": stdout_str.as_ref(),
+            "stderr": stderr_str.as_ref(),
+            "error_count": 0,
+            "warning_count": 0,
+            "diagnostics": []
+        });
+        print_json(&payload)?;
+        Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        })
     } else {
-        Ok(ExitCode::FAILURE)
+        let status = test_cmd
+            .status()
+            .map_err(|e| format!("failed to run test harness '{}': {}", bin_path.display(), e))?;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if status.success() {
+            Ok(ExitCode::SUCCESS)
+        } else {
+            Ok(ExitCode::FAILURE)
+        }
     }
 }
 
-fn cmd_fmt(file: &Path, write: bool) -> Result<ExitCode, String> {
+fn cmd_fmt(file: &Path, write: bool, check: bool, json_mode: bool) -> Result<ExitCode, String> {
+    if check {
+        let mut files = Vec::new();
+        if file.is_dir() {
+            collect_ul_files(file, &mut files)?;
+            files.sort();
+            if files.is_empty() {
+                return Err(format!("no .ul files found in '{}'", file.display()));
+            }
+        } else {
+            files.push(file.to_path_buf());
+        }
+
+        let formatter = Formatter::new(FormatterConfig::default());
+        let mut unformatted: Vec<String> = Vec::new();
+        for path in &files {
+            let source = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+            let formatted = formatter.format(&source);
+            if formatted != source {
+                unformatted.push(path.display().to_string());
+            }
+        }
+
+        let ok = unformatted.is_empty();
+        if json_mode {
+            let payload = serde_json::json!({
+                "ok": ok,
+                "success": ok,
+                "command": "fmt",
+                "checked": files.len(),
+                "unformatted": unformatted
+            });
+            print_json(&payload)?;
+        } else if ok {
+            println!("OK: {} file(s) already formatted", files.len());
+        } else {
+            for p in &unformatted {
+                eprintln!("Would reformat: {}", p);
+            }
+        }
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+
+    if file.is_dir() {
+        return Err(format!(
+            "'{}' is a directory; pass --check to verify formatting across a directory",
+            file.display()
+        ));
+    }
+
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let formatted = Formatter::new(FormatterConfig::default()).format(&source);
     if write {
         std::fs::write(file, formatted)
             .map_err(|e| format!("failed to write '{}': {}", file.display(), e))?;
-        println!("Formatted: {}", file.display());
+        if json_mode {
+            let payload = serde_json::json!({
+                "ok": true,
+                "success": true,
+                "command": "fmt",
+                "file": file.display().to_string(),
+                "written": true
+            });
+            print_json(&payload)?;
+        } else {
+            println!("Formatted: {}", file.display());
+        }
     } else {
         print!("{}", formatted);
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_lint(file: &Path) -> Result<ExitCode, String> {
+fn cmd_lint(file: &Path, json_mode: bool) -> Result<ExitCode, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
@@ -1636,11 +2035,132 @@ fn cmd_lint(file: &Path) -> Result<ExitCode, String> {
         .and_then(|t| u_compiler::parser::Parser::new(t).parse().ok());
     let bag = Linter::new(LinterConfig::default()).lint(&source, program.as_ref());
     if bag.is_empty() {
-        println!("OK: no lint issues in {}", display);
+        if json_mode {
+            let payload = serde_json::json!({
+                "ok": true,
+                "success": true,
+                "command": "lint",
+                "file": display,
+                "error_count": 0,
+                "warning_count": 0,
+                "diagnostics": []
+            });
+            print_json(&payload)?;
+        } else {
+            println!("OK: no lint issues in {}", display);
+        }
         Ok(ExitCode::SUCCESS)
     } else {
-        eprint!("{}", bag.format_all(&display, Some(&source)));
+        if json_mode {
+            let diags = bag.diagnostics();
+            let (error_count, warning_count) = count_diagnostics(diags);
+            let payload = serde_json::json!({
+                "ok": false,
+                "success": false,
+                "command": "lint",
+                "file": display,
+                "error_count": error_count,
+                "warning_count": warning_count,
+                "diagnostics": diags
+            });
+            print_json(&payload)?;
+        } else {
+            eprint!("{}", bag.format_all(&display, Some(&source)));
+        }
         Ok(ExitCode::FAILURE)
+    }
+}
+
+fn cmd_clean(dir: Option<&Path>, json_mode: bool) -> Result<ExitCode, String> {
+    let discovered_dir = if dir.is_none() {
+        u_compiler::package_manager::discover_manifest(Path::new("."))
+            .and_then(|p| p.parent().map(PathBuf::from))
+    } else {
+        None
+    };
+    let project_dir = dir.or(discovered_dir.as_deref());
+    let cache_dir = build_cache::default_cache_dir(project_dir);
+    let existed = cache_dir.exists();
+    if existed {
+        std::fs::remove_dir_all(&cache_dir).map_err(|e| {
+            format!(
+                "failed to remove build cache '{}': {}",
+                cache_dir.display(),
+                e
+            )
+        })?;
+    }
+    if json_mode {
+        let payload = serde_json::json!({
+            "ok": true,
+            "success": true,
+            "command": "clean",
+            "cache_dir": cache_dir.display().to_string(),
+            "removed": existed
+        });
+        print_json(&payload)?;
+    } else if existed {
+        println!("Cleaned build cache: {}", cache_dir.display());
+    } else {
+        println!("Build cache already clean: {}", cache_dir.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_explain(code: Option<&str>, list: bool, json_mode: bool) -> Result<ExitCode, String> {
+    if list {
+        let codes = error_codes::all_codes();
+        if json_mode {
+            print_json(&codes)?;
+        } else {
+            for info in codes {
+                println!("{}  {}", info.code, info.title);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let Some(raw_code) = code else {
+        return Err("missing diagnostic code (usage: ul explain <CODE> or ul explain --list)".to_string());
+    };
+
+    match error_codes::explain_code(raw_code) {
+        Some(info) => {
+            if json_mode {
+                print_json(info)?;
+            } else {
+                println!("{} - {}", info.code, info.title);
+                println!("\n{}\n", info.explanation);
+                println!("Example (triggers {}):\n", info.code);
+                for line in info.bad_example.lines() {
+                    println!("  {}", line);
+                }
+                println!("\nFixed:\n");
+                for line in info.fixed_example.lines() {
+                    println!("  {}", line);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            let msg = format!(
+                "unknown diagnostic code '{}' (run 'ul explain --list' to see all documented codes)",
+                raw_code
+            );
+            if json_mode {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "success": false,
+                    "command": "explain",
+                    "code": raw_code,
+                    "error": msg
+                });
+                print_json(&payload)?;
+            } else {
+                eprintln!("error: {}", msg);
+            }
+            Ok(ExitCode::FAILURE)
+        }
     }
 }
 
@@ -1664,9 +2184,10 @@ fn cmd_doc(input: &Path, out: Option<&Path>, format: &str) -> Result<ExitCode, S
     let (doc_format, ext) = match format.to_ascii_lowercase().as_str() {
         "md" | "markdown" => (doc_gen::DocFormat::Markdown, "md"),
         "html" | "htm" => (doc_gen::DocFormat::Html, "html"),
+        "json" => (doc_gen::DocFormat::Json, "json"),
         other => {
             return Err(format!(
-                "unsupported doc format '{}' (expected 'md' or 'html')",
+                "unsupported doc format '{}' (expected 'md', 'html', or 'json')",
                 other
             ));
         }
@@ -1678,6 +2199,64 @@ fn cmd_doc(input: &Path, out: Option<&Path>, format: &str) -> Result<ExitCode, S
         files.sort();
         if files.is_empty() {
             return Err(format!("no .ul files found in '{}'", input.display()));
+        }
+
+        if doc_format == doc_gen::DocFormat::Json {
+            let mut modules = Vec::with_capacity(files.len());
+            for file in &files {
+                let source = std::fs::read_to_string(file)
+                    .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
+                let display = file.display().to_string();
+                let module_name = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("module");
+                let module_doc =
+                    match doc_gen::extract_module_doc(&source, module_name, Some(&display)) {
+                        Ok(doc) => doc,
+                        Err(diags) => {
+                            for d in &diags {
+                                eprint!("{}", d.format_with_source(&display, Some(&source)));
+                            }
+                            return Ok(ExitCode::FAILURE);
+                        }
+                    };
+                modules.push(module_doc);
+            }
+            let rendered = doc_gen::render_modules_json(&modules);
+            if let Some(out_path) = out {
+                let dest = if out_path.is_dir()
+                    || out_path.extension().and_then(|e| e.to_str()) != Some("json")
+                {
+                    std::fs::create_dir_all(out_path).map_err(|e| {
+                        format!(
+                            "failed to create output directory '{}': {}",
+                            out_path.display(),
+                            e
+                        )
+                    })?;
+                    out_path.join("index.json")
+                } else {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                format!(
+                                    "failed to create output directory '{}': {}",
+                                    parent.display(),
+                                    e
+                                )
+                            })?;
+                        }
+                    }
+                    out_path.to_path_buf()
+                };
+                std::fs::write(&dest, &rendered)
+                    .map_err(|e| format!("failed to write '{}': {}", dest.display(), e))?;
+                println!("Generated docs: {}", dest.display());
+            } else {
+                print!("{}", rendered);
+            }
+            return Ok(ExitCode::SUCCESS);
         }
 
         if let Some(out_dir) = out {
@@ -1738,13 +2317,25 @@ fn cmd_doc(input: &Path, out: Option<&Path>, format: &str) -> Result<ExitCode, S
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("module");
-        let rendered = match doc_gen::generate_docs(&source, module_name, doc_format) {
-            Ok(doc) => doc,
-            Err(diags) => {
-                for d in &diags {
-                    eprint!("{}", d.format_with_source(&display, Some(&source)));
+        let rendered = if doc_format == doc_gen::DocFormat::Json {
+            match doc_gen::extract_module_doc(&source, module_name, Some(&display)) {
+                Ok(doc) => doc_gen::render_modules_json(&[doc]),
+                Err(diags) => {
+                    for d in &diags {
+                        eprint!("{}", d.format_with_source(&display, Some(&source)));
+                    }
+                    return Ok(ExitCode::FAILURE);
                 }
-                return Ok(ExitCode::FAILURE);
+            }
+        } else {
+            match doc_gen::generate_docs(&source, module_name, doc_format) {
+                Ok(doc) => doc,
+                Err(diags) => {
+                    for d in &diags {
+                        eprint!("{}", d.format_with_source(&display, Some(&source)));
+                    }
+                    return Ok(ExitCode::FAILURE);
+                }
             }
         };
 

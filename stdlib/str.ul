@@ -2,15 +2,18 @@
 
 import std.result;
 
+/// Returns `true` if `s` has length `0`.
 pub fn str_is_empty(s: &String) -> bool {
     return string_len(s) == 0;
 }
 
+/// Concatenates `a`, `sep`, and `b` into a new `String`.
 pub fn str_join_with(a: &String, sep: &String, b: &String) -> String {
     let first = string_concat(a, sep);
     return string_concat(&first, b);
 }
 
+/// Returns a new `String` containing `s` repeated `count` times (empty if `count <= 0`).
 pub fn str_repeat(s: &String, count: i32) -> String {
     var out = string_from("");
     var i = 0;
@@ -21,38 +24,47 @@ pub fn str_repeat(s: &String, count: i32) -> String {
     return out;
 }
 
+/// Returns `true` if `needle` appears anywhere within `haystack`.
 pub fn str_has_substring(haystack: &String, needle: &String) -> bool {
     return str_contains(haystack, needle);
 }
 
+/// Returns the index of the first occurrence of `needle` in `haystack`, or `-1` if absent.
 pub fn str_index_of(haystack: &String, needle: &String) -> i64 {
     return str_find(haystack, needle);
 }
 
+/// Returns `true` if `s` starts with `prefix`.
 pub fn str_has_prefix(s: &String, prefix: &String) -> bool {
     return str_starts_with(s, prefix);
 }
 
+/// Returns `true` if `s` ends with `suffix`.
 pub fn str_has_suffix(s: &String, suffix: &String) -> bool {
     return str_ends_with(s, suffix);
 }
 
+/// Returns the substring of `s` from `start` (inclusive) to `end` (exclusive).
 pub fn str_substr(s: &String, start: i64, end: i64) -> String {
     return str_slice(s, start, end);
 }
 
+/// Formats `n` as a decimal `String`.
 pub fn i64_to_string(n: i64) -> String {
     return int_to_string(n);
 }
 
+/// Returns a copy of `s` with leading and trailing whitespace removed.
 pub fn str_trim_ws(s: &String) -> String {
     return str_trim(s);
 }
 
+/// Splits `s` around occurrences of `sep` and returns the resulting segments.
 pub fn str_split_by(s: &String, sep: &String) -> Vec<String> {
     return str_split(s, sep);
 }
 
+/// Parses `s` as an `i64`, returning `Err` with `"invalid integer: <s>"` if parsing fails.
 pub fn str_parse_int(s: &String) -> Result<i64, String> {
     let v = str_parse_i64(s);
     if io_last_ok() {
@@ -62,10 +74,12 @@ pub fn str_parse_int(s: &String) -> Result<i64, String> {
     return Result<i64, String>::Err(string_concat(&p, s));
 }
 
+/// Formats the floating-point value `v` as a `String`.
 pub fn f64_to_string(v: f64) -> String {
     return float_to_string(v);
 }
 
+/// Parses `s` as an `f64`, returning `Err` with `"invalid float: <s>"` if parsing fails.
 pub fn str_parse_float(s: &String) -> Result<f64, String> {
     let v = str_parse_f64(s);
     if io_last_ok() {
@@ -75,23 +89,28 @@ pub fn str_parse_float(s: &String) -> Result<f64, String> {
     return Result<f64, String>::Err(string_concat(&p, s));
 }
 
+/// Returns a copy of `s` with all occurrences of `from` replaced by `to`.
 pub fn str_replace_all(s: &String, from: &String, to: &String) -> String {
     return str_replace(s, from, to);
 }
 
+/// Returns a copy of `s` converted to uppercase.
 pub fn str_to_uppercase(s: &String) -> String {
     return str_to_upper(s);
 }
 
+/// Returns a copy of `s` converted to lowercase.
 pub fn str_to_lowercase(s: &String) -> String {
     return str_to_lower(s);
 }
 
+/// Returns `true` if `s` is empty or contains only whitespace.
 pub fn str_is_blank(s: &String) -> bool {
     let trimmed = str_trim(s);
     return string_len(&trimmed) == 0;
 }
 
+/// Joins all strings in `parts` with `sep` between adjacent elements (returns `""` if empty).
 pub fn str_join_vec(parts: &Vec<String>, sep: &String) -> String {
     var out = string_from("");
     let n = parts.len();
@@ -106,6 +125,7 @@ pub fn str_join_vec(parts: &Vec<String>, sep: &String) -> String {
     return out;
 }
 
+/// Normalizes `\r\n` line endings to `\n` and splits `s` on `\n`.
 pub fn str_split_lines(s: &String) -> Vec<String> {
     let crlf = string_from("\r\n");
     let lf = string_from("\n");
@@ -113,6 +133,7 @@ pub fn str_split_lines(s: &String) -> Vec<String> {
     return str_split(&normalized, &lf);
 }
 
+/// Returns the suffix of `s` from `start`, clamping negative `start` to `0` and returning `""` if `start >= len`.
 pub fn str_slice_from(s: &String, start: i64) -> String {
     let n = string_len(s);
     var lo: i64 = start;
@@ -125,6 +146,7 @@ pub fn str_slice_from(s: &String, start: i64) -> String {
     return str_slice(s, lo, n);
 }
 
+/// Returns the prefix of `s` up to `end`, returning `""` if `end <= 0` and clamping `end` to `len`.
 pub fn str_slice_to(s: &String, end: i64) -> String {
     let n = string_len(s);
     var hi: i64 = end;
@@ -137,6 +159,7 @@ pub fn str_slice_to(s: &String, end: i64) -> String {
     return str_slice(s, 0, hi);
 }
 
+/// Counts non-overlapping occurrences of `needle` in `haystack` (returns `0` if `needle` is empty or longer than `haystack`).
 pub fn str_count_occurrences(haystack: &String, needle: &String) -> i64 {
     let nlen = string_len(needle);
     let hlen = string_len(haystack);
@@ -164,6 +187,8 @@ pub fn str_count_occurrences(haystack: &String, needle: &String) -> i64 {
     return count;
 }
 
+/// Left-pads `s` with repeated (and truncated if needed) `fill` to `target_len`.
+/// Returns a copy of `s` unchanged if its length is already `>= target_len` or if `fill` is empty.
 pub fn str_pad_left(s: &String, target_len: i64, fill: &String) -> String {
     let slen = string_len(s);
     let flen = string_len(fill);
@@ -181,6 +206,8 @@ pub fn str_pad_left(s: &String, target_len: i64, fill: &String) -> String {
     return string_concat(&pad, s);
 }
 
+/// Right-pads `s` with repeated (and truncated if needed) `fill` to `target_len`.
+/// Returns a copy of `s` unchanged if its length is already `>= target_len` or if `fill` is empty.
 pub fn str_pad_right(s: &String, target_len: i64, fill: &String) -> String {
     let slen = string_len(s);
     let flen = string_len(fill);
@@ -198,6 +225,7 @@ pub fn str_pad_right(s: &String, target_len: i64, fill: &String) -> String {
     return string_concat(s, &pad);
 }
 
+/// Returns at most the first `max_len` units of `s`, or `""` if `max_len <= 0`.
 pub fn str_truncate(s: &String, max_len: i64) -> String {
     if max_len <= 0 {
         return string_from("");
@@ -209,6 +237,7 @@ pub fn str_truncate(s: &String, max_len: i64) -> String {
     return str_slice(s, 0, max_len);
 }
 
+/// Returns a new `String` formed by concatenating `prefix`, `s`, and `suffix`.
 pub fn str_wrap_with(s: &String, prefix: &String, suffix: &String) -> String {
     let first = string_concat(prefix, s);
     return string_concat(&first, suffix);

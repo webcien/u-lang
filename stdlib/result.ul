@@ -1,11 +1,16 @@
 // U-Lang Standard Library: Generic Result<T, E>
 
+/// Represents the outcome of a fallible operation as either `Ok(T)` or `Err(E)`.
 pub enum Result<T, E> {
+    /// Contains the success value of type `T`.
     Ok(T),
+    /// Contains the error value of type `E`.
     Err(E),
 }
 
+/// Query helpers for `Result<T, E>`.
 impl<T, E> Result<T, E> {
+    /// Returns `true` if the result is `Ok`.
     pub fn is_ok(&self) -> bool {
         match self {
             Result::Ok(_) => { return true; }
@@ -13,11 +18,13 @@ impl<T, E> Result<T, E> {
         }
     }
 
+    /// Returns `true` if the result is `Err`.
     pub fn is_err(&self) -> bool {
         return !self.is_ok();
     }
 }
 
+/// Consumes `res` and returns its `Ok` value, or returns `default` if `res` is `Err`.
 pub fn result_unwrap_or<T, E>(res: Result<T, E>, default: T) -> T {
     match res {
         Result::Ok(v) => { return v; }

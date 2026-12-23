@@ -29,10 +29,10 @@ cd editors/vscode
 npm install
 npm run compile
 npm run package
-code --install-extension u-language-0.2.0.vsix
+code --install-extension u-language-1.0.0-rc.1.vsix
 ```
 
-`npm run package` runs `npx --yes @vscode/vsce package --no-dependencies` to produce a standalone `.vsix` bundle.
+`npm run package` runs `npx --yes @vscode/vsce package --no-dependencies` to produce a standalone `.vsix` bundle (`u-language-1.0.0-rc.1.vsix`).
 
 ## Requirements
 
@@ -108,16 +108,15 @@ If `u-dap` is not on your `PATH`, set `"u.dap.path"` in your VS Code settings to
 ## Example
 
 ```u
+extern "C" {
+    fn printf(format: ptr, ...) -> i32;
+}
+
 fn main() {
     let message = "Hello, U Language!";
     unsafe {
         printf("%s\n", message);
     }
-    return 0;
-}
-
-extern "C" {
-    fn printf(format: ptr, ...);
 }
 ```
 

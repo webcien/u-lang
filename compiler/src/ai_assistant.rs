@@ -41,15 +41,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const DIFF_CONTEXT_LINES: usize = 3;
 const MAX_LCS_CELLS: usize = 250_000;
 
-const ULANG_SYNTAX_CHEAT_SHEET: &str = r#"U-Lang syntax cheat-sheet (use ONLY valid U-Lang syntax):
-- Functions: `fn add(a: i32, b: i32) -> i32 { return a + b; }` (void functions omit `-> ...`).
-- Entry point: `fn main() { ... }`.
-- Primitive types: `i32`, `i64`, `f64`, `bool`, `String`.
-- Collections & tuples: `Vec<T>`, `HashMap<K, V>`, `(T1, T2)`.
-- Variables: immutable `let x = 1;`, mutable `var count = 0;`.
-- Control flow: `if cond { ... } else { ... }`, `while cond { ... }`, `for x in items { ... }`, `match expr { pat => expr, _ => expr }`.
-- Types & traits: `struct Point { x: f64, y: f64 }`, `enum Result<T, E> { Ok(T), Err(E) }`, `trait Name { fn m(self) -> i32; }`.
-- Strings & output: f-strings `f"value={x}"` and `print(msg);`."#;
+const ULANG_SYNTAX_CHEAT_SHEET: &str = include_str!("../../docs/CHEATSHEET.md");
 
 /// Remove all known secret environment variables from a child process command.
 pub fn sanitize_child_command(cmd: &mut Command) {

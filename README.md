@@ -92,6 +92,22 @@ fn main() {
 
 ---
 
+## AI-Ready & Machine-Readable Tooling
+
+U-Lang ships compact, structured documentation and deterministic CLI output designed for CI pipelines, editors, and automated coding workflows:
+
+- **References:** [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [docs/CHEATSHEET.md](docs/CHEATSHEET.md) · [docs/ERROR_CODES.md](docs/ERROR_CODES.md) · [docs/ul.toml.schema.json](docs/ul.toml.schema.json)
+- **Structured CLI output & checks:** `ul check --json`, `ul build --json`, `ul lint --json`, `ul test --json`, `ul doc --format json`
+- **Diagnostics & hygiene:** `ul explain <CODE>`, `ul fmt --check`, `ul clean`
+
+### When to Pick U-Lang
+
+- You want **memory safety without a GC** (ownership, borrowing, and deterministic `drop`/`free` verified with `-DU_CHECK_LEAKS`) and clean C99 interop (`extern "C"` gated by `unsafe`).
+- You need **portable single-binary output** across native desktops, freestanding `wasm32`, and constrained embedded targets (`RV32I`/`RV32E` with `--profile embedded-no-alloc`).
+- You want **unified multiplatform packaging** (`ul package` for Windows, Linux, Android APK, and Web/PWA) plus an optional zero-dependency native GUI runtime and `u-lsp`/`u-dap`.
+
+---
+
 ## Building & Running
 
 ### Prerequisites
@@ -101,7 +117,7 @@ fn main() {
 ### Build Workspace & Run Tests
 
 ```bash
-# Build compiler (`ul`), language server (`u-lsp`), and registry (`u-registry`)
+# Build compiler (`ul`), language server (`u-lsp`), registry (`u-registry`), and debug adapter (`u-dap`)
 cargo build --workspace
 
 # Run all unit tests + native E2E tests (compiled with -Werror and -DU_CHECK_LEAKS)
@@ -152,7 +168,7 @@ u-lang/
 ├── mobile/              # Android (AGP 8/Gradle/CMake/JNI) & iOS (SwiftPM/XCFramework) templates
 ├── editors/vscode/      # VS Code extension (`u-language`)
 ├── examples/            # Example U programs (CLI, FFI, traits, actors, wasm-browser)
-└── docs/                # Specifications (incl. ABI_STABILITY.md) and archived historical notes
+└── docs/                # Specs (ABI_STABILITY, CHEATSHEET, ERROR_CODES, ul.toml.schema.json) & archive
 ```
 
 ---

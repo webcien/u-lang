@@ -1,5 +1,6 @@
 // U-Lang Standard Library: Math utilities
 
+/// Returns the absolute value of `x`.
 pub fn abs_i32(x: i32) -> i32 {
     if x < 0 {
         return -x;
@@ -7,6 +8,7 @@ pub fn abs_i32(x: i32) -> i32 {
     return x;
 }
 
+/// Returns the smaller of `a` and `b`.
 pub fn min_i32(a: i32, b: i32) -> i32 {
     if a < b {
         return a;
@@ -14,6 +16,7 @@ pub fn min_i32(a: i32, b: i32) -> i32 {
     return b;
 }
 
+/// Returns the larger of `a` and `b`.
 pub fn max_i32(a: i32, b: i32) -> i32 {
     if a > b {
         return a;
@@ -21,6 +24,7 @@ pub fn max_i32(a: i32, b: i32) -> i32 {
     return b;
 }
 
+/// Clamps `val` to the inclusive range `[lo, hi]`.
 pub fn clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
     if val < lo {
         return lo;
@@ -31,6 +35,7 @@ pub fn clamp_i32(val: i32, lo: i32, hi: i32) -> i32 {
     return val;
 }
 
+/// Raises `base` to `exp` by repeated multiplication (returns `1` when `exp <= 0`).
 pub fn pow_i32(base: i32, exp: i32) -> i32 {
     var result = 1;
     var i = 0;
@@ -41,6 +46,7 @@ pub fn pow_i32(base: i32, exp: i32) -> i32 {
     return result;
 }
 
+/// Returns the non-negative greatest common divisor of `a` and `b` using Euclid's algorithm.
 pub fn gcd_i32(a: i32, b: i32) -> i32 {
     var x = abs_i32(a);
     var y = abs_i32(b);
@@ -52,14 +58,17 @@ pub fn gcd_i32(a: i32, b: i32) -> i32 {
     return x;
 }
 
+/// Returns `true` if `n` is divisible by `2`.
 pub fn is_even(n: i32) -> bool {
     return (n % 2) == 0;
 }
 
+/// Returns `true` if `n` is not divisible by `2`.
 pub fn is_odd(n: i32) -> bool {
     return (n % 2) != 0;
 }
 
+/// Returns the absolute value of `x`.
 pub fn abs_i64(x: i64) -> i64 {
     if x < 0 {
         return -x;
@@ -67,6 +76,7 @@ pub fn abs_i64(x: i64) -> i64 {
     return x;
 }
 
+/// Returns the non-negative greatest common divisor of `a` and `b` using Euclid's algorithm.
 pub fn gcd(a: i64, b: i64) -> i64 {
     var x: i64 = abs_i64(a);
     var y: i64 = abs_i64(b);
@@ -78,6 +88,7 @@ pub fn gcd(a: i64, b: i64) -> i64 {
     return x;
 }
 
+/// Returns the non-negative least common multiple of `a` and `b`, or `0` if either input is `0`.
 pub fn lcm(a: i64, b: i64) -> i64 {
     if a == 0 || b == 0 {
         return 0;
@@ -86,6 +97,7 @@ pub fn lcm(a: i64, b: i64) -> i64 {
     return (abs_i64(a) / g) * abs_i64(b);
 }
 
+/// Raises `base` to `exp` using binary exponentiation (returns `1` when `exp <= 0`).
 pub fn pow_i64(base: i64, exp: i32) -> i64 {
     if exp <= 0 {
         return 1;
@@ -105,14 +117,17 @@ pub fn pow_i64(base: i64, exp: i32) -> i64 {
     return result;
 }
 
+/// Returns `true` if `n` is divisible by `2`.
 pub fn is_even_i64(n: i64) -> bool {
     return (n % 2) == 0;
 }
 
+/// Returns `true` if `n` is not divisible by `2`.
 pub fn is_odd_i64(n: i64) -> bool {
     return (n % 2) != 0;
 }
 
+/// Clamps `x` to the inclusive range `[lo, hi]`.
 pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
     if x < lo {
         return lo;
@@ -125,14 +140,17 @@ pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
 
 // Pure U-Lang IEEE-754 f64 scientific math (zero libc dependency)
 
+/// Returns the mathematical constant pi as an `f64`.
 pub fn pi_f64() -> f64 {
     return 3.14159265358979323846;
 }
 
+/// Returns Euler's number e as an `f64`.
 pub fn e_f64() -> f64 {
     return 2.71828182845904523536;
 }
 
+/// Returns the absolute value of `x`.
 pub fn abs_f64(x: f64) -> f64 {
     if x < 0.0 {
         return -x;
@@ -140,6 +158,7 @@ pub fn abs_f64(x: f64) -> f64 {
     return x;
 }
 
+/// Returns the smaller of `a` and `b`.
 pub fn min_f64(a: f64, b: f64) -> f64 {
     if a < b {
         return a;
@@ -147,6 +166,7 @@ pub fn min_f64(a: f64, b: f64) -> f64 {
     return b;
 }
 
+/// Returns the larger of `a` and `b`.
 pub fn max_f64(a: f64, b: f64) -> f64 {
     if a > b {
         return a;
@@ -154,6 +174,7 @@ pub fn max_f64(a: f64, b: f64) -> f64 {
     return b;
 }
 
+/// Clamps `x` to the inclusive range `[lo, hi]`.
 pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
     if x < lo {
         return lo;
@@ -164,6 +185,7 @@ pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
     return x;
 }
 
+/// Returns the largest integer value less than or equal to `x`; returns `x` unchanged when `|x| >= 2^52`.
 pub fn floor_f64(x: f64) -> f64 {
     if x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x;
@@ -176,6 +198,7 @@ pub fn floor_f64(x: f64) -> f64 {
     return fi;
 }
 
+/// Returns the smallest integer value greater than or equal to `x`; returns `x` unchanged when `|x| >= 2^52`.
 pub fn ceil_f64(x: f64) -> f64 {
     if x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x;
@@ -188,6 +211,7 @@ pub fn ceil_f64(x: f64) -> f64 {
     return fi;
 }
 
+/// Rounds `x` to the nearest integer, rounding halves away from zero.
 pub fn round_f64(x: f64) -> f64 {
     if x >= 0.0 {
         return floor_f64(x + 0.5);
@@ -195,14 +219,17 @@ pub fn round_f64(x: f64) -> f64 {
     return ceil_f64(x - 0.5);
 }
 
+/// Converts an angle from degrees to radians.
 pub fn deg_to_rad(deg: f64) -> f64 {
     return deg * pi_f64() / 180.0;
 }
 
+/// Converts an angle from radians to degrees.
 pub fn rad_to_deg(rad: f64) -> f64 {
     return rad * 180.0 / pi_f64();
 }
 
+/// Computes the square root of `x` via Newton-Raphson iteration; returns `0.0` for `x <= 0.0`.
 pub fn sqrt_f64(x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
@@ -223,6 +250,7 @@ pub fn sqrt_f64(x: f64) -> f64 {
     return guess;
 }
 
+/// Computes the sine of `x` (in radians) using range reduction to `[-pi, pi]` and a Taylor series.
 pub fn sin_f64(x: f64) -> f64 {
     let pi = pi_f64();
     let two_pi = 2.0 * pi;
@@ -242,6 +270,7 @@ pub fn sin_f64(x: f64) -> f64 {
     return sum;
 }
 
+/// Computes the cosine of `x` (in radians) using range reduction to `[-pi, pi]` and a Taylor series.
 pub fn cos_f64(x: f64) -> f64 {
     let pi = pi_f64();
     let two_pi = 2.0 * pi;
@@ -261,6 +290,7 @@ pub fn cos_f64(x: f64) -> f64 {
     return sum;
 }
 
+/// Computes `sin_f64(x) / cos_f64(x)`, returning `0.0` when `cos_f64(x) == 0.0`.
 pub fn tan_f64(x: f64) -> f64 {
     let c = cos_f64(x);
     if c == 0.0 {
@@ -269,6 +299,7 @@ pub fn tan_f64(x: f64) -> f64 {
     return sin_f64(x) / c;
 }
 
+/// Computes `e^x` using argument halving (up to 64 steps), a 24-term Taylor series, and repeated squaring.
 pub fn exp_f64(x: f64) -> f64 {
     if x == 0.0 {
         return 1.0;
@@ -303,6 +334,7 @@ pub fn exp_f64(x: f64) -> f64 {
     return sum;
 }
 
+/// Computes the natural logarithm of `x` via power-of-e reduction and an atanh series; returns `0.0` for `x <= 0.0`.
 pub fn ln_f64(x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
@@ -333,6 +365,8 @@ pub fn ln_f64(x: f64) -> f64 {
     return (k as f64) + 2.0 * sum;
 }
 
+/// Computes `base^exp`, using binary exponentiation for integer exponents with `|exp| <= 1024`.
+/// Returns `1.0` when `exp == 0.0 || base == 1.0`, and `0.0` when `base == 0.0` or for negative bases with non-integer/large exponents.
 pub fn pow_f64(base: f64, exp: f64) -> f64 {
     if exp == 0.0 || base == 1.0 {
         return 1.0;

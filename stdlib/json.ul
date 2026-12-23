@@ -4,24 +4,29 @@ import std.option;
 import std.result;
 import std.str;
 
+/// Wraps `val` in double quotes without escaping inner characters.
 pub fn json_string(val: &String) -> String {
     let quote = string_from("\"");
     let first = string_concat(&quote, val);
     return string_concat(&first, &quote);
 }
 
+/// Serializes an `i64` as a JSON integer literal string.
 pub fn json_int(val: i64) -> String {
     return int_to_string(val);
 }
 
+/// Serializes a boolean as `"true"` or `"false"`.
 pub fn json_bool(val: bool) -> String {
     return if val { string_from("true") } else { string_from("false") };
 }
 
+/// Returns the JSON literal `"null"`.
 pub fn json_null() -> String {
     return string_from("null");
 }
 
+/// Formats a `"key":<raw_json_val>` object member, quoting `key` and embedding `raw_json_val` verbatim.
 pub fn json_field(key: &String, raw_json_val: &String) -> String {
     let quoted_key = json_string(key);
     let colon = string_from(":");
@@ -29,6 +34,7 @@ pub fn json_field(key: &String, raw_json_val: &String) -> String {
     return string_concat(&head, raw_json_val);
 }
 
+/// Joins pre-formatted `"key":value` field strings with commas inside `{...}`.
 pub fn json_object(fields: &Vec<String>) -> String {
     var out = string_from("{");
     let comma = string_from(",");
@@ -43,6 +49,7 @@ pub fn json_object(fields: &Vec<String>) -> String {
     return out;
 }
 
+/// Joins pre-formatted JSON value strings with commas inside `[...]`.
 pub fn json_array(items: &Vec<String>) -> String {
     var out = string_from("[");
     let comma = string_from(",");
@@ -57,6 +64,7 @@ pub fn json_array(items: &Vec<String>) -> String {
     return out;
 }
 
+/// Locates `"key"` in `doc` and returns the trimmed substring after its first `:`, or `None` if absent.
 fn json_find_value_tail(doc: &String, key: &String) -> Option<String> {
     let needle = json_string(key);
     let key_pos = str_find(doc, &needle);
@@ -73,6 +81,7 @@ fn json_find_value_tail(doc: &String, key: &String) -> Option<String> {
     return Option<String>::Some(str_trim(&after_colon));
 }
 
+/// Extracts the unescaped quoted string value for `key` from `doc`, or `None` if missing, unquoted, or unterminated.
 pub fn json_get_string(doc: &String, key: &String) -> Option<String> {
     let raw = json_find_value_tail(doc, key)?;
     let quote = string_from("\"");
@@ -87,6 +96,7 @@ pub fn json_get_string(doc: &String, key: &String) -> Option<String> {
     return Option<String>::Some(str_slice(&rest, 0, end_q));
 }
 
+/// Extracts and parses the integer value for `key` up to the next `,`, `}`, or `]`; returns `None` if missing or invalid.
 pub fn json_get_int(doc: &String, key: &String) -> Option<i64> {
     let raw = json_find_value_tail(doc, key)?;
     var end_idx = string_len(&raw);
@@ -113,6 +123,7 @@ pub fn json_get_int(doc: &String, key: &String) -> Option<i64> {
     };
 }
 
+/// Extracts a boolean value for `key` matching a leading `"true"` or `"false"`; returns `None` otherwise.
 pub fn json_get_bool(doc: &String, key: &String) -> Option<bool> {
     let raw = json_find_value_tail(doc, key)?;
     let t = string_from("true");

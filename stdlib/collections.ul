@@ -2,6 +2,7 @@
 
 import std.option;
 
+/// Returns the sum of all elements in `v`, or `0` if empty.
 pub fn vec_sum_i32(v: &Vec<i32>) -> i32 {
     var total = 0;
     let n = v.len();
@@ -13,6 +14,7 @@ pub fn vec_sum_i32(v: &Vec<i32>) -> i32 {
     return total;
 }
 
+/// Returns `true` if `v` contains an element equal to `target`.
 pub fn vec_contains_i32(v: &Vec<i32>, target: i32) -> bool {
     let n = v.len();
     var i: i64 = 0;
@@ -25,6 +27,7 @@ pub fn vec_contains_i32(v: &Vec<i32>, target: i32) -> bool {
     return false;
 }
 
+/// Reverses the elements of `v` in place.
 pub fn vec_reverse_i32(v: &mut Vec<i32>) {
     let n = v.len();
     var lo: i64 = 0;
@@ -38,6 +41,7 @@ pub fn vec_reverse_i32(v: &mut Vec<i32>) {
     }
 }
 
+/// Applies `f` to each copied element of `v` and returns a new vector of results.
 pub fn vec_map<T: Copy, U>(v: &Vec<T>, f: fn(T) -> U) -> Vec<U> {
     var out = vec_new<U>();
     let n = v.len();
@@ -49,6 +53,7 @@ pub fn vec_map<T: Copy, U>(v: &Vec<T>, f: fn(T) -> U) -> Vec<U> {
     return out;
 }
 
+/// Returns a new vector containing copied elements of `v` for which `pred` returns `true`.
 pub fn vec_filter<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Vec<T> {
     var out = vec_new<T>();
     let n = v.len();
@@ -63,6 +68,7 @@ pub fn vec_filter<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Vec<T> {
     return out;
 }
 
+/// Reduces `v` from left to right starting with `init`, combining each element via `f(acc, elem)`.
 pub fn vec_fold<T: Copy, A>(v: &Vec<T>, init: A, f: fn(A, T) -> A) -> A {
     var acc: A = init;
     let n = v.len();
@@ -74,6 +80,7 @@ pub fn vec_fold<T: Copy, A>(v: &Vec<T>, init: A, f: fn(A, T) -> A) -> A {
     return acc;
 }
 
+/// Returns `true` if `pred` holds for at least one element of `v` (short-circuits; `false` if empty).
 pub fn vec_any<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool {
     let n = v.len();
     var i: i64 = 0;
@@ -86,6 +93,7 @@ pub fn vec_any<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool {
     return false;
 }
 
+/// Returns `true` if `pred` holds for every element of `v` (short-circuits; `true` if empty).
 pub fn vec_all<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool {
     let n = v.len();
     var i: i64 = 0;
@@ -98,6 +106,7 @@ pub fn vec_all<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> bool {
     return true;
 }
 
+/// Returns the number of elements in `v` for which `pred` returns `true`.
 pub fn vec_count<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> i64 {
     var count: i64 = 0;
     let n = v.len();
@@ -111,6 +120,7 @@ pub fn vec_count<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> i64 {
     return count;
 }
 
+/// Returns `Some(item)` for the first element matching `pred`, or `None` if no element matches.
 pub fn vec_find_first<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Option<T> {
     let n = v.len();
     var i: i64 = 0;
@@ -124,6 +134,7 @@ pub fn vec_find_first<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> Option<T> {
     return Option<T>::None;
 }
 
+/// Pairs elements from `a` and `b` by index, truncating to the shorter vector's length.
 pub fn vec_zip<T: Copy, U: Copy>(a: &Vec<T>, b: &Vec<U>) -> Vec<(T, U)> {
     var out = vec_new<(T, U)>();
     var n = a.len();
@@ -139,6 +150,7 @@ pub fn vec_zip<T: Copy, U: Copy>(a: &Vec<T>, b: &Vec<U>) -> Vec<(T, U)> {
     return out;
 }
 
+/// Returns a vector of `(index, element)` pairs with 0-based `i64` indices.
 pub fn vec_enumerate<T: Copy>(v: &Vec<T>) -> Vec<(i64, T)> {
     var out = vec_new<(i64, T)>();
     let n = v.len();
@@ -150,6 +162,7 @@ pub fn vec_enumerate<T: Copy>(v: &Vec<T>) -> Vec<(i64, T)> {
     return out;
 }
 
+/// Maps each element of `v` to a vector via `f` and concatenates all chunks in order.
 pub fn vec_flat_map<T: Copy, U: Copy>(v: &Vec<T>, f: fn(T) -> Vec<U>) -> Vec<U> {
     var out = vec_new<U>();
     let n = v.len();
@@ -167,6 +180,7 @@ pub fn vec_flat_map<T: Copy, U: Copy>(v: &Vec<T>, f: fn(T) -> Vec<U>) -> Vec<U> 
     return out;
 }
 
+/// Sorts `v` in place using insertion sort ordered by the comparator `less(a, b)`.
 pub fn vec_sort_by<T: Copy>(v: &mut Vec<T>, less: fn(T, T) -> bool) {
     let n = v.len();
     var i: i64 = 1;
@@ -186,6 +200,7 @@ pub fn vec_sort_by<T: Copy>(v: &mut Vec<T>, less: fn(T, T) -> bool) {
     }
 }
 
+/// Splits `v` into `(matching, non_matching)` vectors according to `pred`, preserving order.
 pub fn vec_partition<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> (Vec<T>, Vec<T>) {
     var yes = vec_new<T>();
     var no = vec_new<T>();
@@ -203,6 +218,7 @@ pub fn vec_partition<T: Copy>(v: &Vec<T>, pred: fn(T) -> bool) -> (Vec<T>, Vec<T
     return (yes, no);
 }
 
+/// Splits a vector of pairs into two separate vectors `(firsts, seconds)`.
 pub fn vec_unzip<T: Copy, U: Copy>(pairs: &Vec<(T, U)>) -> (Vec<T>, Vec<U>) {
     var first = vec_new<T>();
     var second = vec_new<U>();
@@ -217,6 +233,7 @@ pub fn vec_unzip<T: Copy, U: Copy>(pairs: &Vec<(T, U)>) -> (Vec<T>, Vec<U>) {
     return (first, second);
 }
 
+/// Returns a new vector containing up to the first `n` elements of `v` (empty if `n <= 0`).
 pub fn vec_take<T: Copy>(v: &Vec<T>, n: i64) -> Vec<T> {
     var out = vec_new<T>();
     if n <= 0 {
@@ -234,6 +251,7 @@ pub fn vec_take<T: Copy>(v: &Vec<T>, n: i64) -> Vec<T> {
     return out;
 }
 
+/// Returns a copy of `v` skipping the first `n` elements (`n <= 0` skips none; `n >= len` returns empty).
 pub fn vec_drop<T: Copy>(v: &Vec<T>, n: i64) -> Vec<T> {
     var out = vec_new<T>();
     let len = v.len();
@@ -248,6 +266,7 @@ pub fn vec_drop<T: Copy>(v: &Vec<T>, n: i64) -> Vec<T> {
     return out;
 }
 
+/// Groups consecutive non-overlapping elements into pairs, dropping a trailing element if length is odd.
 pub fn vec_chunk_pairs<T: Copy>(v: &Vec<T>) -> Vec<(T, T)> {
     var out = vec_new<(T, T)>();
     let n = v.len();
@@ -259,6 +278,7 @@ pub fn vec_chunk_pairs<T: Copy>(v: &Vec<T>) -> Vec<(T, T)> {
     return out;
 }
 
+/// Builds a new `HashMap` from `(key, value)` pairs; later duplicate keys overwrite earlier ones.
 pub fn hm_from_pairs<K: Copy, V: Copy>(pairs: &Vec<(K, V)>) -> HashMap<K, V> {
     var map = hashmap_new<K, V>();
     let n = pairs.len();
@@ -271,6 +291,7 @@ pub fn hm_from_pairs<K: Copy, V: Copy>(pairs: &Vec<(K, V)>) -> HashMap<K, V> {
     return map;
 }
 
+/// Inserts all `(key, value)` pairs into `dst`, overwriting existing entries on key collisions.
 pub fn hm_merge_pairs<K: Copy, V: Copy>(dst: &mut HashMap<K, V>, pairs: &Vec<(K, V)>) {
     let n = pairs.len();
     var i: i64 = 0;
@@ -281,6 +302,7 @@ pub fn hm_merge_pairs<K: Copy, V: Copy>(dst: &mut HashMap<K, V>, pairs: &Vec<(K,
     }
 }
 
+/// Returns `true` if `map` contains every key in `keys` (`true` if `keys` is empty).
 pub fn hm_contains_all<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>) -> bool {
     let n = keys.len();
     var i: i64 = 0;
@@ -293,6 +315,7 @@ pub fn hm_contains_all<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>) -> 
     return true;
 }
 
+/// Returns the count of keys from `keys` that are present in `map`.
 pub fn hm_count_present<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>) -> i64 {
     var count: i64 = 0;
     let n = keys.len();
@@ -306,6 +329,7 @@ pub fn hm_count_present<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>) ->
     return count;
 }
 
+/// Collects the value for each key in `keys` from `map`, substituting `default_val` when absent.
 pub fn hm_collect_values<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>, default_val: V) -> Vec<V> {
     var out = vec_new<V>();
     let n = keys.len();

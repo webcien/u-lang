@@ -1,18 +1,22 @@
 // U-Lang Standard Library: Standard I/O
 
+/// Reads a single line from standard input and returns it as an owned `String`.
 pub fn read_line() -> String {
     return io_read_line();
 }
 
+/// Writes the borrowed message `msg` to standard error.
 pub fn eprintln(msg: &String) {
     io_eprint(msg);
 }
 
+/// Prints `prompt` to standard output and returns the next line read from standard input.
 pub fn prompt_line(prompt: &String) -> String {
     print(prompt);
     return read_line();
 }
 
+/// Writes `key=val` to standard error.
 pub fn eprint_kv(key: &String, val: &String) {
     let sep = string_from("=");
     let prefix = string_concat(key, &sep);
@@ -20,6 +24,7 @@ pub fn eprint_kv(key: &String, val: &String) {
     eprintln(&line);
 }
 
+/// Prints a line containing `width` hyphen (`-`) characters (empty line if `width <= 0`).
 pub fn print_divider(width: i32) {
     let dash = string_from("-");
     var line = string_from("");

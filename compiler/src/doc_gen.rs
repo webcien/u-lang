@@ -1,8 +1,9 @@
-//! Pure-Rust documentation generator for U-Lang (Markdown and self-contained HTML).
+//! Pure-Rust documentation generator for U-Lang (Markdown, self-contained HTML, and JSON).
 
+use serde::Serialize;
 use u_compiler::ast::{
-    ConstDecl, Declaration, EnumDecl, FunctionDecl, ImplDecl, Param, Program, StructDecl,
-    TraitDecl, TraitMethodSig, Type, TypeParam,
+    ActorDecl, ConstDecl, Declaration, EnumDecl, FunctionDecl, ImplDecl, Param, Program,
+    StructDecl, TraitDecl, TraitMethodSig, Type, TypeParam,
 };
 use u_compiler::diagnostics::Diagnostic;
 use u_compiler::lexer::Lexer;
@@ -12,6 +13,47 @@ use u_compiler::parser::Parser;
 pub enum DocFormat {
     Markdown,
     Html,
+    Json,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocIndex {
+    pub schema_version: u32,
+    pub modules: Vec<ModuleDoc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModuleDoc {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub items: Vec<DocItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocItem {
+    pub kind: &'static str,
+    pub name: String,
+    pub visibility: &'static str,
+    pub signature: String,
+    pub doc: String,
+    pub line: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assoc_types: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<DocMember>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<DocMember>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<DocMember>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DocMember {
+    pub name: String,
+    pub signature: String,
+    pub doc: String,
+    pub line: usize,
 }
 
 /// Lex, parse, and render API documentation for a U-Lang source module.
@@ -27,7 +69,35 @@ pub fn generate_docs(
     Ok(match format {
         DocFormat::Markdown => render_markdown(&program, &lines, module_name),
         DocFormat::Html => render_html(&program, &lines, module_name),
+        DocFormat::Json => {
+            let module = build_module_doc(&program, &lines, module_name, None);
+            render_modules_json(&[module])
+        }
     })
+}
+
+/// Lex, parse, and extract a structured symbol index for a single U-Lang module.
+pub fn extract_module_doc(
+    source: &str,
+    module_name: &str,
+    path: Option<&str>,
+) -> Result<ModuleDoc, Vec<Diagnostic>> {
+    let tokens = Lexer::new(source).tokenize().map_err(|d| vec![d])?;
+    let program = Parser::new(tokens).parse().map_err(|d| vec![d])?;
+    let lines: Vec<&str> = source.lines().collect();
+    Ok(build_module_doc(&program, &lines, module_name, path))
+}
+
+/// Render one or more extracted modules as a single JSON symbol index document.
+pub fn render_modules_json(modules: &[ModuleDoc]) -> String {
+    let index = DocIndex {
+        schema_version: 1,
+        modules: modules.to_vec(),
+    };
+    let mut json =
+        serde_json::to_string_pretty(&index).expect("DocIndex serialization should not fail");
+    json.push('\n');
+    json
 }
 
 /// Extract contiguous preceding `///` or `//` comment lines above a 1-based line number.
@@ -131,6 +201,157 @@ fn fmt_enum_header(e: &EnumDecl) -> String {
 fn fmt_trait_header(t: &TraitDecl) -> String {
     let vis = if t.is_pub { "pub " } else { "" };
     format!("{}trait {}", vis, t.name)
+}
+
+fn fmt_actor_header(a: &ActorDecl) -> String {
+    let vis = if a.is_pub { "pub " } else { "" };
+    format!("{}actor {}", vis, a.name)
+}
+
+fn build_module_doc(
+    program: &Program,
+    lines: &[&str],
+    module_name: &str,
+    path: Option<&str>,
+) -> ModuleDoc {
+    let mut items = Vec::new();
+    for decl in &program.declarations {
+        match decl {
+            Declaration::Const(c) => items.push(DocItem {
+                kind: "const",
+                name: c.name.clone(),
+                visibility: if c.is_pub { "pub" } else { "private" },
+                signature: fmt_const_sig(c),
+                doc: extract_doc_comment(lines, c.span.line),
+                line: c.span.line,
+                assoc_types: Vec::new(),
+                fields: Vec::new(),
+                variants: Vec::new(),
+                methods: Vec::new(),
+            }),
+            Declaration::Function(f) => items.push(DocItem {
+                kind: "fn",
+                name: f.name.clone(),
+                visibility: if f.is_pub { "pub" } else { "private" },
+                signature: fmt_fn_sig(f),
+                doc: extract_doc_comment(lines, f.span.line),
+                line: f.span.line,
+                assoc_types: Vec::new(),
+                fields: Vec::new(),
+                variants: Vec::new(),
+                methods: Vec::new(),
+            }),
+            Declaration::Struct(s) => items.push(DocItem {
+                kind: "struct",
+                name: s.name.clone(),
+                visibility: if s.is_pub { "pub" } else { "private" },
+                signature: fmt_struct_header(s),
+                doc: extract_doc_comment(lines, s.span.line),
+                line: s.span.line,
+                assoc_types: Vec::new(),
+                fields: s
+                    .fields
+                    .iter()
+                    .map(|field| DocMember {
+                        name: field.name.clone(),
+                        signature: format!("{}: {}", field.name, field.ty),
+                        doc: extract_doc_comment(lines, field.span.line),
+                        line: field.span.line,
+                    })
+                    .collect(),
+                variants: Vec::new(),
+                methods: Vec::new(),
+            }),
+            Declaration::Enum(e) => items.push(DocItem {
+                kind: "enum",
+                name: e.name.clone(),
+                visibility: if e.is_pub { "pub" } else { "private" },
+                signature: fmt_enum_header(e),
+                doc: extract_doc_comment(lines, e.span.line),
+                line: e.span.line,
+                assoc_types: Vec::new(),
+                fields: Vec::new(),
+                variants: e
+                    .variants
+                    .iter()
+                    .map(|v| DocMember {
+                        name: v.name.clone(),
+                        signature: match &v.payload {
+                            Some(ty) => format!("{}({})", v.name, ty),
+                            None => v.name.clone(),
+                        },
+                        doc: extract_doc_comment(lines, v.span.line),
+                        line: v.span.line,
+                    })
+                    .collect(),
+                methods: Vec::new(),
+            }),
+            Declaration::Trait(t) => items.push(DocItem {
+                kind: "trait",
+                name: t.name.clone(),
+                visibility: if t.is_pub { "pub" } else { "private" },
+                signature: fmt_trait_header(t),
+                doc: extract_doc_comment(lines, t.span.line),
+                line: t.span.line,
+                assoc_types: t.assoc_types.clone(),
+                fields: Vec::new(),
+                variants: Vec::new(),
+                methods: t
+                    .methods
+                    .iter()
+                    .map(|m| DocMember {
+                        name: m.name.clone(),
+                        signature: fmt_trait_method_sig(m),
+                        doc: extract_doc_comment(lines, m.span.line),
+                        line: m.span.line,
+                    })
+                    .collect(),
+            }),
+            Declaration::Actor(a) => items.push(DocItem {
+                kind: "actor",
+                name: a.name.clone(),
+                visibility: if a.is_pub { "pub" } else { "private" },
+                signature: fmt_actor_header(a),
+                doc: extract_doc_comment(lines, a.span.line),
+                line: a.span.line,
+                assoc_types: Vec::new(),
+                fields: a
+                    .state_vars
+                    .iter()
+                    .map(|sv| DocMember {
+                        name: sv.name.clone(),
+                        signature: match &sv.ty {
+                            Some(ty) => format!("{}: {}", sv.name, ty),
+                            None => sv.name.clone(),
+                        },
+                        doc: extract_doc_comment(lines, sv.span.line),
+                        line: sv.span.line,
+                    })
+                    .collect(),
+                variants: Vec::new(),
+                methods: a
+                    .methods
+                    .iter()
+                    .map(|m| DocMember {
+                        name: m.name.clone(),
+                        signature: fmt_fn_sig(m),
+                        doc: extract_doc_comment(lines, m.span.line),
+                        line: m.span.line,
+                    })
+                    .collect(),
+            }),
+            Declaration::Import(_)
+            | Declaration::Impl(_)
+            | Declaration::ExternBlock(_)
+            | Declaration::UiBlock(_) => {}
+        }
+    }
+
+    ModuleDoc {
+        name: module_name.to_string(),
+        path: path.map(str::to_string),
+        items,
+    }
 }
 
 fn fmt_trait_method_sig(m: &TraitMethodSig) -> String {
@@ -815,5 +1036,63 @@ pub trait Printable {
         assert!(html.contains("type Repr"));
         assert!(html.contains("Required Methods"));
         assert!(html.contains("Default Methods"));
+    }
+
+    #[test]
+    fn test_generate_docs_json_symbol_index() {
+        let src = r#"
+/// Maximum retries.
+pub const MAX_RETRIES: i32 = 3;
+
+/// Computes sum.
+pub fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+/// 2D point.
+pub type Point {
+    /// X coordinate.
+    x: f64,
+    y: f64,
+}
+
+/// Result status.
+pub enum Status {
+    Ok,
+    Err(str),
+}
+
+/// Printable trait.
+pub trait Show {
+    fn show(&self) -> str;
+}
+
+/// Concurrent counter.
+pub actor Counter {
+    var count: i32 = 0;
+    pub fn get(&self) -> i32 {
+        return self.count;
+    }
+}
+"#;
+        let json = generate_docs(src, "sample", DocFormat::Json).expect("json docs should generate");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed["schema_version"], 1);
+        let modules = parsed["modules"].as_array().expect("modules array");
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0]["name"], "sample");
+        let items = modules[0]["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 6);
+
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["const", "fn", "struct", "enum", "trait", "actor"]);
+        assert_eq!(items[1]["name"], "add");
+        assert_eq!(items[1]["visibility"], "pub");
+        assert_eq!(items[1]["doc"], "Computes sum.");
+        assert_eq!(items[5]["name"], "Counter");
+        assert_eq!(items[5]["methods"][0]["name"], "get");
     }
 }

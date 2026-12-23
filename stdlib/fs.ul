@@ -2,6 +2,7 @@
 
 import std.result;
 
+/// Reads the entire file at `path` into a `String`, or returns `Err` with a message naming `path`.
 pub fn read_to_string(path: &String) -> Result<String, String> {
     let content = fs_read_raw(path);
     if io_last_ok() {
@@ -11,6 +12,7 @@ pub fn read_to_string(path: &String) -> Result<String, String> {
     return Result<String, String>::Err(string_concat(&prefix, path));
 }
 
+/// Writes `content` to `path`, returning `Ok(true)` on success or `Err` with a message naming `path`.
 pub fn write_string(path: &String, content: &String) -> Result<bool, String> {
     if fs_write_raw(path, content) {
         return Result<bool, String>::Ok(true);
@@ -19,10 +21,12 @@ pub fn write_string(path: &String, content: &String) -> Result<bool, String> {
     return Result<bool, String>::Err(string_concat(&prefix, path));
 }
 
+/// Returns `true` if a file exists at `path`.
 pub fn file_exists(path: &String) -> bool {
     return fs_exists(path);
 }
 
+/// Removes the file at `path`, returning `Ok(true)` on success or `Err` with a message naming `path`.
 pub fn remove_file(path: &String) -> Result<bool, String> {
     if fs_remove(path) {
         return Result<bool, String>::Ok(true);
