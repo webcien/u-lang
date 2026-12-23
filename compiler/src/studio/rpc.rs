@@ -12,10 +12,12 @@ use crate::ai_assistant::{
 };
 use crate::ast::{Declaration, FunctionDecl, Program, StmtKind, TuplePattern};
 use crate::codegen::wasm::FreestandingConfig;
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{apply_suggested_edits, Diagnostic, SuggestedEdit};
+use crate::error_codes;
 use crate::formatter::{Formatter, FormatterConfig};
 use crate::lexer::Lexer;
 use crate::linter::{Linter, LinterConfig};
+use crate::module_loader::discover_stdlib_dir;
 use crate::package_manager::{discover_manifest, Package};
 use crate::packager::android::{package_android_apk, AndroidPackageConfig};
 use crate::packager::doctor::{detect_tools, find_in_path};
@@ -23,6 +25,7 @@ use crate::packager::linux::{package_linux, LinuxArch, LinuxPackageConfig};
 use crate::packager::web::{find_zig_exe, package_web, WebPackageConfig};
 use crate::packager::windows::{package_windows, WindowsPackageConfig};
 use crate::parser::Parser;
+use crate::scaffold::{scaffold_project, ProjectTemplate};
 use crate::CompileOptions;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -238,6 +241,9 @@ pub fn handle_rpc(state: &StudioState, raw_json: &str) -> String {
         "fs.read" => rpc_fs_read(state, params),
         "fs.write" => rpc_fs_write(state, params),
         "fs.create_template" => rpc_fs_create_template(state, params),
+        "project.new" => rpc_project_new(state, params),
+        "diagnostics.explain" => rpc_diagnostics_explain(params),
+        "diagnostics.fix" => rpc_diagnostics_fix(state, params),
         "ul.check" => rpc_ul_check(state, params),
         "ul.fmt" => rpc_ul_fmt(params),
         "ul.lint" => rpc_ul_lint(state, params),
@@ -579,6 +585,113 @@ fn load_source_and_base(
     };
     let base_dir = full.parent().map(Path::to_path_buf);
     Ok((src, full, base_dir))
+}
+
+fn is_valid_edit_span(source: &str, edit: &SuggestedEdit) -> bool {
+    let s = edit.span.start;
+    let e = edit.span.end;
+    s <= e && e <= source.len() && source.is_char_boundary(s) && source.is_char_boundary(e)
+}
+
+fn edits_conflict(a: &SuggestedEdit, b: &SuggestedEdit) -> bool {
+    let (earlier, later) = if (a.span.start, a.span.end) <= (b.span.start, b.span.end) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    earlier.span.end > later.span.start || earlier.span.start == later.span.start
+}
+
+fn partition_non_overlapping_edits(
+    source: &str,
+    candidates: Vec<SuggestedEdit>,
+) -> (Vec<SuggestedEdit>, Vec<SuggestedEdit>) {
+    let mut accepted: Vec<SuggestedEdit> = Vec::new();
+    let mut skipped: Vec<SuggestedEdit> = Vec::new();
+    for edit in candidates {
+        if !is_valid_edit_span(source, &edit)
+            || accepted.iter().any(|existing| edits_conflict(existing, &edit))
+        {
+            skipped.push(edit);
+        } else {
+            accepted.push(edit);
+        }
+    }
+    (accepted, skipped)
+}
+
+fn rpc_diagnostics_explain(params: &Value) -> Result<Value, String> {
+    let code = required_str(params, "code")?;
+    match error_codes::explain_code(code) {
+        Some(info) => Ok(json!({
+            "found": true,
+            "info": info,
+        })),
+        None => {
+            let trimmed = code.trim();
+            Ok(json!({
+                "found": false,
+                "code": trimmed.to_ascii_uppercase(),
+                "message": format!("No documentation found for diagnostic code '{trimmed}'."),
+            }))
+        }
+    }
+}
+
+fn rpc_diagnostics_fix(state: &StudioState, params: &Value) -> Result<Value, String> {
+    let rel = required_str(params, "path")?;
+    let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+    let full = resolve_workspace_path(&state.workspace_root, rel)?;
+    let source = match optional_str(params, "content") {
+        Some(c) if dry_run => c.to_string(),
+        _ => fs::read_to_string(&full).map_err(|e| format!("Failed to read '{rel}': {e}"))?,
+    };
+    let base_dir = full.parent();
+
+    let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
+    if let Err(diags) = crate::check_source_with_dir(&source, base_dir) {
+        all_diagnostics.extend(diags);
+    }
+
+    let program = parse_lenient_ast(&source);
+    let lint_bag = Linter::new(LinterConfig::default()).lint(&source, program.as_ref());
+    all_diagnostics.extend(lint_bag.into_vec());
+
+    let candidates: Vec<SuggestedEdit> = all_diagnostics
+        .into_iter()
+        .flat_map(|d| d.suggestions)
+        .collect();
+    let (applied, skipped) = partition_non_overlapping_edits(&source, candidates);
+
+    if !dry_run && !applied.is_empty() {
+        let updated = apply_suggested_edits(&source, &applied)?;
+        fs::write(&full, updated).map_err(|e| format!("Failed to write '{rel}': {e}"))?;
+    }
+
+    Ok(json!({
+        "path": rel,
+        "dry_run": dry_run,
+        "applied_count": applied.len(),
+        "skipped_count": skipped.len(),
+        "applied": applied,
+        "skipped": skipped,
+    }))
+}
+
+fn rpc_project_new(state: &StudioState, params: &Value) -> Result<Value, String> {
+    let name = required_str(params, "name")?;
+    let template_str = required_str(params, "template")?;
+    let template = ProjectTemplate::parse(template_str)?;
+    let base_dir = match optional_str(params, "dir")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    {
+        Some(rel_dir) => resolve_workspace_path(&state.workspace_root, rel_dir)?,
+        None => state.workspace_root.clone(),
+    };
+
+    let result = scaffold_project(name, Some(&base_dir), template)?;
+    serde_json::to_value(result).map_err(|e| format!("Failed to serialize scaffold result: {e}"))
 }
 
 fn rpc_ul_check(state: &StudioState, params: &Value) -> Result<Value, String> {
@@ -1052,22 +1165,183 @@ fn rpc_ai_test(state: &StudioState, params: &Value) -> Result<Value, String> {
 
 const MAX_COMPLETION_ITEMS: usize = 40;
 
-const STDLIB_MODULES: &[(&str, &str)] = &[
-    ("std.math", "Math utilities (abs, min, max, clamp, pow, gcd, lcm)"),
-    ("std.str", "String utilities (trim, split, replace, parse_i64, case conversion)"),
-    ("std.collections", "Collection helpers for Vec and HashMap"),
-    ("std.core", "Core assertions and panic helpers"),
-    ("std.option", "Generic Option<T> enum and unwrap/map helpers"),
-    ("std.result", "Generic Result<T, E> enum and error-handling helpers"),
-    ("std.fs", "File system operations (read, write, append, remove, exists)"),
-    ("std.io", "Standard I/O helpers (read_line, eprint)"),
-    ("std.env", "Environment variable access (env_var, env_set)"),
-    ("std.time", "Time and sleep utilities (now_ms, sleep_ms, elapsed_ms)"),
-    ("std.process", "Process arguments, exit codes, and command execution"),
-    ("std.json", "JSON serialization and field extraction helpers"),
-    ("std.net", "Portable TCP networking (TcpListener, TcpStream)"),
-    ("std.http", "Pure-U HTTP/1.1 client and server utilities built on std.net"),
+const STDLIB_MODULE_NAMES_FALLBACK: &[&str] = &[
+    "std.math",
+    "std.str",
+    "std.collections",
+    "std.core",
+    "std.option",
+    "std.result",
+    "std.fs",
+    "std.io",
+    "std.env",
+    "std.time",
+    "std.process",
+    "std.json",
+    "std.net",
+    "std.http",
 ];
+
+struct StdlibSymbolDoc {
+    module: String,
+    name: String,
+    signature: String,
+    doc: String,
+}
+
+struct StdlibModuleInfo {
+    name: String,
+    doc: String,
+    symbols: Vec<StdlibSymbolDoc>,
+}
+
+fn clean_stdlib_header_comment(raw: &str, stem: &str) -> String {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix("U-Lang Standard Library:") {
+        text = rest.trim();
+    }
+    let dotted = format!("std.{stem}");
+    if let Some(rest) = text.strip_prefix(&dotted) {
+        let rest = rest.trim_start();
+        text = rest
+            .strip_prefix('—')
+            .or_else(|| rest.strip_prefix('-'))
+            .unwrap_or(rest)
+            .trim();
+    }
+    text.to_string()
+}
+
+fn extract_pub_symbol_from_line(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix("pub ")?;
+    let rest = rest.strip_prefix("async ").unwrap_or(rest);
+    for kw in ["fn ", "type ", "struct ", "enum ", "trait ", "const "] {
+        if let Some(after_kw) = rest.strip_prefix(kw) {
+            let name: String = after_kw.chars().take_while(|c| is_ident_char(*c)).collect();
+            if !name.is_empty() {
+                let sig = trimmed
+                    .split('{')
+                    .next()
+                    .unwrap_or(trimmed)
+                    .trim_end_matches(';')
+                    .trim()
+                    .to_string();
+                return Some((name, sig));
+            }
+        }
+    }
+    None
+}
+
+fn parse_stdlib_module(stem: &str, src: &str) -> StdlibModuleInfo {
+    let module_name = format!("std.{stem}");
+    let mut header_doc: Option<String> = None;
+    let mut first_doc_comment: Option<String> = None;
+    let mut pending_doc: Vec<String> = Vec::new();
+    let mut symbols: Vec<StdlibSymbolDoc> = Vec::new();
+    let mut in_header = true;
+
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            pending_doc.clear();
+            continue;
+        }
+        if let Some(doc_text) = trimmed.strip_prefix("///") {
+            let cleaned = doc_text.trim();
+            if !cleaned.is_empty() {
+                if first_doc_comment.is_none() {
+                    first_doc_comment = Some(cleaned.to_string());
+                }
+                pending_doc.push(cleaned.to_string());
+            }
+            in_header = false;
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix("//") {
+            if in_header && header_doc.is_none() {
+                let cleaned = clean_stdlib_header_comment(comment, stem);
+                if !cleaned.is_empty() {
+                    header_doc = Some(cleaned);
+                }
+            }
+            pending_doc.clear();
+            continue;
+        }
+        if trimmed.starts_with("#[") {
+            continue;
+        }
+        in_header = false;
+
+        if let Some((name, signature)) = extract_pub_symbol_from_line(trimmed) {
+            let doc = pending_doc.join(" ");
+            pending_doc.clear();
+            symbols.push(StdlibSymbolDoc {
+                module: module_name.clone(),
+                name,
+                signature,
+                doc,
+            });
+        } else {
+            pending_doc.clear();
+        }
+    }
+
+    let doc = match (header_doc, first_doc_comment) {
+        (Some(h), Some(first)) if !h.is_empty() && !symbols.is_empty() => {
+            format!("{h} — e.g. {first}")
+        }
+        (Some(h), _) if !h.is_empty() => h,
+        (None, Some(first)) => first,
+        _ => format!("Standard library module {module_name}"),
+    };
+
+    StdlibModuleInfo {
+        name: module_name,
+        doc,
+        symbols,
+    }
+}
+
+fn load_stdlib_modules_from_dir(dir: &Path) -> Vec<StdlibModuleInfo> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ul"))
+        .collect();
+    paths.sort();
+
+    let mut modules = Vec::new();
+    for path in paths {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Ok(src) = fs::read_to_string(&path) {
+            modules.push(parse_stdlib_module(stem, &src));
+        }
+    }
+    modules
+}
+
+fn load_stdlib_modules() -> Vec<StdlibModuleInfo> {
+    if let Some(dir) = discover_stdlib_dir() {
+        let live = load_stdlib_modules_from_dir(&dir);
+        if !live.is_empty() {
+            return live;
+        }
+    }
+    STDLIB_MODULE_NAMES_FALLBACK
+        .iter()
+        .map(|&name| StdlibModuleInfo {
+            name: name.to_string(),
+            doc: format!("Standard library module {name}"),
+            symbols: Vec::new(),
+        })
+        .collect()
+}
 
 const DOT_COMPLETIONS: &[(&str, &str, &str, &str)] = &[
     (".0", "field", "Tuple element 0", "0"),
@@ -1526,14 +1800,14 @@ fn rpc_lsp_complete(state: &StudioState, params: &Value) -> Result<Value, String
 
     if let Some(imp_prefix) = import_completion_prefix(prefix_line) {
         let pfx_lower = imp_prefix.to_ascii_lowercase();
-        for &(module, detail) in STDLIB_MODULES {
-            if pfx_lower.is_empty() || module.to_ascii_lowercase().starts_with(&pfx_lower) {
-                if seen.insert(module.to_string()) {
+        for module in load_stdlib_modules() {
+            if pfx_lower.is_empty() || module.name.to_ascii_lowercase().starts_with(&pfx_lower) {
+                if seen.insert(module.name.clone()) {
                     items.push(LspCompletionItem {
-                        label: module.to_string(),
+                        label: module.name.clone(),
                         kind: "stdlib",
-                        detail: detail.to_string(),
-                        insert: module.to_string(),
+                        detail: module.doc,
+                        insert: module.name,
                     });
                 }
             }
@@ -1743,6 +2017,22 @@ fn rpc_lsp_hover(state: &StudioState, params: &Value) -> Result<Value, String> {
             "signature": sig,
             "doc": doc,
         }));
+    }
+
+    for module in load_stdlib_modules() {
+        if let Some(sym) = module.symbols.iter().find(|s| s.name == symbol) {
+            let doc = if sym.doc.is_empty() {
+                format!("Exported from {}.", sym.module)
+            } else {
+                format!("{} ({})", sym.doc, sym.module)
+            };
+            return Ok(json!({
+                "found": true,
+                "symbol": sym.name,
+                "signature": sym.signature,
+                "doc": doc,
+            }));
+        }
     }
 
     Ok(json!({
@@ -2643,5 +2933,193 @@ mod tests {
             trace_resp["result"]["debug_backend"].as_str().unwrap(),
             "gdb" | "lldb" | "direct"
         ));
+    }
+
+    #[test]
+    fn diagnostics_explain_returns_catalog_entry_and_missing_message() {
+        let (root, _guard) = temp_workspace("diag_explain");
+        let state = test_state(root);
+
+        let found: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":1,"method":"diagnostics.explain","params":{"code":"E0410"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(found["ok"], true);
+        assert_eq!(found["result"]["found"], true);
+        assert_eq!(found["result"]["info"]["code"], "E0410");
+        assert!(!found["result"]["info"]["title"].as_str().unwrap().is_empty());
+        assert!(!found["result"]["info"]["explanation"].as_str().unwrap().is_empty());
+        assert!(!found["result"]["info"]["bad_example"].as_str().unwrap().is_empty());
+        assert!(!found["result"]["info"]["fixed_example"].as_str().unwrap().is_empty());
+
+        let lower: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":2,"method":"diagnostics.explain","params":{"code":" w0102 "}}"#,
+        ))
+        .unwrap();
+        assert_eq!(lower["ok"], true);
+        assert_eq!(lower["result"]["found"], true);
+        assert_eq!(lower["result"]["info"]["code"], "W0102");
+
+        let missing: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":3,"method":"diagnostics.explain","params":{"code":"E9999"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(missing["ok"], true);
+        assert_eq!(missing["result"]["found"], false);
+        assert!(missing["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("E9999"));
+    }
+
+    #[test]
+    fn diagnostics_fix_supports_dry_run_and_apply_for_w0102_and_e0409() {
+        let (root, _guard) = temp_workspace("diag_fix");
+        let state = test_state(root.clone());
+
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let target = src_dir.join("fixme.ul");
+        let original = "fn show(items: Vec<String>) {   \n    for s in items {\n        print(string_len(&s));\n    }\n}\n";
+        fs::write(&target, original).unwrap();
+
+        // Dry run must report fixes without mutating disk.
+        let dry: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":1,"method":"diagnostics.fix","params":{"path":"src/fixme.ul","dry_run":true}}"#,
+        ))
+        .unwrap();
+        assert_eq!(dry["ok"], true);
+        assert_eq!(dry["result"]["dry_run"], true);
+        assert!(dry["result"]["applied_count"].as_u64().unwrap() >= 2);
+        assert_eq!(dry["result"]["skipped_count"], 0);
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+
+        // Apply mode writes the non-overlapping W0102 + E0409 edits cleanly.
+        let apply: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":2,"method":"diagnostics.fix","params":{"path":"src/fixme.ul","dry_run":false}}"#,
+        ))
+        .unwrap();
+        assert_eq!(apply["ok"], true);
+        assert_eq!(apply["result"]["dry_run"], false);
+        assert!(apply["result"]["applied_count"].as_u64().unwrap() >= 2);
+        let updated = fs::read_to_string(&target).unwrap();
+        assert!(updated.contains("fn show(items: Vec<String>) {\n"));
+        assert!(updated.contains("for s in &items"));
+
+        // Running fix again finds zero remaining edits.
+        let rerun: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":3,"method":"diagnostics.fix","params":{"path":"src/fixme.ul","dry_run":false}}"#,
+        ))
+        .unwrap();
+        assert_eq!(rerun["ok"], true);
+        assert_eq!(rerun["result"]["applied_count"], 0);
+
+        // Sandbox blocks escaping paths.
+        let escape: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":4,"method":"diagnostics.fix","params":{"path":"../escape.ul","dry_run":true}}"#,
+        ))
+        .unwrap();
+        assert_eq!(escape["ok"], false);
+    }
+
+    #[test]
+    fn project_new_scaffolds_inside_workspace_and_blocks_escape() {
+        let (root, _guard) = temp_workspace("project_new");
+        let state = test_state(root.clone());
+
+        let created: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":1,"method":"project.new","params":{"name":"demo_cli","template":"cli"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(created["ok"], true, "project.new failed: {created}");
+        assert_eq!(created["result"]["name"], "demo_cli");
+        assert_eq!(created["result"]["template"], "cli");
+        let files = created["result"]["files_created"].as_array().unwrap();
+        assert!(files.iter().any(|f| f == "ul.toml"));
+        assert!(files.iter().any(|f| f == "src/main.ul"));
+        assert!(root.join("demo_cli").join("src").join("main.ul").is_file());
+
+        let nested: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":2,"method":"project.new","params":{"name":"fw_node","template":"embedded","dir":"apps"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(nested["ok"], true, "nested project.new failed: {nested}");
+        assert!(root.join("apps").join("fw_node").join("ul.toml").is_file());
+
+        let escape: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":3,"method":"project.new","params":{"name":"bad_app","template":"cli","dir":"../outside"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(escape["ok"], false);
+
+        let bad_tpl: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            r#"{"id":4,"method":"project.new","params":{"name":"bad_tpl","template":"unknown"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(bad_tpl["ok"], false);
+    }
+
+    #[test]
+    fn live_stdlib_docs_populate_completion_and_hover_with_fallback() {
+        let (root, _guard) = temp_workspace("stdlib_docs");
+        let state = test_state(root.clone());
+
+        // Live stdlib dir should be discovered in the repo workspace.
+        assert!(discover_stdlib_dir().is_some(), "expected stdlib dir in repo");
+
+        let imp_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 1,
+                "method": "lsp.complete",
+                "params": { "path": "src/main.ul", "content": "import std.math\n", "line": 1, "col": 14 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(imp_resp["ok"], true);
+        let items = imp_resp["result"]["items"].as_array().unwrap();
+        let math = items
+            .iter()
+            .find(|i| i["label"] == "std.math")
+            .expect("std.math completion missing");
+        let math_detail = math["detail"].as_str().unwrap();
+        assert!(
+            math_detail.contains("Returns the absolute value"),
+            "expected live /// doc comment in std.math detail, got: {math_detail}"
+        );
+
+        let hover_resp: Value = serde_json::from_str(&handle_rpc(
+            &state,
+            &json!({
+                "id": 2,
+                "method": "lsp.hover",
+                "params": { "path": "src/main.ul", "content": "let v = abs_i32(-5);\n", "line": 1, "col": 10 }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(hover_resp["ok"], true);
+        assert_eq!(hover_resp["result"]["found"], true);
+        assert_eq!(hover_resp["result"]["symbol"], "abs_i32");
+        assert!(hover_resp["result"]["signature"].as_str().unwrap().contains("pub fn abs_i32"));
+        assert!(hover_resp["result"]["doc"].as_str().unwrap().contains("absolute value"));
+        assert!(hover_resp["result"]["doc"].as_str().unwrap().contains("std.math"));
+
+        // Non-existent dir gracefully yields empty list from directory scanner.
+        let empty = load_stdlib_modules_from_dir(&root.join("missing_stdlib"));
+        assert!(empty.is_empty());
+        assert_eq!(STDLIB_MODULE_NAMES_FALLBACK.len(), 14);
     }
 }

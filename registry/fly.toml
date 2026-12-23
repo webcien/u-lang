@@ -1,0 +1,40 @@
+# Fly.io configuration template for u-registry.
+# Run from the repository root:
+#   fly apps create <your-unique-app-name>
+#   fly volumes create u_registry_data --region iad --size 1 -c registry/fly.toml
+#   fly secrets set UL_REGISTRY_TOKEN="<strong-random-token>" -c registry/fly.toml
+#   fly deploy -c registry/fly.toml
+
+app = "u-registry" # Placeholder: change to a globally unique Fly app name
+primary_region = "iad"
+
+[build]
+  dockerfile = "registry/Dockerfile"
+
+[mounts]
+  source = "u_registry_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 7878
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 64
+    soft_limit = 48
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "256mb"

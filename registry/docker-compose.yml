@@ -1,0 +1,34 @@
+services:
+  u-registry:
+    build:
+      context: ..
+      dockerfile: registry/Dockerfile
+    image: u-registry:latest
+    container_name: u-registry
+    restart: unless-stopped
+    ports:
+      # Bind to localhost by default when running behind a reverse proxy (Caddy/Nginx).
+      # Override with "7878:7878" only if you intentionally expose HTTP directly.
+      - "127.0.0.1:7878:7878"
+    environment:
+      # Required Bearer token for PUT/POST package publishing.
+      # Export in your shell or place in an untracked .env file next to this compose file.
+      UL_REGISTRY_TOKEN: ${UL_REGISTRY_TOKEN:?Set UL_REGISTRY_TOKEN}
+    volumes:
+      - u-registry-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7878/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  u-registry-data:

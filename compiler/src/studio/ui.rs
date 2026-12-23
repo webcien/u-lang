@@ -1315,6 +1315,46 @@ details.side-details[open] > summary::after {
   background: var(--accent-soft);
 }
 
+.problem-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.problem-explain-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.explain-modal {
+  width: 540px;
+  max-width: 92vw;
+}
+
+.explain-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin: 10px 0 4px;
+}
+
+.modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.modal-field label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
 .problem-msg {
   font-size: 12.5px;
   color: var(--text);
@@ -1700,6 +1740,9 @@ dialog.modal::backdrop {
       <div class="section">
         <div class="section-header">
           <span>Templates</span>
+          <div class="section-actions">
+            <button id="btn-new-project" class="btn btn-sm" type="button" title="Scaffold a new U-Lang project">+ Project</button>
+          </div>
         </div>
         <div class="template-list">
           <button class="template-card" type="button" data-template="calc">
@@ -1857,6 +1900,7 @@ dialog.modal::backdrop {
             <button id="btab-package" class="tab" type="button" role="tab" aria-selected="false">Package</button>
           </div>
           <div class="tab-actions">
+            <button id="btn-auto-fix" class="btn btn-sm" type="button" title="Apply deterministic quickfixes (W0102, E0409, E0310)">Auto-Fix</button>
             <button id="btn-ai-fix-problems" class="btn btn-sm btn-ai" type="button">Arreglar con IA</button>
             <button id="btn-clear-output" class="btn btn-sm btn-ghost" type="button">Clear</button>
           </div>
@@ -1946,6 +1990,42 @@ dialog.modal::backdrop {
       <button class="btn btn-primary" type="submit">Create</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="new-project-dialog" class="modal">
+  <h3>New U-Lang project</h3>
+  <p>Scaffold a complete project inside the current workspace.</p>
+  <form id="new-project-form">
+    <div class="modal-field">
+      <label for="new-project-name">Project name</label>
+      <input id="new-project-name" class="text-input" type="text" placeholder="my-app" autocomplete="off" required>
+    </div>
+    <div class="modal-field">
+      <label for="new-project-template">Template</label>
+      <select id="new-project-template" class="target-select">
+        <option value="cli">cli — Command-line app</option>
+        <option value="lib">lib — Library package</option>
+        <option value="web-app">web-app — Web/WASM app</option>
+        <option value="gui">gui — Desktop GUI app</option>
+        <option value="embedded">embedded — Bare-metal no-alloc</option>
+      </select>
+    </div>
+    <div class="modal-field">
+      <label for="new-project-dir">Subfolder (optional)</label>
+      <input id="new-project-dir" class="text-input" type="text" placeholder="e.g. apps" autocomplete="off">
+    </div>
+    <div class="modal-actions">
+      <button id="new-project-cancel" class="btn" type="button">Cancel</button>
+      <button class="btn btn-primary" type="submit">Create Project</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="explain-dialog" class="modal explain-modal">
+  <div id="explain-body"></div>
+  <div class="modal-actions">
+    <button id="explain-close" class="btn btn-primary" type="button">Close</button>
+  </div>
 </dialog>
 
 <div id="toast-wrap" class="toast-wrap" aria-live="polite"></div>
@@ -2902,11 +2982,11 @@ dialog.modal::backdrop {
     }
 
     for (const item of items) {
-      const row = el("button", "problem-item");
-      row.type = "button";
+      const row = el("div", "problem-item");
       const sev = asString(item.severity, "error").toLowerCase();
       const sevClass = sev === "error" ? "pill pill-err" : sev.includes("warn") ? "pill pill-warn" : "pill pill-info";
-      const badgeText = item.code ? `${item.source || sev}: ${item.code}` : (item.source || sev);
+      const code = asString(item.code, "").trim();
+      const badgeText = code ? `${item.source || sev}: ${code}` : (item.source || sev);
       row.appendChild(el("span", sevClass, badgeText));
 
       const body = el("div");
@@ -2918,7 +2998,19 @@ dialog.modal::backdrop {
 
       const line = item.line || 0;
       const col = item.col || 1;
-      row.appendChild(el("span", "problem-loc", line ? `L${line}:${col}` : "—"));
+      const actions = el("div", "problem-actions");
+      if (/^[EW]\d{4}$/i.test(code)) {
+        const expBtn = el("button", "btn btn-sm problem-explain-btn", "Explain");
+        expBtn.type = "button";
+        expBtn.title = `Explain diagnostic ${code}`;
+        expBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          explainDiagnostic(code).catch((err) => appendOutputError("diagnostics.explain", err));
+        });
+        actions.appendChild(expBtn);
+      }
+      actions.appendChild(el("span", "problem-loc", line ? `L${line}:${col}` : "—"));
+      row.appendChild(actions);
 
       row.addEventListener("click", () => {
         if (line) jumpToLine(line, col);
@@ -3215,6 +3307,98 @@ dialog.modal::backdrop {
     toast(`Created ${createdPath}`, "ok");
   }
 
+  async function explainDiagnostic(code) {
+    const trimmed = asString(code).trim();
+    if (!trimmed) return;
+    const res = await rpc("diagnostics.explain", { code: trimmed }, `Explaining ${trimmed}…`);
+    const body = $("explain-body");
+    body.replaceChildren();
+    if (!res || !res.found || !res.info) {
+      body.appendChild(el("h3", "", trimmed.toUpperCase()));
+      body.appendChild(el("p", "", asString(res && res.message, `No documentation found for ${trimmed}.`)));
+    } else {
+      const info = res.info;
+      const head = el("div", "pkg-kv");
+      head.appendChild(el("span", asString(info.code, trimmed).startsWith("W") ? "pill pill-warn" : "pill pill-err", asString(info.code, trimmed)));
+      head.appendChild(el("h3", "", asString(info.title, "Diagnostic")));
+      body.appendChild(head);
+      body.appendChild(el("p", "copilot-text", asString(info.explanation, "")));
+      if (info.bad_example) {
+        body.appendChild(el("div", "explain-section-label", "Before (error)"));
+        body.appendChild(el("pre", "copilot-code", asString(info.bad_example)));
+      }
+      if (info.fixed_example) {
+        body.appendChild(el("div", "explain-section-label", "After (fixed)"));
+        body.appendChild(el("pre", "copilot-code", asString(info.fixed_example)));
+      }
+    }
+    const dlg = $("explain-dialog");
+    if (typeof dlg.showModal === "function") dlg.showModal();
+  }
+
+  async function runAutoFix() {
+    if (!state.activePath) {
+      toast("Open or create a .ul file first.", "err");
+      return;
+    }
+    await ensureSavedIfDirty();
+    const res = await rpc("diagnostics.fix", { path: state.activePath, dry_run: false }, "Applying auto-fixes…");
+    const appliedCount = res && typeof res.applied_count === "number" ? res.applied_count : 0;
+    const skippedCount = res && typeof res.skipped_count === "number" ? res.skipped_count : 0;
+    const applied = asArray(res && res.applied);
+    if (appliedCount > 0) {
+      const lines = [
+        { cls: "console-meta", text: `> auto-fix ${state.activePath}: applied ${appliedCount} fix(es)` + (skippedCount ? `, skipped ${skippedCount}` : "") + "\n" },
+      ];
+      for (const edit of applied) {
+        const ln = edit && edit.span && edit.span.line ? `L${edit.span.line}: ` : "";
+        lines.push(`  ${ln}${asString(edit && edit.description, "fix")}\n`);
+      }
+      writeOutput(lines, true);
+      await openFile(state.activePath);
+      await runCheckAndLint();
+      toast(`Applied ${appliedCount} auto-fix(es)`, "ok");
+    } else if (skippedCount > 0) {
+      toast(`No safe fixes applied (${skippedCount} skipped due to overlap).`, "info");
+    } else {
+      toast("No auto-fixable issues found.", "info");
+    }
+  }
+
+  async function createNewProject(name, template, rawDir) {
+    const cleanName = asString(name).trim();
+    const cleanTpl = asString(template).trim() || "cli";
+    const cleanDir = asString(rawDir).trim();
+    if (!cleanName) {
+      toast("Project name is required.", "err");
+      return;
+    }
+    const params = { name: cleanName, template: cleanTpl };
+    if (cleanDir) params.dir = cleanDir;
+    const res = await rpc("project.new", params, `Scaffolding ${cleanName}…`);
+    const createdFiles = asArray(res && res.files_created);
+    const createdRoot = asString(res && res.root, "");
+    const prefix = cleanDir && cleanDir !== "." ? `${cleanDir.replace(/[\\/]+$/g, "")}/${cleanName}` : cleanName;
+    const entryRel = createdFiles.find((f) => f === "src/main.ul")
+      || createdFiles.find((f) => f === "src/lib.ul")
+      || createdFiles.find((f) => asString(f).endsWith(".ul"))
+      || "";
+    const workspaceEntry = entryRel ? `${prefix}/${entryRel}` : "";
+
+    writeOutput([
+      { cls: "console-meta", text: `> project.new ${cleanName} (${cleanTpl})\n` },
+      `  root: ${createdRoot}\n`,
+      `  files: ${createdFiles.join(", ")}\n`,
+    ], true);
+
+    await refreshFiles();
+    if (workspaceEntry && state.files.includes(workspaceEntry)) {
+      await openFile(workspaceEntry);
+      selectCenterTab("editor");
+    }
+    toast(`Created project ${cleanName} (${cleanTpl})`, "ok");
+  }
+
   async function createNewFile(rawPath) {
     let path = asString(rawPath).trim();
     if (!path) return;
@@ -3509,6 +3693,16 @@ dialog.modal::backdrop {
     }
   }
 
+  function openNewProjectModal() {
+    const dlg = $("new-project-dialog");
+    $("new-project-name").value = "";
+    $("new-project-dir").value = "";
+    if (typeof dlg.showModal === "function") {
+      dlg.showModal();
+      $("new-project-name").focus();
+    }
+  }
+
   function initEvents() {
     $("mode-simple").addEventListener("click", () => setMode("simple"));
     $("mode-pro").addEventListener("click", () => setMode("pro"));
@@ -3532,6 +3726,19 @@ dialog.modal::backdrop {
       $("new-file-dialog").close();
       createNewFile(val).catch((err) => appendOutputError("fs.write", err));
     });
+
+    $("btn-new-project").addEventListener("click", openNewProjectModal);
+    $("new-project-cancel").addEventListener("click", () => $("new-project-dialog").close());
+    $("new-project-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const name = $("new-project-name").value;
+      const tpl = $("new-project-template").value;
+      const dir = $("new-project-dir").value;
+      $("new-project-dialog").close();
+      createNewProject(name, tpl, dir).catch((err) => appendOutputError("project.new", err));
+    });
+
+    $("explain-close").addEventListener("click", () => $("explain-dialog").close());
 
     document.querySelectorAll("[data-template]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3561,6 +3768,7 @@ dialog.modal::backdrop {
       await runPackage();
     }, "Package Web");
 
+    bindSafe("btn-auto-fix", "click", runAutoFix, "Auto-Fix");
     bindSafe("btn-ai-fix-problems", "click", () => runAiFix(false), "AI Fix");
     bindSafe("btn-ai-explain", "click", runAiExplain, "AI Explain");
     bindSafe("btn-ai-fix", "click", () => runAiFix(false), "AI Fix");
@@ -3749,6 +3957,9 @@ mod tests {
             "fs.read",
             "fs.write",
             "fs.create_template",
+            "project.new",
+            "diagnostics.explain",
+            "diagnostics.fix",
             "ul.check",
             "ul.fmt",
             "ul.lint",
@@ -3813,5 +4024,9 @@ mod tests {
         assert!(html.contains("id=\"dap-status-wrap\""));
         assert!(html.contains("id=\"btn-debug\""));
         assert!(html.contains("id=\"btn-hover\""));
+        assert!(html.contains("id=\"btn-auto-fix\""));
+        assert!(html.contains("id=\"btn-new-project\""));
+        assert!(html.contains("id=\"new-project-dialog\""));
+        assert!(html.contains("id=\"explain-dialog\""));
     }
 }

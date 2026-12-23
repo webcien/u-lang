@@ -715,8 +715,8 @@ static inline U_MAYBE_UNUSED u_string_t u_env_get_raw(const u_string_t* key) {
     return u_string_from(val ? val : "");
 }
 
-static int u__argc = 0;
-static char** u__argv = NULL;
+static U_MAYBE_UNUSED int u__argc = 0;
+static U_MAYBE_UNUSED char** u__argv = NULL;
 
 static inline U_MAYBE_UNUSED bool u__is_ascii_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -4088,7 +4088,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             } => {
                 let cond = self.emit_expr(condition);
                 self.flush_pre_stmts();
-                self.emit_line(&format!("if ({}) {{", cond));
+                self.emit_line(&format!("if ({}) {{", strip_outer_parens(&cond)));
                 self.indent += 1;
                 for s in then_branch {
                     self.emit_stmt(s);
@@ -4200,7 +4200,8 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                                 emitted_else = true;
                             }
                             MatchPattern::Literal(lit) => {
-                                let cond = emit_literal_match_cond_c(&mtmp, &scr_ty, lit);
+                                let raw = emit_literal_match_cond_c(&mtmp, &scr_ty, lit);
+                                let cond = strip_outer_parens(&raw);
                                 if !emitted_if {
                                     self.emit_line(&format!("if ({}) {{", cond));
                                     emitted_if = true;
@@ -4447,13 +4448,13 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             StmtKind::While { condition, body } => {
                 let cond = self.emit_expr(condition);
                 if self.pre_stmts.is_empty() {
-                    self.emit_line(&format!("while ({}) {{", cond));
+                    self.emit_line(&format!("while ({}) {{", strip_outer_parens(&cond)));
                     self.indent += 1;
                 } else {
                     self.emit_line("while (true) {");
                     self.indent += 1;
                     self.flush_pre_stmts();
-                    self.emit_line(&format!("if (!({})) break;", cond));
+                    self.emit_line(&format!("if (!({})) break;", strip_outer_parens(&cond)));
                 }
                 for s in body {
                     self.emit_stmt(s);
@@ -5397,7 +5398,8 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                                 emitted_else = true;
                             }
                             MatchPattern::Literal(lit) => {
-                                let cond = emit_literal_match_cond_c(&mtmp, &scr_ty, lit);
+                                let raw = emit_literal_match_cond_c(&mtmp, &scr_ty, lit);
+                                let cond = strip_outer_parens(&raw);
                                 if !emitted_if {
                                     self.pre_stmts.push(format!("    if ({}) {{", cond));
                                     emitted_if = true;
@@ -5751,7 +5753,8 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                     self.pre_stmts
                         .push(format!("{};", self.param_to_c(&res_var, &res_ty)));
                 }
-                self.pre_stmts.push(format!("if ({}) {{", cond_val));
+                self.pre_stmts
+                    .push(format!("if ({}) {{", strip_outer_parens(&cond_val)));
                 let saved_then = std::mem::take(&mut self.pre_stmts);
                 let then_val = self.emit_expr(then_expr);
                 let inner_then = std::mem::replace(&mut self.pre_stmts, saved_then);
@@ -7581,8 +7584,21 @@ fn strip_outer_parens(mut s: &str) -> &str {
         };
         let mut depth = 0i32;
         let mut balanced = true;
+        let mut in_quote: Option<char> = None;
+        let mut escaped = false;
         for ch in inner.chars() {
+            if let Some(q) = in_quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    in_quote = None;
+                }
+                continue;
+            }
             match ch {
+                '"' | '\'' => in_quote = Some(ch),
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
@@ -7594,7 +7610,7 @@ fn strip_outer_parens(mut s: &str) -> &str {
                 _ => {}
             }
         }
-        if balanced && depth == 0 {
+        if balanced && depth == 0 && in_quote.is_none() {
             s = inner;
         } else {
             return s;
@@ -8485,5 +8501,61 @@ mod tests {
         assert!(c_code.contains("static inline U_MAYBE_UNUSED void u_gui_active_set_on_change(void (*cb)(void))"));
         assert!(c_code.contains("u_gui_active_set_textfield_readonly((int32_t)(0), (int32_t)((false) ? 1 : 0))"));
         assert!(c_code.contains("u_gui_active_set_on_change(u_fn_recalc)"));
+    }
+
+    #[test]
+    fn test_codegen_no_parentheses_equality_warning() {
+        let src = r#"
+            fn main() {
+                let mut checksum: i32 = 0;
+                let flag: i32 = 1;
+                if checksum == 0 {
+                    print(checksum);
+                }
+                while checksum == 0 {
+                    checksum = 1;
+                }
+                if (checksum + 1) == 0 {
+                    print(1);
+                }
+                if checksum == 0 && flag == 1 {
+                    print(2);
+                }
+                let picked = if checksum == 0 { 10 } else { 20 };
+                print(picked);
+                match checksum {
+                    0 => { print(0); }
+                    _ => { print(1); }
+                }
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(
+            c_code.contains("if (checksum == 0) {"),
+            "expected single-paren equality in if, got:\n{}",
+            c_code
+        );
+        assert!(!c_code.contains("if ((checksum == 0))"));
+        assert!(
+            c_code.contains("while (checksum == 0) {"),
+            "expected single-paren equality in while, got:\n{}",
+            c_code
+        );
+        assert!(!c_code.contains("while ((checksum == 0))"));
+        assert!(c_code.contains("if ((checksum + 1) == 0) {"));
+        assert!(c_code.contains("if ((checksum == 0) && (flag == 1)) {"));
+        assert!(!c_code.contains("if ((__u_match_"));
+        assert_eq!(strip_outer_parens("(checksum == 0)"), "checksum == 0");
+        assert_eq!(strip_outer_parens("((a) == (b))"), "(a) == (b)");
+        assert_eq!(strip_outer_parens("(a) == (b)"), "(a) == (b)");
+        assert_eq!(
+            strip_outer_parens(r#"(f("(")) == (g(")"))"#),
+            r#"(f("(")) == (g(")"))"#
+        );
     }
 }

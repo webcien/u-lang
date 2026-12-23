@@ -62,6 +62,7 @@ All 14 core modules are implemented in `stdlib/`:
 - **Diagnostics & quickfixes**: JSON diagnostics (`--json` / `--message-format=json`) on `ul check`/`build`/`lint`/`test`/`fmt`/`clean`/`explain`, offline `ul explain <CODE>` (87 `E0xxx`/`W0xxx` codes, zero uncoded frontend sites), and `SuggestedEdit` quickfixes via `ul fix [--dry-run] [--json]` (`W0102`, `E0409`, `E0310`)
 - **Docs, REPL & profiling**: `ul doc` (Markdown/HTML and `--format json` covering `14/14` stdlib modules, `150/150` indexed items with `///` doc comments), `ul repl`, and `ul profile`
 - **Scaffolding & MCP**: `ul new <name> --template cli|lib|web-app|gui|embedded [--dir <path>] [--json]` and built-in stdio JSON-RPC 2.0 MCP server (`ul mcp`: 8 tools + 4 embedded `ulang://` resources)
+- **Studio (`ul studio`)**: offline pure-DOM Simple/Pro UI with LSP/DAP bridge, live `stdlib/*.ul` `///` docs, `diagnostics.explain`, `diagnostics.fix` (Auto-Fix), and `project.new` scaffolding (`cli|lib|web-app|gui|embedded`)
 - **Code quality**: formatter (`ul fmt --check`), `ul clean`, and static linter
 - **Testing**: `ul test` harness, deterministic lexer/parser fuzzing, and cross-feature e2e regression suite
 - **Machine-readable references**: `llms.txt`, `AGENTS.md`, `docs/CHEATSHEET.md`, `docs/ERROR_CODES.md`, and `docs/ul.toml.schema.json`
@@ -106,7 +107,7 @@ All 14 core modules are implemented in `stdlib/`:
 | **Tooling** | `ul mcp` stdio JSON-RPC 2.0 MCP server (8 tools + 4 `ulang://` resources) | ✅ Complete |
 | **Tooling** | `ul doc` (Markdown/HTML, `--format json`: `14/14` stdlib modules, `150/150` items with `///` docs), `ul repl`, `ul profile` | ✅ Complete |
 | **Tooling** | Formatter (`ul fmt --check`), `ul clean`, linter, `ul test`, deterministic lexer/parser fuzzing & regression suite | ✅ Complete |
-| **Tooling** | VS Code `.vsix` packaging script (`npm run package`) | ✅ Complete |
+| **Tooling** | VS Code `.vsix` & release archive publishing (`.github/workflows/release.yml` on `v*` tags) | ✅ Complete |
 | **Compiler** | Incremental build cache (`target/u-cache/`, `--no-cache`) & parallel C TU compilation | ✅ Complete |
 | **Platforms** | Linux, Windows, macOS, WASM32 | ✅ Complete |
 | **Platforms** | Cross-target CI (`wasm32-freestanding`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-linux-android`) | ✅ Complete |
@@ -118,12 +119,12 @@ All 14 core modules are implemented in `stdlib/`:
 
 ## Upcoming Roadmap
 
-### Near-Term (Ecosystem Release Automation)
-- Automated VS Code `.vsix` release artifact publishing
+### Near-Term (Registry Hosting)
+- Deploy public package registry (`packages.u-lang.dev`) using the self-hosted `registry/` kit (`Dockerfile`, `docker-compose.yml`, `fly.toml`)
 
 ### Long-Term (Targets & Final v1.0.0 Release)
 - Real hardware/SDK validation for mobile (Android/iOS), ARM Linux, and RISC-V targets (follow checklist in [docs/MOBILE_AND_WASM_GUIDE.md](docs/MOBILE_AND_WASM_GUIDE.md))
-- Hosted public package registry service & publishing portal (`packages.u-lang.dev`) (pending)
+- Hosted public package registry service & publishing portal (`packages.u-lang.dev`) — container & Fly.io deployment kit ready in `registry/` (deployment pending)
 - Final `v1.0.0` release (ABI stability specification completed in [docs/ABI_STABILITY.md](docs/ABI_STABILITY.md))
 - Post-1.0 ecosystem plan for multiplatform CLI packaging, AI integration & U-Lang Studio: [docs/STUDIO_AND_MULTIPLATFORM_ROADMAP.md](docs/STUDIO_AND_MULTIPLATFORM_ROADMAP.md)
 
