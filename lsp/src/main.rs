@@ -905,6 +905,7 @@ fn infer_expr_type(expr: &Expression, env: &HashMap<String, Type>) -> Option<Typ
         ExprKind::Literal(Literal::Int(_)) => Some(Type::I32),
         ExprKind::Literal(Literal::Float(_)) => Some(Type::F64),
         ExprKind::Literal(Literal::Bool(_)) => Some(Type::Bool),
+        ExprKind::Literal(Literal::Char(_)) => Some(Type::Char),
         ExprKind::Literal(Literal::Str(_)) => Some(Type::Str),
         ExprKind::Literal(Literal::Null) => Some(Type::Ptr),
         ExprKind::FormatString { .. } => Some(Type::OwnedStr),
@@ -1100,6 +1101,9 @@ fn collect_local_bindings_in_expr(
                     env,
                     out,
                 );
+                if let Some(g) = &arm.guard {
+                    collect_local_bindings_in_expr(g, env, out);
+                }
                 collect_local_bindings_in_expr(&arm.value, env, out);
             }
         }
@@ -1193,6 +1197,9 @@ fn collect_local_bindings(
                         env,
                         out,
                     );
+                    if let Some(g) = &arm.guard {
+                        collect_local_bindings_in_expr(g, env, out);
+                    }
                     collect_local_bindings(&arm.body, env, out);
                 }
             }
@@ -1282,6 +1289,9 @@ fn collect_expr_ident_refs(expr: &Expression, out: &mut Vec<(String, Span)>) {
         ExprKind::Match { scrutinee, arms } => {
             collect_expr_ident_refs(scrutinee, out);
             for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_ident_refs(g, out);
+                }
                 collect_expr_ident_refs(&arm.value, out);
             }
         }

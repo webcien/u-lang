@@ -858,6 +858,7 @@ impl Monomorphizer {
                 }
                 Literal::Float(_) => Type::F64,
                 Literal::Bool(_) => Type::Bool,
+                Literal::Char(_) => Type::Char,
                 Literal::Str(_) => Type::Str,
                 Literal::Null => Type::Ptr,
             }),
@@ -1385,6 +1386,9 @@ impl Monomorphizer {
                         env.enter();
                         // Bind payload variable type if known so generic calls inside match arms infer!
                         self.bind_match_pattern_types(env, &arm.pattern, scr_ty.as_ref());
+                        arm.guard = arm
+                            .guard
+                            .map(|g| self.rewrite_expr(g, subst, env, reallocate_ids));
                         arm.body = arm
                             .body
                             .into_iter()
@@ -1735,6 +1739,9 @@ impl Monomorphizer {
                         };
                         arm_env.enter();
                         self.bind_match_pattern_types(&mut arm_env, &arm.pattern, scr_ty.as_ref());
+                        arm.guard = arm
+                            .guard
+                            .map(|g| self.rewrite_expr(g, subst, &arm_env, reallocate_ids));
                         arm.value = self.rewrite_expr(arm.value, subst, &arm_env, reallocate_ids);
                         arm
                     })
@@ -1871,10 +1878,12 @@ fn mangle_arg(ty: &Type) -> String {
         Type::U8 => "u8".to_string(),
         Type::U16 => "u16".to_string(),
         Type::U32 => "u32".to_string(),
+        Type::U64 => "u64".to_string(),
         Type::USize => "usize".to_string(),
         Type::F32 => "f32".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Bool => "bool".to_string(),
+        Type::Char => "char".to_string(),
         Type::Void => "void".to_string(),
         Type::Str => "str".to_string(),
         Type::OwnedStr => "String".to_string(),

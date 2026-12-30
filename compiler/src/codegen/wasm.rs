@@ -613,6 +613,40 @@ U_UNUSED static inline void u_print_u64(uint64_t v) {
     U_HOST_LOG(buf, (uint32_t)len);
 }
 
+U_UNUSED static inline size_t u_char_to_utf8(uint32_t c, char out[5]) {
+    if (c <= 0x7Fu) {
+        out[0] = (char)c;
+        out[1] = '\0';
+        return 1u;
+    } else if (c <= 0x7FFu) {
+        out[0] = (char)(0xC0u | (c >> 6));
+        out[1] = (char)(0x80u | (c & 0x3Fu));
+        out[2] = '\0';
+        return 2u;
+    } else if (c <= 0xFFFFu) {
+        out[0] = (char)(0xE0u | (c >> 12));
+        out[1] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (c & 0x3Fu));
+        out[3] = '\0';
+        return 3u;
+    } else if (c <= 0x10FFFFu) {
+        out[0] = (char)(0xF0u | (c >> 18));
+        out[1] = (char)(0x80u | ((c >> 12) & 0x3Fu));
+        out[2] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+        out[3] = (char)(0x80u | (c & 0x3Fu));
+        out[4] = '\0';
+        return 4u;
+    }
+    out[0] = '\0';
+    return 0u;
+}
+
+U_UNUSED static inline void u_print_char(uint32_t c) {
+    char buf[5];
+    size_t len = u_char_to_utf8(c, buf);
+    U_HOST_LOG(buf, (uint32_t)len);
+}
+
 U_UNUSED static inline void u_print_i32(int32_t v) {
     u_print_i64((int64_t)v);
 }
@@ -834,6 +868,20 @@ U_UNUSED static inline u_string_t u_uint_to_string(uint64_t n) {
     char buf[32];
     u_u64_to_buf(n, buf, sizeof(buf));
     return u_string_from(buf);
+}
+
+U_UNUSED static inline u_string_t u_char_to_string(uint32_t c) {
+    char buf[5];
+    size_t len = u_char_to_utf8(c, buf);
+    char* dst = (char*)u_alloc(len + 1u);
+    if (len > 0u) {
+        u_memcpy(dst, buf, len);
+    }
+    dst[len] = '\0';
+    u_string_t out;
+    out.data = dst;
+    out.len = len;
+    return out;
 }
 
 "#,
@@ -1218,7 +1266,9 @@ U_UNUSED static inline uint64_t u_hash_i64(const int64_t* v) { return u_mix_u64(
 U_UNUSED static inline uint64_t u_hash_u8(const uint8_t* v) { return u_mix_u64((uint64_t)(*v)); }
 U_UNUSED static inline uint64_t u_hash_u16(const uint16_t* v) { return u_mix_u64((uint64_t)(*v)); }
 U_UNUSED static inline uint64_t u_hash_u32(const uint32_t* v) { return u_mix_u64((uint64_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_u64(const uint64_t* v) { return u_mix_u64(*v); }
 U_UNUSED static inline uint64_t u_hash_usize(const size_t* v) { return u_mix_u64((uint64_t)(*v)); }
+U_UNUSED static inline uint64_t u_hash_char(const uint32_t* v) { return u_mix_u64((uint64_t)(*v)); }
 U_UNUSED static inline uint64_t u_hash_f32(const float* v) {
     float norm = (*v == 0.0f) ? 0.0f : *v;
     uint32_t bits = 0u;
@@ -1253,7 +1303,9 @@ U_UNUSED static inline bool u_eq_i64(const int64_t* a, const int64_t* b) { retur
 U_UNUSED static inline bool u_eq_u8(const uint8_t* a, const uint8_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_u16(const uint16_t* a, const uint16_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_u32(const uint32_t* a, const uint32_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_u64(const uint64_t* a, const uint64_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_usize(const size_t* a, const size_t* b) { return *a == *b; }
+U_UNUSED static inline bool u_eq_char(const uint32_t* a, const uint32_t* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_f32(const float* a, const float* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_f64(const double* a, const double* b) { return *a == *b; }
 U_UNUSED static inline bool u_eq_bool(const bool* a, const bool* b) { return *a == *b; }
@@ -2029,7 +2081,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 Type::U8 => ("u_hash_u8", "u_eq_u8"),
                 Type::U16 => ("u_hash_u16", "u_eq_u16"),
                 Type::U32 => ("u_hash_u32", "u_eq_u32"),
+                Type::U64 => ("u_hash_u64", "u_eq_u64"),
                 Type::USize => ("u_hash_usize", "u_eq_usize"),
+                Type::Char => ("u_hash_char", "u_eq_char"),
                 Type::F32 => ("u_hash_f32", "u_eq_f32"),
                 Type::F64 => ("u_hash_f64", "u_eq_f64"),
                 Type::Ptr => ("u_hash_ptr", "u_eq_ptr"),
@@ -3097,6 +3151,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 self.emit_line("}");
             }
             StmtKind::Match { scrutinee, arms } => {
+                let has_guard = arms.iter().any(|a| a.guard.is_some());
                 let scr_ty = self
                     .type_info
                     .expr_types
@@ -3115,6 +3170,97 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         self.param_to_c(&mtmp, &scr_ty),
                         scr_val
                     ));
+                    if has_guard {
+                        let matched = self.next_tmp("matched");
+                        self.emit_line(&format!("bool {} = false;", matched));
+                        let mut has_unguarded_wildcard = false;
+                        for arm in arms {
+                            let mut arm_drops = Vec::new();
+                            let mut bind_lines = Vec::new();
+                            let cond = match &arm.pattern {
+                                MatchPattern::Wildcard => "true".to_string(),
+                                MatchPattern::Ident(_) => {
+                                    self.emit_match_pattern_bindings(
+                                        &arm.pattern,
+                                        &mtmp,
+                                        &scr_ty,
+                                        &mut arm_drops,
+                                        &mut bind_lines,
+                                    );
+                                    "true".to_string()
+                                }
+                                MatchPattern::Literal(lit) => {
+                                    let raw = emit_literal_match_cond_wasm(&mtmp, &scr_ty, lit);
+                                    strip_outer_parens(&raw).to_string()
+                                }
+                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => continue,
+                            };
+                            if cond == "true" {
+                                self.emit_line(&format!("if (!{}) {{", matched));
+                            } else {
+                                self.emit_line(&format!("if (!{} && ({})) {{", matched, cond));
+                            }
+                            self.indent += 1;
+                            for line in bind_lines {
+                                self.emit_line(&line);
+                            }
+                            let block_drops = self
+                                .drop_plan
+                                .block_exit_drops
+                                .get(&(arm.id, 0))
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(guard) = &arm.guard {
+                                let guard_val = self.emit_expr(guard);
+                                self.flush_pre_stmts();
+                                self.emit_line(&format!("if ({}) {{", guard_val));
+                                self.indent += 1;
+                                self.emit_line(&format!("{} = true;", matched));
+                                if drop_owned_scr {
+                                    self.emit_line(&format!("u_string_drop(&{});", mtmp));
+                                }
+                                for s in &arm.body {
+                                    self.emit_stmt(s);
+                                }
+                                if !block_drops.is_empty() {
+                                    self.emit_drops(&block_drops);
+                                }
+                                self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                                self.indent -= 1;
+                                if !arm_drops.is_empty() {
+                                    self.emit_line("} else {");
+                                    self.indent += 1;
+                                    self.emit_arm_pattern_drops(&arm_drops, &[]);
+                                    self.indent -= 1;
+                                }
+                                self.emit_line("}");
+                            } else {
+                                self.emit_line(&format!("{} = true;", matched));
+                                if drop_owned_scr {
+                                    self.emit_line(&format!("u_string_drop(&{});", mtmp));
+                                }
+                                for s in &arm.body {
+                                    self.emit_stmt(s);
+                                }
+                                if !block_drops.is_empty() {
+                                    self.emit_drops(&block_drops);
+                                }
+                                self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                            }
+                            self.indent -= 1;
+                            self.emit_line("}");
+                            if cond == "true" && arm.guard.is_none() {
+                                has_unguarded_wildcard = true;
+                                break;
+                            }
+                        }
+                        if drop_owned_scr && !has_unguarded_wildcard {
+                            self.emit_line(&format!("if (!{}) {{ u_string_drop(&{}); }}", matched, mtmp));
+                        }
+                        self.indent -= 1;
+                        self.emit_line("}");
+                        return;
+                    }
                     let mut emitted_if = false;
                     let mut emitted_else = false;
                     for arm in arms {
@@ -3241,6 +3387,91 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         scr_val
                     ));
                     self.emit_line(&format!("(void){};", mtmp));
+                    if has_guard {
+                        let matched = self.next_tmp("matched");
+                        self.emit_line(&format!("bool {} = false;", matched));
+                        let mut has_unguarded_wildcard = false;
+                        for arm in arms {
+                            let cond = self.emit_match_pattern_cond(&arm.pattern, &mtmp, &scr_ty);
+                            let is_catch_all = cond == "true";
+                            if is_catch_all {
+                                self.emit_line(&format!("if (!{}) {{", matched));
+                            } else {
+                                self.emit_line(&format!("if (!{} && ({})) {{", matched, cond));
+                            }
+                            self.indent += 1;
+                            let mut arm_drops = Vec::new();
+                            let mut bind_lines = Vec::new();
+                            self.emit_match_pattern_bindings(
+                                &arm.pattern,
+                                &mtmp,
+                                &scr_ty,
+                                &mut arm_drops,
+                                &mut bind_lines,
+                            );
+                            for line in bind_lines {
+                                self.emit_line(&line);
+                            }
+                            let block_drops = self
+                                .drop_plan
+                                .block_exit_drops
+                                .get(&(arm.id, 0))
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(guard) = &arm.guard {
+                                let guard_val = self.emit_expr(guard);
+                                self.flush_pre_stmts();
+                                self.emit_line(&format!("if ({}) {{", guard_val));
+                                self.indent += 1;
+                                self.emit_line(&format!("{} = true;", matched));
+                                if drop_tuple_scr {
+                                    let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                                    self.emit_line(&dcall);
+                                }
+                                for s in &arm.body {
+                                    self.emit_stmt(s);
+                                }
+                                if !block_drops.is_empty() {
+                                    self.emit_drops(&block_drops);
+                                }
+                                self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                                self.indent -= 1;
+                                if !arm_drops.is_empty() {
+                                    self.emit_line("} else {");
+                                    self.indent += 1;
+                                    self.emit_arm_pattern_drops(&arm_drops, &[]);
+                                    self.indent -= 1;
+                                }
+                                self.emit_line("}");
+                            } else {
+                                self.emit_line(&format!("{} = true;", matched));
+                                if drop_tuple_scr {
+                                    let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                                    self.emit_line(&dcall);
+                                }
+                                for s in &arm.body {
+                                    self.emit_stmt(s);
+                                }
+                                if !block_drops.is_empty() {
+                                    self.emit_drops(&block_drops);
+                                }
+                                self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                            }
+                            self.indent -= 1;
+                            self.emit_line("}");
+                            if is_catch_all && arm.guard.is_none() {
+                                has_unguarded_wildcard = true;
+                                break;
+                            }
+                        }
+                        if drop_tuple_scr && !has_unguarded_wildcard {
+                            let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                            self.emit_line(&format!("if (!{}) {{ {} }}", matched, dcall));
+                        }
+                        self.indent -= 1;
+                        self.emit_line("}");
+                        return;
+                    }
                     let mut emitted_if = false;
                     let mut emitted_else = false;
                     for arm in arms {
@@ -3330,15 +3561,168 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 } else {
                     format!("{}.tag", mtmp)
                 };
-                self.emit_line(&format!("switch ({}) {{", tag_expr));
-                self.indent += 1;
-
                 let enum_needs_drop = self
                     .type_info
                     .enums
                     .get(&enum_name)
                     .map(|e| e.needs_drop)
                     .unwrap_or(false);
+
+                if has_guard {
+                    let matched = self.next_tmp("matched");
+                    self.emit_line(&format!("bool {} = false;", matched));
+                    let mut has_unguarded_wildcard = false;
+                    for arm in arms {
+                        let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
+                        let mut arm_drops = Vec::new();
+                        let mut bind_lines = Vec::new();
+                        let mut drop_mtmp_on_match = false;
+                        let mut is_catch_all = false;
+                        match &arm.pattern {
+                            MatchPattern::Wildcard => {
+                                self.emit_line(&format!("if (!{}) {{", matched));
+                                is_catch_all = true;
+                                drop_mtmp_on_match = !is_ref && enum_needs_drop;
+                            }
+                            MatchPattern::Ident(_) => {
+                                self.emit_line(&format!("if (!{}) {{", matched));
+                                is_catch_all = true;
+                                self.emit_match_pattern_bindings(
+                                    &arm.pattern,
+                                    &mtmp,
+                                    &scr_ty,
+                                    &mut arm_drops,
+                                    &mut bind_lines,
+                                );
+                                drop_mtmp_on_match = !is_ref && enum_needs_drop;
+                            }
+                            MatchPattern::Variant { binding, .. } => {
+                                let tag = arm_info.as_ref().and_then(|(_, t, _)| *t).unwrap_or(0);
+                                self.emit_line(&format!(
+                                    "if (!{} && ({} == {})) {{",
+                                    matched, tag_expr, tag
+                                ));
+                                if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info)
+                                {
+                                    if bname != "_" {
+                                        let cb = c_ident(bname);
+                                        if is_ref {
+                                            bind_lines.push(format!(
+                                                "{} = &({}->data.v{});",
+                                                self.param_to_c(&cb, bty),
+                                                mtmp,
+                                                tag
+                                            ));
+                                            bind_lines.push(format!("(void){};", cb));
+                                        } else {
+                                            bind_lines.push(format!(
+                                                "{} = {}.data.v{};",
+                                                self.param_to_c(&cb, bty),
+                                                mtmp,
+                                                tag
+                                            ));
+                                            bind_lines.push(format!("(void){};", cb));
+                                            if self.type_info.type_needs_drop(bty) {
+                                                bind_lines.push(format!(
+                                                    "bool __drop_{0} = true; (void)__drop_{0};",
+                                                    cb
+                                                ));
+                                                if let Some(fields) =
+                                                    self.drop_plan.partial_moved_vars.get(bname)
+                                                {
+                                                    for (field_key, _) in fields {
+                                                        let flag =
+                                                            format!("__drop_{}_{}", cb, field_key);
+                                                        bind_lines.push(format!(
+                                                            "bool {0} = true; (void){0};",
+                                                            flag
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if !is_ref && enum_needs_drop {
+                                        drop_mtmp_on_match = true;
+                                    }
+                                } else if !is_ref && enum_needs_drop {
+                                    drop_mtmp_on_match = true;
+                                }
+                            }
+                            MatchPattern::Literal(_) | MatchPattern::Tuple(_) => continue,
+                        }
+                        self.indent += 1;
+                        for line in bind_lines {
+                            self.emit_line(&line);
+                        }
+                        let block_drops = self
+                            .drop_plan
+                            .block_exit_drops
+                            .get(&(arm.id, 0))
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(guard) = &arm.guard {
+                            let guard_val = self.emit_expr(guard);
+                            self.flush_pre_stmts();
+                            self.emit_line(&format!("if ({}) {{", guard_val));
+                            self.indent += 1;
+                            self.emit_line(&format!("{} = true;", matched));
+                            if drop_mtmp_on_match {
+                                self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                            for s in &arm.body {
+                                self.emit_stmt(s);
+                            }
+                            if !block_drops.is_empty() {
+                                self.emit_drops(&block_drops);
+                            }
+                            self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                            self.indent -= 1;
+                            if !arm_drops.is_empty() {
+                                self.emit_line("} else {");
+                                self.indent += 1;
+                                self.emit_arm_pattern_drops(&arm_drops, &[]);
+                                self.indent -= 1;
+                            }
+                            self.emit_line("}");
+                        } else {
+                            self.emit_line(&format!("{} = true;", matched));
+                            if drop_mtmp_on_match {
+                                self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                            for s in &arm.body {
+                                self.emit_stmt(s);
+                            }
+                            if !block_drops.is_empty() {
+                                self.emit_drops(&block_drops);
+                            }
+                            self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                        }
+                        self.indent -= 1;
+                        self.emit_line("}");
+                        if is_catch_all && arm.guard.is_none() {
+                            has_unguarded_wildcard = true;
+                            break;
+                        }
+                    }
+                    if !has_unguarded_wildcard {
+                        self.emit_line(&format!("if (!{}) {{", matched));
+                        self.indent += 1;
+                        if !is_ref && enum_needs_drop {
+                            self.emit_line(&format!("u_drop_{}(&{});", enum_name, mtmp));
+                        }
+                        self.emit_line(
+                            "u_wasm_trap(\"u runtime panic: unmatched enum variant\");",
+                        );
+                        self.indent -= 1;
+                        self.emit_line("}");
+                    }
+                    self.indent -= 1;
+                    self.emit_line("}");
+                    return;
+                }
+
+                self.emit_line(&format!("switch ({}) {{", tag_expr));
+                self.indent += 1;
 
                 let has_wildcard = arms
                     .iter()
@@ -3515,6 +3899,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     | Type::U8
                     | Type::U16
                     | Type::U32
+                    | Type::U64
                     | Type::USize => {
                         let cty = self.type_to_c(&iter_ty);
                         let e_expr = self.emit_expr(iterable);
@@ -3963,6 +4348,8 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     Some(Type::U8) if *n >= 0 => format!("(uint8_t)({}u)", n),
                     Some(Type::U16) if *n >= 0 => format!("(uint16_t)({}u)", n),
                     Some(Type::U32) if *n >= 0 => format!("{}u", n),
+                    Some(Type::U64) if *n >= 0 => format!("{}ULL", n),
+                    Some(Type::U64) => format!("(uint64_t)({}LL)", n),
                     Some(Type::USize) if *n >= 0 => format!("(size_t){}u", n),
                     _ => format!("{}", n),
                 },
@@ -3980,6 +4367,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     }
                 }
                 Literal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+                Literal::Char(c) => format!("((uint32_t){}u)", *c as u32),
                 Literal::Str(s) => format!("\"{}\"", escape_c_string(s)),
                 Literal::Null => "NULL".to_string(),
             },
@@ -4200,6 +4588,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 format!("(({})({}))", self.type_to_c(ty), self.emit_expr(inner))
             }
             ExprKind::Match { scrutinee, arms } => {
+                let has_guard = arms.iter().any(|a| a.guard.is_some());
                 let res_ty = self
                     .type_info
                     .expr_types
@@ -4228,6 +4617,166 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         self.param_to_c(&mtmp, &scr_ty),
                         scr_val
                     ));
+                    if has_guard {
+                        let matched = self.next_tmp("matched");
+                        self.pre_stmts.push(format!("    bool {} = false;", matched));
+                        for arm in arms {
+                            let mut arm_drops = Vec::new();
+                            let mut bind_lines = Vec::new();
+                            let cond = match &arm.pattern {
+                                MatchPattern::Wildcard => "true".to_string(),
+                                MatchPattern::Ident(_) => {
+                                    self.emit_match_pattern_bindings(
+                                        &arm.pattern,
+                                        &mtmp,
+                                        &scr_ty,
+                                        &mut arm_drops,
+                                        &mut bind_lines,
+                                    );
+                                    "true".to_string()
+                                }
+                                MatchPattern::Literal(lit) => {
+                                    let raw = emit_literal_match_cond_wasm(&mtmp, &scr_ty, lit);
+                                    strip_outer_parens(&raw).to_string()
+                                }
+                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => continue,
+                            };
+                            if cond == "true" {
+                                self.pre_stmts.push(format!("    if (!{}) {{", matched));
+                            } else {
+                                self.pre_stmts
+                                    .push(format!("    if (!{} && ({})) {{", matched, cond));
+                            }
+                            for line in bind_lines {
+                                self.pre_stmts.push(format!("        {}", line));
+                            }
+                            let block_drops = self
+                                .drop_plan
+                                .block_exit_drops
+                                .get(&(arm.id, 0))
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(guard) = &arm.guard {
+                                let saved_g = std::mem::take(&mut self.pre_stmts);
+                                let guard_val = self.emit_expr(guard);
+                                let inner_g = std::mem::replace(&mut self.pre_stmts, saved_g);
+                                for line in inner_g {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                self.pre_stmts
+                                    .push(format!("        if ({}) {{", guard_val));
+                                self.pre_stmts
+                                    .push(format!("            {} = true;", matched));
+                                if drop_owned_scr {
+                                    self.pre_stmts
+                                        .push(format!("            u_string_drop(&{});", mtmp));
+                                }
+                                let saved = std::mem::take(&mut self.pre_stmts);
+                                let arm_val = self.emit_expr(&arm.value);
+                                let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                                for line in inner_pre {
+                                    self.pre_stmts.push(format!("            {}", line));
+                                }
+                                if is_void {
+                                    self.pre_stmts.push(format!("            {};", arm_val));
+                                } else {
+                                    self.pre_stmts
+                                        .push(format!("            {} = {};", res_var, arm_val));
+                                }
+                                for (var_name, ty) in &block_drops {
+                                    if self.type_info.type_needs_drop(ty)
+                                        && !self.current_actor_state.contains(var_name)
+                                    {
+                                        let cname = c_ident(var_name);
+                                        for line in
+                                            self.emit_var_drop_stmts(var_name, &cname, ty, false)
+                                        {
+                                            self.pre_stmts.push(format!("            {}", line));
+                                        }
+                                    }
+                                }
+                                for (cname, ty) in &arm_drops {
+                                    if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                        for line in
+                                            self.emit_var_drop_stmts(cname, cname, ty, true)
+                                        {
+                                            self.pre_stmts.push(format!("            {}", line));
+                                        }
+                                    }
+                                }
+                                if !arm_drops.is_empty() {
+                                    self.pre_stmts.push("        } else {".to_string());
+                                    for (cname, ty) in &arm_drops {
+                                        for line in
+                                            self.emit_var_drop_stmts(cname, cname, ty, true)
+                                        {
+                                            self.pre_stmts.push(format!("            {}", line));
+                                        }
+                                    }
+                                }
+                                self.pre_stmts.push("        }".to_string());
+                            } else {
+                                self.pre_stmts.push(format!("        {} = true;", matched));
+                                if drop_owned_scr {
+                                    self.pre_stmts
+                                        .push(format!("        u_string_drop(&{});", mtmp));
+                                }
+                                let saved = std::mem::take(&mut self.pre_stmts);
+                                let arm_val = self.emit_expr(&arm.value);
+                                let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                                for line in inner_pre {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                if is_void {
+                                    self.pre_stmts.push(format!("        {};", arm_val));
+                                } else {
+                                    self.pre_stmts
+                                        .push(format!("        {} = {};", res_var, arm_val));
+                                }
+                                for (var_name, ty) in &block_drops {
+                                    if self.type_info.type_needs_drop(ty)
+                                        && !self.current_actor_state.contains(var_name)
+                                    {
+                                        let cname = c_ident(var_name);
+                                        for line in
+                                            self.emit_var_drop_stmts(var_name, &cname, ty, false)
+                                        {
+                                            self.pre_stmts.push(format!("        {}", line));
+                                        }
+                                    }
+                                }
+                                for (cname, ty) in &arm_drops {
+                                    if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                        for line in
+                                            self.emit_var_drop_stmts(cname, cname, ty, true)
+                                        {
+                                            self.pre_stmts.push(format!("        {}", line));
+                                        }
+                                    }
+                                }
+                            }
+                            self.pre_stmts.push("    }".to_string());
+                            if cond == "true" && arm.guard.is_none() {
+                                break;
+                            }
+                        }
+                        self.pre_stmts.push(format!("    if (!{}) {{", matched));
+                        if drop_owned_scr {
+                            self.pre_stmts
+                                .push(format!("        u_string_drop(&{});", mtmp));
+                        }
+                        self.pre_stmts.push(
+                            "        u_wasm_trap(\"u runtime panic: unmatched literal\");"
+                                .to_string(),
+                        );
+                        self.pre_stmts.push("    }".to_string());
+                        self.pre_stmts.push("}".to_string());
+                        return if is_void {
+                            "((void)0)".to_string()
+                        } else {
+                            res_var
+                        };
+                    }
                     let mut emitted_if = false;
                     let mut emitted_else = false;
                     for arm in arms {
@@ -4425,6 +4974,157 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         scr_val
                     ));
                     self.pre_stmts.push(format!("    (void){};", mtmp));
+                    if has_guard {
+                        let matched = self.next_tmp("matched");
+                        self.pre_stmts.push(format!("    bool {} = false;", matched));
+                        for arm in arms {
+                            let cond = self.emit_match_pattern_cond(&arm.pattern, &mtmp, &scr_ty);
+                            let is_catch_all = cond == "true";
+                            if is_catch_all {
+                                self.pre_stmts.push(format!("    if (!{}) {{", matched));
+                            } else {
+                                self.pre_stmts
+                                    .push(format!("    if (!{} && ({})) {{", matched, cond));
+                            }
+                            let mut arm_drops = Vec::new();
+                            let mut bind_lines = Vec::new();
+                            self.emit_match_pattern_bindings(
+                                &arm.pattern,
+                                &mtmp,
+                                &scr_ty,
+                                &mut arm_drops,
+                                &mut bind_lines,
+                            );
+                            for line in bind_lines {
+                                self.pre_stmts.push(format!("        {}", line));
+                            }
+                            let block_drops = self
+                                .drop_plan
+                                .block_exit_drops
+                                .get(&(arm.id, 0))
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(guard) = &arm.guard {
+                                let saved_g = std::mem::take(&mut self.pre_stmts);
+                                let guard_val = self.emit_expr(guard);
+                                let inner_g = std::mem::replace(&mut self.pre_stmts, saved_g);
+                                for line in inner_g {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                self.pre_stmts
+                                    .push(format!("        if ({}) {{", guard_val));
+                                self.pre_stmts
+                                    .push(format!("            {} = true;", matched));
+                                if drop_tuple_scr {
+                                    let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                                    self.pre_stmts.push(format!("            {}", dcall));
+                                }
+                                let saved = std::mem::take(&mut self.pre_stmts);
+                                let arm_val = self.emit_expr(&arm.value);
+                                let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                                for line in inner_pre {
+                                    self.pre_stmts.push(format!("            {}", line));
+                                }
+                                if is_void {
+                                    self.pre_stmts.push(format!("            {};", arm_val));
+                                } else {
+                                    self.pre_stmts
+                                        .push(format!("            {} = {};", res_var, arm_val));
+                                }
+                                for (var_name, ty) in &block_drops {
+                                    if self.type_info.type_needs_drop(ty)
+                                        && !self.current_actor_state.contains(var_name)
+                                    {
+                                        let cname = c_ident(var_name);
+                                        for line in
+                                            self.emit_var_drop_stmts(var_name, &cname, ty, false)
+                                        {
+                                            self.pre_stmts.push(format!("            {}", line));
+                                        }
+                                    }
+                                }
+                                for (cname, ty) in &arm_drops {
+                                    if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                        for line in
+                                            self.emit_var_drop_stmts(cname, cname, ty, true)
+                                        {
+                                            self.pre_stmts.push(format!("            {}", line));
+                                        }
+                                    }
+                                }
+                                if !arm_drops.is_empty() {
+                                    self.pre_stmts.push("        } else {".to_string());
+                                    for (cname, ty) in &arm_drops {
+                                        for line in
+                                            self.emit_var_drop_stmts(cname, cname, ty, true)
+                                        {
+                                            self.pre_stmts.push(format!("            {}", line));
+                                        }
+                                    }
+                                }
+                                self.pre_stmts.push("        }".to_string());
+                            } else {
+                                self.pre_stmts.push(format!("        {} = true;", matched));
+                                if drop_tuple_scr {
+                                    let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                                    self.pre_stmts.push(format!("        {}", dcall));
+                                }
+                                let saved = std::mem::take(&mut self.pre_stmts);
+                                let arm_val = self.emit_expr(&arm.value);
+                                let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                                for line in inner_pre {
+                                    self.pre_stmts.push(format!("        {}", line));
+                                }
+                                if is_void {
+                                    self.pre_stmts.push(format!("        {};", arm_val));
+                                } else {
+                                    self.pre_stmts
+                                        .push(format!("        {} = {};", res_var, arm_val));
+                                }
+                                for (var_name, ty) in &block_drops {
+                                    if self.type_info.type_needs_drop(ty)
+                                        && !self.current_actor_state.contains(var_name)
+                                    {
+                                        let cname = c_ident(var_name);
+                                        for line in
+                                            self.emit_var_drop_stmts(var_name, &cname, ty, false)
+                                        {
+                                            self.pre_stmts.push(format!("        {}", line));
+                                        }
+                                    }
+                                }
+                                for (cname, ty) in &arm_drops {
+                                    if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                        for line in
+                                            self.emit_var_drop_stmts(cname, cname, ty, true)
+                                        {
+                                            self.pre_stmts.push(format!("        {}", line));
+                                        }
+                                    }
+                                }
+                            }
+                            self.pre_stmts.push("    }".to_string());
+                            if is_catch_all && arm.guard.is_none() {
+                                break;
+                            }
+                        }
+                        self.pre_stmts.push(format!("    if (!{}) {{", matched));
+                        if drop_tuple_scr {
+                            let dcall = self.emit_drop_call(&format!("&{}", mtmp), &scr_ty);
+                            self.pre_stmts.push(format!("        {}", dcall));
+                        }
+                        self.pre_stmts.push(
+                            "        u_wasm_trap(\"u runtime panic: unmatched tuple pattern\");"
+                                .to_string(),
+                        );
+                        self.pre_stmts.push("    }".to_string());
+                        self.pre_stmts.push("}".to_string());
+                        return if is_void {
+                            "((void)0)".to_string()
+                        } else {
+                            res_var
+                        };
+                    }
                     let mut emitted_if = false;
                     let mut emitted_else = false;
                     for arm in arms {
@@ -4548,14 +5248,218 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 } else {
                     format!("{}.tag", mtmp)
                 };
-                self.pre_stmts.push(format!("    switch ({}) {{", tag_expr));
-
                 let enum_needs_drop = self
                     .type_info
                     .enums
                     .get(&enum_name)
                     .map(|e| e.needs_drop)
                     .unwrap_or(false);
+                if has_guard {
+                    let matched = self.next_tmp("matched");
+                    self.pre_stmts.push(format!("    bool {} = false;", matched));
+                    for arm in arms {
+                        let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
+                        let mut arm_drops = Vec::new();
+                        let mut bind_lines = Vec::new();
+                        let mut drop_mtmp_on_match = false;
+                        let mut is_catch_all = false;
+                        match &arm.pattern {
+                            MatchPattern::Wildcard => {
+                                self.pre_stmts.push(format!("    if (!{}) {{", matched));
+                                is_catch_all = true;
+                                drop_mtmp_on_match = !is_ref && enum_needs_drop;
+                            }
+                            MatchPattern::Ident(_) => {
+                                self.pre_stmts.push(format!("    if (!{}) {{", matched));
+                                is_catch_all = true;
+                                self.emit_match_pattern_bindings(
+                                    &arm.pattern,
+                                    &mtmp,
+                                    &scr_ty,
+                                    &mut arm_drops,
+                                    &mut bind_lines,
+                                );
+                                drop_mtmp_on_match = !is_ref && enum_needs_drop;
+                            }
+                            MatchPattern::Variant { binding, .. } => {
+                                let tag = arm_info.as_ref().and_then(|(_, t, _)| *t).unwrap_or(0);
+                                self.pre_stmts.push(format!(
+                                    "    if (!{} && ({} == {})) {{",
+                                    matched, tag_expr, tag
+                                ));
+                                if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info)
+                                {
+                                    if bname != "_" {
+                                        let cb = c_ident(bname);
+                                        if is_ref {
+                                            bind_lines.push(format!(
+                                                "{} = &({}->data.v{});",
+                                                self.param_to_c(&cb, bty),
+                                                mtmp,
+                                                tag
+                                            ));
+                                            bind_lines.push(format!("(void){};", cb));
+                                        } else {
+                                            bind_lines.push(format!(
+                                                "{} = {}.data.v{};",
+                                                self.param_to_c(&cb, bty),
+                                                mtmp,
+                                                tag
+                                            ));
+                                            bind_lines.push(format!("(void){};", cb));
+                                            if self.type_info.type_needs_drop(bty) {
+                                                bind_lines.push(format!(
+                                                    "bool __drop_{0} = true; (void)__drop_{0};",
+                                                    cb
+                                                ));
+                                                if let Some(fields) =
+                                                    self.drop_plan.partial_moved_vars.get(bname)
+                                                {
+                                                    for (field_key, _) in fields {
+                                                        let flag =
+                                                            format!("__drop_{}_{}", cb, field_key);
+                                                        bind_lines.push(format!(
+                                                            "bool {0} = true; (void){0};",
+                                                            flag
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if !is_ref && enum_needs_drop {
+                                        drop_mtmp_on_match = true;
+                                    }
+                                } else if !is_ref && enum_needs_drop {
+                                    drop_mtmp_on_match = true;
+                                }
+                            }
+                            MatchPattern::Literal(_) | MatchPattern::Tuple(_) => continue,
+                        }
+                        for line in bind_lines {
+                            self.pre_stmts.push(format!("        {}", line));
+                        }
+                        let block_drops = self
+                            .drop_plan
+                            .block_exit_drops
+                            .get(&(arm.id, 0))
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(guard) = &arm.guard {
+                            let saved_g = std::mem::take(&mut self.pre_stmts);
+                            let guard_val = self.emit_expr(guard);
+                            let inner_g = std::mem::replace(&mut self.pre_stmts, saved_g);
+                            for line in inner_g {
+                                self.pre_stmts.push(format!("        {}", line));
+                            }
+                            self.pre_stmts
+                                .push(format!("        if ({}) {{", guard_val));
+                            self.pre_stmts
+                                .push(format!("            {} = true;", matched));
+                            if drop_mtmp_on_match {
+                                self.pre_stmts
+                                    .push(format!("            u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                            let saved = std::mem::take(&mut self.pre_stmts);
+                            let arm_val = self.emit_expr(&arm.value);
+                            let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                            for line in inner_pre {
+                                self.pre_stmts.push(format!("            {}", line));
+                            }
+                            if is_void {
+                                self.pre_stmts.push(format!("            {};", arm_val));
+                            } else {
+                                self.pre_stmts
+                                    .push(format!("            {} = {};", res_var, arm_val));
+                            }
+                            for (var_name, ty) in &block_drops {
+                                if self.type_info.type_needs_drop(ty)
+                                    && !self.current_actor_state.contains(var_name)
+                                {
+                                    let cname = c_ident(var_name);
+                                    for line in
+                                        self.emit_var_drop_stmts(var_name, &cname, ty, false)
+                                    {
+                                        self.pre_stmts.push(format!("            {}", line));
+                                    }
+                                }
+                            }
+                            for (cname, ty) in &arm_drops {
+                                if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                    for line in self.emit_var_drop_stmts(cname, cname, ty, true) {
+                                        self.pre_stmts.push(format!("            {}", line));
+                                    }
+                                }
+                            }
+                            if !arm_drops.is_empty() {
+                                self.pre_stmts.push("        } else {".to_string());
+                                for (cname, ty) in &arm_drops {
+                                    for line in self.emit_var_drop_stmts(cname, cname, ty, true) {
+                                        self.pre_stmts.push(format!("            {}", line));
+                                    }
+                                }
+                            }
+                            self.pre_stmts.push("        }".to_string());
+                        } else {
+                            self.pre_stmts.push(format!("        {} = true;", matched));
+                            if drop_mtmp_on_match {
+                                self.pre_stmts
+                                    .push(format!("        u_drop_{}(&{});", enum_name, mtmp));
+                            }
+                            let saved = std::mem::take(&mut self.pre_stmts);
+                            let arm_val = self.emit_expr(&arm.value);
+                            let inner_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                            for line in inner_pre {
+                                self.pre_stmts.push(format!("        {}", line));
+                            }
+                            if is_void {
+                                self.pre_stmts.push(format!("        {};", arm_val));
+                            } else {
+                                self.pre_stmts
+                                    .push(format!("        {} = {};", res_var, arm_val));
+                            }
+                            for (var_name, ty) in &block_drops {
+                                if self.type_info.type_needs_drop(ty)
+                                    && !self.current_actor_state.contains(var_name)
+                                {
+                                    let cname = c_ident(var_name);
+                                    for line in
+                                        self.emit_var_drop_stmts(var_name, &cname, ty, false)
+                                    {
+                                        self.pre_stmts.push(format!("        {}", line));
+                                    }
+                                }
+                            }
+                            for (cname, ty) in &arm_drops {
+                                if !block_drops.iter().any(|(n, _)| c_ident(n) == *cname) {
+                                    for line in self.emit_var_drop_stmts(cname, cname, ty, true) {
+                                        self.pre_stmts.push(format!("        {}", line));
+                                    }
+                                }
+                            }
+                        }
+                        self.pre_stmts.push("    }".to_string());
+                        if is_catch_all && arm.guard.is_none() {
+                            break;
+                        }
+                    }
+                    self.pre_stmts.push(format!("    if (!{}) {{", matched));
+                    if !is_ref && enum_needs_drop {
+                        self.pre_stmts
+                            .push(format!("        u_drop_{}(&{});", enum_name, mtmp));
+                    }
+                    self.pre_stmts.push(
+                        "        u_wasm_trap(\"u runtime panic: unmatched enum variant\");"
+                            .to_string(),
+                    );
+                    self.pre_stmts.push("    }".to_string());
+                    self.pre_stmts.push("}".to_string());
+                    return if is_void {
+                        "((void)0)".to_string()
+                    } else {
+                        res_var
+                    };
+                }
+                self.pre_stmts.push(format!("    switch ({}) {{", tag_expr));
                 let has_wildcard = arms
                     .iter()
                     .any(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)));
@@ -4961,9 +5865,10 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     Type::I8 | Type::I16 => format!("u_print_i64((int64_t)({}))", v),
                     Type::I32 => format!("u_print_i32({})", v),
                     Type::I64 => format!("u_print_i64({})", v),
-                    Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                    Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::USize => {
                         format!("u_print_u64((uint64_t)({}))", v)
                     }
+                    Type::Char => format!("u_print_char({})", v),
                     Type::F32 => format!("u_print_f64((double)({}))", v),
                     Type::F64 => format!("u_print_f64({})", v),
                     Type::Bool => format!("u_print_bool({})", v),
@@ -4975,9 +5880,10 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         Type::I8 | Type::I16 => format!("u_print_i64((int64_t)(*({})))", v),
                         Type::I32 => format!("u_print_i32(*({}))", v),
                         Type::I64 => format!("u_print_i64(*({}))", v),
-                        Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::USize => {
                             format!("u_print_u64((uint64_t)(*({})))", v)
                         }
+                        Type::Char => format!("u_print_char(*({}))", v),
                         Type::F32 => format!("u_print_f64((double)(*({})))", v),
                         Type::F64 => format!("u_print_f64(*({}))", v),
                         Type::Bool => format!("u_print_bool(*({}))", v),
@@ -4996,7 +5902,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 let v = self.emit_expr(&args[0]);
                 match arg_ty {
                     Type::I8 | Type::I16 | Type::I64 => format!("u_print_i64((int64_t)({}))", v),
-                    Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                    Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::USize => {
                         format!("u_print_u64((uint64_t)({}))", v)
                     }
                     _ => format!("u_print_i32({})", v),
@@ -5054,7 +5960,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     .unwrap_or(Type::I32);
                 let v = self.emit_expr(&args[0]);
                 match arg_ty {
-                    Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+                    Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::USize => {
                         format!("u_uint_to_string((uint64_t)({}))", v)
                     }
                     _ => format!("u_int_to_string((int64_t)({}))", v),
@@ -5530,10 +6436,20 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
                 self.pre_stmts.push(format!("u_string_drop(&{});", piece));
             }
-            Type::U8 | Type::U16 | Type::U32 | Type::USize => {
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::USize => {
                 let piece = self.next_tmp("fp");
                 self.pre_stmts.push(format!(
                     "u_string_t {} = u_uint_to_string((uint64_t)({}));",
+                    piece, expr_code
+                ));
+                self.pre_stmts
+                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
+                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+            }
+            Type::Char => {
+                let piece = self.next_tmp("fp");
+                self.pre_stmts.push(format!(
+                    "u_string_t {} = u_char_to_string({});",
                     piece, expr_code
                 ));
                 self.pre_stmts
@@ -5629,7 +6545,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
             Type::U8 => "uint8_t".to_string(),
             Type::U16 => "uint16_t".to_string(),
             Type::U32 => "uint32_t".to_string(),
+            Type::U64 => "uint64_t".to_string(),
             Type::USize => "size_t".to_string(),
+            Type::Char => "uint32_t".to_string(),
             Type::F32 => "float".to_string(),
             Type::F64 => "double".to_string(),
             Type::Bool => "bool".to_string(),
@@ -5712,7 +6630,9 @@ fn mangle_type(ty: &Type) -> String {
         Type::U8 => "u8".to_string(),
         Type::U16 => "u16".to_string(),
         Type::U32 => "u32".to_string(),
+        Type::U64 => "u64".to_string(),
         Type::USize => "usize".to_string(),
+        Type::Char => "char".to_string(),
         Type::F32 => "f32".to_string(),
         Type::F64 => "f64".to_string(),
         Type::Bool => "bool".to_string(),
@@ -5819,12 +6739,22 @@ fn emit_literal_match_cond_wasm(mtmp: &str, scr_ty: &Type, lit: &Literal) -> Str
                 "false".to_string()
             }
         }
+        (Type::U64, Literal::Int(n)) => {
+            if *n >= 0 {
+                format!("({} == {}ULL)", mtmp, n)
+            } else {
+                "false".to_string()
+            }
+        }
         (Type::USize, Literal::Int(n)) => {
             if *n >= 0 {
                 format!("({} == (size_t){}u)", mtmp, n)
             } else {
                 "false".to_string()
             }
+        }
+        (Type::Char, Literal::Char(c)) => {
+            format!("({} == ((uint32_t){}u))", mtmp, *c as u32)
         }
         (Type::Bool, Literal::Bool(b)) => {
             format!("({} == {})", mtmp, if *b { "true" } else { "false" })
@@ -6673,5 +7603,189 @@ mod tests {
         let p_version = hdr_body.find("uint16_t version;").expect("missing version");
         let p_flags = hdr_body.find("uint16_t flags;").expect("missing flags");
         assert!(p_magic < p_version && p_version < p_flags);
+    }
+
+    #[test]
+    fn test_wasm_codegen_u64_and_char_basics() {
+        let c = compile_wasm_c(
+            r#"
+            fn main() {
+                let z: u64 = 0;
+                let big: u64 = 9999999;
+                let ch: char = 'a';
+                let heart: char = '\u{2764}';
+                let msg = f"z={z} big={big} ch={ch} heart={heart}";
+                print(z);
+                print(&big);
+                print(ch);
+                print(&heart);
+                print(&msg);
+
+                let tag = match ch {
+                    'a' => 1,
+                    '\u{2764}' => 2,
+                    _ => 0,
+                };
+                print(tag);
+
+                let u_tag = match z {
+                    0 => 10,
+                    _ => 20,
+                };
+                print(u_tag);
+
+                var m = hashmap_new<u64, char>();
+                m.insert(big, ch);
+                let ok = m.contains_key(&big);
+                let got = m.get_or(&big, 'x');
+                print(ok);
+                print(got);
+
+                var cm = hashmap_new<char, u64>();
+                cm.insert(heart, big);
+                print(cm.get_or(&heart, 0));
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(c.contains("uint64_t z = 0ULL;"));
+        assert!(c.contains("uint64_t big = 9999999ULL;"));
+        assert!(c.contains("uint32_t ch = ((uint32_t)97u);"));
+        assert!(c.contains("uint32_t heart = ((uint32_t)10084u);"));
+        assert!(c.contains("u_char_to_utf8("));
+        assert!(c.contains("u_char_to_string("));
+        assert!(c.contains("u_print_char(ch)"));
+        assert!(c.contains("u_print_char(*((&(heart))))"));
+        assert!(c.contains("u_print_u64((uint64_t)(z))"));
+        assert!(c.contains("u_uint_to_string((uint64_t)(z))"));
+        assert!(c.contains("u_char_to_string(ch)"));
+        assert!(c.contains("((uint32_t)97u)"));
+        assert!(c.contains("((uint32_t)10084u)"));
+        assert!(c.contains("== 0ULL"));
+        assert!(c.contains("u_hm_u64_char"));
+        assert!(c.contains("u_hash_u64"));
+        assert!(c.contains("u_eq_u64"));
+        assert!(c.contains("u_hm_char_u64"));
+        assert!(c.contains("u_hash_char"));
+        assert!(c.contains("u_eq_char"));
+    }
+
+    #[test]
+    fn test_wasm_codegen_match_guards_stmt_and_expr() {
+        let c = compile_wasm_c(
+            r#"
+            enum Msg {
+                Text(String),
+                Num(i32),
+            }
+
+            fn classify_enum_stmt(m: Msg, flag: bool) -> i32 {
+                match m {
+                    Msg::Text(s) if string_len(&s) > 3 => {
+                        return 1;
+                    }
+                    Msg::Text(s) => {
+                        return 2;
+                    }
+                    Msg::Num(n) if n > 10 && flag => {
+                        return 3;
+                    }
+                    Msg::Num(n) => {
+                        return n;
+                    }
+                }
+            }
+
+            fn classify_enum_expr(m: Msg, flag: bool) -> i32 {
+                return match m {
+                    Msg::Text(s) if string_len(&s) > 5 => 10,
+                    Msg::Text(s) => string_len(&s) as i32,
+                    Msg::Num(n) if n < 0 => -1,
+                    _ if flag => 99,
+                    _ => 0,
+                };
+            }
+
+            fn classify_lit_and_tuple(c: char, n: u64, flag: bool) -> i32 {
+                var out = 0;
+                match c {
+                    'a' if flag => { out = 1; }
+                    'a' => { out = 2; }
+                    _ => { out = 3; }
+                }
+                let t = (c, n);
+                let tv = match t {
+                    ('a', x) if x > 5 => 100,
+                    ('a', _) => 200,
+                    _ => 300,
+                };
+                match string_from("hello") {
+                    "hello" if flag => { out = out + 10; }
+                    _ => { out = out + 20; }
+                }
+                let lv = match n {
+                    0 if flag => 7,
+                    0 => 8,
+                    _ => 9,
+                };
+                return out + tv + lv;
+            }
+
+            fn unguarded_enum(m: Msg) -> i32 {
+                match m {
+                    Msg::Text(_) => { return 1; }
+                    Msg::Num(n) => { return n; }
+                }
+            }
+
+            fn main() {
+                print(classify_enum_stmt(Msg::Text(string_from("hello")), true));
+                print(classify_enum_expr(Msg::Num(5), true));
+                print(classify_lit_and_tuple('a', 0, false));
+                print(unguarded_enum(Msg::Num(42)));
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(c.contains("__u_matched_"));
+
+        let fn_body = |name: &str| -> &str {
+            let prefix = format!("u_fn_{}(", name);
+            let (start, _) = c
+                .match_indices(&prefix)
+                .find(|(idx, _)| {
+                    let after = &c[*idx..];
+                    after
+                        .find('\n')
+                        .map(|nl| after[..nl].ends_with(") {"))
+                        .unwrap_or(false)
+                })
+                .unwrap_or_else(|| panic!("missing definition for {name}"));
+            let end = c[start..]
+                .find("\n}\n")
+                .map(|i| start + i + 2)
+                .unwrap_or(c.len());
+            &c[start..end]
+        };
+
+        let s_body = fn_body("classify_enum_stmt");
+        assert!(s_body.contains("bool __u_matched_"));
+        assert!(s_body.contains(".tag == 0"));
+        assert!(s_body.contains(".tag == 1"));
+        assert!(!s_body.contains("switch ("));
+
+        let e_body = fn_body("classify_enum_expr");
+        assert!(e_body.contains("bool __u_matched_"));
+        assert!(e_body.contains("u_wasm_trap(\"u runtime panic: unmatched enum variant\")"));
+        assert!(!e_body.contains("switch ("));
+
+        let lt_body = fn_body("classify_lit_and_tuple");
+        assert!(lt_body.contains("((uint32_t)97u)"));
+        assert!(lt_body.contains("== 0ULL"));
+        assert!(lt_body.contains("u_string_drop(&__u_match_"));
+
+        let u_body = fn_body("unguarded_enum");
+        assert!(u_body.contains("switch ("));
+        assert!(!u_body.contains("__u_matched_"));
     }
 }

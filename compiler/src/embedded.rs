@@ -240,6 +240,9 @@ impl NoAllocChecker {
             StmtKind::Match { scrutinee, arms } => {
                 self.check_expr(scrutinee);
                 for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.check_expr(g);
+                    }
                     for s in &arm.body {
                         self.check_stmt(s);
                     }
@@ -410,6 +413,9 @@ impl NoAllocChecker {
             ExprKind::Match { scrutinee, arms } => {
                 self.check_expr(scrutinee);
                 for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.check_expr(g);
+                    }
                     self.check_expr(&arm.value);
                 }
             }

@@ -145,10 +145,12 @@ pub enum Type {
     U8,
     U16,
     U32,
+    U64,
     USize,
     F32,
     F64,
     Bool,
+    Char,
     Void,
     /// Borrowed/static string slice (`const char*`), Copy.
     Str,
@@ -201,10 +203,12 @@ impl Type {
             | Type::U8
             | Type::U16
             | Type::U32
+            | Type::U64
             | Type::USize
             | Type::F32
             | Type::F64
             | Type::Bool
+            | Type::Char
             | Type::Void
             | Type::Str
             | Type::Ptr
@@ -237,7 +241,7 @@ impl Type {
     }
 
     pub fn is_unsigned_integer(&self) -> bool {
-        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::USize)
+        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::USize)
     }
 
     pub fn is_float(&self) -> bool {
@@ -255,10 +259,12 @@ impl fmt::Display for Type {
             Type::U8 => write!(f, "u8"),
             Type::U16 => write!(f, "u16"),
             Type::U32 => write!(f, "u32"),
+            Type::U64 => write!(f, "u64"),
             Type::USize => write!(f, "usize"),
             Type::F32 => write!(f, "f32"),
             Type::F64 => write!(f, "f64"),
             Type::Bool => write!(f, "bool"),
+            Type::Char => write!(f, "char"),
             Type::Void => write!(f, "void"),
             Type::Str => write!(f, "str"),
             Type::OwnedStr => write!(f, "String"),
@@ -553,6 +559,7 @@ pub enum StmtKind {
 pub struct MatchArm {
     pub id: NodeId,
     pub pattern: MatchPattern,
+    pub guard: Option<Expression>,
     pub body: Vec<Statement>,
     pub span: Span,
 }
@@ -587,6 +594,7 @@ pub enum MatchPattern {
 pub struct MatchExprArm {
     pub id: NodeId,
     pub pattern: MatchPattern,
+    pub guard: Option<Expression>,
     pub value: Expression,
     pub span: Span,
 }
@@ -697,6 +705,7 @@ pub enum Literal {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Char(char),
     Str(String),
     Null,
 }

@@ -471,7 +471,10 @@ impl<'a> LlvmGenerator<'a> {
     }
 
     fn is_unsigned_int(ty: &Type) -> bool {
-        matches!(ty, Type::U8 | Type::U16 | Type::U32 | Type::USize)
+        matches!(
+            ty,
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::USize | Type::Char
+        )
     }
 
     fn is_signed_int(ty: &Type) -> bool {
@@ -491,8 +494,8 @@ impl<'a> LlvmGenerator<'a> {
             Type::Bool => 1,
             Type::I8 | Type::U8 => 8,
             Type::I16 | Type::U16 => 16,
-            Type::I32 | Type::U32 => 32,
-            Type::I64 => 64,
+            Type::I32 | Type::U32 | Type::Char => 32,
+            Type::I64 | Type::U64 => 64,
             Type::USize => self.layout.ptr_bits,
             _ => 0,
         }
@@ -525,8 +528,8 @@ impl<'a> LlvmGenerator<'a> {
         match ty {
             Type::I8 | Type::U8 => 1,
             Type::I16 | Type::U16 => 2,
-            Type::I32 | Type::U32 => 4,
-            Type::I64 => 8,
+            Type::I32 | Type::U32 | Type::Char => 4,
+            Type::I64 | Type::U64 => 8,
             Type::USize => self.layout.ptr_bytes(),
             Type::F32 => 4,
             Type::F64 => 8,
@@ -553,8 +556,8 @@ impl<'a> LlvmGenerator<'a> {
         match ty {
             Type::I8 | Type::U8 => 1,
             Type::I16 | Type::U16 => 2,
-            Type::I32 | Type::U32 | Type::F32 => 4,
-            Type::I64 | Type::F64 => 8,
+            Type::I32 | Type::U32 | Type::Char | Type::F32 => 4,
+            Type::I64 | Type::U64 | Type::F64 => 8,
             Type::USize => self.layout.ptr_bytes(),
             Type::Bool | Type::Void => 1,
             Type::Str
@@ -593,8 +596,8 @@ impl<'a> LlvmGenerator<'a> {
         match ty {
             Type::I8 | Type::U8 => "i8",
             Type::I16 | Type::U16 => "i16",
-            Type::I32 | Type::U32 => "i32",
-            Type::I64 => "i64",
+            Type::I32 | Type::U32 | Type::Char => "i32",
+            Type::I64 | Type::U64 => "i64",
             Type::USize => self.layout.size_ty(),
             Type::F32 => "float",
             Type::F64 => "double",
@@ -626,7 +629,9 @@ impl<'a> LlvmGenerator<'a> {
             | Type::U8
             | Type::U16
             | Type::U32
-            | Type::USize => "0",
+            | Type::U64
+            | Type::USize
+            | Type::Char => "0",
             Type::F32 | Type::F64 => "0.0",
             Type::Bool => "false",
             Type::Void => "",
@@ -869,6 +874,7 @@ impl<'a> LlvmGenerator<'a> {
             ExprKind::Literal(Literal::Int(_)) => Type::I32,
             ExprKind::Literal(Literal::Float(_)) => Type::F64,
             ExprKind::Literal(Literal::Bool(_)) => Type::Bool,
+            ExprKind::Literal(Literal::Char(_)) => Type::Char,
             ExprKind::Literal(Literal::Str(_)) => Type::Str,
             ExprKind::Literal(Literal::Null) => Type::Ptr,
             ExprKind::Cast { ty, .. } => ty.clone(),
@@ -910,6 +916,7 @@ impl<'a> LlvmGenerator<'a> {
             ExprKind::Literal(Literal::Int(v)) => Some(ConstVal::Int(*v)),
             ExprKind::Literal(Literal::Float(v)) => Some(ConstVal::Float(*v)),
             ExprKind::Literal(Literal::Bool(b)) => Some(ConstVal::Bool(*b)),
+            ExprKind::Literal(Literal::Char(c)) => Some(ConstVal::Int(*c as u32 as i64)),
             ExprKind::Literal(Literal::Str(s)) => Some(ConstVal::Str(s.clone())),
             ExprKind::Literal(Literal::Null) => Some(ConstVal::Null),
             ExprKind::Ident(name) => self.const_vals.get(name).cloned(),
@@ -1016,7 +1023,9 @@ impl<'a> LlvmGenerator<'a> {
                         | Type::U8
                         | Type::U16
                         | Type::U32
-                        | Type::USize,
+                        | Type::U64
+                        | Type::USize
+                        | Type::Char,
                     ) => Some(ConstVal::Int(v)),
                     (ConstVal::Int(v), Type::F32 | Type::F64) => Some(ConstVal::Float(v as f64)),
                     (ConstVal::Int(v), Type::Bool) => Some(ConstVal::Bool(v != 0)),
@@ -1030,7 +1039,9 @@ impl<'a> LlvmGenerator<'a> {
                         | Type::U8
                         | Type::U16
                         | Type::U32
-                        | Type::USize,
+                        | Type::U64
+                        | Type::USize
+                        | Type::Char,
                     ) => Some(ConstVal::Int(v as i64)),
                     (ConstVal::Float(v), Type::Bool) => Some(ConstVal::Bool(v != 0.0)),
                     (ConstVal::Bool(b), Type::Bool) => Some(ConstVal::Bool(b)),
@@ -1043,7 +1054,9 @@ impl<'a> LlvmGenerator<'a> {
                         | Type::U8
                         | Type::U16
                         | Type::U32
-                        | Type::USize,
+                        | Type::U64
+                        | Type::USize
+                        | Type::Char,
                     ) => Some(ConstVal::Int(if b { 1 } else { 0 })),
                     (ConstVal::Bool(b), Type::F32 | Type::F64) => {
                         Some(ConstVal::Float(if b { 1.0 } else { 0.0 }))
@@ -1785,6 +1798,7 @@ impl<'a> LlvmGenerator<'a> {
                     }
                 }
                 Literal::Bool(b) => (if *b { "true" } else { "false" }.to_string(), Type::Bool),
+                Literal::Char(c) => ((*c as u32).to_string(), Type::Char),
                 Literal::Str(s) => {
                     let (sym, _len) = self.intern_string(s);
                     (sym, Type::Str)
@@ -2400,6 +2414,14 @@ impl<'a> LlvmGenerator<'a> {
                     let (fmt, _) = self.intern_string("%lld\n");
                     self.emit_line(format!("call i32 (ptr, ...) @printf(ptr {}, i64 {})", fmt, val));
                 }
+                Type::U64 => {
+                    let (fmt, _) = self.intern_string("%llu\n");
+                    self.emit_line(format!("call i32 (ptr, ...) @printf(ptr {}, i64 {})", fmt, val));
+                }
+                Type::Char => {
+                    let (fmt, _) = self.intern_string("%c\n");
+                    self.emit_line(format!("call i32 (ptr, ...) @printf(ptr {}, i32 {})", fmt, val));
+                }
                 Type::USize => {
                     let size_ty = self.layout.size_ty();
                     let fmt_lit = if self.layout.ptr_bits == 32 {
@@ -2481,6 +2503,14 @@ impl<'a> LlvmGenerator<'a> {
                 Type::I64 => {
                     fmt_str.push_str("%lld");
                     printf_args.push(format!("i64 {}", val));
+                }
+                Type::U64 => {
+                    fmt_str.push_str("%llu");
+                    printf_args.push(format!("i64 {}", val));
+                }
+                Type::Char => {
+                    fmt_str.push_str("%c");
+                    printf_args.push(format!("i32 {}", val));
                 }
                 Type::USize => {
                     let size_ty = self.layout.size_ty();
@@ -2636,8 +2666,12 @@ impl<'a> LlvmGenerator<'a> {
                     ("0".to_string(), Type::I64)
                 };
                 let (fmt, coerced, llvm_ty) = if callee == "int_to_string" {
-                    let c = self.coerce_value(&val, &arg_ty, &Type::I64);
-                    ("%lld", c, "i64")
+                    if arg_ty == Type::U64 {
+                        ("%llu", val, "i64")
+                    } else {
+                        let c = self.coerce_value(&val, &arg_ty, &Type::I64);
+                        ("%lld", c, "i64")
+                    }
                 } else {
                     let c = self.coerce_value(&val, &arg_ty, &Type::F64);
                     ("%g", c, "double")
@@ -3001,6 +3035,17 @@ impl<'a> LlvmGenerator<'a> {
                     ));
                     tmp
                 }
+                Literal::Char(c) => {
+                    let sc = self.coerce_value(scrut_val, scrut_ty, &Type::Char);
+                    let tmp = self.next_tmp();
+                    self.emit_line(format!(
+                        "{} = icmp eq i32 {}, {}",
+                        tmp,
+                        sc,
+                        *c as u32
+                    ));
+                    tmp
+                }
                 Literal::Str(s) => {
                     let (sym, _) = self.intern_string(s);
                     let tmp = self.next_tmp();
@@ -3198,6 +3243,16 @@ impl<'a> LlvmGenerator<'a> {
             self.emit_label(&arm_lbl);
             self.scopes.push(HashMap::new());
             self.bind_match_pattern(&scrut_val, &scrut_ty, &arm.pattern, Some(arm.id));
+            if let Some(guard) = &arm.guard {
+                let guard_body_lbl = self.next_label("match.guard.body");
+                let (gv, gt) = self.gen_expr(guard);
+                let gi1 = self.coerce_to_bool(&gv, &gt);
+                self.emit_line(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    gi1, guard_body_lbl, next_lbl
+                ));
+                self.emit_label(&guard_body_lbl);
+            }
             for s in &arm.body {
                 self.gen_stmt(s);
             }
@@ -3206,7 +3261,7 @@ impl<'a> LlvmGenerator<'a> {
                 self.emit_line(format!("br label %{}", merge_lbl));
             }
 
-            if cond == "true" {
+            if cond == "true" && arm.guard.is_none() {
                 self.terminated = true;
                 break;
             }
@@ -3256,6 +3311,16 @@ impl<'a> LlvmGenerator<'a> {
             self.emit_label(&arm_lbl);
             self.scopes.push(HashMap::new());
             self.bind_match_pattern(&scrut_val, &scrut_ty, &arm.pattern, Some(arm.id));
+            if let Some(guard) = &arm.guard {
+                let guard_body_lbl = self.next_label("match.guard.body");
+                let (gv, gt) = self.gen_expr(guard);
+                let gi1 = self.coerce_to_bool(&gv, &gt);
+                self.emit_line(format!(
+                    "br i1 {}, label %{}, label %{}",
+                    gi1, guard_body_lbl, next_lbl
+                ));
+                self.emit_label(&guard_body_lbl);
+            }
             let (av, at) = self.gen_expr(&arm.value);
             if let Some(ref s) = slot {
                 if !self.terminated {
@@ -3268,7 +3333,7 @@ impl<'a> LlvmGenerator<'a> {
                 self.emit_line(format!("br label %{}", merge_lbl));
             }
 
-            if cond == "true" {
+            if cond == "true" && arm.guard.is_none() {
                 self.terminated = true;
                 break;
             }
@@ -3379,6 +3444,14 @@ impl<'a> LlvmGenerator<'a> {
                         Type::I64 => {
                             fmt_str.push_str("%lld");
                             fmt_args.push(format!("i64 {}", val));
+                        }
+                        Type::U64 => {
+                            fmt_str.push_str("%llu");
+                            fmt_args.push(format!("i64 {}", val));
+                        }
+                        Type::Char => {
+                            fmt_str.push_str("%c");
+                            fmt_args.push(format!("i32 {}", val));
                         }
                         Type::USize => {
                             let size_ty = self.layout.size_ty();
@@ -3495,6 +3568,14 @@ impl<'a> LlvmGenerator<'a> {
                     (res, target_ty)
                 } else {
                     (len, target_ty)
+                }
+            } else if target_ty == Type::U64 {
+                if size_ty == "i32" {
+                    let res = self.next_tmp();
+                    self.emit_line(format!("{} = zext i32 {} to i64", res, len));
+                    (res, Type::U64)
+                } else {
+                    (len, Type::U64)
                 }
             } else if size_ty == "i32" {
                 let res = self.next_tmp();
@@ -5160,6 +5241,147 @@ fn main() -> i32 {
         assert!(
             ir.contains("store ptr null, ptr"),
             "missing fat-pointer null env store:\n{}",
+            ir
+        );
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_u64_unsigned_ops_and_format() {
+        let src = r#"
+fn u64_ops(a: u64, b: u64, small: u32) -> u64 {
+    let widened: u64 = small as u64;
+    let q: u64 = a / b;
+    let r: u64 = a % b;
+    let s: u64 = a >> (2 as u64);
+    let _f: f64 = a as f64;
+    let lt: bool = a < b;
+    print(a);
+    let _msg: String = f"v={a}";
+    if lt {
+        return q + r + s + widened;
+    }
+    return a;
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(
+            ir.contains("define i64 @u64_ops(i64 %a, i64 %b, i32 %small)"),
+            "missing u64_ops signature:\n{}",
+            ir
+        );
+        assert!(ir.contains("zext i32 "), "missing zext i32 to i64:\n{}", ir);
+        assert!(ir.contains("udiv i64 "), "missing udiv i64:\n{}", ir);
+        assert!(ir.contains("urem i64 "), "missing urem i64:\n{}", ir);
+        assert!(ir.contains("lshr i64 "), "missing lshr i64:\n{}", ir);
+        assert!(ir.contains("uitofp i64 "), "missing uitofp i64:\n{}", ir);
+        assert!(ir.contains("icmp ult i64 "), "missing icmp ult i64:\n{}", ir);
+        assert!(ir.contains("%llu"), "missing %llu format:\n{}", ir);
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_char_literals_comparisons_and_casts() {
+        let src = r#"
+const LETTER_A: char = 'A';
+
+fn char_ops(c: char, b: u8) -> i32 {
+    let a: char = 'a';
+    let from_b: char = b as char;
+    let lt: bool = c < a;
+    let wide: i64 = c as i64;
+    let code: i32 = from_b as i32;
+    let _acc: i32 = code + (wide as i32);
+    print(LETTER_A);
+    if lt {
+        return 1;
+    }
+    return match c {
+        'A' => 65,
+        'Z' => 90,
+        _ => 0,
+    };
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        assert!(
+            ir.contains("@const.LETTER_A = private constant i32 65"),
+            "missing char const global:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("define i32 @char_ops(i32 %c, i8 %b)"),
+            "missing char_ops signature:\n{}",
+            ir
+        );
+        assert!(ir.contains("zext i8 "), "missing u8 -> char zext:\n{}", ir);
+        assert!(ir.contains("zext i32 "), "missing char -> i64 zext:\n{}", ir);
+        assert!(ir.contains("icmp ult i32 "), "missing icmp ult i32 for char:\n{}", ir);
+        assert!(ir.contains("icmp eq i32 "), "missing char match icmp eq:\n{}", ir);
+        assert!(ir.contains(", 65"), "missing 'A' codepoint 65:\n{}", ir);
+        assert!(ir.contains(", 90"), "missing 'Z' codepoint 90:\n{}", ir);
+        assert!(ir.contains("%c"), "missing %c print format:\n{}", ir);
+        assert!(
+            !ir.contains("; unsupported:"),
+            "unexpected unsupported comment:\n{}",
+            ir
+        );
+    }
+
+    #[test]
+    fn emits_match_guards_branching_to_next_arm() {
+        let src = r#"
+enum Opt {
+    Some(i32),
+    None,
+}
+
+fn stmt_guard(o: Opt, flag: bool) -> i32 {
+    match o {
+        Opt::Some(v) if v > 0 => { return v; },
+        _ if flag => { return 1; },
+        _ => { return 0; },
+    }
+}
+
+fn expr_guard(x: i32, flag: bool) -> i32 {
+    return match x {
+        _ if x > 10 => x,
+        1 if flag => 100,
+        _ => 0,
+    };
+}
+"#;
+        let ir = compile_to_llvm_ir(src, false).expect("compile_to_llvm_ir failed");
+        // Verify guard body labels exist and guard branches fall through to match.next.* on false.
+        let guard_body_count = ir.matches("match.guard.body.").count();
+        assert!(
+            guard_body_count >= 4,
+            "expected at least 4 match.guard.body. occurrences (def + branch) per guard:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("br i1 ") && ir.contains(", label %match.guard.body.") && ir.contains(", label %match.next."),
+            "missing guard conditional branch to match.guard.body.* / match.next.*:\n{}",
+            ir
+        );
+        // Wildcard arm with guard must NOT suppress the subsequent fallback arm returning 0.
+        assert!(
+            ir.contains("ret i32 0"),
+            "fallback arm after guarded wildcard must still be emitted:\n{}",
+            ir
+        );
+        assert!(
+            ir.contains("icmp sgt i32 "),
+            "missing guard comparison icmp sgt i32:\n{}",
             ir
         );
         assert!(

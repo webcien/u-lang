@@ -137,6 +137,7 @@ impl Formatter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ItemKind {
     StringLit,
+    CharLit,
     LineComment,
     BlockComment,
     Comma,
@@ -203,6 +204,18 @@ fn scan_line<'a>(trimmed: &'a str, comment_depth: &mut usize) -> Vec<Item<'a>> {
             let end = scan_block_comment_fragment(trimmed, i + 2, comment_depth);
             items.push(Item {
                 kind: ItemKind::BlockComment,
+                text: &trimmed[i..end],
+                ws_before,
+            });
+            i = end;
+            ws_before = false;
+            continue;
+        }
+
+        if b == b'\'' {
+            let end = scan_char_literal(trimmed, i);
+            items.push(Item {
+                kind: ItemKind::CharLit,
                 text: &trimmed[i..end],
                 ws_before,
             });
@@ -293,6 +306,41 @@ fn scan_block_comment_fragment(s: &str, start: usize, comment_depth: &mut usize)
             *comment_depth -= 1;
             i += 2;
         } else if bytes[i].is_ascii() {
+            i += 1;
+        } else {
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    i
+}
+
+fn scan_char_literal(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    if bytes.get(i) != Some(&b'\'') {
+        return start;
+    }
+    i += 1;
+
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            if b.is_ascii() {
+                i += 1;
+            } else {
+                i += s[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if b == b'\\' {
+            escape = true;
+            i += 1;
+        } else if b == b'\'' {
+            i += 1;
+            break;
+        } else if b.is_ascii() {
             i += 1;
         } else {
             i += s[i..].chars().next().map_or(1, char::len_utf8);
@@ -655,5 +703,38 @@ mod tests {
         let twice = fmt.format(&once);
         assert_eq!(once, "fn demo() {\n\t/*\n\t * note\n\t */\n\tlet x = 1;\n}\n");
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn test_formatter_preserves_char_literals_and_idempotency() {
+        let src = concat!(
+            "fn demo(c: char) {\n",
+            "let comma = ',';\n",
+            "let open = '{';\n",
+            "let close = '}';\n",
+            "let sq = '\\'';\n",
+            "let heart = '\\u{2764}';\n",
+            "if c == ',' || c == '{' {\n",
+            "loop {\n",
+            "break;\n",
+            "}\n",
+            "}\n",
+            "}\n",
+        );
+        let fmt = Formatter::new(FormatterConfig::default());
+        let once = fmt.format(src);
+        let twice = fmt.format(&once);
+        assert_eq!(once, twice);
+        assert!(once.contains("    let comma = ',';\n"));
+        assert!(once.contains("    let open = '{';\n"));
+        assert!(once.contains("    let close = '}';\n"));
+        assert!(once.contains("    let sq = '\\'';\n"));
+        assert!(once.contains("    let heart = '\\u{2764}';\n"));
+        assert!(once.contains("    if c == ',' || c == '{' {\n"));
+        assert!(once.contains("        loop {\n"));
+        assert!(once.contains("            break;\n"));
+        assert!(once.contains("        }\n"));
+        assert!(once.contains("    }\n"));
+        assert!(once.ends_with("}\n"));
     }
 }

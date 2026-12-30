@@ -204,6 +204,7 @@ impl TypeInfo {
 struct LocalBinding {
     ty: Type,
     mutable: bool,
+    let_span: Option<Span>,
 }
 
 #[derive(Debug, Clone)]
@@ -545,11 +546,11 @@ impl TypeChecker {
                         );
                         continue;
                     }
-                    if !(c.ty.is_numeric() || matches!(c.ty, Type::Bool | Type::Str)) {
+                    if !(c.ty.is_numeric() || matches!(c.ty, Type::Bool | Type::Char | Type::Str)) {
                         self.error(
                             "E0301",
                             format!(
-                                "constant '{}' must have type i8, i16, i32, i64, u8, u16, u32, usize, f32, f64, bool, or str (found '{}')",
+                                "constant '{}' must have type i8, i16, i32, i64, u8, u16, u32, u64, usize, f32, f64, bool, char, or str (found '{}')",
                                 c.name, c.ty
                             ),
                             c.span,
@@ -1184,7 +1185,17 @@ impl TypeChecker {
                     val_ty
                 };
                 self.info.var_types.insert(stmt.id, final_ty.clone());
-                self.bind_local(name.clone(), final_ty, *mutable);
+                let let_span = if !*mutable && stmt.span.end >= stmt.span.start + 3 {
+                    Some(Span::new(
+                        stmt.span.start,
+                        stmt.span.start + 3,
+                        stmt.span.line,
+                        stmt.span.column,
+                    ))
+                } else {
+                    None
+                };
+                self.bind_local_with_span(name.clone(), final_ty, *mutable, let_span);
                 false
             }
             StmtKind::LetTuple {
@@ -1284,12 +1295,17 @@ impl TypeChecker {
 
                     for arm in arms {
                         self.enter_scope();
+                        let has_guard = arm.guard.is_some();
                         match &arm.pattern {
                             MatchPattern::Wildcard => {
-                                has_wildcard = true;
+                                if !has_guard {
+                                    has_wildcard = true;
+                                }
                             }
                             MatchPattern::Ident(name) => {
-                                has_wildcard = true;
+                                if !has_guard {
+                                    has_wildcard = true;
+                                }
                                 if name != "_" {
                                     self.bind_local(name.clone(), scr_ty.clone(), false);
                                 }
@@ -1305,13 +1321,19 @@ impl TypeChecker {
                                 );
                             }
                             MatchPattern::Literal(lit) => {
+                                let mut arm_seen_true = seen_true;
+                                let mut arm_seen_false = seen_false;
                                 self.check_literal_pattern(
                                     lit,
                                     &scr_ty,
                                     arm.span,
-                                    &mut seen_true,
-                                    &mut seen_false,
+                                    &mut arm_seen_true,
+                                    &mut arm_seen_false,
                                 );
+                                if !has_guard {
+                                    seen_true = arm_seen_true;
+                                    seen_false = arm_seen_false;
+                                }
                             }
                             MatchPattern::Variant { .. } => {
                                 self.error(
@@ -1321,6 +1343,16 @@ impl TypeChecker {
                                         scr_ty
                                     ),
                                     arm.span,
+                                );
+                            }
+                        }
+                        if let Some(guard) = &arm.guard {
+                            let g_ty = self.check_expr(guard, Some(&Type::Bool), ctx);
+                            if g_ty != Type::Bool {
+                                self.error(
+                                    "E0301",
+                                    format!("match guard must be 'bool', found '{}'", g_ty),
+                                    guard.span,
                                 );
                             }
                         }
@@ -1358,18 +1390,23 @@ impl TypeChecker {
 
                     for arm in arms {
                         self.enter_scope();
+                        let has_guard = arm.guard.is_some();
                         match &arm.pattern {
                             MatchPattern::Wildcard => {
-                                has_wildcard = true;
+                                if !has_guard {
+                                    has_wildcard = true;
+                                }
                             }
                             MatchPattern::Ident(name) => {
-                                has_wildcard = true;
+                                if !has_guard {
+                                    has_wildcard = true;
+                                }
                                 if name != "_" {
                                     self.bind_local(name.clone(), scr_ty.clone(), false);
                                 }
                             }
                             MatchPattern::Tuple(pats) => {
-                                if is_irrefutable_pattern(&arm.pattern) {
+                                if !has_guard && is_irrefutable_pattern(&arm.pattern) {
                                     has_wildcard = true;
                                 }
                                 let mut seen = HashSet::new();
@@ -1393,6 +1430,16 @@ impl TypeChecker {
                                         scr_ty
                                     ),
                                     arm.span,
+                                );
+                            }
+                        }
+                        if let Some(guard) = &arm.guard {
+                            let g_ty = self.check_expr(guard, Some(&Type::Bool), ctx);
+                            if g_ty != Type::Bool {
+                                self.error(
+                                    "E0301",
+                                    format!("match guard must be 'bool', found '{}'", g_ty),
+                                    guard.span,
                                 );
                             }
                         }
@@ -1457,9 +1504,12 @@ impl TypeChecker {
 
                 for arm in arms {
                     self.enter_scope();
+                    let has_guard = arm.guard.is_some();
                     match &arm.pattern {
                         MatchPattern::Wildcard => {
-                            has_wildcard = true;
+                            if !has_guard {
+                                has_wildcard = true;
+                            }
                             self.info
                                 .match_arm_info
                                 .insert(arm.id, (enum_name.clone(), None, None));
@@ -1525,7 +1575,9 @@ impl TypeChecker {
                                     );
                                 }
                                 Some(vinfo) => {
-                                    covered.insert(vinfo.tag);
+                                    if !has_guard {
+                                        covered.insert(vinfo.tag);
+                                    }
                                     let bound_ty = match (&vinfo.payload, binding) {
                                         (Some(pty), Some(bname)) => {
                                             let actual_bty = if is_ref {
@@ -1565,6 +1617,16 @@ impl TypeChecker {
                                     );
                                 }
                             }
+                        }
+                    }
+                    if let Some(guard) = &arm.guard {
+                        let g_ty = self.check_expr(guard, Some(&Type::Bool), ctx);
+                        if g_ty != Type::Bool {
+                            self.error(
+                                "E0301",
+                                format!("match guard must be 'bool', found '{}'", g_ty),
+                                guard.span,
+                            );
                         }
                     }
                     let arm_ret = self.check_block_statements(&arm.body, ctx);
@@ -1807,10 +1869,11 @@ impl TypeChecker {
                         }
                     }
                     if !binding.mutable {
-                        self.error(
-                            "E0308",
+                        self.error_immutable_binding(
                             format!("cannot assign to immutable variable '{}'", name),
                             target.span,
+                            target,
+                            true,
                         );
                     }
                     self.info.expr_types.insert(target.id, binding.ty.clone());
@@ -1852,10 +1915,11 @@ impl TypeChecker {
                     Type::Box(inner) => {
                         // Box deref assignment requires mutable binding on root
                         if !self.place_is_mutable(operand) {
-                            self.error(
-                                "E0308",
+                            self.error_immutable_binding(
                                 "cannot mutate through an immutable Box binding",
                                 target.span,
+                                operand,
+                                false,
                             );
                         }
                         *inner
@@ -1874,30 +1938,33 @@ impl TypeChecker {
             }
             ExprKind::FieldAccess { receiver, field } => {
                 if !self.place_is_mutable(receiver) {
-                    self.error(
-                        "E0308",
+                    self.error_immutable_binding(
                         format!("cannot mutate field '{}' of immutable value", field),
                         target.span,
+                        receiver,
+                        false,
                     );
                 }
                 self.check_expr(target, None, ctx)
             }
             ExprKind::TupleIndex { receiver, index } => {
                 if !self.place_is_mutable(receiver) {
-                    self.error(
-                        "E0308",
+                    self.error_immutable_binding(
                         format!("cannot mutate tuple element '.{}' of immutable value", index),
                         target.span,
+                        receiver,
+                        false,
                     );
                 }
                 self.check_expr(target, None, ctx)
             }
             ExprKind::Index { target: vec_expr, .. } => {
                 if !self.place_is_mutable(vec_expr) {
-                    self.error(
-                        "E0308",
+                    self.error_immutable_binding(
                         "cannot mutate indexed element of an immutable Vec",
                         target.span,
+                        vec_expr,
+                        false,
                     );
                 }
                 self.check_expr(target, None, ctx)
@@ -1954,6 +2021,7 @@ impl TypeChecker {
                                 | Type::U8
                                 | Type::U16
                                 | Type::U32
+                                | Type::U64
                                 | Type::USize
                         )
                     ) {
@@ -1969,6 +2037,7 @@ impl TypeChecker {
                     _ => Type::F64,
                 },
                 Literal::Bool(_) => Type::Bool,
+                Literal::Char(_) => Type::Char,
                 Literal::Str(_) => Type::Str,
                 Literal::Null => Type::Ptr,
             },
@@ -2280,11 +2349,11 @@ impl TypeChecker {
                         Type::Bool
                     }
                     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                        if !l_ty.is_numeric() || l_ty != r_ty {
+                        if !(l_ty.is_numeric() || l_ty == Type::Char) || l_ty != r_ty {
                             self.error(
                                 "E0301",
                                 format!(
-                                    "ordering operator '{}' requires matching numeric types, found '{}' and '{}'",
+                                    "ordering operator '{}' requires matching numeric or char types, found '{}' and '{}'",
                                     op, l_ty, r_ty
                                 ),
                                 expr.span,
@@ -2365,10 +2434,11 @@ impl TypeChecker {
             ExprKind::Borrow { mutable, operand } => {
                 let inner_ty = self.check_expr(operand, None, ctx);
                 if *mutable && !self.place_is_mutable(operand) {
-                    self.error(
-                        "E0308",
+                    self.error_immutable_binding(
                         "cannot take mutable borrow '&mut' of an immutable value",
                         expr.span,
+                        operand,
+                        matches!(operand.kind, ExprKind::Ident(_)),
                     );
                 }
                 Type::Ref {
@@ -2395,6 +2465,8 @@ impl TypeChecker {
                 let src_ty = self.check_expr(inner, None, ctx);
                 let valid = (src_ty.is_numeric() && ty.is_numeric())
                     || (src_ty == Type::Bool && ty.is_integer())
+                    || (src_ty == Type::Char && ty.is_integer())
+                    || (matches!(src_ty, Type::U8 | Type::U32) && *ty == Type::Char)
                     || src_ty == *ty;
                 if !valid {
                     self.error(
@@ -2474,15 +2546,16 @@ impl TypeChecker {
                             let actual = self.check_expr(arg, exp, ctx);
                             if let Some(expected_ty) = exp {
                                 if !self.types_compatible(expected_ty, &actual) {
-                                    self.error(
-                                        "E0301",
+                                    self.report_arg_type_mismatch(
                                         format!(
                                             "argument {} to function value has type {}, expected {}",
                                             i + 1,
                                             actual,
                                             expected_ty
                                         ),
-                                        arg.span,
+                                        arg,
+                                        expected_ty,
+                                        &actual,
                                     );
                                 } else {
                                     self.record_dyn_coercion(arg.id, expected_ty, &actual);
@@ -2702,6 +2775,7 @@ impl TypeChecker {
     ) {
         let ok = match (lit, scr_ty) {
             (Literal::Int(_), t) if t.is_integer() => true,
+            (Literal::Char(_), Type::Char) => true,
             (Literal::Bool(b), Type::Bool) => {
                 if *b {
                     *seen_true = true;
@@ -2740,12 +2814,17 @@ impl TypeChecker {
 
             for arm in arms {
                 self.enter_scope();
+                let has_guard = arm.guard.is_some();
                 match &arm.pattern {
                     MatchPattern::Wildcard => {
-                        has_wildcard = true;
+                        if !has_guard {
+                            has_wildcard = true;
+                        }
                     }
                     MatchPattern::Ident(name) => {
-                        has_wildcard = true;
+                        if !has_guard {
+                            has_wildcard = true;
+                        }
                         if name != "_" {
                             self.bind_local(name.clone(), scr_ty.clone(), false);
                         }
@@ -2761,13 +2840,19 @@ impl TypeChecker {
                         );
                     }
                     MatchPattern::Literal(lit) => {
+                        let mut arm_seen_true = seen_true;
+                        let mut arm_seen_false = seen_false;
                         self.check_literal_pattern(
                             lit,
                             &scr_ty,
                             arm.span,
-                            &mut seen_true,
-                            &mut seen_false,
+                            &mut arm_seen_true,
+                            &mut arm_seen_false,
                         );
+                        if !has_guard {
+                            seen_true = arm_seen_true;
+                            seen_false = arm_seen_false;
+                        }
                     }
                     MatchPattern::Variant { .. } => {
                         self.error(
@@ -2777,6 +2862,16 @@ impl TypeChecker {
                                 scr_ty
                             ),
                             arm.span,
+                        );
+                    }
+                }
+                if let Some(guard) = &arm.guard {
+                    let g_ty = self.check_expr(guard, Some(&Type::Bool), ctx);
+                    if g_ty != Type::Bool {
+                        self.error(
+                            "E0301",
+                            format!("match guard must be 'bool', found '{}'", g_ty),
+                            guard.span,
                         );
                     }
                 }
@@ -2828,18 +2923,23 @@ impl TypeChecker {
 
             for arm in arms {
                 self.enter_scope();
+                let has_guard = arm.guard.is_some();
                 match &arm.pattern {
                     MatchPattern::Wildcard => {
-                        has_wildcard = true;
+                        if !has_guard {
+                            has_wildcard = true;
+                        }
                     }
                     MatchPattern::Ident(name) => {
-                        has_wildcard = true;
+                        if !has_guard {
+                            has_wildcard = true;
+                        }
                         if name != "_" {
                             self.bind_local(name.clone(), scr_ty.clone(), false);
                         }
                     }
                     MatchPattern::Tuple(pats) => {
-                        if is_irrefutable_pattern(&arm.pattern) {
+                        if !has_guard && is_irrefutable_pattern(&arm.pattern) {
                             has_wildcard = true;
                         }
                         let mut seen = HashSet::new();
@@ -2863,6 +2963,16 @@ impl TypeChecker {
                                 scr_ty
                             ),
                             arm.span,
+                        );
+                    }
+                }
+                if let Some(guard) = &arm.guard {
+                    let g_ty = self.check_expr(guard, Some(&Type::Bool), ctx);
+                    if g_ty != Type::Bool {
+                        self.error(
+                            "E0301",
+                            format!("match guard must be 'bool', found '{}'", g_ty),
+                            guard.span,
                         );
                     }
                 }
@@ -2941,9 +3051,12 @@ impl TypeChecker {
 
         for arm in arms {
             self.enter_scope();
+            let has_guard = arm.guard.is_some();
             match &arm.pattern {
                 MatchPattern::Wildcard => {
-                    has_wildcard = true;
+                    if !has_guard {
+                        has_wildcard = true;
+                    }
                     self.info
                         .match_arm_info
                         .insert(arm.id, (enum_name.clone(), None, None));
@@ -3006,7 +3119,9 @@ impl TypeChecker {
                             );
                         }
                         Some(vinfo) => {
-                            covered.insert(vinfo.tag);
+                            if !has_guard {
+                                covered.insert(vinfo.tag);
+                            }
                             let bound_ty = match (&vinfo.payload, binding) {
                                 (Some(pty), Some(bname)) => {
                                     let bty = if is_ref {
@@ -3052,6 +3167,16 @@ impl TypeChecker {
                             );
                         }
                     }
+                }
+            }
+            if let Some(guard) = &arm.guard {
+                let g_ty = self.check_expr(guard, Some(&Type::Bool), ctx);
+                if g_ty != Type::Bool {
+                    self.error(
+                        "E0301",
+                        format!("match guard must be 'bool', found '{}'", g_ty),
+                        guard.span,
+                    );
                 }
             }
             let arm_ty = self.check_expr(&arm.value, unified_ty.as_ref(), ctx);
@@ -3379,8 +3504,7 @@ impl TypeChecker {
                         let actual = self.check_expr(arg, exp, ctx);
                         if let Some(expected_ty) = exp {
                             if !self.types_compatible(expected_ty, &actual) {
-                                self.error(
-                                    "E0301",
+                                self.report_arg_type_mismatch(
                                     format!(
                                         "argument {} to '{}' has type {}, expected {}",
                                         i + 1,
@@ -3388,7 +3512,9 @@ impl TypeChecker {
                                         actual,
                                         expected_ty
                                     ),
-                                    arg.span,
+                                    arg,
+                                    expected_ty,
+                                    &actual,
                                 );
                             } else {
                                 self.record_dyn_coercion(arg.id, expected_ty, &actual);
@@ -3444,9 +3570,11 @@ impl TypeChecker {
                         | Type::U8
                         | Type::U16
                         | Type::U32
+                        | Type::U64
                         | Type::USize
                         | Type::F32
                         | Type::F64
+                        | Type::Char
                         | Type::Ptr
                 ) {
                     self.error(
@@ -3470,8 +3598,8 @@ impl TypeChecker {
                 for a in args {
                     let t = self.check_expr(a, None, ctx);
                     let ok = t.is_numeric()
-                        || matches!(t, Type::Bool | Type::Str | Type::OwnedStr | Type::Ptr)
-                        || matches!(&t, Type::Ref { inner, .. } if inner.is_numeric() || matches!(inner.as_ref(), Type::OwnedStr | Type::Bool));
+                        || matches!(t, Type::Bool | Type::Char | Type::Str | Type::OwnedStr | Type::Ptr)
+                        || matches!(&t, Type::Ref { inner, .. } if inner.is_numeric() || matches!(inner.as_ref(), Type::OwnedStr | Type::Bool | Type::Char));
                     if !ok {
                         self.error(
                             "E0301",
@@ -3540,10 +3668,11 @@ impl TypeChecker {
                     for a in args {
                         let t = self.check_expr(a, Some(&ref_str), ctx);
                         if !self.types_compatible(&ref_str, &t) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("string_concat() expects '&String', found '{}'", t),
-                                a.span,
+                                a,
+                                &ref_str,
+                                &t,
                             );
                         }
                     }
@@ -3560,10 +3689,11 @@ impl TypeChecker {
                     };
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error(
-                            "E0301",
+                        self.report_arg_type_mismatch(
                             format!("string_len() expects '&String', found '{}'", t),
-                            args[0].span,
+                            &args[0],
+                            &ref_str,
+                            &t,
                         );
                     }
                 }
@@ -3579,10 +3709,11 @@ impl TypeChecker {
                     };
                     let t0 = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t0) {
-                        self.error(
-                            "E0301",
+                        self.report_arg_type_mismatch(
                             format!("str_byte_at() expects '&String' as first argument, found '{}'", t0),
-                            args[0].span,
+                            &args[0],
+                            &ref_str,
+                            &t0,
                         );
                     }
                     let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
@@ -3606,10 +3737,11 @@ impl TypeChecker {
                     };
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error(
-                            "E0301",
+                        self.report_arg_type_mismatch(
                             format!("str_utf8_len() expects '&String', found '{}'", t),
-                            args[0].span,
+                            &args[0],
+                            &ref_str,
+                            &t,
                         );
                     }
                 }
@@ -3626,10 +3758,11 @@ impl TypeChecker {
                     for a in args {
                         let t = self.check_expr(a, Some(&ref_str), ctx);
                         if !self.types_compatible(&ref_str, &t) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("string_eq() expects '&String', found '{}'", t),
-                                a.span,
+                                a,
+                                &ref_str,
+                                &t,
                             );
                         }
                     }
@@ -3665,10 +3798,11 @@ impl TypeChecker {
                 } else {
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error(
-                            "E0301",
+                        self.report_arg_type_mismatch(
                             format!("{}() expects '&String', found '{}'", callee, t),
-                            args[0].span,
+                            &args[0],
+                            &ref_str,
+                            &t,
                         );
                     }
                 }
@@ -3684,10 +3818,11 @@ impl TypeChecker {
                 } else {
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error(
-                            "E0301",
+                        self.report_arg_type_mismatch(
                             format!("{}() expects '&String', found '{}'", callee, t),
-                            args[0].span,
+                            &args[0],
+                            &ref_str,
+                            &t,
                         );
                     }
                 }
@@ -3704,10 +3839,11 @@ impl TypeChecker {
                     for a in args {
                         let t = self.check_expr(a, Some(&ref_str), ctx);
                         if !self.types_compatible(&ref_str, &t) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("str_find() expects '&String', found '{}'", t),
-                                a.span,
+                                a,
+                                &ref_str,
+                                &t,
                             );
                         }
                     }
@@ -3725,10 +3861,11 @@ impl TypeChecker {
                     for a in args {
                         let t = self.check_expr(a, Some(&ref_str), ctx);
                         if !self.types_compatible(&ref_str, &t) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("{}() expects '&String', found '{}'", callee, t),
-                                a.span,
+                                a,
+                                &ref_str,
+                                &t,
                             );
                         }
                     }
@@ -3745,10 +3882,11 @@ impl TypeChecker {
                 } else {
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error(
-                            "E0301",
+                        self.report_arg_type_mismatch(
                             format!("io_eprint() expects '&String', found '{}'", t),
-                            args[0].span,
+                            &args[0],
+                            &ref_str,
+                            &t,
                         );
                     }
                 }
@@ -3949,10 +4087,11 @@ impl TypeChecker {
                 } else {
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error(
-                            "E0301",
+                        self.report_arg_type_mismatch(
                             format!("str_parse_f64() expects '&String', found '{}'", t),
-                            args[0].span,
+                            &args[0],
+                            &ref_str,
+                            &t,
                         );
                     }
                 }
@@ -4085,10 +4224,11 @@ impl TypeChecker {
                     for (i, a) in args.iter().enumerate() {
                         let t = self.check_expr(a, Some(&ref_str), ctx);
                         if !self.types_compatible(&ref_str, &t) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("str_replace() arg {} expects '&String', found '{}'", i + 1, t),
-                                a.span,
+                                a,
+                                &ref_str,
+                                &t,
                             );
                         }
                     }
@@ -4105,7 +4245,12 @@ impl TypeChecker {
                 } else {
                     let t0 = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t0) {
-                        self.error("E0301", format!("str_slice() arg 1 expects '&String', found '{}'", t0), args[0].span);
+                        self.report_arg_type_mismatch(
+                            format!("str_slice() arg 1 expects '&String', found '{}'", t0),
+                            &args[0],
+                            &ref_str,
+                            &t0,
+                        );
                     }
                     let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
                     if !t1.is_integer() {
@@ -4128,7 +4273,12 @@ impl TypeChecker {
                 } else {
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error("E0301", format!("str_parse_i64() expects '&String', found '{}'", t), args[0].span);
+                        self.report_arg_type_mismatch(
+                            format!("str_parse_i64() expects '&String', found '{}'", t),
+                            &args[0],
+                            &ref_str,
+                            &t,
+                        );
                     }
                 }
                 return Type::I64;
@@ -4144,7 +4294,12 @@ impl TypeChecker {
                     for a in args {
                         let t = self.check_expr(a, Some(&ref_str), ctx);
                         if !self.types_compatible(&ref_str, &t) {
-                            self.error("E0301", format!("str_split() expects '&String', found '{}'", t), a.span);
+                            self.report_arg_type_mismatch(
+                                format!("str_split() expects '&String', found '{}'", t),
+                                a,
+                                &ref_str,
+                                &t,
+                            );
                         }
                     }
                 }
@@ -4166,7 +4321,12 @@ impl TypeChecker {
                 } else {
                     let t = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t) {
-                        self.error("E0301", format!("proc_exec() expects '&String', found '{}'", t), args[0].span);
+                        self.report_arg_type_mismatch(
+                            format!("proc_exec() expects '&String', found '{}'", t),
+                            &args[0],
+                            &ref_str,
+                            &t,
+                        );
                     }
                 }
                 return Type::I32;
@@ -4192,7 +4352,12 @@ impl TypeChecker {
                 } else {
                     let t0 = self.check_expr(&args[0], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t0) {
-                        self.error("E0301", format!("{}() arg 1 expects '&String', found '{}'", callee, t0), args[0].span);
+                        self.report_arg_type_mismatch(
+                            format!("{}() arg 1 expects '&String', found '{}'", callee, t0),
+                            &args[0],
+                            &ref_str,
+                            &t0,
+                        );
                     }
                     let t1 = self.check_expr(&args[1], Some(&Type::I32), ctx);
                     if !t1.is_integer() {
@@ -4237,7 +4402,12 @@ impl TypeChecker {
                     }
                     let t1 = self.check_expr(&args[1], Some(&ref_str), ctx);
                     if !self.types_compatible(&ref_str, &t1) {
-                        self.error("E0301", format!("net_tcp_write() arg 2 expects '&String', found '{}'", t1), args[1].span);
+                        self.report_arg_type_mismatch(
+                            format!("net_tcp_write() arg 2 expects '&String', found '{}'", t1),
+                            &args[1],
+                            &ref_str,
+                            &t1,
+                        );
                     }
                 }
                 return Type::I64;
@@ -4340,8 +4510,7 @@ impl TypeChecker {
                 let compat = self.types_compatible(exp, &actual)
                     || (sig.is_extern && *exp == Type::Ptr && actual == Type::Str);
                 if !compat {
-                    self.error(
-                        "E0301",
+                    self.report_arg_type_mismatch(
                         format!(
                             "argument {} to '{}' has type {}, expected {}",
                             i + 1,
@@ -4349,7 +4518,9 @@ impl TypeChecker {
                             actual,
                             exp
                         ),
-                        arg.span,
+                        arg,
+                        exp,
+                        &actual,
                     );
                 } else {
                     self.record_dyn_coercion(arg.id, exp, &actual);
@@ -4453,10 +4624,11 @@ impl TypeChecker {
                 }
             };
             if is_mut && !self.place_is_mutable(receiver) {
-                self.error(
-                    "E0308",
+                self.error_immutable_binding(
                     format!("cannot call mutable method 'Vec::{}' on immutable binding", method),
                     span,
+                    receiver,
+                    false,
                 );
             }
             self.info.method_resolutions.insert(
@@ -4506,10 +4678,11 @@ impl TypeChecker {
                     } else {
                         let ak = self.check_expr(&args[0], Some(&ref_key), ctx);
                         if !self.types_compatible(&ref_key, &ak) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("HashMap::contains_key() expected {}, found {}", ref_key, ak),
-                                args[0].span,
+                                &args[0],
+                                &ref_key,
+                                &ak,
                             );
                         }
                     }
@@ -4522,10 +4695,11 @@ impl TypeChecker {
                         let ak = self.check_expr(&args[0], Some(&ref_key), ctx);
                         let ad = self.check_expr(&args[1], Some(&val_type), ctx);
                         if !self.types_compatible(&ref_key, &ak) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("HashMap::get_or() key expected {}, found {}", ref_key, ak),
-                                args[0].span,
+                                &args[0],
+                                &ref_key,
+                                &ak,
                             );
                         }
                         if !self.types_compatible(&val_type, &ad) {
@@ -4544,10 +4718,11 @@ impl TypeChecker {
                     } else {
                         let ak = self.check_expr(&args[0], Some(&ref_key), ctx);
                         if !self.types_compatible(&ref_key, &ak) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!("HashMap::remove() expected {}, found {}", ref_key, ak),
-                                args[0].span,
+                                &args[0],
+                                &ref_key,
+                                &ak,
                             );
                         }
                     }
@@ -4593,10 +4768,11 @@ impl TypeChecker {
                 }
             };
             if is_mut && !self.place_is_mutable(receiver) {
-                self.error(
-                    "E0308",
+                self.error_immutable_binding(
                     format!("cannot call mutable method 'HashMap::{}' on immutable binding", method),
                     span,
+                    receiver,
+                    false,
                 );
             }
             self.info.method_resolutions.insert(
@@ -4684,8 +4860,7 @@ impl TypeChecker {
                     let actual = self.check_expr(arg, exp, ctx);
                     if let Some(expected_ty) = exp {
                         if !self.types_compatible(expected_ty, &actual) {
-                            self.error(
-                                "E0301",
+                            self.report_arg_type_mismatch(
                                 format!(
                                     "argument {} to '{}.{}' has type {}, expected {}",
                                     i + 1,
@@ -4694,7 +4869,9 @@ impl TypeChecker {
                                     actual,
                                     expected_ty
                                 ),
-                                arg.span,
+                                arg,
+                                expected_ty,
+                                &actual,
                             );
                         } else {
                             self.record_dyn_coercion(arg.id, expected_ty, &actual);
@@ -4768,8 +4945,7 @@ impl TypeChecker {
                                     let actual = self.check_expr(arg, exp, ctx);
                                     if let Some(expected_ty) = exp {
                                         if !self.types_compatible(expected_ty, &actual) {
-                                            self.error(
-                                                "E0301",
+                                            self.report_arg_type_mismatch(
                                                 format!(
                                                     "argument {} to '{}.{}' has type {}, expected {}",
                                                     i + 1,
@@ -4778,7 +4954,9 @@ impl TypeChecker {
                                                     actual,
                                                     expected_ty
                                                 ),
-                                                arg.span,
+                                                arg,
+                                                expected_ty,
+                                                &actual,
                                             );
                                         } else {
                                             self.record_dyn_coercion(arg.id, expected_ty, &actual);
@@ -4811,13 +4989,14 @@ impl TypeChecker {
 
         // Check `&mut self` mutability on non-actor receivers
         if !is_actor && minfo.self_is_mut() && !self.place_is_mutable(receiver) {
-            self.error(
-                "E0308",
+            self.error_immutable_binding(
                 format!(
                     "cannot call mutable method '{}' on immutable value",
                     method
                 ),
                 span,
+                receiver,
+                false,
             );
         }
 
@@ -4841,8 +5020,7 @@ impl TypeChecker {
             let actual = self.check_expr(arg, exp, ctx);
             if let Some(expected_ty) = exp {
                 if !self.types_compatible(expected_ty, &actual) {
-                    self.error(
-                        "E0301",
+                    self.report_arg_type_mismatch(
                         format!(
                             "argument {} to '{}.{}' has type {}, expected {}",
                             i + 1,
@@ -4851,7 +5029,9 @@ impl TypeChecker {
                             actual,
                             expected_ty
                         ),
-                        arg.span,
+                        arg,
+                        expected_ty,
+                        &actual,
                     );
                 } else {
                     self.record_dyn_coercion(arg.id, expected_ty, &actual);
@@ -5034,7 +5214,7 @@ impl TypeChecker {
     fn is_formattable_type(&self, ty: &Type) -> bool {
         match ty {
             t if t.is_numeric() => true,
-            Type::Bool | Type::Str | Type::OwnedStr => true,
+            Type::Bool | Type::Char | Type::Str | Type::OwnedStr => true,
             Type::Ref { inner, .. } => **inner == Type::OwnedStr,
             Type::Tuple(elems) => elems.iter().all(|e| self.is_formattable_type(e)),
             _ => false,
@@ -5126,8 +5306,25 @@ impl TypeChecker {
     }
 
     fn bind_local(&mut self, name: String, ty: Type, mutable: bool) {
+        self.bind_local_with_span(name, ty, mutable, None);
+    }
+
+    fn bind_local_with_span(
+        &mut self,
+        name: String,
+        ty: Type,
+        mutable: bool,
+        let_span: Option<Span>,
+    ) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, LocalBinding { ty, mutable });
+            scope.insert(
+                name,
+                LocalBinding {
+                    ty,
+                    mutable,
+                    let_span,
+                },
+            );
         }
     }
 
@@ -5164,6 +5361,101 @@ impl TypeChecker {
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic::error(code, msg, Some(span)));
     }
+
+    fn immutable_let_span(
+        &self,
+        expr: &Expression,
+        through_ref_ok: bool,
+    ) -> Option<(String, Span)> {
+        match &expr.kind {
+            ExprKind::Ident(name) => self.lookup_local(name).and_then(|b| {
+                if b.mutable || matches!(b.ty, Type::Ref { mutable: true, .. }) {
+                    return None;
+                }
+                if !through_ref_ok && matches!(b.ty, Type::Ref { mutable: false, .. }) {
+                    return None;
+                }
+                b.let_span.map(|sp| (name.clone(), sp))
+            }),
+            ExprKind::FieldAccess { receiver, .. } => self.immutable_let_span(receiver, false),
+            ExprKind::TupleIndex { receiver, .. } => self.immutable_let_span(receiver, false),
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                if matches!(self.info.expr_types.get(&operand.id), Some(Type::Box(_))) {
+                    self.immutable_let_span(operand, false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn error_immutable_binding(
+        &mut self,
+        msg: impl Into<String>,
+        span: Span,
+        place: &Expression,
+        through_ref_ok: bool,
+    ) {
+        let mut diag = Diagnostic::error("E0308", msg, Some(span));
+        if let Some((var_name, let_span)) = self.immutable_let_span(place, through_ref_ok) {
+            diag = diag.with_suggestion(SuggestedEdit {
+                span: let_span,
+                replacement: "var".to_string(),
+                description: format!("change 'let {}' to 'var {}'", var_name, var_name),
+            });
+        }
+        self.diagnostics.push(diag);
+    }
+
+    fn report_arg_type_mismatch(
+        &mut self,
+        msg: impl Into<String>,
+        arg: &Expression,
+        expected: &Type,
+        actual: &Type,
+    ) {
+        let mut diag = Diagnostic::error("E0301", msg, Some(arg.span));
+        if is_borrowable_place(arg) && arg.span.start < arg.span.end {
+            if let Type::Ref { mutable, inner } = expected {
+                if **inner == *actual && !matches!(inner.as_ref(), Type::DynTrait(_)) {
+                    let insert_span = Span::new(
+                        arg.span.start,
+                        arg.span.start,
+                        arg.span.line,
+                        arg.span.column,
+                    );
+                    if !*mutable {
+                        diag = diag.with_suggestion(SuggestedEdit {
+                            span: insert_span,
+                            replacement: "&".to_string(),
+                            description: "borrow argument with '&'".to_string(),
+                        });
+                    } else if self.place_is_mutable(arg) {
+                        diag = diag.with_suggestion(SuggestedEdit {
+                            span: insert_span,
+                            replacement: "&mut ".to_string(),
+                            description: "borrow argument mutably with '&mut'".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        self.diagnostics.push(diag);
+    }
+}
+
+fn is_borrowable_place(expr: &Expression) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Ident(_)
+            | ExprKind::FieldAccess { .. }
+            | ExprKind::TupleIndex { .. }
+            | ExprKind::Index { .. }
+    )
 }
 
 fn type_mentions_self(ty: &Type) -> bool {
@@ -5194,7 +5486,7 @@ fn capture_slot_bytes(ty: &Type) -> usize {
 
 pub(crate) fn is_literal_match_type(ty: &Type) -> bool {
     ty.is_integer()
-        || matches!(ty, Type::Bool | Type::Str | Type::OwnedStr)
+        || matches!(ty, Type::Bool | Type::Char | Type::Str | Type::OwnedStr)
         || matches!(ty, Type::Ref { inner, .. } if **inner == Type::OwnedStr)
 }
 
@@ -5387,5 +5679,204 @@ mod tests {
                 "expected {code} for `{bad}`, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_e0308_suggests_var_for_immutable_bindings() {
+        for src in [
+            "fn main() { let x = 1; x = 2; }",
+            "type Point { x: i32 } fn main() { let p = Point { x: 1 }; p.x = 2; }",
+            "fn main() { let v = vec_new<i32>(); v.push(1); }",
+            "fn main() { let x = 1; let r = &mut x; print(*r); }",
+            "type Counter { n: i32 } impl Counter { fn inc(&mut self) { self.n = self.n + 1; } } fn main() { let c = Counter { n: 0 }; c.inc(); }",
+        ] {
+            let err = check_src(src).expect_err(&format!("expected E0308 for `{src}`"));
+            let diag = err
+                .iter()
+                .find(|d| d.code == "E0308")
+                .unwrap_or_else(|| panic!("expected E0308 for `{src}`, got {err:?}"));
+            assert_eq!(
+                diag.suggestions.len(),
+                1,
+                "expected 1 suggestion for `{src}`, got {diag:?}"
+            );
+            let fixed =
+                crate::diagnostics::apply_suggested_edits(src, &diag.suggestions).unwrap();
+            assert!(
+                check_src(&fixed).is_ok(),
+                "expected fixed source `{fixed}` to type-check, got {:?}",
+                check_src(&fixed).err()
+            );
+        }
+
+        // Parameters and immutable reference targets must NOT suggest `let -> var`.
+        for src in [
+            "fn f(x: i32) { x = 2; } fn main() {}",
+            "type Point { x: i32 } fn f(p: &Point) { p.x = 2; } fn main() {}",
+            "type Point { x: i32 } fn main() { let p = Point { x: 1 }; let r = &p; r.x = 2; }",
+        ] {
+            let err = check_src(src).expect_err(&format!("expected E0308 for `{src}`"));
+            let diag = err
+                .iter()
+                .find(|d| d.code == "E0308")
+                .unwrap_or_else(|| panic!("expected E0308 for `{src}`, got {err:?}"));
+            assert!(
+                diag.suggestions.is_empty(),
+                "unexpected suggestion for `{src}`: {diag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_e0301_suggests_borrow_for_ref_args() {
+        for src in [
+            "fn main() { let s = string_from(\"hi\"); let n = string_len(s); print(n); }",
+            "fn main() { let a = string_from(\"a\"); let b = string_from(\"b\"); let eq = string_eq(a, b); print(eq); }",
+            "fn take(x: &i32) { print(*x); } fn main() { let n = 5; take(n); }",
+            "fn inc(x: &mut i32) { *x = *x + 1; } fn main() { var n = 5; inc(n); }",
+            "fn has(m: &HashMap<String, i32>, k: String) -> bool { return m.contains_key(k); } fn main() {}",
+        ] {
+            let err = check_src(src).expect_err(&format!("expected E0301 for `{src}`"));
+            let edits: Vec<SuggestedEdit> = err
+                .iter()
+                .filter(|d| d.code == "E0301")
+                .flat_map(|d| d.suggestions.iter().cloned())
+                .collect();
+            assert!(!edits.is_empty(), "expected suggestion for `{src}`, got {err:?}");
+            let fixed = crate::diagnostics::apply_suggested_edits(src, &edits).unwrap();
+            assert!(
+                check_src(&fixed).is_ok(),
+                "expected fixed source `{fixed}` to type-check, got {:?}",
+                check_src(&fixed).err()
+            );
+        }
+
+        // Non-place literals and immutable `&mut` args must NOT get false suggestions.
+        for src in [
+            "fn main() { let n = string_len(\"hi\"); print(n); }",
+            "fn inc(x: &mut i32) { *x = *x + 1; } fn main() { let n = 5; inc(n); }",
+        ] {
+            let err = check_src(src).expect_err(&format!("expected E0301 for `{src}`"));
+            let edits: Vec<SuggestedEdit> = err
+                .iter()
+                .filter(|d| d.code == "E0301")
+                .flat_map(|d| d.suggestions.iter().cloned())
+                .collect();
+            assert!(
+                edits.is_empty(),
+                "unexpected suggestion for `{src}`: {edits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_loop_while_let_and_match_guards() {
+        let valid = r#"
+            enum Opt { Some(i32), None }
+            fn classify(o: Opt, n: i32) -> i32 {
+                var acc: i32 = 0;
+                loop {
+                    acc = acc + 1;
+                    break;
+                }
+                while let Opt::Some(v) = o {
+                    acc = acc + v;
+                    break;
+                }
+                match o {
+                    Opt::Some(v) if v > 10 => { return v; },
+                    Opt::Some(v) => { return v + acc; },
+                    Opt::None => { return 0; },
+                }
+            }
+            fn classify_expr(n: i32) -> i32 {
+                return match n {
+                    _ if n < 0 => -1,
+                    0 => 0,
+                    _ => 1,
+                };
+            }
+        "#;
+        assert!(check_src(valid).is_ok(), "got {:?}", check_src(valid).err());
+
+        // Non-bool guard must fail with E0301
+        let bad_guard = r#"
+            fn f(n: i32) -> i32 {
+                return match n {
+                    _ if n + 1 => 1,
+                    _ => 0,
+                };
+            }
+        "#;
+        let errs = check_src(bad_guard).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E0301"), "got {errs:?}");
+
+        // Guarded wildcard does NOT satisfy exhaustiveness (E0320)
+        let non_exhaustive = r#"
+            fn f(b: bool) -> i32 {
+                return match b {
+                    true if false => 1,
+                    false => 0,
+                };
+            }
+        "#;
+        let errs = check_src(non_exhaustive).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E0320"), "got {errs:?}");
+
+        // Guarded enum variant does NOT satisfy exhaustiveness (E0320)
+        let non_exhaustive_enum = r#"
+            enum E { A, B }
+            fn f(e: E) -> i32 {
+                return match e {
+                    E::A if true => 1,
+                    E::B => 2,
+                };
+            }
+        "#;
+        let errs = check_src(non_exhaustive_enum).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E0320"), "got {errs:?}");
+    }
+
+    #[test]
+    fn test_u64_and_char_types() {
+        let src = r#"
+            const MAX_TAG: u64 = 42;
+            const SEP: char = ',';
+            fn main() {
+                let a: u64 = 10;
+                let b: u64 = a + MAX_TAG;
+                print(b);
+                let mut m_u64 = hashmap_new<u64, i32>();
+                m_u64.insert(b, 1);
+
+                let c: char = 'a';
+                let d: char = '\n';
+                let eq = c == SEP;
+                let ord = c < 'z';
+                let code_u32 = c as u32;
+                let code_i32 = c as i32;
+                let code_i64 = c as i64;
+                let code_u64 = c as u64;
+                let code_u8 = c as u8;
+                let back1 = code_u32 as char;
+                let back2 = code_u8 as char;
+                print(c);
+                print(back1);
+                print(back2);
+                print(eq);
+                print(ord);
+                let s = f"char={c}";
+                print(s);
+                let mut m_char = hashmap_new<char, i32>();
+                m_char.insert(c, code_i32 + (code_i64 as i32) + (code_u64 as i32));
+                print(m_char.len() + m_u64.len());
+                let k = match d {
+                    '\n' => 1,
+                    _ => 0,
+                };
+                print(k);
+            }
+        "#;
+        assert!(check_src(src).is_ok(), "got {:?}", check_src(src).err());
     }
 }

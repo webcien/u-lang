@@ -39,8 +39,16 @@ pub struct DropPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InitState {
     Owned,
-    Moved { at: Span, reason: String },
-    MaybeMoved { at: Span, reason: String },
+    Moved {
+        at: Span,
+        reason: String,
+        clone_at: Option<Span>,
+    },
+    MaybeMoved {
+        at: Span,
+        reason: String,
+        clone_at: Option<Span>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +90,7 @@ struct VarState {
     decl_depth: usize,
     is_param: bool,
     is_actor_state: bool,
+    let_span: Option<Span>,
     init: InitState,
     moved_fields: HashMap<String, InitState>,
     borrows: Vec<BorrowEntry>,
@@ -157,7 +166,7 @@ impl FlowState {
         is_param: bool,
         borrows_from: Vec<BorrowOrigin>,
     ) {
-        self.bind_with_actor(name, ty, mutable, is_param, false, borrows_from);
+        self.bind_with_span(name, ty, mutable, is_param, false, None, borrows_from);
     }
 
     fn bind_with_actor(
@@ -167,6 +176,19 @@ impl FlowState {
         mutable: bool,
         is_param: bool,
         is_actor_state: bool,
+        borrows_from: Vec<BorrowOrigin>,
+    ) {
+        self.bind_with_span(name, ty, mutable, is_param, is_actor_state, None, borrows_from);
+    }
+
+    fn bind_with_span(
+        &mut self,
+        name: String,
+        ty: Type,
+        mutable: bool,
+        is_param: bool,
+        is_actor_state: bool,
+        let_span: Option<Span>,
         borrows_from: Vec<BorrowOrigin>,
     ) {
         let depth = self.scopes.len();
@@ -182,6 +204,7 @@ impl FlowState {
                     decl_depth: depth,
                     is_param,
                     is_actor_state,
+                    let_span,
                     init: InitState::Owned,
                     moved_fields: HashMap::new(),
                     borrows: Vec::new(),
@@ -312,16 +335,53 @@ impl FlowState {
 fn join_init(a: &InitState, b: &InitState) -> InitState {
     match (a, b) {
         (InitState::Owned, InitState::Owned) => InitState::Owned,
-        (InitState::Moved { at, reason }, InitState::Moved { .. }) => InitState::Moved {
+        (
+            InitState::Moved {
+                at,
+                reason,
+                clone_at,
+            },
+            InitState::Moved { .. },
+        ) => InitState::Moved {
             at: *at,
             reason: reason.clone(),
+            clone_at: *clone_at,
         },
-        (InitState::Owned, InitState::Moved { at, reason })
-        | (InitState::Moved { at, reason }, InitState::Owned)
-        | (InitState::MaybeMoved { at, reason }, _)
-        | (_, InitState::MaybeMoved { at, reason }) => InitState::MaybeMoved {
+        (
+            InitState::Owned,
+            InitState::Moved {
+                at,
+                reason,
+                clone_at,
+            },
+        )
+        | (
+            InitState::Moved {
+                at,
+                reason,
+                clone_at,
+            },
+            InitState::Owned,
+        )
+        | (
+            InitState::MaybeMoved {
+                at,
+                reason,
+                clone_at,
+            },
+            _,
+        )
+        | (
+            _,
+            InitState::MaybeMoved {
+                at,
+                reason,
+                clone_at,
+            },
+        ) => InitState::MaybeMoved {
             at: *at,
             reason: reason.clone(),
+            clone_at: *clone_at,
         },
     }
 }
@@ -847,7 +907,17 @@ impl<'a> OwnershipChecker<'a> {
                 // Track if initializer creates a named borrow (`let r = &x;` / `let r = &mut x;`)
                 let borrows_from = self.check_expr_for_binding(value, name, state, record_plan);
                 state.release_temp_borrows();
-                state.bind(name.clone(), ty, *mutable, false, borrows_from);
+                let let_span = if !*mutable && stmt.span.end >= stmt.span.start + 3 {
+                    Some(Span::new(
+                        stmt.span.start,
+                        stmt.span.start + 3,
+                        stmt.span.line,
+                        stmt.span.column,
+                    ))
+                } else {
+                    None
+                };
+                state.bind_with_span(name.clone(), ty, *mutable, false, false, let_span, borrows_from);
                 false
             }
             StmtKind::LetTuple {
@@ -879,11 +949,11 @@ impl<'a> OwnershipChecker<'a> {
                     ExprKind::Ident(var_name) => {
                         if let Some(vs) = state.lookup(var_name).cloned() {
                             if !vs.mutable {
-                                self.error_with_hint(
-                                    "E0406",
+                                self.error_immutable_e0406(
                                     format!("cannot assign to immutable variable '{}'", var_name),
                                     stmt.span,
-                                    format!("declare '{}' as mutable using 'var' instead of 'let'", var_name),
+                                    var_name,
+                                    &vs,
                                 );
                             }
                             if let Some(borrow) = vs.borrows.first() {
@@ -1057,6 +1127,10 @@ impl<'a> OwnershipChecker<'a> {
                     let mut arm_state = state.clone();
                     arm_state.enter_scope();
                     self.bind_match_pattern_ownership(&arm.pattern, &scr_ty, arm.id, &mut arm_state);
+                    if let Some(guard) = &arm.guard {
+                        self.check_expr(guard, false, &mut arm_state, record_plan);
+                        arm_state.release_temp_borrows();
+                    }
                     let arm_div = self.check_stmts(&arm.body, &mut arm_state, record_plan);
                     let arm_drops = arm_state.exit_scope(self.type_info);
                     if record_plan {
@@ -1812,14 +1886,11 @@ impl<'a> OwnershipChecker<'a> {
 
         if mutable {
             if !vs.mutable {
-                self.error_with_hint(
-                    "E0406",
+                self.error_immutable_e0406(
                     format!("cannot borrow immutable variable '{}' as mutable", target_name),
                     span,
-                    format!(
-                        "declare '{}' as mutable using 'var' instead of 'let'",
-                        target_name
-                    ),
+                    target_name,
+                    &vs,
                 );
             }
             if let Some(borrow) = vs.borrows.first() {
@@ -1865,32 +1936,44 @@ impl<'a> OwnershipChecker<'a> {
     fn ensure_whole_owned(&mut self, name: &str, vs: &VarState, span: Span) -> bool {
         match &vs.init {
             InitState::Owned => true,
-            InitState::Moved { at, reason } => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E0401",
-                        format!("use of moved value '{}'", name),
-                        Some(span),
-                    )
-                    .with_hint(format!(
-                        "value was moved at line {} ({}); consider using '.clone()' or borrowing with '&{}'",
-                        at.line, reason, name
-                    )),
-                );
+            InitState::Moved {
+                at,
+                reason,
+                clone_at,
+            } => {
+                let mut diag = Diagnostic::error(
+                    "E0401",
+                    format!("use of moved value '{}'", name),
+                    Some(span),
+                )
+                .with_hint(format!(
+                    "value was moved at line {} ({}); consider using '.clone()' or borrowing with '&{}'",
+                    at.line, reason, name
+                ));
+                if let Some(sp) = clone_at {
+                    diag = diag.with_suggestion(clone_edit_at(*sp));
+                }
+                self.diagnostics.push(diag);
                 false
             }
-            InitState::MaybeMoved { at, reason } => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E0402",
-                        format!("use of possibly-moved value '{}'", name),
-                        Some(span),
-                    )
-                    .with_hint(format!(
-                        "value may have been moved at line {} ({})",
-                        at.line, reason
-                    )),
-                );
+            InitState::MaybeMoved {
+                at,
+                reason,
+                clone_at,
+            } => {
+                let mut diag = Diagnostic::error(
+                    "E0402",
+                    format!("use of possibly-moved value '{}'", name),
+                    Some(span),
+                )
+                .with_hint(format!(
+                    "value may have been moved at line {} ({})",
+                    at.line, reason
+                ));
+                if let Some(sp) = clone_at {
+                    diag = diag.with_suggestion(clone_edit_at(*sp));
+                }
+                self.diagnostics.push(diag);
                 false
             }
         }
@@ -1908,32 +1991,44 @@ impl<'a> OwnershipChecker<'a> {
         }
         match vs.moved_fields.get(field_key) {
             None | Some(InitState::Owned) => true,
-            Some(InitState::Moved { at, reason }) => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E0401",
-                        format!("use of moved value '{}.{}'", name, field_key),
-                        Some(span),
-                    )
-                    .with_hint(format!(
-                        "field was moved at line {} ({}); re-initialize '{}.{}' or use '.clone()'",
-                        at.line, reason, name, field_key
-                    )),
-                );
+            Some(InitState::Moved {
+                at,
+                reason,
+                clone_at,
+            }) => {
+                let mut diag = Diagnostic::error(
+                    "E0401",
+                    format!("use of moved value '{}.{}'", name, field_key),
+                    Some(span),
+                )
+                .with_hint(format!(
+                    "field was moved at line {} ({}); re-initialize '{}.{}' or use '.clone()'",
+                    at.line, reason, name, field_key
+                ));
+                if let Some(sp) = clone_at {
+                    diag = diag.with_suggestion(clone_edit_at(*sp));
+                }
+                self.diagnostics.push(diag);
                 false
             }
-            Some(InitState::MaybeMoved { at, reason }) => {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E0402",
-                        format!("use of possibly-moved value '{}.{}'", name, field_key),
-                        Some(span),
-                    )
-                    .with_hint(format!(
-                        "field may have been moved at line {} ({}); re-initialize '{}.{}' before using it",
-                        at.line, reason, name, field_key
-                    )),
-                );
+            Some(InitState::MaybeMoved {
+                at,
+                reason,
+                clone_at,
+            }) => {
+                let mut diag = Diagnostic::error(
+                    "E0402",
+                    format!("use of possibly-moved value '{}.{}'", name, field_key),
+                    Some(span),
+                )
+                .with_hint(format!(
+                    "field may have been moved at line {} ({}); re-initialize '{}.{}' before using it",
+                    at.line, reason, name, field_key
+                ));
+                if let Some(sp) = clone_at {
+                    diag = diag.with_suggestion(clone_edit_at(*sp));
+                }
+                self.diagnostics.push(diag);
                 false
             }
         }
@@ -1970,13 +2065,26 @@ impl<'a> OwnershipChecker<'a> {
             };
             let field_list: Vec<&str> = moved_keys.iter().map(|(k, _)| k.as_str()).collect();
             let fields_str = field_list.join(", ");
-            self.diagnostics.push(
-                Diagnostic::error(code, format!("{} '{}'", msg_prefix, name), Some(span))
-                    .with_hint(format!(
-                        "field(s) {} moved at line {}; re-initialize them before using '{}' as a whole",
-                        fields_str, first_at.line, name
-                    )),
-            );
+            let mut diag = Diagnostic::error(code, format!("{} '{}'", msg_prefix, name), Some(span))
+                .with_hint(format!(
+                    "field(s) {} moved at line {}; re-initialize them before using '{}' as a whole",
+                    fields_str, first_at.line, name
+                ));
+            let mut seen_clone_ends = HashSet::new();
+            for (_, st) in &moved_keys {
+                let clone_at = match st {
+                    InitState::Moved { clone_at, .. } | InitState::MaybeMoved { clone_at, .. } => {
+                        *clone_at
+                    }
+                    InitState::Owned => None,
+                };
+                if let Some(sp) = clone_at {
+                    if seen_clone_ends.insert(sp.end) {
+                        diag = diag.with_suggestion(clone_edit_at(sp));
+                    }
+                }
+            }
+            self.diagnostics.push(diag);
             return false;
         }
         true
@@ -2033,11 +2141,19 @@ impl<'a> OwnershipChecker<'a> {
                                 return;
                             }
                             if let Some(vmut) = state.lookup_mut(var_name) {
+                                let clone_at = if expr.span.start < expr.span.end
+                                    && is_cloneable_type(&fty, self.type_info)
+                                {
+                                    Some(expr.span)
+                                } else {
+                                    None
+                                };
                                 vmut.moved_fields.insert(
                                     field_key.clone(),
                                     InitState::Moved {
                                         at: expr.span,
                                         reason: "partial move".to_string(),
+                                        clone_at,
                                     },
                                 );
                             }
@@ -2055,26 +2171,46 @@ impl<'a> OwnershipChecker<'a> {
                 }
             }
 
+            let clone_ok =
+                expr.span.start < expr.span.end && is_cloneable_type(&fty, self.type_info);
             if is_tuple {
-                self.error_with_hint(
+                let mut diag = Diagnostic::error(
                     "E0409",
                     format!(
                         "cannot partially move non-Copy tuple element of type '{}'; use '.clone()' or borrow '&'",
                         fty
                     ),
-                    expr.span,
+                    Some(expr.span),
+                )
+                .with_hint(
                     "destructure the tuple with 'let (a, _) = tuple;', or use '.clone()' / borrow '&tuple.0'",
                 );
+                if clone_ok {
+                    diag = diag.with_suggestion(clone_postfix_edit(
+                        expr.span,
+                        "clone tuple element instead of moving",
+                    ));
+                }
+                self.diagnostics.push(diag);
             } else {
-                self.error_with_hint(
+                let mut diag = Diagnostic::error(
                     "E0409",
                     format!(
                         "cannot partially move non-Copy field of type '{}'; use '.clone()' or borrow '&'",
                         fty
                     ),
-                    expr.span,
+                    Some(expr.span),
+                )
+                .with_hint(
                     "use '.clone()' to get an owned copy or borrow the field with '&s.field'",
                 );
+                if clone_ok {
+                    diag = diag.with_suggestion(clone_postfix_edit(
+                        expr.span,
+                        "clone field instead of moving",
+                    ));
+                }
+                self.diagnostics.push(diag);
             }
         }
 
@@ -2145,10 +2281,18 @@ impl<'a> OwnershipChecker<'a> {
                         );
                         return;
                     }
+                    let clone_at = if expr.span.start < expr.span.end
+                        && is_cloneable_type(&vs.ty, self.type_info)
+                    {
+                        Some(expr.span)
+                    } else {
+                        None
+                    };
                     if let Some(vmut) = state.lookup_mut(name) {
                         vmut.init = InitState::Moved {
                             at: expr.span,
                             reason: format!("moved '{}'", name),
+                            clone_at,
                         };
                     }
                     if record_plan {
@@ -2218,6 +2362,10 @@ impl<'a> OwnershipChecker<'a> {
                     let mut arm_state = state.clone();
                     arm_state.enter_scope();
                     self.bind_match_pattern_ownership(&arm.pattern, &scr_ty, arm.id, &mut arm_state);
+                    if let Some(guard) = &arm.guard {
+                        self.check_expr(guard, false, &mut arm_state, record_plan);
+                        arm_state.release_temp_borrows();
+                    }
                     self.check_expr(&arm.value, true, &mut arm_state, record_plan);
                     arm_state.release_temp_borrows();
                     let arm_drops = arm_state.exit_scope(self.type_info);
@@ -2269,17 +2417,48 @@ impl<'a> OwnershipChecker<'a> {
                 if *op == UnaryOp::Deref {
                     // Deref reads the inner value (copy if Copy, cannot move out of `&T`)
                     if consuming {
-                        if let Some(out_ty) = self.type_info.expr_types.get(&expr.id) {
+                        if let Some(out_ty) = self.type_info.expr_types.get(&expr.id).cloned() {
                             if !out_ty.is_copy() {
-                                self.error_with_hint(
+                                let mut diag = Diagnostic::error(
                                     "E0409",
                                     format!(
                                         "cannot move out of dereference of type '{}'; use '.clone()'",
                                         out_ty
                                     ),
-                                    expr.span,
+                                    Some(expr.span),
+                                )
+                                .with_hint(
                                     "use '.clone()' to take an owned copy or borrow instead of moving out of the dereference",
                                 );
+                                if expr.span.start < expr.span.end
+                                    && is_cloneable_type(&out_ty, self.type_info)
+                                {
+                                    diag = diag
+                                        .with_suggestion(SuggestedEdit {
+                                            span: Span::new(
+                                                expr.span.start,
+                                                expr.span.start,
+                                                expr.span.line,
+                                                expr.span.column,
+                                            ),
+                                            replacement: "(".to_string(),
+                                            description: "parenthesize dereference for '.clone()'"
+                                                .to_string(),
+                                        })
+                                        .with_suggestion(SuggestedEdit {
+                                            span: Span::new(
+                                                expr.span.end,
+                                                expr.span.end,
+                                                expr.span.line,
+                                                expr.span.column
+                                                    + expr.span.end.saturating_sub(expr.span.start),
+                                            ),
+                                            replacement: ").clone()".to_string(),
+                                            description: "clone dereferenced value instead of moving"
+                                                .to_string(),
+                                        });
+                                }
+                                self.diagnostics.push(diag);
                             }
                         }
                     }
@@ -2325,17 +2504,28 @@ impl<'a> OwnershipChecker<'a> {
             }
             ExprKind::Index { target, index } => {
                 if consuming {
-                    if let Some(ety) = self.type_info.expr_types.get(&expr.id) {
+                    if let Some(ety) = self.type_info.expr_types.get(&expr.id).cloned() {
                         if !ety.is_copy() {
-                            self.error_with_hint(
+                            let mut diag = Diagnostic::error(
                                 "E0409",
                                 format!(
                                     "cannot move non-Copy element of type '{}' out of Vec index; use '.clone()', '&v[i]', or '.pop()'",
                                     ety
                                 ),
-                                expr.span,
+                                Some(expr.span),
+                            )
+                            .with_hint(
                                 "use '.clone()' to copy the element, borrow it with '&v[i]', or remove it with '.pop()'",
                             );
+                            if expr.span.start < expr.span.end
+                                && is_cloneable_type(&ety, self.type_info)
+                            {
+                                diag = diag.with_suggestion(clone_postfix_edit(
+                                    expr.span,
+                                    "clone indexed element instead of moving",
+                                ));
+                            }
+                            self.diagnostics.push(diag);
                         }
                     }
                 }
@@ -2467,6 +2657,91 @@ impl<'a> OwnershipChecker<'a> {
     ) {
         self.diagnostics
             .push(Diagnostic::error(code, msg, Some(span)).with_hint(hint));
+    }
+
+    fn error_immutable_e0406(
+        &mut self,
+        msg: impl Into<String>,
+        span: Span,
+        var_name: &str,
+        vs: &VarState,
+    ) {
+        let mut diag = Diagnostic::error("E0406", msg, Some(span)).with_hint(format!(
+            "declare '{}' as mutable using 'var' instead of 'let'",
+            var_name
+        ));
+        if !vs.is_param && !vs.is_actor_state {
+            if let Some(let_span) = vs.let_span {
+                diag = diag.with_suggestion(SuggestedEdit {
+                    span: let_span,
+                    replacement: "var".to_string(),
+                    description: format!("change 'let {}' to 'var {}'", var_name, var_name),
+                });
+            }
+        }
+        self.diagnostics.push(diag);
+    }
+}
+
+fn clone_postfix_edit(span: Span, description: &str) -> SuggestedEdit {
+    let col = span.column + span.end.saturating_sub(span.start);
+    SuggestedEdit {
+        span: Span::new(span.end, span.end, span.line, col),
+        replacement: ".clone()".to_string(),
+        description: description.to_string(),
+    }
+}
+
+fn clone_edit_at(span: Span) -> SuggestedEdit {
+    clone_postfix_edit(span, "clone value at move site to preserve ownership")
+}
+
+fn is_cloneable_type(ty: &Type, type_info: &TypeInfo) -> bool {
+    let mut visiting = HashSet::new();
+    is_cloneable_type_inner(ty, type_info, &mut visiting)
+}
+
+fn is_cloneable_type_inner(
+    ty: &Type,
+    type_info: &TypeInfo,
+    visiting: &mut HashSet<String>,
+) -> bool {
+    match ty {
+        Type::Future(_) | Type::DynTrait(_) | Type::Ref { .. } | Type::ActorRef(_) | Type::Void => {
+            false
+        }
+        Type::OwnedStr => true,
+        Type::Box(inner) | Type::Vec(inner) => {
+            is_cloneable_type_inner(inner, type_info, visiting)
+        }
+        Type::HashMap(k, v) => {
+            is_cloneable_type_inner(k, type_info, visiting)
+                && is_cloneable_type_inner(v, type_info, visiting)
+        }
+        Type::Tuple(elems) => elems
+            .iter()
+            .all(|t| is_cloneable_type_inner(t, type_info, visiting)),
+        Type::Named(name) => {
+            if !visiting.insert(name.clone()) {
+                return true;
+            }
+            let ok = if let Some(sinfo) = type_info.structs.get(name) {
+                sinfo
+                    .fields
+                    .iter()
+                    .all(|(_, fty)| is_cloneable_type_inner(fty, type_info, visiting))
+            } else if let Some(einfo) = type_info.enums.get(name) {
+                einfo.variants.iter().all(|v| match &v.payload {
+                    Some(pty) => is_cloneable_type_inner(pty, type_info, visiting),
+                    None => true,
+                })
+            } else {
+                false
+            };
+            visiting.remove(name);
+            ok
+        }
+        _ => ty.is_copy(),
     }
 }
 
@@ -3077,5 +3352,152 @@ mod tests {
         "#;
         let err = run_ownership(method_ref_src).unwrap_err();
         assert!(err.iter().any(|d| d.code == "E0405"));
+    }
+
+    #[test]
+    fn test_e0406_suggests_var_for_local_let_only() {
+        let tinfo = TypeInfo::default();
+        let mut checker = OwnershipChecker::new(&tinfo);
+        let let_span = Span::new(10, 13, 2, 5);
+        let err_span = Span::new(25, 31, 3, 5);
+        let local_vs = VarState {
+            ty: Type::I32,
+            mutable: false,
+            decl_depth: 1,
+            is_param: false,
+            is_actor_state: false,
+            let_span: Some(let_span),
+            init: InitState::Owned,
+            moved_fields: HashMap::new(),
+            borrows: Vec::new(),
+            borrows_from: Vec::new(),
+        };
+        checker.error_immutable_e0406("cannot assign to immutable variable 'x'", err_span, "x", &local_vs);
+        let param_vs = VarState {
+            is_param: true,
+            ..local_vs.clone()
+        };
+        checker.error_immutable_e0406("cannot borrow immutable variable 'p' as mutable", err_span, "p", &param_vs);
+
+        let diags = checker.diagnostics.into_vec();
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].code, "E0406");
+        assert_eq!(diags[0].suggestions.len(), 1);
+        assert_eq!(diags[0].suggestions[0].span, let_span);
+        assert_eq!(diags[0].suggestions[0].replacement, "var");
+        assert_eq!(diags[1].code, "E0406");
+        assert!(diags[1].suggestions.is_empty());
+    }
+
+    #[test]
+    fn test_e0401_and_e0402_suggest_clone_at_move_site() {
+        for (src, expected_code) in [
+            (
+                "fn consume(s: String) { print(s); } fn main() { let s = string_from(\"hi\"); consume(s); consume(s); }",
+                "E0401",
+            ),
+            (
+                "fn consume(s: String) { print(s); } fn main() { let s = string_from(\"hi\"); if true { consume(s); } consume(s); }",
+                "E0402",
+            ),
+            (
+                "fn consume(s: String) { print(s); } fn main() { let s = string_from(\"hi\"); for i in 0..3 { consume(s); } }",
+                "E0402",
+            ),
+        ] {
+            let err = run_ownership(src).expect_err(&format!("expected {expected_code} for `{src}`"));
+            let diag = err
+                .iter()
+                .find(|d| d.code == expected_code)
+                .unwrap_or_else(|| panic!("expected {expected_code} for `{src}`, got {err:?}"));
+            assert_eq!(diag.suggestions.len(), 1, "got {diag:?}");
+            let fixed =
+                crate::diagnostics::apply_suggested_edits(src, &diag.suggestions).unwrap();
+            assert!(
+                fixed.contains("consume(s.clone())"),
+                "expected cloned call in `{fixed}`"
+            );
+            assert!(
+                run_ownership(&fixed).is_ok(),
+                "expected fixed source `{fixed}` to pass ownership check, got {:?}",
+                run_ownership(&fixed).err()
+            );
+        }
+
+        // Move-only `Future<T>` must NOT suggest `.clone()`.
+        let fut_src = r#"
+            async fn make() -> i32 { return 1; }
+            fn take(f: Future<i32>) {}
+            fn main() {
+                let f = make();
+                take(f);
+                take(f);
+            }
+        "#;
+        let err = run_ownership(fut_src).unwrap_err();
+        let diag = err.iter().find(|d| d.code == "E0401").expect("expected E0401");
+        assert!(
+            diag.suggestions.is_empty(),
+            "unexpected clone suggestion for Future: {diag:?}"
+        );
+    }
+
+    #[test]
+    fn test_e0409_deref_index_and_field_suggest_clone() {
+        let deref_src = "fn main() { let s = string_from(\"hi\"); let r = &s; let t = *r; print(t); }";
+        let err = run_ownership(deref_src).unwrap_err();
+        let diag = err.iter().find(|d| d.code == "E0409").expect("expected E0409");
+        let fixed = crate::diagnostics::apply_suggested_edits(deref_src, &diag.suggestions).unwrap();
+        assert!(fixed.contains("(*r).clone()"), "got `{fixed}`");
+        assert!(run_ownership(&fixed).is_ok(), "got {:?}", run_ownership(&fixed).err());
+
+        let index_src = "fn main() { var v = vec_new<String>(); v.push(string_from(\"hi\")); let t = v[0]; print(t); }";
+        let err = run_ownership(index_src).unwrap_err();
+        let diag = err.iter().find(|d| d.code == "E0409").expect("expected E0409");
+        let fixed = crate::diagnostics::apply_suggested_edits(index_src, &diag.suggestions).unwrap();
+        assert!(fixed.contains("v[0].clone()"), "got `{fixed}`");
+        assert!(run_ownership(&fixed).is_ok(), "got {:?}", run_ownership(&fixed).err());
+
+        let field_src = "type Pair { name: String, other: String } fn main() { let p = Pair { name: string_from(\"a\"), other: string_from(\"b\") }; let r = &p; let t = p.name; print(t); print(r.other); }";
+        let err = run_ownership(field_src).unwrap_err();
+        let diag = err.iter().find(|d| d.code == "E0409").expect("expected E0409");
+        let fixed = crate::diagnostics::apply_suggested_edits(field_src, &diag.suggestions).unwrap();
+        assert!(fixed.contains("p.name.clone()"), "got `{fixed}`");
+        assert!(run_ownership(&fixed).is_ok(), "got {:?}", run_ownership(&fixed).err());
+    }
+
+    #[test]
+    fn test_match_guard_borrows_without_consuming_and_while_let() {
+        let src = r#"
+            enum Msg { Text(String), Empty }
+            fn handle(m: Msg) -> i32 {
+                match m {
+                    Msg::Text(s) if string_len(&s) > 0 => {
+                        let out = string_len(&s) as i32;
+                        print(s);
+                        return out;
+                    },
+                    Msg::Text(s) => {
+                        print(s);
+                        return 0;
+                    },
+                    Msg::Empty => {
+                        return -1;
+                    },
+                }
+            }
+            fn drain(m: &Msg) {
+                while let Msg::Text(s) = m {
+                    print(s);
+                    break;
+                }
+            }
+            fn main() {
+                print(handle(Msg::Text(string_from("ok"))));
+                let empty = Msg::Empty;
+                drain(&empty);
+            }
+        "#;
+        assert!(run_ownership(src).is_ok(), "got {:?}", run_ownership(src).err());
     }
 }

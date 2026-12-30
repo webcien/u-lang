@@ -113,6 +113,7 @@ impl Optimizer {
                 arms: arms
                     .into_iter()
                     .map(|mut arm| {
+                        arm.guard = arm.guard.map(|g| self.optimize_expr(g));
                         arm.body = self.optimize_stmts(arm.body);
                         arm
                     })
@@ -225,6 +226,7 @@ impl Optimizer {
                 arms: arms
                     .into_iter()
                     .map(|mut arm| {
+                        arm.guard = arm.guard.map(|g| self.optimize_expr(g));
                         arm.value = self.optimize_expr(arm.value);
                         arm
                     })
@@ -365,6 +367,15 @@ fn fold_binary(left: &ExprKind, op: BinaryOp, right: &ExprKind) -> Option<Litera
             BinaryOp::Or => Some(Literal::Bool(*l || *r)),
             BinaryOp::Eq => Some(Literal::Bool(l == r)),
             BinaryOp::Ne => Some(Literal::Bool(l != r)),
+            _ => None,
+        },
+        (ExprKind::Literal(Literal::Char(l)), ExprKind::Literal(Literal::Char(r))) => match op {
+            BinaryOp::Eq => Some(Literal::Bool(l == r)),
+            BinaryOp::Ne => Some(Literal::Bool(l != r)),
+            BinaryOp::Lt => Some(Literal::Bool(l < r)),
+            BinaryOp::Le => Some(Literal::Bool(l <= r)),
+            BinaryOp::Gt => Some(Literal::Bool(l > r)),
+            BinaryOp::Ge => Some(Literal::Bool(l >= r)),
             _ => None,
         },
         _ => None,

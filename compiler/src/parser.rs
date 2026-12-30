@@ -1171,10 +1171,12 @@ impl Parser {
             "u8" => Ok(Type::U8),
             "u16" => Ok(Type::U16),
             "u32" => Ok(Type::U32),
+            "u64" => Ok(Type::U64),
             "usize" => Ok(Type::USize),
             "f32" => Ok(Type::F32),
             "f64" | "float" => Ok(Type::F64),
             "bool" => Ok(Type::Bool),
+            "char" => Ok(Type::Char),
             "void" => Ok(Type::Void),
             "str" => Ok(Type::Str),
             "String" => Ok(Type::OwnedStr),
@@ -1335,6 +1337,7 @@ impl Parser {
             TokenKind::If => self.parse_if(),
             TokenKind::Match => self.parse_match(),
             TokenKind::While => self.parse_while(),
+            TokenKind::Loop => self.parse_loop(),
             TokenKind::For => self.parse_for(),
             TokenKind::Return => self.parse_return(),
             TokenKind::Break => {
@@ -1493,12 +1496,14 @@ impl Parser {
                 MatchArm {
                     id: self.alloc_id(),
                     pattern,
+                    guard: None,
                     body: then_branch,
                     span,
                 },
                 MatchArm {
                     id: self.alloc_id(),
                     pattern: MatchPattern::Wildcard,
+                    guard: None,
                     body: else_branch,
                     span,
                 },
@@ -1553,6 +1558,15 @@ impl Parser {
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
             let arm_start = self.peek().span;
             let pattern = self.parse_match_pattern()?;
+            let guard = if self.match_kind(&TokenKind::If) {
+                let prev_g = self.allow_struct_literal;
+                self.allow_struct_literal = false;
+                let g = self.parse_expression()?;
+                self.allow_struct_literal = prev_g;
+                Some(g)
+            } else {
+                None
+            };
             self.expect(&TokenKind::FatArrow, "expected '=>' after match pattern")?;
             let (body, arm_end) = if self.check(&TokenKind::LBrace) {
                 self.parse_block()?
@@ -1565,6 +1579,7 @@ impl Parser {
             arms.push(MatchArm {
                 id: self.alloc_id(),
                 pattern,
+                guard,
                 body,
                 span: arm_start.merge(arm_end),
             });
@@ -1635,6 +1650,10 @@ impl Parser {
                 self.advance();
                 return Ok(MatchPattern::Literal(Literal::Bool(false)));
             }
+            TokenKind::Char(c) => {
+                self.advance();
+                return Ok(MatchPattern::Literal(Literal::Char(c)));
+            }
             TokenKind::Str(s) => {
                 self.advance();
                 return Ok(MatchPattern::Literal(Literal::Str(s)));
@@ -1669,8 +1688,75 @@ impl Parser {
         })
     }
 
+    fn parse_loop(&mut self) -> Result<Statement, Diagnostic> {
+        let start = self.expect(&TokenKind::Loop, "expected 'loop'")?.span;
+        let (body, end) = self.parse_block()?;
+        let condition = Expression {
+            id: self.alloc_id(),
+            kind: ExprKind::Literal(Literal::Bool(true)),
+            span: start,
+        };
+        Ok(Statement {
+            id: self.alloc_id(),
+            kind: StmtKind::While { condition, body },
+            span: start.merge(end),
+        })
+    }
+
     fn parse_while(&mut self) -> Result<Statement, Diagnostic> {
         let start = self.expect(&TokenKind::While, "expected 'while'")?.span;
+        if self.match_kind(&TokenKind::Let) {
+            let pattern = self.parse_match_pattern()?;
+            self.expect(&TokenKind::Eq, "expected '=' after pattern in 'while let'")?;
+            let prev = self.allow_struct_literal;
+            self.allow_struct_literal = false;
+            let scrutinee = self.parse_expression()?;
+            self.allow_struct_literal = prev;
+
+            let (body, end) = self.parse_block()?;
+            let span = start.merge(end);
+            let break_stmt = Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::Break,
+                span,
+            };
+            let match_stmt = Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::Match {
+                    scrutinee,
+                    arms: vec![
+                        MatchArm {
+                            id: self.alloc_id(),
+                            pattern,
+                            guard: None,
+                            body,
+                            span,
+                        },
+                        MatchArm {
+                            id: self.alloc_id(),
+                            pattern: MatchPattern::Wildcard,
+                            guard: None,
+                            body: vec![break_stmt],
+                            span,
+                        },
+                    ],
+                },
+                span,
+            };
+            let condition = Expression {
+                id: self.alloc_id(),
+                kind: ExprKind::Literal(Literal::Bool(true)),
+                span: start,
+            };
+            return Ok(Statement {
+                id: self.alloc_id(),
+                kind: StmtKind::While {
+                    condition,
+                    body: vec![match_stmt],
+                },
+                span,
+            });
+        }
         let prev = self.allow_struct_literal;
         self.allow_struct_literal = false;
         let condition = self.parse_expression()?;
@@ -2353,6 +2439,14 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::Char(c) => {
+                self.advance();
+                Ok(Expression {
+                    id: self.alloc_id(),
+                    kind: ExprKind::Literal(Literal::Char(c)),
+                    span: tok.span,
+                })
+            }
             TokenKind::Str(s) => {
                 self.advance();
                 Ok(Expression {
@@ -2402,6 +2496,15 @@ impl Parser {
                 while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
                     let arm_start = self.peek().span;
                     let pattern = self.parse_match_pattern()?;
+                    let guard = if self.match_kind(&TokenKind::If) {
+                        let prev_g = self.allow_struct_literal;
+                        self.allow_struct_literal = false;
+                        let g = self.parse_expression()?;
+                        self.allow_struct_literal = prev_g;
+                        Some(g)
+                    } else {
+                        None
+                    };
                     self.expect(&TokenKind::FatArrow, "expected '=>' after match pattern")?;
                     let prev_arm = self.allow_struct_literal;
                     self.allow_struct_literal = true;
@@ -2418,6 +2521,7 @@ impl Parser {
                     arms.push(MatchExprArm {
                         id: self.alloc_id(),
                         pattern,
+                        guard,
                         value,
                         span: arm_start.merge(arm_end),
                     });
@@ -2794,6 +2898,7 @@ impl Parser {
                 TokenKind::Let
                 | TokenKind::Var
                 | TokenKind::While
+                | TokenKind::Loop
                 | TokenKind::For
                 | TokenKind::Return
                 | TokenKind::Break
@@ -3343,6 +3448,58 @@ mod tests {
             let tokens = Lexer::new(src).tokenize().unwrap();
             let err = Parser::new(tokens).parse().unwrap_err();
             assert_eq!(err.code, "E0101", "expected E0101 for `{src}`, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_loop_while_let_guards_u64_char() {
+        let src = r#"
+            enum Opt { Some(i32), None }
+            fn demo(o: Opt, c: char, n: u64, flag: bool) -> i32 {
+                loop {
+                    break;
+                }
+                while let Opt::Some(v) = o {
+                    break;
+                }
+                match o {
+                    Opt::Some(v) if v > 0 => { return v; },
+                    _ if flag => { return 1; },
+                    _ => { return 0; },
+                }
+                let x = match c {
+                    'a' if flag => 1,
+                    'b' => 2,
+                    _ => 0,
+                };
+                return x + (n as i32);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let func = match &prog.declarations[1] {
+            Declaration::Function(f) => f,
+            _ => panic!("expected function"),
+        };
+        assert!(matches!(func.body[0].kind, StmtKind::While { .. }));
+        assert!(matches!(func.body[1].kind, StmtKind::While { .. }));
+        if let StmtKind::Match { arms, .. } = &func.body[2].kind {
+            assert!(arms[0].guard.is_some());
+            assert!(arms[1].guard.is_some());
+            assert!(arms[2].guard.is_none());
+        } else {
+            panic!("expected match stmt");
+        }
+        if let StmtKind::Let { value, .. } = &func.body[3].kind {
+            if let ExprKind::Match { arms, .. } = &value.kind {
+                assert!(arms[0].guard.is_some());
+                assert!(arms[1].guard.is_none());
+                assert_eq!(arms[1].pattern, MatchPattern::Literal(Literal::Char('b')));
+            } else {
+                panic!("expected match expr");
+            }
+        } else {
+            panic!("expected let stmt");
         }
     }
 }

@@ -40,7 +40,7 @@ const DEFAULT_BUTTON_BG: Color = Color::rgba(59, 130, 246, 255);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallbackKind {
-    /// Declared as `fn name()` returning `void` -> pass `u_fn_<name>` directly.
+    /// Declared as `fn name()` returning `void` -> pass resolved C symbol directly.
     DirectVoid,
     /// Declared as `fn name() -> T` (0 params, non-void) -> wrap in static void thunk.
     NeedsThunk,
@@ -48,10 +48,31 @@ enum CallbackKind {
 
 struct GuiEmitter<'a> {
     callbacks: HashMap<String, CallbackKind>,
+    exported_fn_names: HashMap<String, String>,
     needed_thunks: BTreeSet<String>,
     ui_blocks: Vec<&'a UiBlock>,
     next_textfield_id: i32,
     has_ui_init: bool,
+}
+
+fn exported_fn_symbol_map(program: &Program) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for decl in &program.declarations {
+        if let Declaration::Function(f) = decl {
+            if f.name != "main" && (f.is_export || f.is_no_mangle) {
+                let sym = f.export_name.as_deref().unwrap_or(&f.name).to_string();
+                map.insert(f.name.clone(), sym);
+            }
+        }
+    }
+    map
+}
+
+fn resolve_fn_c_name(fn_map: &HashMap<String, String>, name: &str) -> String {
+    fn_map
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| format!("u_fn_{}", sanitize_c_ident(name)))
 }
 
 /// Emits ISO C99 rendering and launch functions for all `Declaration::UiBlock` items
@@ -96,8 +117,11 @@ pub fn emit_ui_blocks(program: &Program) -> Option<String> {
         )
     });
 
+    let exported_fn_names = exported_fn_symbol_map(program);
+
     let mut emitter = GuiEmitter {
         callbacks,
+        exported_fn_names,
         needed_thunks: BTreeSet::new(),
         ui_blocks,
         next_textfield_id: 0,
@@ -123,10 +147,11 @@ impl<'a> GuiEmitter<'a> {
 
         for cb in &self.needed_thunks {
             let safe_cb = sanitize_c_ident(cb);
+            let target_sym = resolve_fn_c_name(&self.exported_fn_names, cb);
             let _ = writeln!(
                 out,
-                "static void u_gui_cb_thunk_{0}(void) {{\n    (void)u_fn_{0}();\n}}\n",
-                safe_cb
+                "static void u_gui_cb_thunk_{}(void) {{\n    (void){}();\n}}\n",
+                safe_cb, target_sym
             );
         }
 
@@ -148,10 +173,11 @@ impl<'a> GuiEmitter<'a> {
         let _ = writeln!(out, "void u_render_ui_{}(u_gui_ctx_t* ctx) {{", c_name);
         out.push_str("    if (!ctx) {\n        return;\n    }\n");
         if self.has_ui_init {
+            let init_sym = resolve_fn_c_name(&self.exported_fn_names, "ui_init");
             let _ = writeln!(
                 out,
-                "    static int __u_gui_init_done_{0} = 0;\n    if (!__u_gui_init_done_{0}) {{\n        __u_gui_init_done_{0} = 1;\n        u_fn_ui_init();\n    }}",
-                c_name
+                "    static int __u_gui_init_done_{0} = 0;\n    if (!__u_gui_init_done_{0}) {{\n        __u_gui_init_done_{0} = 1;\n        {1}();\n    }}",
+                c_name, init_sym
             );
         }
         let _ = writeln!(out, "    u_gui_clear(ctx, {});", clear_bg.to_c_literal());
@@ -488,7 +514,7 @@ impl<'a> GuiEmitter<'a> {
         };
 
         match self.callbacks.get(name).copied() {
-            Some(CallbackKind::DirectVoid) => format!("u_fn_{}", sanitize_c_ident(name)),
+            Some(CallbackKind::DirectVoid) => resolve_fn_c_name(&self.exported_fn_names, name),
             Some(CallbackKind::NeedsThunk) => {
                 self.needed_thunks.insert(name.to_string());
                 format!("u_gui_cb_thunk_{}", sanitize_c_ident(name))
@@ -1245,5 +1271,109 @@ mod tests {
         let code = emit_ui_blocks(&program).expect("expected UI codegen output");
         assert!(!code.contains("__u_gui_init_done_"));
         assert!(!code.contains("u_fn_ui_init();"));
+    }
+
+    #[test]
+    fn resolves_exported_and_no_mangle_symbols() {
+        let program = Program {
+            declarations: vec![
+                Declaration::Function(FunctionDecl {
+                    id: 1,
+                    name: "on_click_handler".to_string(),
+                    is_async: false,
+                    is_pub: false,
+                    is_export: true,
+                    export_name: Some("custom_click".to_string()),
+                    is_no_mangle: false,
+                    is_test: false,
+                    is_ignore: false,
+                    module_id: 0,
+                    type_params: Vec::new(),
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    body: Vec::new(),
+                    span: Span::default(),
+                }),
+                Declaration::Function(FunctionDecl {
+                    id: 2,
+                    name: "on_inc_handler".to_string(),
+                    is_async: false,
+                    is_pub: false,
+                    is_export: true,
+                    export_name: Some("custom_inc".to_string()),
+                    is_no_mangle: false,
+                    is_test: false,
+                    is_ignore: false,
+                    module_id: 0,
+                    type_params: Vec::new(),
+                    params: Vec::new(),
+                    return_type: Type::I32,
+                    body: Vec::new(),
+                    span: Span::default(),
+                }),
+                Declaration::Function(FunctionDecl {
+                    id: 3,
+                    name: "ui_init".to_string(),
+                    is_async: false,
+                    is_pub: false,
+                    is_export: false,
+                    export_name: None,
+                    is_no_mangle: true,
+                    is_test: false,
+                    is_ignore: false,
+                    module_id: 0,
+                    type_params: Vec::new(),
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    body: Vec::new(),
+                    span: Span::default(),
+                }),
+                Declaration::UiBlock(UiBlock {
+                    name: "ffi_app".to_string(),
+                    root: widget(
+                        "Column",
+                        vec![(
+                            "children",
+                            WidgetValue::List(vec![
+                                WidgetValue::Widget(Box::new(widget(
+                                    "Button",
+                                    vec![
+                                        ("label", WidgetValue::String("Click".to_string())),
+                                        (
+                                            "onClick",
+                                            WidgetValue::Ident("on_click_handler".to_string()),
+                                        ),
+                                    ],
+                                ))),
+                                WidgetValue::Widget(Box::new(widget(
+                                    "Button",
+                                    vec![
+                                        ("label", WidgetValue::String("Inc".to_string())),
+                                        (
+                                            "onClick",
+                                            WidgetValue::Ident("on_inc_handler".to_string()),
+                                        ),
+                                    ],
+                                ))),
+                            ]),
+                        )],
+                    ),
+                    span: Span::default(),
+                }),
+            ],
+        };
+
+        let code = emit_ui_blocks(&program).expect("expected UI codegen output");
+        assert!(code.contains("        ui_init();\n"), "got:\n{}", code);
+        assert!(!code.contains("u_fn_ui_init();"));
+        assert!(code.contains(", custom_click);"), "got:\n{}", code);
+        assert!(!code.contains("u_fn_on_click_handler"));
+        assert!(
+            code.contains("static void u_gui_cb_thunk_on_inc_handler(void) {\n    (void)custom_inc();\n}"),
+            "got:\n{}",
+            code
+        );
+        assert!(!code.contains("u_fn_on_inc_handler"));
+        assert!(code.contains(", u_gui_cb_thunk_on_inc_handler);"), "got:\n{}", code);
     }
 }

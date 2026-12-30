@@ -1086,6 +1086,7 @@ fn is_literal(kind: &TokenKind) -> bool {
         kind,
         TokenKind::Int(_)
             | TokenKind::Float(_)
+            | TokenKind::Char(_)
             | TokenKind::Str(_)
             | TokenKind::FStr(_)
             | TokenKind::True

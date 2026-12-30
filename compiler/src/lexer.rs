@@ -12,6 +12,7 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    Loop,
     For,
     In,
     Return,
@@ -43,6 +44,7 @@ pub enum TokenKind {
     Ident(String),
     Int(i64),
     Float(f64),
+    Char(char),
     Str(String),
     FStr(String),
 
@@ -352,6 +354,7 @@ impl<'a> Lexer<'a> {
                     TokenKind::Dot
                 }
             }
+            '\'' => self.lex_char(start_pos, start_line, start_col)?,
             '"' => self.lex_string(start_pos, start_line, start_col)?,
             'f' if self.peek_char() == Some('"') => {
                 self.advance_char(); // consume opening '"'
@@ -374,6 +377,134 @@ impl<'a> Lexer<'a> {
             kind,
             span: Span::new(start_pos, self.pos, start_line, start_col),
         })
+    }
+
+    fn lex_char(
+        &mut self,
+        start_pos: usize,
+        start_line: usize,
+        start_col: usize,
+    ) -> Result<TokenKind, Diagnostic> {
+        let ch = match self.peek_char() {
+            None | Some('\n') => {
+                return Err(Diagnostic::error(
+                    "E0101",
+                    "unterminated character literal",
+                    Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                ));
+            }
+            Some('\'') => {
+                self.advance_char();
+                return Err(Diagnostic::error(
+                    "E0101",
+                    "empty character literal ''",
+                    Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                ));
+            }
+            Some('\\') => {
+                self.advance_char();
+                let esc = self.advance_char().ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0101",
+                        "unterminated character literal after backslash",
+                        Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                    )
+                })?;
+                match esc {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    '\\' => '\\',
+                    '\'' => '\'',
+                    '"' => '"',
+                    'u' => {
+                        if !self.match_char('{') {
+                            return Err(Diagnostic::error(
+                                "E0101",
+                                "expected '{' after '\\u' in character literal",
+                                Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                            ));
+                        }
+                        let hex_start = self.pos;
+                        while let Some(c) = self.peek_char() {
+                            if c == '}' || c == '\'' || c == '\n' {
+                                break;
+                            }
+                            self.advance_char();
+                        }
+                        let hex = &self.source[hex_start..self.pos];
+                        if !self.match_char('}') {
+                            return Err(Diagnostic::error(
+                                "E0101",
+                                "unterminated unicode escape in character literal; expected '}'",
+                                Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                            ));
+                        }
+                        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                            return Err(Diagnostic::error(
+                                "E0101",
+                                format!("invalid unicode escape '\\u{{{}}}' in character literal", hex),
+                                Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                            ));
+                        }
+                        let code = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+                        match code {
+                            Some(c) => c,
+                            None => {
+                                return Err(Diagnostic::error(
+                                    "E0101",
+                                    format!(
+                                        "invalid unicode scalar value '\\u{{{}}}' in character literal",
+                                        hex
+                                    ),
+                                    Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(Diagnostic::error(
+                            "E0101",
+                            format!("invalid escape sequence '\\{}' in character literal", other),
+                            Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                        ));
+                    }
+                }
+            }
+            Some(c) => {
+                self.advance_char();
+                c
+            }
+        };
+
+        match self.peek_char() {
+            Some('\'') => {
+                self.advance_char();
+                Ok(TokenKind::Char(ch))
+            }
+            None | Some('\n') => Err(Diagnostic::error(
+                "E0101",
+                "unterminated character literal",
+                Some(Span::new(start_pos, self.pos, start_line, start_col)),
+            )),
+            Some(_) => {
+                while let Some(c) = self.peek_char() {
+                    if c == '\n' {
+                        break;
+                    }
+                    self.advance_char();
+                    if c == '\'' {
+                        break;
+                    }
+                }
+                Err(Diagnostic::error(
+                    "E0101",
+                    "character literal may only contain a single Unicode scalar value",
+                    Some(Span::new(start_pos, self.pos, start_line, start_col)),
+                ))
+            }
+        }
     }
 
     fn lex_string(
@@ -595,6 +726,7 @@ impl<'a> Lexer<'a> {
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
+            "loop" => TokenKind::Loop,
             "for" => TokenKind::For,
             "in" => TokenKind::In,
             "return" => TokenKind::Return,
@@ -709,5 +841,25 @@ mod tests {
 
         let err = Lexer::new("1e").tokenize().unwrap_err();
         assert_eq!(err.code, "E0001");
+    }
+
+    #[test]
+    fn test_loop_keyword_and_char_literals() {
+        let src = r"loop 'a' '\n' '\r' '\t' '\\' '\'' '\0' '\u{2764}'";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Loop);
+        assert_eq!(tokens[1].kind, TokenKind::Char('a'));
+        assert_eq!(tokens[2].kind, TokenKind::Char('\n'));
+        assert_eq!(tokens[3].kind, TokenKind::Char('\r'));
+        assert_eq!(tokens[4].kind, TokenKind::Char('\t'));
+        assert_eq!(tokens[5].kind, TokenKind::Char('\\'));
+        assert_eq!(tokens[6].kind, TokenKind::Char('\''));
+        assert_eq!(tokens[7].kind, TokenKind::Char('\0'));
+        assert_eq!(tokens[8].kind, TokenKind::Char('\u{2764}'));
+
+        for bad in ["''", "'ab'", "'\\u{D800}'", "'\\u{110000}'", "'\\u{}'"] {
+            let err = Lexer::new(bad).tokenize().unwrap_err();
+            assert_eq!(err.code, "E0101", "expected E0101 for {bad}, got {err:?}");
+        }
     }
 }
