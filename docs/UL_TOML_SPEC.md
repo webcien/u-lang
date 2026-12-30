@@ -1,7 +1,8 @@
 # `ul.toml` & `ul.lock` Manifest Specification
 
-**Version:** `0.2.0-alpha`  
-**Status:** Implemented in `compiler/src/package_manager.rs`, `semver.rs`, `lockfile.rs`, `parser.rs`, `module_loader.rs`, and `main.rs`
+**Version:** `1.0.0-rc.1`  
+**Status:** Implemented in `compiler/src/package_manager.rs`, `semver.rs`, `lockfile.rs`, `parser.rs`, `module_loader.rs`, `ai_assistant.rs`, and `main.rs`  
+**JSON Schema:** [ul.toml.schema.json](ul.toml.schema.json)
 
 ---
 
@@ -68,11 +69,51 @@ win-extra = { path = "../win-extra" }
 
 [target.'x86_64-unknown-linux-gnu'.dependencies]
 linux-extra = { path = "../linux-extra" }
+
+[app]
+display_name = "My App"
+id = "com.example.myapp"
+icon = "assets/icon.png"
+entry = "src/main.ul"
+
+[app.android]
+min_sdk = 24
+target_sdk = 34
+version_code = 1
+keystore = "env:UL_ANDROID_KEYSTORE"
+alias = "env:UL_ANDROID_KEY_ALIAS"
+
+[app.ios]
+bundle_id = "com.example.myapp"
+min_ios = "15.0"
+
+[app.web]
+base_path = "/"
+pwa = true
+mode = "wasm-ui"
+
+[app.windows]
+icon = "assets/icon.ico"
+subsystem = "windows"
+
+[app.linux]
+categories = "Utility;"
+appimage = false
+
+[app.harmonyos]
+bundle_name = "com.example.myapp"
+api_version = 12
+
+[ai]
+provider = "openai-compatible"
+endpoint = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "UL_AI_API_KEY"
 ```
 
 ---
 
-## Implemented Sections (`0.2.0-alpha`)
+## Implemented Sections (`1.0.0-rc.1`)
 
 ### `[package]`
 
@@ -141,6 +182,85 @@ If a `build.ul` file exists alongside `ul.toml`, `ul build` automatically compil
 - `build.ul` imports are resolved exclusively against `[build-dependencies]` (via `resolve_build_dependency_roots`) and `std.*`.
 - The build script runs with its working directory set to the manifest directory and receives the environment variables `UL_PACKAGE_NAME`, `UL_PACKAGE_VERSION`, and `UL_MANIFEST_DIR`.
 - If `build.ul` fails to compile or exits with a non-zero status code, the main build aborts cleanly with an error.
+
+### `[app]` & Platform Subtables (`[app.*]`)
+
+Optional multiplatform application packaging metadata (see `AppConfig` and sub-structs in `compiler/src/package_manager.rs` and [ul.toml.schema.json](ul.toml.schema.json)).
+
+#### `[app]`
+
+| Field | Type | Required | Description |
+|:---|:---|:---:|:---|
+| `display_name` | String | No | Human-readable application display name |
+| `id` | String | No | Reverse-DNS application identifier (e.g. `"com.example.app"`) |
+| `icon` | String | No | Path to application icon asset |
+| `entry` | String | No | Entry `.ul` source file for packaging |
+
+#### `[app.android]`
+
+| Field | Type | Required | Description |
+|:---|:---|:---:|:---|
+| `min_sdk` | Integer | No | Minimum Android SDK API level |
+| `target_sdk` | Integer | No | Target Android SDK API level |
+| `version_code` | Integer | No | Android integer `versionCode` |
+| `keystore` | String | No | Keystore path or `env:<VAR_NAME>` reference |
+| `alias` | String | No | Key alias or `env:<VAR_NAME>` reference |
+
+#### `[app.ios]`
+
+| Field | Type | Required | Description |
+|:---|:---|:---:|:---|
+| `bundle_id` | String | No | iOS bundle identifier |
+| `min_ios` | String | No | Minimum iOS deployment version (e.g. `"15.0"`) |
+
+#### `[app.web]`
+
+| Field | Type | Required | Description |
+|:---|:---|:---:|:---|
+| `base_path` | String | No | Public URL base path (e.g. `"/"`) |
+| `pwa` | Boolean | No | Generate PWA manifest and offline service worker |
+| `mode` | String | No | Web packaging mode (e.g. `"wasm-ui"` or `"static-site"`) |
+
+#### `[app.windows]`
+
+| Field | Type | Required | Description |
+|:---|:---|:---:|:---|
+| `icon` | String | No | Path to Windows `.ico` icon |
+| `subsystem` | String | No | Windows subsystem (e.g. `"console"` or `"windows"`) |
+
+#### `[app.linux]`
+
+| Field | Type | Required | Description |
+|:---|:---|:---:|:---|
+| `categories` | String | No | FreeDesktop `.desktop` categories string |
+| `appimage` | Boolean | No | Generate an AppImage bundle |
+
+#### `[app.harmonyos]`
+
+| Field | Type | Required | Description |
+|:---|:---|:---:|:---|
+| `bundle_name` | String | No | HarmonyOS bundle name |
+| `api_version` | Integer | No | Target HarmonyOS API version |
+
+> **Note:** The manifest section name is `[app.harmonyos]` (matching `AppConfig.harmonyos` and `docs/ul.toml.schema.json`). It is currently parsed and validated as metadata only; no HarmonyOS packager or runtime is implemented yet.
+
+### `[ai]`
+
+Optional OpenAI-compatible provider configuration for `ul ai` commands (see `AiConfig` in `compiler/src/package_manager.rs` and defaults in `compiler/src/ai_assistant.rs`):
+
+| Field | Type | Default | Description |
+|:---|:---|:---|:---|
+| `provider` | String | `"openai-compatible"` | Provider identifier |
+| `endpoint` | String | `"https://api.openai.com/v1"` | Base API endpoint URL |
+| `model` | String | `"gpt-4o-mini"` | Model name |
+| `api_key_env` | String | `"UL_AI_API_KEY"` | Environment variable name holding the API key |
+
+### Secrets Hygiene (`validate_manifest_secrets`)
+
+Never store plaintext API keys, tokens, or keystore passwords in `ul.toml`. `validate_manifest_secrets()` in `compiler/src/package_manager.rs` rejects:
+
+- Plaintext `api_key`, `api-key`, `secret`, or `password` entries in `[ai]` — use `api_key_env = "VAR_NAME"` (or an `env:<VAR_NAME>` reference).
+- Plaintext `store_pass`, `store_password`, `key_pass`, or `key_password` entries in `[app.android]` — use an `env:<VAR_NAME>` reference (these keys are checked for safety; they are not deserialized into `AndroidAppConfig`).
 
 ---
 

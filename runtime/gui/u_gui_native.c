@@ -11,7 +11,8 @@
  *     button/textfield hit-testing, WM_CHAR input, and WM_MOUSEWHEEL scrolling (_WIN32)
  *   - Dynamic libwayland-client.so.0 (xdg-shell + wl_shm) desktop window via dlopen/dlsym
  *     with automatic fallback to dynamic libX11.so.6 and headless PPM (__linux__)
- *   - Dynamic Cocoa/AppKit/CoreGraphics desktop window via dlopen/dlsym with automatic headless fallback (__APPLE__)
+ *   - Dynamic Cocoa/AppKit/CoreGraphics desktop window via dlopen/dlsym with automatic headless fallback (macOS)
+ *   - Headless fallback stub on iOS / iOS Simulator until native UIKit backend is implemented
  *   - Fixed-capacity reactive dynamic state slots (U_GUI_MAX_STATE_SLOTS) and redraw invalidation
  */
 
@@ -42,7 +43,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 #include <dlfcn.h>
+#endif
 #endif
 
 /* ==================== Internal Data Structures ==================== */
@@ -566,7 +570,7 @@ static void u_gui_put_pixel(u_gui_ctx_t* ctx, int32_t x, int32_t y, u_gui_color_
     }
 }
 
-#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__linux__) || (defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE))
 static int u_gui_handle_mouse_down(u_gui_ctx_t* ctx, int32_t mx, int32_t my) {
     if (!ctx) {
         return 0;
@@ -3590,7 +3594,7 @@ static int32_t u_gui_run_x11(u_gui_ctx_t* ctx) {
     return 0;
 }
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 
 /* ==================== Dynamic macOS Cocoa Window Backend ==================== */
 
@@ -4077,7 +4081,15 @@ static int32_t u_gui_run_cocoa(u_gui_ctx_t* ctx) {
     return 0;
 }
 
-#endif /* _WIN32 / __linux__ / __APPLE__ */
+#elif defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+
+/* ==================== iOS Fallback (UIKit Backend Not Implemented) ==================== */
+
+static int32_t u_gui_run_ios_fallback(u_gui_ctx_t* ctx) {
+    return u_gui_run_headless(ctx, NULL);
+}
+
+#endif /* _WIN32 / __linux__ / macOS / iOS */
 
 /* ==================== Run Loop & Cleanup ==================== */
 
@@ -4105,8 +4117,10 @@ int32_t u_gui_run(u_gui_ctx_t* ctx, void (*render_fn)(u_gui_ctx_t*)) {
     } else {
         rc = u_gui_run_x11(ctx);
     }
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     rc = u_gui_run_cocoa(ctx);
+#elif defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    rc = u_gui_run_ios_fallback(ctx);
 #else
     rc = u_gui_run_headless(ctx, NULL);
 #endif

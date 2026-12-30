@@ -468,7 +468,7 @@ static inline U_MAYBE_UNUSED uint64_t u_hash_str(const char* const* s) {
     }
     return h;
 }
-static inline U_MAYBE_UNUSED uint64_t u_hash_ptr(const void* const* p) {
+static inline U_MAYBE_UNUSED uint64_t u_hash_ptr(void* const* p) {
     return u_hash_u64_mix((uint64_t)(uintptr_t)(p ? *p : NULL));
 }
 static inline U_MAYBE_UNUSED bool u_eq_i8(const int8_t* a, const int8_t* b) { return *a == *b; }
@@ -487,7 +487,7 @@ static inline U_MAYBE_UNUSED bool u_eq_str(const char* const* a, const char* con
     const char* sb = (b && *b) ? *b : "";
     return strcmp(sa, sb) == 0;
 }
-static inline U_MAYBE_UNUSED bool u_eq_ptr(const void* const* a, const void* const* b) {
+static inline U_MAYBE_UNUSED bool u_eq_ptr(void* const* a, void* const* b) {
     return (a ? *a : NULL) == (b ? *b : NULL);
 }
 
@@ -632,22 +632,74 @@ static inline U_MAYBE_UNUSED bool u_str_ends_with(const u_string_t* s, const u_s
 }
 
 static U_THREAD_LOCAL bool u__io_last_ok = true;
+static U_THREAD_LOCAL int32_t u__io_last_errno = 0;
 static inline U_MAYBE_UNUSED bool u_io_last_ok(void) { return u__io_last_ok; }
+static inline U_MAYBE_UNUSED int32_t u_io_last_errno(void) { return u__io_last_errno; }
+
+static inline U_MAYBE_UNUSED int u_fseek64(FILE* f, int64_t offset, int origin) {
+#ifdef _WIN32
+    return _fseeki64(f, offset, origin);
+#else
+    return fseeko(f, (off_t)offset, origin);
+#endif
+}
+
+static inline U_MAYBE_UNUSED int64_t u_ftell64(FILE* f) {
+#ifdef _WIN32
+    return (int64_t)_ftelli64(f);
+#else
+    return (int64_t)ftello(f);
+#endif
+}
 
 static inline U_MAYBE_UNUSED u_string_t u_fs_read_raw(const u_string_t* path) {
     u__io_last_ok = false;
-    if (!path || !path->data) return u_string_from("");
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return u_string_from("");
+    }
+    errno = 0;
     FILE* f = fopen(path->data, "rb");
-    if (!f) return u_string_from("");
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return u_string_from(""); }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return u_string_from(""); }
-    rewind(f);
-    char* buf = (char*)u_alloc((size_t)sz + 1);
-    size_t nread = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+    if (!f) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return u_string_from("");
+    }
+    if (u_fseek64(f, 0, SEEK_END) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        fclose(f);
+        return u_string_from("");
+    }
+    int64_t sz = u_ftell64(f);
+    if (sz < 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        fclose(f);
+        return u_string_from("");
+    }
+    if ((uint64_t)sz >= (uint64_t)SIZE_MAX) {
+        u__io_last_errno = (int32_t)ERANGE;
+        fclose(f);
+        return u_string_from("");
+    }
+    if (u_fseek64(f, 0, SEEK_SET) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        fclose(f);
+        return u_string_from("");
+    }
+    size_t alloc_sz = (size_t)sz;
+    char* buf = (char*)u_alloc(alloc_sz + 1);
+    size_t nread = alloc_sz > 0 ? fread(buf, 1, alloc_sz, f) : 0;
+    int read_err = ferror(f);
+    int saved_err = errno;
     fclose(f);
+    if (read_err) {
+        u_dealloc(buf);
+        u__io_last_errno = (int32_t)(saved_err ? saved_err : EIO);
+        return u_string_from("");
+    }
     buf[nread] = '\0';
     u__io_last_ok = true;
+    u__io_last_errno = 0;
     u_string_t out;
     out.data = buf;
     out.len = nread;
@@ -655,25 +707,63 @@ static inline U_MAYBE_UNUSED u_string_t u_fs_read_raw(const u_string_t* path) {
 }
 
 static inline U_MAYBE_UNUSED bool u_fs_write_raw(const u_string_t* path, const u_string_t* content) {
-    if (!path || !path->data || !content) return false;
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data || !content) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
     FILE* f = fopen(path->data, "wb");
-    if (!f) return false;
+    if (!f) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
     size_t written = (content->len > 0 && content->data) ? fwrite(content->data, 1, content->len, f) : 0;
+    int write_err = (written != content->len) ? (errno ? errno : EIO) : 0;
+    errno = 0;
     int rc = fclose(f);
-    return written == content->len && rc == 0;
+    int close_err = (rc != 0) ? (errno ? errno : EIO) : 0;
+    if (write_err || close_err) {
+        u__io_last_errno = (int32_t)(write_err ? write_err : close_err);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
 }
 
 static inline U_MAYBE_UNUSED bool u_fs_exists(const u_string_t* path) {
-    if (!path || !path->data) return false;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
     FILE* f = fopen(path->data, "rb");
-    if (!f) return false;
+    if (!f) {
+        u__io_last_errno = (int32_t)(errno ? errno : ENOENT);
+        return false;
+    }
     fclose(f);
+    u__io_last_errno = 0;
     return true;
 }
 
 static inline U_MAYBE_UNUSED bool u_fs_remove(const u_string_t* path) {
-    if (!path || !path->data) return false;
-    return remove(path->data) == 0;
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    if (remove(path->data) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
 }
 
 static inline U_MAYBE_UNUSED u_string_t u_io_read_line(void) {
@@ -980,6 +1070,15 @@ static inline U_MAYBE_UNUSED int64_t u_time_now_ms(void) {
     /* Convert Windows 100ns ticks since 1601-01-01 to Unix epoch milliseconds */
     return (int64_t)((t - 116444736000000000ULL) / 10000ULL);
 }
+static inline U_MAYBE_UNUSED int64_t u_time_monotonic_ms(void) {
+    LARGE_INTEGER freq, counter;
+    if (QueryPerformanceFrequency(&freq) && QueryPerformanceCounter(&counter) && freq.QuadPart > 0) {
+        int64_t sec = counter.QuadPart / freq.QuadPart;
+        int64_t rem = counter.QuadPart % freq.QuadPart;
+        return sec * 1000LL + (rem * 1000LL) / freq.QuadPart;
+    }
+    return (int64_t)GetTickCount64();
+}
 static inline U_MAYBE_UNUSED void u_time_sleep_ms(int64_t ms) {
     if (ms > 0) Sleep((DWORD)ms);
 }
@@ -989,6 +1088,15 @@ static inline U_MAYBE_UNUSED int64_t u_time_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+static inline U_MAYBE_UNUSED int64_t u_time_monotonic_ms(void) {
+#if defined(__wasi__) || !defined(CLOCK_MONOTONIC)
+    return 0;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+#endif
 }
 static inline U_MAYBE_UNUSED void u_time_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
@@ -2559,7 +2667,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline U_MAYBE_UNUSED bool u_hm_contains_{0}(const u_hm_{0}* m, const {1}* key) {{",
+                "static inline U_MAYBE_UNUSED bool u_hm_contains_{0}(const u_hm_{0}* m, {1} const* key) {{",
                 tag, ck
             ));
             self.indent += 1;
@@ -2577,7 +2685,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline U_MAYBE_UNUSED {2} u_hm_get_or_{0}(const u_hm_{0}* m, const {1}* key, {2} def_val) {{",
+                "static inline U_MAYBE_UNUSED {2} u_hm_get_or_{0}(const u_hm_{0}* m, {1} const* key, {2} def_val) {{",
                 tag, ck, cv
             ));
             self.indent += 1;
@@ -2606,7 +2714,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "static inline U_MAYBE_UNUSED bool u_hm_remove_{0}(u_hm_{0}* m, const {1}* key) {{",
+                "static inline U_MAYBE_UNUSED bool u_hm_remove_{0}(u_hm_{0}* m, {1} const* key) {{",
                 tag, ck
             ));
             self.indent += 1;
@@ -6098,11 +6206,13 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             "fs_exists" => format!("u_fs_exists({})", self.emit_expr(&args[0])),
             "fs_remove" => format!("u_fs_remove({})", self.emit_expr(&args[0])),
             "io_last_ok" => "u_io_last_ok()".to_string(),
+            "io_last_errno" => "u_io_last_errno()".to_string(),
             "io_read_line" => "u_io_read_line()".to_string(),
             "io_eprint" => format!("u_io_eprint({})", self.emit_expr(&args[0])),
             "env_get_raw" => format!("u_env_get_raw({})", self.emit_expr(&args[0])),
             "env_has" => format!("u_env_has({})", self.emit_expr(&args[0])),
             "time_now_ms" => "u_time_now_ms()".to_string(),
+            "time_monotonic_ms" => "u_time_monotonic_ms()".to_string(),
             "time_sleep_ms" => format!("u_time_sleep_ms((int64_t)({}))", self.emit_expr(&args[0])),
             "actor_cancel" => format!("u_actor_cancel((void*)({}))", self.emit_expr(&args[0])),
             "actor_is_cancelled" => {
@@ -6867,7 +6977,10 @@ fn program_uses_time(program: &Program) -> bool {
     fn expr_uses_time(e: &Expression) -> bool {
         match &e.kind {
             ExprKind::Call { callee, args, .. } => {
-                matches!(callee.as_str(), "time_now_ms" | "time_sleep_ms")
+                matches!(
+                    callee.as_str(),
+                    "time_now_ms" | "time_monotonic_ms" | "time_sleep_ms"
+                )
                     || args.iter().any(expr_uses_time)
             }
             ExprKind::Binary { left, right, .. } => expr_uses_time(left) || expr_uses_time(right),

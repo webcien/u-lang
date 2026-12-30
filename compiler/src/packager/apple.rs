@@ -368,6 +368,16 @@ fn find_gui_runtime_dir() -> Option<PathBuf> {
     None
 }
 
+fn check_apple_gui_support(target: AppleTarget, has_gui: bool) -> Result<(), String> {
+    if has_gui && matches!(target, AppleTarget::IosSim | AppleTarget::Ios) {
+        return Err(format!(
+            "GUI mode is not yet supported for Apple target '{}': native UIKit widgets are not implemented (runtime/gui/u_gui_native.c only provides the macOS AppKit/Cocoa desktop backend). Build a non-GUI U-Lang entry for iOS, or target 'macos' for desktop GUI.",
+            target.as_str()
+        ));
+    }
+    Ok(())
+}
+
 fn find_apple_compiler() -> Result<AppleCompiler, String> {
     if let Some(clang) = doctor::find_in_path("clang") {
         return Ok(AppleCompiler::Clang(clang));
@@ -427,6 +437,8 @@ fn build_on_macos(
                 .collect::<Vec<_>>()
                 .join("\n")
         })?;
+
+    check_apple_gui_support(config.target, compiled.has_gui)?;
 
     let compiler = find_apple_compiler()?;
     let temp_dir = config.out_dir.join(".ul_apple_build");
@@ -493,26 +505,22 @@ fn build_on_macos(
     cmd.arg("-o").arg(exec_path).arg(&temp_c);
 
     if compiled.has_gui {
+        check_apple_gui_support(config.target, true)?;
         let gui_dir = find_gui_runtime_dir().ok_or_else(|| {
             "GUI runtime not found (expected runtime/gui/u_gui.h & u_gui_native.c; set UL_RUNTIME_DIR)"
                 .to_string()
         })?;
         cmd.arg(format!("-I{}", gui_dir.display()))
-            .arg(gui_dir.join("u_gui_native.c"));
-        match config.target {
-            AppleTarget::Macos => {
-                cmd.arg("-framework")
-                    .arg("Cocoa")
-                    .arg("-framework")
-                    .arg("CoreGraphics");
-            }
-            AppleTarget::IosSim | AppleTarget::Ios => {
-                cmd.arg("-framework")
-                    .arg("UIKit")
-                    .arg("-framework")
-                    .arg("CoreGraphics");
-            }
-        }
+            .arg(gui_dir.join("u_gui_native.c"))
+            .arg("-framework")
+            .arg("Cocoa")
+            .arg("-framework")
+            .arg("CoreGraphics");
+    } else if matches!(config.target, AppleTarget::IosSim | AppleTarget::Ios) {
+        notes.push(
+            "Built standalone non-GUI iOS executable keeping U-Lang's main(). For Swift/UIKit app embedding (@main / AppDelegate.swift), compile the generated C with -Dmain=u_program_main and runtime/mobile_entry.c with -DU_PROGRAM_MAIN=u_program_main (see mobile/ios/build.sh)."
+                .to_string(),
+        );
     }
 
     if compiled.uses_async || compiled.uses_actors {
@@ -776,6 +784,13 @@ fn non_macos_notes(
         "On macOS, compile '{}' to C (u-lang) and build executable: {build_cmd}",
         config.entry.display()
     ));
+
+    if matches!(config.target, AppleTarget::IosSim | AppleTarget::Ios) {
+        notes.push(
+            "Note: iOS GUI mode is not yet supported (native UIKit widgets are not implemented). For Swift/UIKit host integration (@main / AppDelegate.swift), compile non-GUI generated C with -Dmain=u_program_main and runtime/mobile_entry.c with -DU_PROGRAM_MAIN=u_program_main (see mobile/ios/build.sh)."
+                .to_string(),
+        );
+    }
 
     let codesign_cmd = match config.target {
         AppleTarget::Macos => format!(
@@ -1193,6 +1208,28 @@ mod tests {
         assert!(joined_notes.contains("codesign"));
         assert!(joined_notes.contains("Payload"));
         assert!(joined_notes.contains(".ipa"));
+        assert!(joined_notes.contains("UIKit"));
+        assert!(joined_notes.contains("mobile_entry.c"));
+        assert!(joined_notes.contains("-Dmain=u_program_main"));
+        assert!(joined_notes.contains("-DU_PROGRAM_MAIN=u_program_main"));
+    }
+
+    #[test]
+    fn check_apple_gui_support_rejects_ios_gui_and_allows_others() {
+        let sim_err = check_apple_gui_support(AppleTarget::IosSim, true)
+            .expect_err("ios-sim GUI mode should be rejected");
+        assert!(sim_err.contains("ios-sim"));
+        assert!(sim_err.contains("UIKit"));
+
+        let ios_err = check_apple_gui_support(AppleTarget::Ios, true)
+            .expect_err("ios GUI mode should be rejected");
+        assert!(ios_err.contains("ios"));
+        assert!(ios_err.contains("UIKit"));
+
+        assert!(check_apple_gui_support(AppleTarget::Macos, true).is_ok());
+        assert!(check_apple_gui_support(AppleTarget::Macos, false).is_ok());
+        assert!(check_apple_gui_support(AppleTarget::IosSim, false).is_ok());
+        assert!(check_apple_gui_support(AppleTarget::Ios, false).is_ok());
     }
 
     #[test]

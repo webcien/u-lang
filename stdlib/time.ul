@@ -1,11 +1,17 @@
 // U-Lang Standard Library: Time utilities
 
-/// Returns the current timestamp in milliseconds.
+/// Returns the current wall-clock timestamp in milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
     return time_now_ms();
 }
 
-/// Returns the number of milliseconds elapsed since `start_ms`.
+/// Returns a monotonic timestamp in milliseconds suitable for measuring elapsed durations and deadlines.
+pub fn monotonic_ms() -> i64 {
+    return time_monotonic_ms();
+}
+
+/// Returns the number of milliseconds elapsed since `start_ms` using the wall clock.
+/// Prefer `monotonic_ms()` for measuring intervals and timeouts.
 pub fn elapsed_ms(start_ms: i64) -> i64 {
     return time_now_ms() - start_ms;
 }
@@ -36,11 +42,13 @@ pub fn ms_to_seconds(ms: i64) -> i64 {
 }
 
 /// Returns a millisecond timestamp equal to `now_ms() + timeout_ms`.
+/// Prefer `monotonic_ms() + timeout_ms` for deadlines unaffected by wall-clock adjustments.
 pub fn deadline_ms(timeout_ms: i64) -> i64 {
     return now_ms() + timeout_ms;
 }
 
 /// Returns `true` if at least `duration_ms` milliseconds have elapsed since `start_ms`.
+/// Prefer comparing against `monotonic_ms()` for intervals unaffected by wall-clock adjustments.
 pub fn has_elapsed_ms(start_ms: i64, duration_ms: i64) -> bool {
     return elapsed_ms(start_ms) >= duration_ms;
 }

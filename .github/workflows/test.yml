@@ -66,6 +66,22 @@ jobs:
             exit 1
           fi
 
+      - name: Headless GUI smoke test (U_GUI_HEADLESS=1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ppm_path="u_gui_headless_ci.ppm"
+          trap 'rm -f "${ppm_path}"' EXIT
+          rm -f "${ppm_path}"
+          U_GUI_HEADLESS=1 U_GUI_SUMMARY=1 U_GUI_OUTPUT_PPM="${ppm_path}" \
+            cargo run -p u --bin ul -- run examples/native_ui_hello.ul
+          test -s "${ppm_path}"
+          ppm_size="$(wc -c < "${ppm_path}" | tr -d '[:space:]')"
+          if [ "${ppm_size}" -ne 1440015 ]; then
+            echo "ERROR: expected 1440015-byte 800x600 P6 PPM, got ${ppm_size} bytes"
+            exit 1
+          fi
+
   tooling:
     name: VS Code Extension & WASM Glue Checks
     runs-on: ubuntu-latest
@@ -141,7 +157,9 @@ jobs:
             -c runtime/actor_runtime.c -o /tmp/actor_runtime_riscv64_musl.o
           rm -f /tmp/actor_runtime_riscv64_musl.o
 
-      # Experimental: aarch64-linux-android (NDK headers may vary outside Android SDK)
+      # Experimental: aarch64-linux-android
+      # Kept continue-on-error: Zig does not bundle Android Bionic libc headers
+      # (stdlib.h fails to resolve without installing an Android NDK sysroot).
       - name: Check aarch64-linux-android C99 compile (experimental)
         continue-on-error: true
         shell: bash
@@ -521,6 +539,21 @@ jobs:
 
       - name: Build ul compiler
         run: cargo build -p u --bin ul
+
+      - name: Verify stdlib modules and stdlib smoke examples
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mod in stdlib/*.ul; do
+            ./target/debug/ul check "${mod}"
+          done
+          # Note: no standalone fn test_*() stdlib test files exist yet;
+          # run ul test on stdlib_usage.ul plus runtime --check-leaks smoke examples.
+          ./target/debug/ul test examples/stdlib_usage.ul
+          for ex in examples/stdlib_usage.ul examples/generics_adt.ul examples/functional_closures.ul; do
+            echo "=== Running ${ex} (--check-leaks) ==="
+            ./target/debug/ul run --check-leaks "${ex}"
+          done
 
       - name: Verify ul explain and ul doc stdlib JSON outputs
         shell: bash

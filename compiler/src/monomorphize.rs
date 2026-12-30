@@ -1031,9 +1031,10 @@ impl Monomorphizer {
                 | "net_tcp_read" => Some(Type::OwnedStr),
                 "str_parse_f64" => Some(Type::F64),
                 "str_split" | "env_args" => Some(Type::Vec(Box::new(Type::OwnedStr))),
-                "proc_exec" | "net_tcp_local_port" => Some(Type::I32),
+                "proc_exec" | "net_tcp_local_port" | "io_last_errno" => Some(Type::I32),
                 "string_len"
                 | "time_now_ms"
+                | "time_monotonic_ms"
                 | "str_parse_i64"
                 | "net_tcp_listen"
                 | "net_tcp_accept"

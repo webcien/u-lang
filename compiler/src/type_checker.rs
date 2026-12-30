@@ -3361,11 +3361,27 @@ impl TypeChecker {
                 }
                 self.validate_type(&type_args[0], ctx.current_module_id, span);
                 self.validate_type(&type_args[1], ctx.current_module_id, span);
-                if !matches!(type_args[0], Type::OwnedStr | Type::I32 | Type::I64) {
+                if !matches!(
+                    type_args[0],
+                    Type::OwnedStr
+                        | Type::Str
+                        | Type::Bool
+                        | Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::USize
+                        | Type::F32
+                        | Type::F64
+                        | Type::Ptr
+                ) {
                     self.error(
                         "E0301",
                         format!(
-                            "HashMap key type must be String, i32, or i64; found '{}'",
+                            "HashMap key type must be a primitive scalar, str, String, or ptr; found '{}'",
                             type_args[0]
                         ),
                         span,
@@ -3673,6 +3689,12 @@ impl TypeChecker {
                 }
                 return Type::Bool;
             }
+            "io_last_errno" => {
+                if !args.is_empty() {
+                    self.error("E0315", "io_last_errno() expects 0 arguments", span);
+                }
+                return Type::I32;
+            }
             "io_read_line" => {
                 if !args.is_empty() {
                     self.error("E0315", "io_read_line() expects 0 arguments", span);
@@ -3682,6 +3704,12 @@ impl TypeChecker {
             "time_now_ms" => {
                 if !args.is_empty() {
                     self.error("E0315", "time_now_ms() expects 0 arguments", span);
+                }
+                return Type::I64;
+            }
+            "time_monotonic_ms" => {
+                if !args.is_empty() {
+                    self.error("E0315", "time_monotonic_ms() expects 0 arguments", span);
                 }
                 return Type::I64;
             }
@@ -5166,5 +5194,68 @@ mod tests {
         let src = "fn f(x: i32) -> i32 { if x > 0 { return 1; } } fn main() {}";
         let err = check_src(src).unwrap_err();
         assert!(err.iter().any(|d| d.code == "E0302"));
+    }
+
+    #[test]
+    fn test_hashmap_supported_and_rejected_keys() {
+        let ok_src = r#"
+            fn main() {
+                let m_i8 = hashmap_new<i8, i32>();
+                let m_i16 = hashmap_new<i16, i32>();
+                let m_i32 = hashmap_new<i32, i32>();
+                let m_i64 = hashmap_new<i64, i32>();
+                let m_u8 = hashmap_new<u8, i32>();
+                let m_u16 = hashmap_new<u16, i32>();
+                let m_u32 = hashmap_new<u32, i32>();
+                let m_usize = hashmap_new<usize, i32>();
+                let m_f32 = hashmap_new<f32, i32>();
+                let m_f64 = hashmap_new<f64, i32>();
+                let m_bool = hashmap_new<bool, i32>();
+                let m_str = hashmap_new<str, i32>();
+                let m_string = hashmap_new<String, i32>();
+                let m_ptr = hashmap_new<ptr, i32>();
+                print(m_i8.len() + m_i16.len() + m_i32.len() + m_i64.len());
+                print(m_u8.len() + m_u16.len() + m_u32.len() + m_usize.len());
+                print(m_f32.len() + m_f64.len() + m_bool.len() + m_str.len());
+                print(m_string.len() + m_ptr.len());
+            }
+        "#;
+        assert!(check_src(ok_src).is_ok(), "{:?}", check_src(ok_src).err());
+
+        for bad in [
+            "type Point { x: i32 } fn main() { let m = hashmap_new<Point, i32>(); }",
+            "enum Kind { A, B } fn main() { let m = hashmap_new<Kind, i32>(); }",
+            "fn main() { let m = hashmap_new<(i32, i32), i32>(); }",
+        ] {
+            let err = check_src(bad).unwrap_err();
+            assert!(
+                err.iter().any(|d| d.code == "E0301"),
+                "expected E0301 for `{bad}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_time_monotonic_ms_and_io_last_errno_signatures() {
+        let ok_src = r#"
+            fn main() {
+                let t: i64 = time_monotonic_ms();
+                let e: i32 = io_last_errno();
+                print(t);
+                print(e);
+            }
+        "#;
+        assert!(check_src(ok_src).is_ok(), "{:?}", check_src(ok_src).err());
+
+        for bad in [
+            "fn main() { let t = time_monotonic_ms(1); }",
+            "fn main() { let e = io_last_errno(1); }",
+        ] {
+            let err = check_src(bad).unwrap_err();
+            assert!(
+                err.iter().any(|d| d.code == "E0315"),
+                "expected E0315 for `{bad}`, got {err:?}"
+            );
+        }
     }
 }

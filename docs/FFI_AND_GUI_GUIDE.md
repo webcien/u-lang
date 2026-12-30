@@ -1,6 +1,6 @@
 # C FFI & Native GUI Guide
 
-**Version:** `0.2.0-alpha`
+**Version:** `1.0.0-rc.1`
 
 This guide documents U-Lang's implemented C Foreign Function Interface (`extern "C"`) and zero-dependency Native GUI DSL (`ui` blocks).
 

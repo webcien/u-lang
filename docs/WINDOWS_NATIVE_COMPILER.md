@@ -1,6 +1,6 @@
 # Building & Running U-Lang on Windows (and Linux / macOS)
 
-**Version:** `0.2.0-alpha`
+**Version:** `1.0.0-rc.1`
 
 U-Lang compiles directly to strict ISO C99 (`-std=c99 -Wall -Wextra`) and invokes a host C99 compiler to produce native executables with zero runtime dependencies. Windows is a first-class native target — no WSL, Skia SDK, or external GUI frameworks are required.
 
@@ -183,7 +183,7 @@ To debug from VS Code, use the extension in `editors/vscode/` (which registers t
 
 ## Related Documentation
 
-- [SPEC.md](SPEC.md) — Language specification (`0.2.0-alpha`)
+- [SPEC.md](SPEC.md) — Language specification (`1.0.0-rc.1`)
 - [UL_TOML_SPEC.md](UL_TOML_SPEC.md) — Manifest and lockfile specification
 - [FFI_AND_GUI_GUIDE.md](FFI_AND_GUI_GUIDE.md) — C FFI (`extern "C"`) and Native GUI DSL reference
 - [MOBILE_AND_WASM_GUIDE.md](MOBILE_AND_WASM_GUIDE.md) — Freestanding WebAssembly and Android/iOS templates

@@ -64,31 +64,67 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+#[cfg(unix)]
+fn fill_os_csprng(buf: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("Failed to open /dev/urandom: {e}"))?;
+    file.read_exact(buf)
+        .map_err(|e| format!("Failed to read random bytes from /dev/urandom: {e}"))
 }
 
-/// Generate a per-session 32-hex-char auth token using `std`-only entropy mixed via SplitMix64.
+#[cfg(windows)]
+fn fill_os_csprng(buf: &mut [u8]) -> Result<(), String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let len = u32::try_from(buf.len())
+        .map_err(|_| "Requested random buffer exceeds u32::MAX bytes".to_string())?;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fill_os_csprng(_buf: &mut [u8]) -> Result<(), String> {
+    Err("OS CSPRNG is not supported on this target platform".to_string())
+}
+
+/// Generate a per-session 64-hex-char auth token (256 bits) from the OS CSPRNG.
+///
+/// Panics if the OS CSPRNG fails rather than falling back to a predictable PRNG.
 pub fn generate_session_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = std::process::id() as u64;
-    let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let local_marker = 0u64;
-    let stack_addr = (&local_marker as *const u64) as usize as u64;
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 32];
+    fill_os_csprng(&mut bytes)
+        .unwrap_or_else(|e| panic!("Failed to generate Studio session token: {e}"));
 
-    let seed_a = (nanos as u64) ^ pid.rotate_left(17) ^ stack_addr;
-    let seed_b = ((nanos >> 64) as u64) ^ counter.wrapping_mul(0x517c_c1b7_2722_0a95) ^ stack_addr.rotate_left(29);
-
-    let hi = splitmix64(seed_a ^ splitmix64(seed_b));
-    let lo = splitmix64(seed_b ^ splitmix64(hi.wrapping_add(counter)));
-    format!("{hi:016x}{lo:016x}")
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        token.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        token.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+    }
+    token
 }
 
 /// Compare two strings in constant time with respect to their contents.
@@ -2437,13 +2473,17 @@ mod tests {
     }
 
     #[test]
-    fn generate_session_token_is_32_hex_chars() {
+    fn generate_session_token_is_64_lowercase_hex_chars() {
         let t1 = generate_session_token();
         let t2 = generate_session_token();
-        assert_eq!(t1.len(), 32);
-        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(t2.len(), 32);
-        assert!(t2.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(t1.len(), 64);
+        assert!(t1
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(t2.len(), 64);
+        assert!(t2
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         assert_ne!(t1, t2);
     }
 

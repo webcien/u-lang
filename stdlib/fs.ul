@@ -34,3 +34,8 @@ pub fn remove_file(path: &String) -> Result<bool, String> {
     let prefix = string_from("failed to remove file: ");
     return Result<bool, String>::Err(string_concat(&prefix, path));
 }
+
+/// Returns the last thread-local I/O error code (`0` on success, POSIX/CRT `errno` on failure).
+pub fn last_io_errno() -> i32 {
+    return io_last_errno();
+}

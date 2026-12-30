@@ -113,6 +113,11 @@ ANDROID_NDK_HOME=/path/to/android-ndk ./build.sh ../../examples/hello.ul
 
 Optional environment variables for `mobile/android/build.sh`: `UL_BIN`, `ANDROID_NDK_HOME`, `API_LEVEL` (default `24`), `ANDROID_ABIS` (default `"arm64-v8a armeabi-v7a x86_64"`).
 
+### Reference Android WASM App & `ul package --target android-apk`
+
+- **`apps/percentage-calc-android/build_apk.ps1`** demonstrates compiling `calc_core.ul` to a real `assets/calc_core.wasm` binary via `ul build --target wasm32-freestanding --no-link --release --heap-bytes 4096` and a generated C export bridge (`wasm_exports.c`) that re-exports the compiled `u_fn_*` functions using `__attribute__((export_name(...)))`, linked with `zig cc`, before building and signing the APK.
+- **`ul package --target android-apk`** (and `android-aab`, implemented in `compiler/src/packager/android.rs`) currently runs the Android SDK CLI pipeline (`aapt2` → `javac` → `d8` → `jar uf` → `zipalign` → `apksigner`) over **pre-staged** `src/`, `res/`, and `assets/` directories (plus `AndroidManifest.xml`). It does not yet compile `.ul` sources into `.wasm` or native `.so` libraries automatically, and does not perform manifest merging.
+
 ### iOS Template (`mobile/ios/`)
 
 **Stack:** Swift Package Manager (`Package.swift`, Swift tools 5.9, iOS 14+) and `XCFramework` build pipeline (`mobile/ios/build.sh`).

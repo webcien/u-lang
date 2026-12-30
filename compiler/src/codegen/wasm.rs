@@ -1225,7 +1225,7 @@ U_UNUSED static inline uint64_t u_hash_str(const char* const* s) {
     }
     return h;
 }
-U_UNUSED static inline uint64_t u_hash_ptr(const void* const* p) {
+U_UNUSED static inline uint64_t u_hash_ptr(void* const* p) {
     return u_mix_u64((uint64_t)(uintptr_t)(p ? *p : NULL));
 }
 
@@ -1245,7 +1245,7 @@ U_UNUSED static inline bool u_eq_str(const char* const* a, const char* const* b)
     const char* sb = (b && *b) ? *b : "";
     return u_cstr_eq(sa, sb);
 }
-U_UNUSED static inline bool u_eq_ptr(const void* const* a, const void* const* b) {
+U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
     return (a ? *a : NULL) == (b ? *b : NULL);
 }
 
@@ -2106,7 +2106,7 @@ U_UNUSED static inline bool u_eq_ptr(const void* const* a, const void* const* b)
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "U_UNUSED static inline bool u_hm_contains_{0}(const u_hm_{0}* m, const {1}* key) {{",
+                "U_UNUSED static inline bool u_hm_contains_{0}(const u_hm_{0}* m, {1} const* key) {{",
                 tag, ck
             ));
             self.indent += 1;
@@ -2130,7 +2130,7 @@ U_UNUSED static inline bool u_eq_ptr(const void* const* a, const void* const* b)
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "U_UNUSED static inline {2} u_hm_get_or_{0}(const u_hm_{0}* m, const {1}* key, {2} def_val) {{",
+                "U_UNUSED static inline {2} u_hm_get_or_{0}(const u_hm_{0}* m, {1} const* key, {2} def_val) {{",
                 tag, ck, cv
             ));
             self.indent += 1;
@@ -2165,7 +2165,7 @@ U_UNUSED static inline bool u_eq_ptr(const void* const* a, const void* const* b)
             self.emit_line("}");
 
             self.emit_line(&format!(
-                "U_UNUSED static inline bool u_hm_remove_{0}(u_hm_{0}* m, const {1}* key) {{",
+                "U_UNUSED static inline bool u_hm_remove_{0}(u_hm_{0}* m, {1} const* key) {{",
                 tag, ck
             ));
             self.indent += 1;
