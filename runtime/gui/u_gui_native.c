@@ -35,6 +35,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 #elif defined(__linux__)
 #include <dlfcn.h>
 #include <errno.h>
@@ -1585,6 +1588,213 @@ static void u_gui_win32_blit_and_paint(u_gui_ctx_t* ctx, HDC hdc, HWND hwnd) {
     }
 }
 
+static int u_gui_win32_resize_buffers(u_gui_ctx_t* ctx, int32_t new_w, int32_t new_h) {
+    if (!ctx) {
+        return 0;
+    }
+    if (new_w < 1) {
+        new_w = 1;
+    } else if (new_w > 16384) {
+        new_w = 16384;
+    }
+    if (new_h < 1) {
+        new_h = 1;
+    } else if (new_h > 16384) {
+        new_h = 16384;
+    }
+    if (new_w == ctx->width && new_h == ctx->height) {
+        return 0;
+    }
+
+    int32_t new_stride = ((new_w * 3) + 3) & ~3;
+    size_t fb_bytes = (size_t)new_w * (size_t)new_h * 3u;
+    size_t dib_bytes = (size_t)new_stride * (size_t)new_h;
+
+    uint8_t* new_pixels = (uint8_t*)calloc(fb_bytes, 1u);
+    if (!new_pixels) {
+        return 0;
+    }
+    uint8_t* new_dib = (uint8_t*)calloc(dib_bytes, 1u);
+    if (!new_dib) {
+        free(new_pixels);
+        return 0;
+    }
+
+    free(ctx->pixels);
+    free(ctx->dib_buf);
+    ctx->pixels = new_pixels;
+    ctx->dib_buf = new_dib;
+    ctx->width = new_w;
+    ctx->height = new_h;
+    ctx->dib_stride = new_stride;
+    u_gui_reset_clip(ctx);
+    u_gui_clamp_scroll(ctx);
+    return 1;
+}
+
+static int u_gui_win32_cycle_textfield_focus(u_gui_ctx_t* ctx, int reverse) {
+    if (!ctx || ctx->textfield_count == 0u) {
+        return 0;
+    }
+
+    int has_cur = 0;
+    uint32_t cur_order = 0u;
+    for (size_t i = 0u; i < ctx->textfield_count; ++i) {
+        const u_gui_textfield_t* tf = &ctx->textfields[i];
+        if (!tf->visible || u_gui_is_textfield_readonly(ctx, tf->id)) {
+            continue;
+        }
+        if (tf->id == ctx->focused_textfield_id) {
+            has_cur = 1;
+            cur_order = tf->draw_order;
+            break;
+        }
+    }
+
+    int found_next = 0;
+    int32_t next_id = -1;
+    uint32_t next_order = 0u;
+
+    int found_wrap = 0;
+    int32_t wrap_id = -1;
+    uint32_t wrap_order = 0u;
+
+    for (size_t i = 0u; i < ctx->textfield_count; ++i) {
+        const u_gui_textfield_t* tf = &ctx->textfields[i];
+        if (!tf->visible || u_gui_is_textfield_readonly(ctx, tf->id)) {
+            continue;
+        }
+
+        if (!reverse) {
+            if (!found_wrap || tf->draw_order < wrap_order) {
+                found_wrap = 1;
+                wrap_id = tf->id;
+                wrap_order = tf->draw_order;
+            }
+            if (has_cur && tf->draw_order > cur_order) {
+                if (!found_next || tf->draw_order < next_order) {
+                    found_next = 1;
+                    next_id = tf->id;
+                    next_order = tf->draw_order;
+                }
+            }
+        } else {
+            if (!found_wrap || tf->draw_order > wrap_order) {
+                found_wrap = 1;
+                wrap_id = tf->id;
+                wrap_order = tf->draw_order;
+            }
+            if (has_cur && tf->draw_order < cur_order) {
+                if (!found_next || tf->draw_order > next_order) {
+                    found_next = 1;
+                    next_id = tf->id;
+                    next_order = tf->draw_order;
+                }
+            }
+        }
+    }
+
+    int32_t target_id = found_next ? next_id : (found_wrap ? wrap_id : -1);
+    if (target_id < 0 || ctx->focused_textfield_id == target_id) {
+        return 0;
+    }
+    ctx->focused_textfield_id = target_id;
+    return 1;
+}
+
+static void u_gui_win32_copy_to_clipboard(HWND hwnd, const char* utf8) {
+    if (!hwnd || !utf8 || utf8[0] == '\0') {
+        return;
+    }
+    int needed = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (needed <= 0) {
+        return;
+    }
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (size_t)needed * sizeof(WCHAR));
+    if (!hmem) {
+        return;
+    }
+    WCHAR* dst = (WCHAR*)GlobalLock(hmem);
+    if (!dst) {
+        GlobalFree(hmem);
+        return;
+    }
+    int written = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, dst, needed);
+    GlobalUnlock(hmem);
+    if (written <= 0) {
+        GlobalFree(hmem);
+        return;
+    }
+    if (!OpenClipboard(hwnd)) {
+        GlobalFree(hmem);
+        return;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        GlobalFree(hmem);
+    }
+    CloseClipboard();
+}
+
+static int u_gui_win32_paste_from_clipboard(HWND hwnd, u_gui_ctx_t* ctx) {
+    if (!hwnd || !ctx || ctx->focused_textfield_id < 0) {
+        return 0;
+    }
+    if (u_gui_is_textfield_readonly(ctx, ctx->focused_textfield_id)) {
+        return 0;
+    }
+    u_gui_textfield_t* tf = u_gui_find_or_create_textfield(ctx, ctx->focused_textfield_id);
+    if (!tf || tf->len + 1u >= sizeof(tf->text)) {
+        return 0;
+    }
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(hwnd)) {
+        return 0;
+    }
+
+    int changed = 0;
+    HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+    const WCHAR* wtext = hdata ? (const WCHAR*)GlobalLock(hdata) : NULL;
+    if (wtext) {
+        for (size_t i = 0u; wtext[i] != L'\0'; ++i) {
+            WCHAR ch = wtext[i];
+            if (ch == L'\r' || ch == L'\n' || ch < 0x20u || ch == 0x7Fu) {
+                continue;
+            }
+            WCHAR pair[2];
+            int pair_len = 1;
+            pair[0] = ch;
+            if (ch >= 0xD800u && ch <= 0xDBFFu) {
+                WCHAR next = wtext[i + 1u];
+                if (next >= 0xDC00u && next <= 0xDFFFu) {
+                    pair[1] = next;
+                    pair_len = 2;
+                    i++;
+                } else {
+                    continue;
+                }
+            } else if (ch >= 0xDC00u && ch <= 0xDFFFu) {
+                continue;
+            }
+            char utf8[8];
+            int n = WideCharToMultiByte(CP_UTF8, 0, pair, pair_len, utf8, (int)sizeof(utf8), NULL, NULL);
+            if (n <= 0) {
+                continue;
+            }
+            if (tf->len + (size_t)n >= sizeof(tf->text)) {
+                break;
+            }
+            memcpy(tf->text + tf->len, utf8, (size_t)n);
+            tf->len += (size_t)n;
+            tf->text[tf->len] = '\0';
+            changed = 1;
+        }
+        GlobalUnlock(hdata);
+    }
+
+    CloseClipboard();
+    return changed;
+}
+
 static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
         CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
@@ -1596,6 +1806,46 @@ static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
+
+        case WM_SIZE: {
+            if (ctx && wParam != SIZE_MINIMIZED) {
+                int32_t new_w = (int32_t)(uint16_t)LOWORD(lParam);
+                int32_t new_h = (int32_t)(uint16_t)HIWORD(lParam);
+                if (new_w < 1) {
+                    new_w = 1;
+                }
+                if (new_h < 1) {
+                    new_h = 1;
+                }
+                if (u_gui_win32_resize_buffers(ctx, new_w, new_h)) {
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            const RECT* suggested = (const RECT*)lParam;
+            if (suggested) {
+                int32_t win_w = (int32_t)(suggested->right - suggested->left);
+                int32_t win_h = (int32_t)(suggested->bottom - suggested->top);
+                if (win_w < 1) {
+                    win_w = 1;
+                }
+                if (win_h < 1) {
+                    win_h = 1;
+                }
+                SetWindowPos(hwnd,
+                             NULL,
+                             suggested->left,
+                             suggested->top,
+                             win_w,
+                             win_h,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
 
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -1617,6 +1867,55 @@ static LRESULT CALLBACK u_gui_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
                 }
             }
             return 0;
+        }
+
+        case WM_KEYDOWN: {
+            if (ctx) {
+                int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (wParam == VK_TAB) {
+                    if (u_gui_win32_cycle_textfield_focus(ctx, shift)) {
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    }
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE) {
+                    if (ctx->focused_textfield_id >= 0) {
+                        ctx->focused_textfield_id = -1;
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    }
+                    return 0;
+                }
+                if (wParam == VK_RETURN) {
+                    if (ctx->focused_textfield_id >= 0) {
+                        ctx->focused_textfield_id = -1;
+                        u_gui_fire_on_change(ctx);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    }
+                    return 0;
+                }
+                if (ctrl && wParam == 'C') {
+                    if (ctx->focused_textfield_id >= 0) {
+                        const u_gui_textfield_t* tf =
+                            u_gui_find_textfield(ctx, ctx->focused_textfield_id);
+                        if (tf && tf->len > 0u) {
+                            u_gui_win32_copy_to_clipboard(hwnd, tf->text);
+                        }
+                    }
+                    return 0;
+                }
+                if (ctrl && wParam == 'V') {
+                    if (ctx->focused_textfield_id >= 0 &&
+                        !u_gui_is_textfield_readonly(ctx, ctx->focused_textfield_id)) {
+                        if (u_gui_win32_paste_from_clipboard(hwnd, ctx)) {
+                            u_gui_fire_on_change(ctx);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                    }
+                    return 0;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
         case WM_CHAR: {
@@ -3619,6 +3918,7 @@ enum {
     U_COCOA_WINDOW_STYLE_TITLED         = 1 << 0,
     U_COCOA_WINDOW_STYLE_CLOSABLE       = 1 << 1,
     U_COCOA_WINDOW_STYLE_MINIATURIZABLE = 1 << 2,
+    U_COCOA_WINDOW_STYLE_RESIZABLE      = 1 << 3,
     U_COCOA_BACKING_STORE_BUFFERED      = 2,
     U_COCOA_EVENT_LEFT_MOUSE_DOWN       = 1,
     U_COCOA_EVENT_KEY_DOWN              = 10,
@@ -3940,7 +4240,8 @@ static int32_t u_gui_run_cocoa(u_gui_ctx_t* ctx) {
 
     unsigned long style = (unsigned long)(U_COCOA_WINDOW_STYLE_TITLED |
                                           U_COCOA_WINDOW_STYLE_CLOSABLE |
-                                          U_COCOA_WINDOW_STYLE_MINIATURIZABLE);
+                                          U_COCOA_WINDOW_STYLE_MINIATURIZABLE |
+                                          U_COCOA_WINDOW_STYLE_RESIZABLE);
 
     void* win_alloc = api.msg_id(cls_win, api.sel_registerName("alloc"));
     void* window = win_alloc

@@ -138,11 +138,22 @@ struct DapRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DapExceptionBreakpointFilter {
+    filter: String,
+    label: String,
+    default: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DapCapabilities {
     supports_configuration_done_request: bool,
     supports_function_breakpoints: bool,
+    supports_conditional_breakpoints: bool,
     supports_evaluate_for_hovers: bool,
     supports_terminate_request: bool,
+    supports_exception_info_request: bool,
+    exception_breakpoint_filters: Vec<DapExceptionBreakpointFilter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,6 +175,10 @@ pub struct DapBreakpoint {
     pub source: Option<DapSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip)]
+    pub condition: Option<String>,
+    #[serde(skip)]
+    pub hit_condition: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,6 +253,8 @@ pub fn verify_breakpoints_in_source(
                     "Line {} is out of range (file has {} lines)",
                     line, line_count
                 )),
+                condition: None,
+                hit_condition: None,
             });
             continue;
         }
@@ -253,6 +270,8 @@ pub fn verify_breakpoints_in_source(
                     "Line {} is blank or a comment and cannot hold a breakpoint",
                     line
                 )),
+                condition: None,
+                hit_condition: None,
             });
             continue;
         }
@@ -263,6 +282,8 @@ pub fn verify_breakpoints_in_source(
             line,
             source: source_obj.clone(),
             message: None,
+            condition: None,
+            hit_condition: None,
         });
     }
 
@@ -545,6 +566,20 @@ fn select_debugger_backend(
     select_debugger_backend_for_os(requested, has_gdb, has_lldb_mi, cfg!(target_os = "macos"))
 }
 
+fn select_attach_backend(
+    requested: Option<&str>,
+    has_gdb: bool,
+    has_lldb_mi: bool,
+) -> Result<DebuggerBackendKind, String> {
+    match select_debugger_backend(requested, has_gdb, has_lldb_mi)? {
+        DebuggerBackendKind::DirectFallback => Err(
+            "Cannot attach to process: no 'gdb' or 'lldb-mi' debugger backend is available on PATH"
+                .to_string(),
+        ),
+        backend => Ok(backend),
+    }
+}
+
 #[derive(Debug, Default)]
 struct MiCommandOutput {
     result_line: Option<String>,
@@ -644,6 +679,76 @@ impl GdbMiClient {
         Ok(client)
     }
 
+    fn spawn_attach(
+        backend: DebuggerBackendKind,
+        pid: u64,
+        cwd: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut cmd = match backend {
+            DebuggerBackendKind::GdbMi => {
+                let mut c = Command::new("gdb");
+                c.arg("--interpreter=mi2").arg("--quiet");
+                c
+            }
+            DebuggerBackendKind::LldbMi => {
+                let mut c = Command::new("lldb-mi");
+                c.arg("--interpreter");
+                c
+            }
+            DebuggerBackendKind::DirectFallback => {
+                return Err("Cannot attach using direct fallback backend".to_string());
+            }
+        };
+
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to start {} for attach: {}", backend.label(), e))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("failed to open {} stdin pipe", backend.label()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("failed to open {} stdout pipe", backend.label()))?;
+
+        let mut client = Self {
+            backend,
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            gdb_bkpt_numbers: HashMap::new(),
+        };
+
+        let _ = client.read_until_prompt();
+
+        if let Some(dir) = cwd {
+            let escaped = mi_quote(&dir.to_string_lossy().replace('\\', "/"));
+            let _ = client.send_command(&format!("-environment-cd {}", escaped));
+        }
+
+        let attach_out = client.send_command(&format!("-target-attach {}", pid))?;
+        if let Some(ref res_line) = attach_out.result_line {
+            if res_line.starts_with("^error") {
+                let msg = mi_extract_field(res_line, "msg")
+                    .unwrap_or_else(|| format!("failed to attach to process {}", pid));
+                client.shutdown();
+                return Err(format!("{} attach failed: {}", backend.label(), msg));
+            }
+        }
+
+        Ok(client)
+    }
+
     fn backend_label(&self) -> &'static str {
         self.backend.label()
     }
@@ -719,18 +824,26 @@ impl GdbMiClient {
         self.read_until_prompt()
     }
 
-    fn sync_breakpoints(&mut self, source_key: &str, location_file: &str, lines: &[u64]) {
+    fn sync_breakpoints(
+        &mut self,
+        source_key: &str,
+        location_file: &str,
+        breakpoints: &[DapBreakpoint],
+    ) {
         if let Some(old_nums) = self.gdb_bkpt_numbers.remove(source_key) {
             for num in old_nums {
                 let _ = self.send_command(&format!("-break-delete {}", num));
             }
         }
 
-        let normalized = location_file.replace('\\', "/");
         let mut new_nums = Vec::new();
-        for &line in lines {
-            let loc = mi_quote(&format!("{}:{}", normalized, line));
-            if let Ok(res) = self.send_command(&format!("-break-insert -f {}", loc)) {
+        for bp in breakpoints {
+            let cmd = format_mi_break_insert_command(
+                location_file,
+                bp.line,
+                bp.condition.as_deref(),
+            );
+            if let Ok(res) = self.send_command(&cmd) {
                 if let Some(ref rline) = res.result_line {
                     if let Some(num) = mi_extract_field(rline, "number") {
                         new_nums.push(num);
@@ -848,6 +961,19 @@ impl GdbMiClient {
 impl Drop for GdbMiClient {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn format_mi_break_insert_command(
+    location_file: &str,
+    line: u64,
+    condition: Option<&str>,
+) -> String {
+    let normalized = location_file.replace('\\', "/");
+    let loc = mi_quote(&format!("{}:{}", normalized, line));
+    match condition.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cond) => format!("-break-insert -f -c {} {}", mi_quote(cond), loc),
+        None => format!("-break-insert -f {}", loc),
     }
 }
 
@@ -1425,7 +1551,9 @@ impl DapSession {
         match req.command.as_str() {
             "initialize" => self.on_initialize(req),
             "launch" => self.on_launch(req),
+            "attach" => self.on_attach(req),
             "setBreakpoints" => self.on_set_breakpoints(req),
+            "setExceptionBreakpoints" => self.on_set_exception_breakpoints(req),
             "configurationDone" => self.on_configuration_done(req),
             "threads" => self.on_threads(req),
             "stackTrace" => self.on_stack_trace(req),
@@ -1433,6 +1561,7 @@ impl DapSession {
             "variables" => self.on_variables(req),
             "evaluate" => self.on_evaluate(req),
             "continue" => self.on_continue(req),
+            "pause" => self.on_pause(req),
             "next" => self.on_step(req, "-exec-next"),
             "stepIn" => self.on_step(req, "-exec-step"),
             "stepOut" => self.on_step(req, "-exec-finish"),
@@ -1451,8 +1580,11 @@ impl DapSession {
         let capabilities = DapCapabilities {
             supports_configuration_done_request: true,
             supports_function_breakpoints: false,
+            supports_conditional_breakpoints: true,
             supports_evaluate_for_hovers: true,
             supports_terminate_request: true,
+            supports_exception_info_request: false,
+            exception_breakpoint_filters: Vec::new(),
         };
         let body = serde_json::to_value(capabilities).ok();
         let resp = self.build_response(req.seq, &req.command, body);
@@ -1610,6 +1742,75 @@ impl DapSession {
         out
     }
 
+    fn on_attach(&mut self, req: DapRequest) -> Vec<Value> {
+        self.handle_attach_with_backend(req, is_gdb_available(), is_lldb_mi_available())
+    }
+
+    fn handle_attach_with_backend(
+        &mut self,
+        req: DapRequest,
+        has_gdb: bool,
+        has_lldb_mi: bool,
+    ) -> Vec<Value> {
+        let pid = match parse_attach_process_id(&req.arguments) {
+            Ok(id) => id,
+            Err(err_msg) => {
+                return vec![self.build_error_response(req.seq, &req.command, &err_msg)];
+            }
+        };
+
+        let debugger = req
+            .arguments
+            .get("debugger")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let selected_backend = match select_attach_backend(debugger.as_deref(), has_gdb, has_lldb_mi) {
+            Ok(kind) => kind,
+            Err(err_msg) => {
+                return vec![self.build_error_response(req.seq, &req.command, &err_msg)];
+            }
+        };
+
+        let cwd = req
+            .arguments
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+
+        self.cleanup_target();
+
+        match GdbMiClient::spawn_attach(selected_backend, pid, cwd.as_deref()) {
+            Ok(client) => {
+                let label = client.backend_label();
+                self.gdb = Some(client);
+                self.state = ExecutionState::Stopped;
+                let resp = self.build_response(req.seq, &req.command, None);
+                let out_evt = self.build_output_event(
+                    "console",
+                    &format!("u-dap: attached {} to process {}\n", label, pid),
+                );
+                let stopped_evt = self.build_event(
+                    "stopped",
+                    Some(json!({
+                        "reason": "pause",
+                        "threadId": 1,
+                        "allThreadsStopped": true,
+                    })),
+                );
+                vec![resp, out_evt, stopped_evt]
+            }
+            Err(err_msg) => {
+                let err_resp = self.build_error_response(req.seq, &req.command, &err_msg);
+                let out_evt = self.build_output_event("stderr", &format!("{}\n", err_msg));
+                vec![err_resp, out_evt]
+            }
+        }
+    }
+
     fn on_set_breakpoints(&mut self, req: DapRequest) -> Vec<Value> {
         let source_path = req
             .arguments
@@ -1618,7 +1819,8 @@ impl DapSession {
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        let requested_lines = extract_requested_breakpoint_lines(&req.arguments);
+        let requested = extract_requested_breakpoints(&req.arguments);
+        let requested_lines: Vec<u64> = requested.iter().map(|b| b.line).collect();
 
         let key = source_path
             .as_deref()
@@ -1627,7 +1829,7 @@ impl DapSession {
 
         let source_text = self.resolve_source_text(source_path.as_deref());
 
-        let verified_bps = match source_text {
+        let mut verified_bps = match source_text {
             Some(text) => verify_breakpoints_in_source(
                 &text,
                 &requested_lines,
@@ -1654,10 +1856,17 @@ impl DapSession {
                             Some(p) => format!("Source file '{}' could not be read", p),
                             None => "No source path provided in setBreakpoints".to_string(),
                         }),
+                        condition: None,
+                        hit_condition: None,
                     }
                 })
                 .collect(),
         };
+
+        for (bp, req_bp) in verified_bps.iter_mut().zip(requested.into_iter()) {
+            bp.condition = req_bp.condition;
+            bp.hit_condition = req_bp.hit_condition;
+        }
 
         if !key.is_empty() {
             self.breakpoints.insert(key.clone(), verified_bps.clone());
@@ -1667,12 +1876,12 @@ impl DapSession {
         if let Some(ref path) = source_path {
             let target_file = self.map_breakpoint_file_for_gdb(path);
             if let Some(ref mut gdb) = self.gdb {
-                let valid_lines: Vec<u64> = verified_bps
+                let valid_bps: Vec<DapBreakpoint> = verified_bps
                     .iter()
                     .filter(|b| b.verified)
-                    .map(|b| b.line)
+                    .cloned()
                     .collect();
-                gdb.sync_breakpoints(&key, &target_file, &valid_lines);
+                gdb.sync_breakpoints(&key, &target_file, &valid_bps);
             }
         }
 
@@ -1680,6 +1889,45 @@ impl DapSession {
             "breakpoints": verified_bps,
         });
         vec![self.build_response(req.seq, &req.command, Some(body))]
+    }
+
+    fn on_set_exception_breakpoints(&mut self, req: DapRequest) -> Vec<Value> {
+        let filters: Vec<String> = req
+            .arguments
+            .get("filters")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let breakpoints: Vec<DapBreakpoint> = filters
+            .into_iter()
+            .map(|filter| {
+                let id = self.next_breakpoint_id;
+                self.next_breakpoint_id += 1;
+                DapBreakpoint {
+                    id,
+                    verified: false,
+                    line: 0,
+                    source: None,
+                    message: Some(format!(
+                        "Exception breakpoint filter '{}' is not supported by u-dap",
+                        filter
+                    )),
+                    condition: None,
+                    hit_condition: None,
+                }
+            })
+            .collect();
+
+        vec![self.build_response(
+            req.seq,
+            &req.command,
+            Some(json!({ "breakpoints": breakpoints })),
+        )]
     }
 
     fn on_configuration_done(&mut self, req: DapRequest) -> Vec<Value> {
@@ -1691,7 +1939,7 @@ impl DapSession {
 
         // If GDB/MI is attached, push any pre-registered breakpoints and start execution.
         if self.gdb.is_some() {
-            let bp_snapshot: Vec<(String, String, Vec<u64>)> = self
+            let bp_snapshot: Vec<(String, String, Vec<DapBreakpoint>)> = self
                 .breakpoints
                 .iter()
                 .map(|(k, bps)| {
@@ -1701,20 +1949,20 @@ impl DapSession {
                         .and_then(|s| s.path.as_deref())
                         .unwrap_or(k.as_str())
                         .to_string();
-                    let lines: Vec<u64> = bps
+                    let valid_bps: Vec<DapBreakpoint> = bps
                         .iter()
                         .filter(|b| b.verified)
-                        .map(|b| b.line)
+                        .cloned()
                         .collect();
-                    (k.clone(), self.map_breakpoint_file_for_gdb(&file_path), lines)
+                    (k.clone(), self.map_breakpoint_file_for_gdb(&file_path), valid_bps)
                 })
                 .collect();
 
             let stop_on_entry = self.launch_config.stop_on_entry;
             let run_result = if let Some(ref mut gdb) = self.gdb {
-                for (k, file, lines) in bp_snapshot {
-                    if !lines.is_empty() {
-                        gdb.sync_breakpoints(&k, &file, &lines);
+                for (k, file, bps) in bp_snapshot {
+                    if !bps.is_empty() {
+                        gdb.sync_breakpoints(&k, &file, &bps);
                     }
                 }
                 self.state = ExecutionState::Running;
@@ -1910,6 +2158,35 @@ impl DapSession {
         out
     }
 
+    fn on_pause(&mut self, req: DapRequest) -> Vec<Value> {
+        if self.gdb.is_none() {
+            return vec![self.build_error_response(
+                req.seq,
+                &req.command,
+                "Cannot pause: no active MI debug session",
+            )];
+        }
+
+        if self.state != ExecutionState::Running {
+            return vec![self.build_error_response(
+                req.seq,
+                &req.command,
+                "Cannot pause: target is not currently running",
+            )];
+        }
+
+        let mut out = vec![self.build_response(req.seq, &req.command, None)];
+        let res = if let Some(ref mut gdb) = self.gdb {
+            Some(gdb.exec_and_wait("-exec-interrupt"))
+        } else {
+            None
+        };
+        if let Some(outcome) = res {
+            self.emit_mi_outcome(outcome, &mut out);
+        }
+        out
+    }
+
     fn on_step(&mut self, req: DapRequest, mi_cmd: &str) -> Vec<Value> {
         let mut out = vec![self.build_response(req.seq, &req.command, None)];
 
@@ -2093,17 +2370,82 @@ fn normalize_path_key(path: &str) -> String {
     }
 }
 
-fn extract_requested_breakpoint_lines(arguments: &Value) -> Vec<u64> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestedBreakpoint {
+    line: u64,
+    condition: Option<String>,
+    hit_condition: Option<String>,
+}
+
+fn extract_requested_breakpoints(arguments: &Value) -> Vec<RequestedBreakpoint> {
     if let Some(bps) = arguments.get("breakpoints").and_then(Value::as_array) {
         return bps
             .iter()
-            .filter_map(|bp| bp.get("line").and_then(Value::as_u64))
+            .filter_map(|bp| {
+                let line = bp.get("line").and_then(Value::as_u64)?;
+                let condition = bp
+                    .get("condition")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let hit_condition = bp
+                    .get("hitCondition")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                Some(RequestedBreakpoint {
+                    line,
+                    condition,
+                    hit_condition,
+                })
+            })
             .collect();
     }
     if let Some(lines) = arguments.get("lines").and_then(Value::as_array) {
-        return lines.iter().filter_map(Value::as_u64).collect();
+        return lines
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|line| RequestedBreakpoint {
+                line,
+                condition: None,
+                hit_condition: None,
+            })
+            .collect();
     }
     Vec::new()
+}
+
+fn parse_attach_process_id(arguments: &Value) -> Result<u64, String> {
+    let raw = arguments
+        .get("processId")
+        .or_else(|| arguments.get("pid"));
+    match raw {
+        None | Some(Value::Null) => {
+            Err("Missing required 'processId' argument in attach request".to_string())
+        }
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                "Invalid 'processId' argument in attach request: expected a positive integer"
+                    .to_string()
+            }),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                "Invalid 'processId' argument in attach request: expected a positive integer"
+                    .to_string()
+            }),
+        Some(_) => Err(
+            "Invalid 'processId' argument in attach request: expected a positive integer"
+                .to_string(),
+        ),
+    }
 }
 
 // ============================================================================
@@ -2272,8 +2614,11 @@ mod tests {
         assert_eq!(responses[0]["success"], true);
         assert_eq!(responses[0]["body"]["supportsConfigurationDoneRequest"], true);
         assert_eq!(responses[0]["body"]["supportsFunctionBreakpoints"], false);
+        assert_eq!(responses[0]["body"]["supportsConditionalBreakpoints"], true);
         assert_eq!(responses[0]["body"]["supportsEvaluateForHovers"], true);
         assert_eq!(responses[0]["body"]["supportsTerminateRequest"], true);
+        assert_eq!(responses[0]["body"]["supportsExceptionInfoRequest"], false);
+        assert_eq!(responses[0]["body"]["exceptionBreakpointFilters"], json!([]));
 
         // 2. initialized event
         assert_eq!(responses[1]["type"], "event");
@@ -2733,5 +3078,182 @@ fn main() {
             parse_mi_evaluate_value(r#"^done,value="{f0 = 3, f1 = 4}""#),
             Ok("(3, 4)".to_string())
         );
+    }
+
+    #[test]
+    fn test_conditional_breakpoint_storage_and_mi_formatting() {
+        let mut session = DapSession::new();
+        let src = "fn main() {\n    let x: i32 = 1;\n    let y: i32 = 2;\n    print(x + y);\n}\n";
+        let path = "/workspace/cond.ul";
+        session.set_source_override(path, src);
+
+        let resp = session.handle_raw_message(
+            &json!({
+                "seq": 1,
+                "type": "request",
+                "command": "setBreakpoints",
+                "arguments": {
+                    "source": { "path": path },
+                    "breakpoints": [
+                        { "line": 2, "condition": "x > 5", "hitCondition": "3" },
+                        { "line": 3, "condition": "msg == \"hi\"", "hitCondition": "  " },
+                        { "line": 4, "condition": "" }
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(resp.len(), 1);
+        assert_eq!(resp[0]["command"], "setBreakpoints");
+        assert_eq!(resp[0]["success"], true);
+
+        let key = normalize_path_key(path);
+        let stored = session.breakpoints.get(&key).expect("stored breakpoints");
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0].condition.as_deref(), Some("x > 5"));
+        assert_eq!(stored[0].hit_condition.as_deref(), Some("3"));
+        assert_eq!(stored[1].condition.as_deref(), Some("msg == \"hi\""));
+        assert_eq!(stored[1].hit_condition, None);
+        assert_eq!(stored[2].condition, None);
+        assert_eq!(stored[2].hit_condition, None);
+
+        assert_eq!(
+            format_mi_break_insert_command(r"C:\proj\main.c", 12, None),
+            r#"-break-insert -f "C:/proj/main.c:12""#
+        );
+        assert_eq!(
+            format_mi_break_insert_command(r"C:\proj\main.c", 12, Some("   ")),
+            r#"-break-insert -f "C:/proj/main.c:12""#
+        );
+        assert_eq!(
+            format_mi_break_insert_command(r"C:\proj\main.c", 12, Some("x > 5 && y != \"a\"")),
+            r#"-break-insert -f -c "x > 5 && y != \"a\"" "C:/proj/main.c:12""#
+        );
+    }
+
+    #[test]
+    fn test_pause_without_active_mi_session() {
+        let mut session = DapSession::new();
+        let out = session.handle_raw_message(
+            &json!({
+                "seq": 10,
+                "type": "request",
+                "command": "pause",
+                "arguments": { "threadId": 1 }
+            })
+            .to_string(),
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["type"], "response");
+        assert_eq!(out[0]["request_seq"], 10);
+        assert_eq!(out[0]["command"], "pause");
+        assert_eq!(out[0]["success"], false);
+        assert!(out[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no active MI debug session"));
+    }
+
+    #[test]
+    fn test_set_exception_breakpoints_response() {
+        let mut session = DapSession::new();
+        let empty = session.handle_raw_message(
+            &json!({
+                "seq": 1,
+                "type": "request",
+                "command": "setExceptionBreakpoints",
+                "arguments": { "filters": [] }
+            })
+            .to_string(),
+        );
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0]["type"], "response");
+        assert_eq!(empty[0]["command"], "setExceptionBreakpoints");
+        assert_eq!(empty[0]["success"], true);
+        assert_eq!(empty[0]["body"]["breakpoints"], json!([]));
+
+        let with_filter = session.handle_raw_message(
+            &json!({
+                "seq": 2,
+                "type": "request",
+                "command": "setExceptionBreakpoints",
+                "arguments": { "filters": ["all"] }
+            })
+            .to_string(),
+        );
+        assert_eq!(with_filter.len(), 1);
+        assert_eq!(with_filter[0]["success"], true);
+        let bps = with_filter[0]["body"]["breakpoints"]
+            .as_array()
+            .expect("breakpoints array");
+        assert_eq!(bps.len(), 1);
+        assert_eq!(bps[0]["verified"], false);
+        assert!(bps[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not supported"));
+    }
+
+    #[test]
+    fn test_attach_pid_validation_and_missing_backend() {
+        assert!(parse_attach_process_id(&json!({})).is_err());
+        assert!(parse_attach_process_id(&json!({ "processId": null })).is_err());
+        assert!(parse_attach_process_id(&json!({ "processId": 0 })).is_err());
+        assert!(parse_attach_process_id(&json!({ "processId": -5 })).is_err());
+        assert!(parse_attach_process_id(&json!({ "processId": "abc" })).is_err());
+        assert!(parse_attach_process_id(&json!({ "processId": "0" })).is_err());
+        assert_eq!(parse_attach_process_id(&json!({ "processId": 1234 })), Ok(1234));
+        assert_eq!(parse_attach_process_id(&json!({ "processId": "5678" })), Ok(5678));
+        assert_eq!(parse_attach_process_id(&json!({ "pid": 42 })), Ok(42));
+
+        let mut session = DapSession::new();
+        let missing_pid = session.handle_raw_message(
+            &json!({
+                "seq": 1,
+                "type": "request",
+                "command": "attach",
+                "arguments": {}
+            })
+            .to_string(),
+        );
+        assert_eq!(missing_pid[0]["command"], "attach");
+        assert_eq!(missing_pid[0]["success"], false);
+        assert!(missing_pid[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("processId"));
+
+        let bad_pid = session.handle_raw_message(
+            &json!({
+                "seq": 2,
+                "type": "request",
+                "command": "attach",
+                "arguments": { "processId": 0 }
+            })
+            .to_string(),
+        );
+        assert_eq!(bad_pid[0]["success"], false);
+        assert!(bad_pid[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("positive integer"));
+
+        let no_backend = session.handle_attach_with_backend(
+            DapRequest {
+                seq: 3,
+                msg_type: "request".to_string(),
+                command: "attach".to_string(),
+                arguments: json!({ "processId": 1234 }),
+            },
+            false,
+            false,
+        );
+        assert_eq!(no_backend.len(), 1);
+        assert_eq!(no_backend[0]["command"], "attach");
+        assert_eq!(no_backend[0]["success"], false);
+        assert!(no_backend[0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no 'gdb' or 'lldb-mi'"));
     }
 }
