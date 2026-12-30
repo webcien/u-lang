@@ -50,6 +50,31 @@ struct BorrowEntry {
     span: Span,
 }
 
+/// Tracks a borrow origin held by a variable (a `&T`/`&mut T`, or a struct containing one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BorrowOrigin {
+    target: String,
+    depth: usize,
+    mutable: bool,
+}
+
+/// Detailed borrow source extracted from an expression (with field key and span).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BorrowSource {
+    target: String,
+    depth: usize,
+    field_key: Option<String>,
+    mutable: bool,
+    span: Span,
+}
+
+/// Accumulated `break` and `continue` states for an active loop.
+#[derive(Debug, Clone)]
+struct LoopFlow {
+    break_states: Vec<FlowState>,
+    continue_states: Vec<FlowState>,
+}
+
 #[derive(Debug, Clone)]
 struct VarState {
     ty: Type,
@@ -60,8 +85,8 @@ struct VarState {
     init: InitState,
     moved_fields: HashMap<String, InitState>,
     borrows: Vec<BorrowEntry>,
-    /// If this variable holds a reference, the `(target_var, target_decl_depth)` it borrows from.
-    borrows_from: Option<(String, usize)>,
+    /// Variables this binding borrows from (references or structs containing references).
+    borrows_from: Vec<BorrowOrigin>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,7 +155,7 @@ impl FlowState {
         ty: Type,
         mutable: bool,
         is_param: bool,
-        borrows_from: Option<(String, usize)>,
+        borrows_from: Vec<BorrowOrigin>,
     ) {
         self.bind_with_actor(name, ty, mutable, is_param, false, borrows_from);
     }
@@ -142,7 +167,7 @@ impl FlowState {
         mutable: bool,
         is_param: bool,
         is_actor_state: bool,
-        borrows_from: Option<(String, usize)>,
+        borrows_from: Vec<BorrowOrigin>,
     ) {
         let depth = self.scopes.len();
         if let Some(frame) = self.scopes.last_mut() {
@@ -190,6 +215,24 @@ impl FlowState {
                 v.borrows.retain(|b| b.borrower.is_some());
             }
         }
+    }
+
+    fn release_borrows_owned_by(&mut self, borrower: &str) {
+        for frame in &mut self.scopes {
+            for v in frame.vars.values_mut() {
+                v.borrows
+                    .retain(|b| b.borrower.as_deref() != Some(borrower));
+            }
+        }
+    }
+
+    /// Snapshot current state unwound to `target_depth` (releasing borrows owned by inner locals).
+    fn unwind_to_depth(&self, target_depth: usize, type_info: &TypeInfo) -> FlowState {
+        let mut snap = self.clone();
+        while snap.scopes.len() > target_depth {
+            snap.exit_scope(type_info);
+        }
+        snap
     }
 
     /// Collect all live droppable variables from innermost scope down to `min_scope_idx` (inclusive).
@@ -254,6 +297,12 @@ impl FlowState {
                             self_var.borrows.push(ob.clone());
                         }
                     }
+                    // Merge borrow origins across branches
+                    for origin in &other_var.borrows_from {
+                        if !self_var.borrows_from.contains(origin) {
+                            self_var.borrows_from.push(origin.clone());
+                        }
+                    }
                 }
             }
         }
@@ -283,6 +332,10 @@ pub struct OwnershipChecker<'a> {
     diagnostics: DiagnosticBag,
     /// Interprocedural summary: function name -> sorted parameter indices whose references may be returned.
     fn_ref_param_returns: HashMap<String, Vec<usize>>,
+    /// Interprocedural summary: `(type_name, method_name)` -> sorted parameter indices whose references may be returned.
+    method_ref_param_returns: HashMap<(String, String), Vec<usize>>,
+    /// Per-loop `break`/`continue` state accumulators for innermost-loop join tracking.
+    loop_stack: Vec<LoopFlow>,
 }
 
 impl<'a> OwnershipChecker<'a> {
@@ -292,6 +345,8 @@ impl<'a> OwnershipChecker<'a> {
             plan: DropPlan::default(),
             diagnostics: DiagnosticBag::new(),
             fn_ref_param_returns: HashMap::new(),
+            method_ref_param_returns: HashMap::new(),
+            loop_stack: Vec::new(),
         }
     }
 
@@ -321,46 +376,81 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
-    /// Pre-pass computing which reference parameter indices can flow into each function's return value.
+    fn type_may_contain_ref(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.type_may_contain_ref_inner(ty, &mut visited)
+    }
+
+    fn type_may_contain_ref_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Ref { .. } => true,
+            Type::Named(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                self.type_info
+                    .structs
+                    .get(name)
+                    .map(|si| {
+                        si.fields
+                            .iter()
+                            .any(|(_, ft)| self.type_may_contain_ref_inner(ft, visited))
+                    })
+                    .unwrap_or(false)
+            }
+            Type::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.type_may_contain_ref_inner(e, visited)),
+            Type::Generic { args, .. } => args
+                .iter()
+                .any(|a| self.type_may_contain_ref_inner(a, visited)),
+            _ => false,
+        }
+    }
+
+    /// Pre-pass computing which parameter indices can flow into each function/method's return value
+    /// (covering direct references and structs/tuples containing references).
     fn compute_fn_ref_param_returns(&mut self, program: &Program) {
         let ref_fns: Vec<&FunctionDecl> = program
             .declarations
             .iter()
             .filter_map(|d| match d {
-                Declaration::Function(f) if matches!(f.return_type, Type::Ref { .. }) => Some(f),
+                Declaration::Function(f) if self.type_may_contain_ref(&f.return_type) => Some(f),
                 _ => None,
             })
             .collect();
 
-        if ref_fns.is_empty() {
+        let mut ref_methods: Vec<(String, &FunctionDecl)> = Vec::new();
+        for decl in &program.declarations {
+            if let Declaration::Impl(imp) = decl {
+                for m in &imp.methods {
+                    if self.type_may_contain_ref(&m.return_type) {
+                        ref_methods.push((imp.target_type.clone(), m));
+                    }
+                }
+            }
+        }
+
+        if ref_fns.is_empty() && ref_methods.is_empty() {
             return;
         }
 
+        let max_iters = ref_fns.len() + ref_methods.len();
         // Fixed-point loop to propagate summaries across chained calls (bounded for safety).
-        for _ in 0..=ref_fns.len() {
+        for _ in 0..=max_iters {
             let mut changed = false;
             for func in &ref_fns {
-                let mut param_indices: HashMap<String, HashSet<usize>> = HashMap::new();
-                for (idx, p) in func.params.iter().enumerate() {
-                    if matches!(p.ty, Type::Ref { .. }) {
-                        let mut set = HashSet::new();
-                        set.insert(idx);
-                        param_indices.insert(p.name.clone(), set);
-                    }
-                }
-
-                let mut ret_params: HashSet<usize> = HashSet::new();
-                self.collect_returned_ref_params_stmts(
-                    &func.body,
-                    &mut param_indices,
-                    &mut ret_params,
-                    true,
-                );
-
-                let mut sorted: Vec<usize> = ret_params.into_iter().collect();
-                sorted.sort_unstable();
+                let sorted = self.compute_single_ref_summary(func);
                 if self.fn_ref_param_returns.get(&func.name) != Some(&sorted) {
                     self.fn_ref_param_returns.insert(func.name.clone(), sorted);
+                    changed = true;
+                }
+            }
+            for (type_name, method) in &ref_methods {
+                let sorted = self.compute_single_ref_summary(method);
+                let key = (type_name.clone(), method.name.clone());
+                if self.method_ref_param_returns.get(&key) != Some(&sorted) {
+                    self.method_ref_param_returns.insert(key, sorted);
                     changed = true;
                 }
             }
@@ -368,6 +458,29 @@ impl<'a> OwnershipChecker<'a> {
                 break;
             }
         }
+    }
+
+    fn compute_single_ref_summary(&self, func: &FunctionDecl) -> Vec<usize> {
+        let mut param_indices: HashMap<String, HashSet<usize>> = HashMap::new();
+        for (idx, p) in func.params.iter().enumerate() {
+            if self.type_may_contain_ref(&p.ty) {
+                let mut set = HashSet::new();
+                set.insert(idx);
+                param_indices.insert(p.name.clone(), set);
+            }
+        }
+
+        let mut ret_params: HashSet<usize> = HashSet::new();
+        self.collect_returned_ref_params_stmts(
+            &func.body,
+            &mut param_indices,
+            &mut ret_params,
+            true,
+        );
+
+        let mut sorted: Vec<usize> = ret_params.into_iter().collect();
+        sorted.sort_unstable();
+        sorted
     }
 
     fn merge_param_index_maps(
@@ -469,15 +582,15 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
-    fn collect_expr_ref_params(
+    fn collect_place_ref_params(
         &self,
         expr: &Expression,
         param_indices: &HashMap<String, HashSet<usize>>,
     ) -> HashSet<usize> {
         match &expr.kind {
             ExprKind::Ident(name) => param_indices.get(name).cloned().unwrap_or_default(),
-            ExprKind::Borrow { operand, .. }
-            | ExprKind::FieldAccess {
+            ExprKind::SelfValue => param_indices.get("self").cloned().unwrap_or_default(),
+            ExprKind::FieldAccess {
                 receiver: operand, ..
             }
             | ExprKind::TupleIndex {
@@ -486,8 +599,62 @@ impl<'a> OwnershipChecker<'a> {
             | ExprKind::Index {
                 target: operand, ..
             }
+            | ExprKind::Unary { operand, .. }
+            | ExprKind::Borrow { operand, .. } => {
+                self.collect_place_ref_params(operand, param_indices)
+            }
+            _ => self.collect_expr_ref_params(expr, param_indices),
+        }
+    }
+
+    fn collect_expr_ref_params(
+        &self,
+        expr: &Expression,
+        param_indices: &HashMap<String, HashSet<usize>>,
+    ) -> HashSet<usize> {
+        match &expr.kind {
+            ExprKind::Ident(name) => param_indices.get(name).cloned().unwrap_or_default(),
+            ExprKind::SelfValue => param_indices.get("self").cloned().unwrap_or_default(),
+            ExprKind::Borrow { operand, .. } => {
+                self.collect_place_ref_params(operand, param_indices)
+            }
+            ExprKind::Index {
+                target: operand, ..
+            }
             | ExprKind::Unary { operand, .. } => {
                 self.collect_expr_ref_params(operand, param_indices)
+            }
+            ExprKind::FieldAccess {
+                receiver: operand, ..
+            }
+            | ExprKind::TupleIndex {
+                receiver: operand, ..
+            } => {
+                if self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .map(|t| self.type_may_contain_ref(t))
+                    .unwrap_or(true)
+                {
+                    self.collect_expr_ref_params(operand, param_indices)
+                } else {
+                    HashSet::new()
+                }
+            }
+            ExprKind::StructInit { fields, .. } => {
+                let mut out = HashSet::new();
+                for (_, fexpr) in fields {
+                    out.extend(self.collect_expr_ref_params(fexpr, param_indices));
+                }
+                out
+            }
+            ExprKind::Tuple(elems) => {
+                let mut out = HashSet::new();
+                for elem in elems {
+                    out.extend(self.collect_expr_ref_params(elem, param_indices));
+                }
+                out
             }
             ExprKind::If {
                 then_expr,
@@ -522,6 +689,33 @@ impl<'a> OwnershipChecker<'a> {
                 }
                 out
             }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let mut out = HashSet::new();
+                if let Some(ResolvedMethod::StructMethod {
+                    type_name,
+                    method_name,
+                    has_self,
+                    ..
+                }) = self.type_info.method_resolutions.get(&expr.id)
+                {
+                    if let Some(indices) = self
+                        .method_ref_param_returns
+                        .get(&(type_name.clone(), method_name.clone()))
+                    {
+                        for &idx in indices {
+                            if *has_self && idx == 0 {
+                                out.extend(self.collect_expr_ref_params(receiver, param_indices));
+                            } else {
+                                let arg_idx = if *has_self { idx - 1 } else { idx };
+                                if let Some(arg) = args.get(arg_idx) {
+                                    out.extend(self.collect_expr_ref_params(arg, param_indices));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
             _ => HashSet::new(),
         }
     }
@@ -533,14 +727,21 @@ impl<'a> OwnershipChecker<'a> {
         if let Some(aname) = actor_name {
             if let Some(ai) = self.type_info.actors.get(aname) {
                 for (sname, sty, smutable) in &ai.state_vars {
-                    state.bind_with_actor(sname.clone(), sty.clone(), *smutable, true, true, None);
+                    state.bind_with_actor(
+                        sname.clone(),
+                        sty.clone(),
+                        *smutable,
+                        true,
+                        true,
+                        Vec::new(),
+                    );
                 }
             }
         }
 
         for p in &func.params {
             let p_mut = matches!(p.ty, Type::Ref { mutable: true, .. });
-            state.bind(p.name.clone(), p.ty.clone(), p_mut, true, None);
+            state.bind(p.name.clone(), p.ty.clone(), p_mut, true, Vec::new());
         }
 
         // Body scope (scope 1)
@@ -571,7 +772,7 @@ impl<'a> OwnershipChecker<'a> {
                 match pat {
                     TuplePattern::Wildcard => {}
                     TuplePattern::Ident { name, mutable } => {
-                        state.bind(name.clone(), elem_ty.clone(), *mutable, false, None);
+                        state.bind(name.clone(), elem_ty.clone(), *mutable, false, Vec::new());
                     }
                     TuplePattern::Tuple(inner) => {
                         self.bind_tuple_pattern_ownership(inner, elem_ty, state);
@@ -595,13 +796,13 @@ impl<'a> OwnershipChecker<'a> {
             } => {
                 if bname != "_" {
                     if let Some((_, _, Some(bty))) = self.type_info.match_arm_info.get(&arm_id) {
-                        state.bind(bname.clone(), bty.clone(), false, false, None);
+                        state.bind(bname.clone(), bty.clone(), false, false, Vec::new());
                     }
                 }
             }
             MatchPattern::Ident(name) => {
                 if name != "_" {
-                    state.bind(name.clone(), ty.clone(), false, false, None);
+                    state.bind(name.clone(), ty.clone(), false, false, Vec::new());
                 }
             }
             MatchPattern::Tuple(pats) => {
@@ -668,8 +869,9 @@ impl<'a> OwnershipChecker<'a> {
                 false
             }
             StmtKind::Assign { target, value } => {
-                // Evaluate RHS first
-                let rhs_borrow = self.extract_borrow_source(value, state);
+                // Evaluate RHS first, capturing any persistent borrow sources before releasing temps
+                let rhs_sources = self.extract_borrow_sources_detailed(value, state);
+                let errs_before = self.diagnostics.len();
                 self.check_expr(value, true, state, record_plan);
                 state.release_temp_borrows();
 
@@ -698,21 +900,24 @@ impl<'a> OwnershipChecker<'a> {
                                     ),
                                 );
                             }
-                            // Check lifetime if assigning a reference into an outer variable
-                            if let Some((ref src_name, src_depth)) = rhs_borrow {
-                                if src_depth > vs.decl_depth {
+                            // Check lifetime if assigning a reference (or struct containing refs) into an outer variable
+                            let mut has_lifetime_err = false;
+                            for src in &rhs_sources {
+                                if src.depth > vs.decl_depth {
+                                    has_lifetime_err = true;
                                     self.error_with_hint(
                                         "E0407",
                                         format!(
                                             "borrowed value '{}' does not live long enough to be assigned to '{}'",
-                                            src_name, var_name
+                                            src.target, var_name
                                         ),
                                         stmt.span,
                                         format!(
                                             "assign an owned value (e.g. '{}.clone()') instead, or ensure '{}' outlives '{}'",
-                                            src_name, src_name, var_name
+                                            src.target, src.target, var_name
                                         ),
                                     );
+                                    break;
                                 }
                             }
                             // Drop-before-overwrite if variable currently holds an owned droppable value
@@ -724,11 +929,26 @@ impl<'a> OwnershipChecker<'a> {
                                     .overwrite_drops
                                     .insert(stmt.id, (var_name.clone(), vs.ty.clone()));
                             }
-                            // Re-initialization restores Owned state!
+                            // Release previous named borrows and register the new ones on valid reassignment
+                            if vs.mutable && vs.borrows.is_empty() {
+                                state.release_borrows_owned_by(var_name);
+                                if !rhs_sources.is_empty()
+                                    && !has_lifetime_err
+                                    && self.diagnostics.len() == errs_before
+                                {
+                                    self.transfer_and_register_named_borrows(
+                                        value,
+                                        var_name,
+                                        &rhs_sources,
+                                        state,
+                                    );
+                                }
+                            }
+                            // Re-initialization restores Owned state and updates borrow origins!
                             if let Some(vmut) = state.lookup_mut(var_name) {
                                 vmut.init = InitState::Owned;
                                 vmut.moved_fields.clear();
-                                vmut.borrows_from = rhs_borrow;
+                                vmut.borrows_from = Self::origins_from_sources(&rhs_sources);
                             }
                         }
                     }
@@ -865,28 +1085,47 @@ impl<'a> OwnershipChecker<'a> {
                 let mut iter_state = state.clone();
                 let body_depth = iter_state.depth();
                 iter_state.loop_depths.push(body_depth);
+                self.loop_stack.push(LoopFlow {
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
                 iter_state.enter_scope();
-                self.check_stmts(body, &mut iter_state, record_plan);
+                let body_div = self.check_stmts(body, &mut iter_state, record_plan);
                 let body_drops = iter_state.exit_scope(self.type_info);
                 iter_state.loop_depths.pop();
+                let lf1 = self.loop_stack.pop().unwrap();
                 if record_plan {
                     self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
                 }
 
-                // Join entry state with post-iteration state and check iteration 2 (fixed-point!)
-                let mut joined = pre_loop.clone();
-                joined.join_from(&iter_state);
+                // Join entry state with reachable back-edge states (`iter_state` if non-diverging + `continue`s)
+                let mut loop_head = pre_loop;
+                if !body_div {
+                    loop_head.join_from(&iter_state);
+                }
+                for cs in &lf1.continue_states {
+                    loop_head.join_from(cs);
+                }
 
-                let mut second_pass = joined.clone();
+                let mut second_pass = loop_head.clone();
                 self.check_expr(condition, false, &mut second_pass, false);
                 second_pass.release_temp_borrows();
                 second_pass.loop_depths.push(second_pass.depth());
+                self.loop_stack.push(LoopFlow {
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
                 second_pass.enter_scope();
                 self.check_stmts(body, &mut second_pass, false);
                 second_pass.exit_scope(self.type_info);
                 second_pass.loop_depths.pop();
+                let lf2 = self.loop_stack.pop().unwrap();
 
-                *state = joined;
+                let mut exit_state = loop_head;
+                for bs in lf1.break_states.into_iter().chain(lf2.break_states) {
+                    exit_state.join_from(&bs);
+                }
+                *state = exit_state;
                 false
             }
             StmtKind::ForRange {
@@ -910,27 +1149,47 @@ impl<'a> OwnershipChecker<'a> {
                 let mut iter_state = state.clone();
                 let body_depth = iter_state.depth();
                 iter_state.loop_depths.push(body_depth);
+                self.loop_stack.push(LoopFlow {
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
                 iter_state.enter_scope();
-                iter_state.bind(variable.clone(), iter_ty.clone(), false, false, None);
-                self.check_stmts(body, &mut iter_state, record_plan);
+                iter_state.bind(variable.clone(), iter_ty.clone(), false, false, Vec::new());
+                let body_div = self.check_stmts(body, &mut iter_state, record_plan);
                 let body_drops = iter_state.exit_scope(self.type_info);
                 iter_state.loop_depths.pop();
+                let lf1 = self.loop_stack.pop().unwrap();
                 if record_plan {
                     self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
                 }
 
-                // Second iteration check for outer variables moved inside loop
-                let mut joined = pre_loop;
-                joined.join_from(&iter_state);
-                let mut second_pass = joined.clone();
+                // Join entry state with reachable back-edge states for fixed-point check
+                let mut loop_head = pre_loop;
+                if !body_div {
+                    loop_head.join_from(&iter_state);
+                }
+                for cs in &lf1.continue_states {
+                    loop_head.join_from(cs);
+                }
+
+                let mut second_pass = loop_head.clone();
                 second_pass.loop_depths.push(second_pass.depth());
+                self.loop_stack.push(LoopFlow {
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
                 second_pass.enter_scope();
-                second_pass.bind(variable.clone(), iter_ty, false, false, None);
+                second_pass.bind(variable.clone(), iter_ty, false, false, Vec::new());
                 self.check_stmts(body, &mut second_pass, false);
                 second_pass.exit_scope(self.type_info);
                 second_pass.loop_depths.pop();
+                let lf2 = self.loop_stack.pop().unwrap();
 
-                *state = joined;
+                let mut exit_state = loop_head;
+                for bs in lf1.break_states.into_iter().chain(lf2.break_states) {
+                    exit_state.join_from(&bs);
+                }
+                *state = exit_state;
                 false
             }
             StmtKind::ForEach {
@@ -983,7 +1242,8 @@ impl<'a> OwnershipChecker<'a> {
                     }
                 }
                 // Borrow the iterable for the duration of the loop if it's a reference borrow
-                let it_borrows = self.extract_borrow_source(iterable, state);
+                let it_borrows =
+                    Self::origins_from_sources(&self.extract_borrow_sources_detailed(iterable, state));
                 self.check_expr(iterable, false, state, record_plan);
                 state.release_temp_borrows();
 
@@ -999,45 +1259,71 @@ impl<'a> OwnershipChecker<'a> {
                 let mut iter_state = state.clone();
                 let body_depth = iter_state.depth();
                 iter_state.loop_depths.push(body_depth);
+                self.loop_stack.push(LoopFlow {
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
                 iter_state.enter_scope();
-                iter_state.bind(variable.clone(), item_ty.clone(), item_mut, false, it_borrows.clone());
-                self.check_stmts(body, &mut iter_state, record_plan);
+                iter_state.bind(
+                    variable.clone(),
+                    item_ty.clone(),
+                    item_mut,
+                    false,
+                    it_borrows.clone(),
+                );
+                let body_div = self.check_stmts(body, &mut iter_state, record_plan);
                 let body_drops = iter_state.exit_scope(self.type_info);
                 iter_state.loop_depths.pop();
+                let lf1 = self.loop_stack.pop().unwrap();
                 if record_plan {
                     self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
                 }
 
-                // Second iteration fixed-point check for outer variables moved inside loop
-                let mut joined = pre_loop;
-                joined.join_from(&iter_state);
-                let mut second_pass = joined.clone();
+                // Join entry state with reachable back-edge states for fixed-point check
+                let mut loop_head = pre_loop;
+                if !body_div {
+                    loop_head.join_from(&iter_state);
+                }
+                for cs in &lf1.continue_states {
+                    loop_head.join_from(cs);
+                }
+
+                let mut second_pass = loop_head.clone();
                 second_pass.loop_depths.push(second_pass.depth());
+                self.loop_stack.push(LoopFlow {
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
                 second_pass.enter_scope();
                 second_pass.bind(variable.clone(), item_ty, item_mut, false, it_borrows);
                 self.check_stmts(body, &mut second_pass, false);
                 second_pass.exit_scope(self.type_info);
                 second_pass.loop_depths.pop();
+                let lf2 = self.loop_stack.pop().unwrap();
 
-                *state = joined;
+                let mut exit_state = loop_head;
+                for bs in lf1.break_states.into_iter().chain(lf2.break_states) {
+                    exit_state.join_from(&bs);
+                }
+                *state = exit_state;
                 false
             }
             StmtKind::Return(opt_expr) => {
                 let mut returned_var: Option<String> = None;
                 if let Some(expr) = opt_expr {
-                    // Check for dangling reference return (direct, via local binding, or interprocedural)!
-                    for (src_name, src_depth) in self.extract_borrow_sources(expr, state) {
-                        if let Some(vs) = state.lookup(&src_name) {
-                            if !vs.is_param && src_depth > 0 {
+                    // Check for dangling reference return (direct, via struct/local binding, or interprocedural)!
+                    for src in self.extract_borrow_sources_detailed(expr, state) {
+                        if let Some(vs) = state.lookup(&src.target) {
+                            if !vs.is_param && src.depth > 0 {
                                 let msg = if let ExprKind::Call { callee, .. } = &expr.kind {
                                     format!(
                                         "cannot return reference derived from local variable '{}' via call to '{}'",
-                                        src_name, callee
+                                        src.target, callee
                                     )
                                 } else {
                                     format!(
                                         "cannot return reference to local variable '{}' (dangling reference)",
-                                        src_name
+                                        src.target
                                     )
                                 };
                                 self.error_with_hint(
@@ -1046,7 +1332,7 @@ impl<'a> OwnershipChecker<'a> {
                                     expr.span,
                                     format!(
                                         "return an owned value (e.g. '{}.clone()') instead of a reference to local '{}', or borrow a value that outlives this function",
-                                        src_name, src_name
+                                        src.target, src.target
                                     ),
                                 );
                                 break;
@@ -1066,11 +1352,28 @@ impl<'a> OwnershipChecker<'a> {
                 }
                 true
             }
-            StmtKind::Break | StmtKind::Continue => {
-                if record_plan {
-                    if let Some(&loop_depth) = state.loop_depths.last() {
+            StmtKind::Break => {
+                if let Some(&loop_depth) = state.loop_depths.last() {
+                    if record_plan {
                         let drops = state.collect_drops_down_to(loop_depth, self.type_info, None);
                         self.plan.early_exit_drops.insert(stmt.id, drops);
+                    }
+                    let unwound = state.unwind_to_depth(loop_depth, self.type_info);
+                    if let Some(lf) = self.loop_stack.last_mut() {
+                        lf.break_states.push(unwound);
+                    }
+                }
+                true
+            }
+            StmtKind::Continue => {
+                if let Some(&loop_depth) = state.loop_depths.last() {
+                    if record_plan {
+                        let drops = state.collect_drops_down_to(loop_depth, self.type_info, None);
+                        self.plan.early_exit_drops.insert(stmt.id, drops);
+                    }
+                    let unwound = state.unwind_to_depth(loop_depth, self.type_info);
+                    if let Some(lf) = self.loop_stack.last_mut() {
+                        lf.continue_states.push(unwound);
                     }
                 }
                 true
@@ -1092,14 +1395,14 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
-    /// Evaluates the RHS of `let/var name = expr;`, attaching any persistent borrow to `name`.
+    /// Evaluates the RHS of `let/var name = expr;`, attaching any persistent borrow(s) to `name`.
     fn check_expr_for_binding(
         &mut self,
         expr: &Expression,
         binding_name: &str,
         state: &mut FlowState,
         record_plan: bool,
-    ) -> Option<(String, usize)> {
+    ) -> Vec<BorrowOrigin> {
         if let ExprKind::Borrow { mutable, operand } = &expr.kind {
             if let Some((target_name, target_depth)) = self.place_root_var(operand, state) {
                 let fk = Self::direct_field_key(operand);
@@ -1111,79 +1414,307 @@ impl<'a> OwnershipChecker<'a> {
                     expr.span,
                     state,
                 );
-                return Some((target_name, target_depth));
+                return vec![BorrowOrigin {
+                    target: target_name,
+                    depth: target_depth,
+                    mutable: *mutable,
+                }];
             }
         }
-        let borrowed = self.extract_borrow_source(expr, state);
+        let sources = self.extract_borrow_sources_detailed(expr, state);
+        let errs_before = self.diagnostics.len();
         self.check_expr(expr, true, state, record_plan);
-        borrowed
+        state.release_temp_borrows();
+        if !sources.is_empty() && self.diagnostics.len() == errs_before {
+            self.transfer_and_register_named_borrows(expr, binding_name, &sources, state);
+        }
+        Self::origins_from_sources(&sources)
     }
 
-    fn extract_borrow_source(
+    fn transfer_and_register_named_borrows(
+        &mut self,
+        expr: &Expression,
+        binding_name: &str,
+        sources: &[BorrowSource],
+        state: &mut FlowState,
+    ) {
+        let mut transferred = Vec::new();
+        self.collect_transferred_borrow_owners(expr, state, &mut transferred);
+        for old_owner in transferred {
+            state.release_borrows_owned_by(&old_owner);
+        }
+        for src in sources {
+            self.register_borrow_with_field(
+                &src.target,
+                src.field_key.as_deref(),
+                Some(binding_name.to_string()),
+                src.mutable,
+                src.span,
+                state,
+            );
+        }
+    }
+
+    fn collect_transferred_borrow_owners(
         &self,
         expr: &Expression,
         state: &FlowState,
-    ) -> Option<(String, usize)> {
-        self.extract_borrow_sources(expr, state)
-            .into_iter()
-            .max_by_key(|(_, depth)| *depth)
-    }
-
-    fn extract_borrow_sources(
-        &self,
-        expr: &Expression,
-        state: &FlowState,
-    ) -> Vec<(String, usize)> {
+        out: &mut Vec<String>,
+    ) {
         match &expr.kind {
-            ExprKind::Borrow { operand, .. } => {
-                self.place_root_var(operand, state).into_iter().collect()
+            ExprKind::Ident(name) => {
+                if let Some(vs) = state.lookup(name) {
+                    if matches!(vs.init, InitState::Moved { .. })
+                        && !vs.borrows_from.is_empty()
+                        && !out.contains(name)
+                    {
+                        out.push(name.clone());
+                    }
+                }
             }
-            ExprKind::Ident(name) => state
-                .lookup(name)
-                .and_then(|vs| vs.borrows_from.clone())
-                .into_iter()
-                .collect(),
+            ExprKind::StructInit { fields, .. } => {
+                for (_, fexpr) in fields {
+                    self.collect_transferred_borrow_owners(fexpr, state, out);
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                for elem in elems {
+                    self.collect_transferred_borrow_owners(elem, state, out);
+                }
+            }
             ExprKind::Call { callee, args, .. } => {
-                let mut sources = Vec::new();
-                if let Some(param_indices) = self.fn_ref_param_returns.get(callee) {
-                    for &idx in param_indices {
+                if let Some(indices) = self.fn_ref_param_returns.get(callee) {
+                    for &idx in indices {
                         if let Some(arg) = args.get(idx) {
-                            for src in self.extract_borrow_sources(arg, state) {
-                                if !sources.contains(&src) {
-                                    sources.push(src);
+                            self.collect_transferred_borrow_owners(arg, state, out);
+                        }
+                    }
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                if let Some(ResolvedMethod::StructMethod {
+                    type_name,
+                    method_name,
+                    has_self,
+                    ..
+                }) = self.type_info.method_resolutions.get(&expr.id)
+                {
+                    if let Some(indices) = self
+                        .method_ref_param_returns
+                        .get(&(type_name.clone(), method_name.clone()))
+                    {
+                        for &idx in indices {
+                            if *has_self && idx == 0 {
+                                self.collect_transferred_borrow_owners(receiver, state, out);
+                            } else {
+                                let arg_idx = if *has_self { idx - 1 } else { idx };
+                                if let Some(arg) = args.get(arg_idx) {
+                                    self.collect_transferred_borrow_owners(arg, state, out);
                                 }
                             }
                         }
                     }
                 }
-                sources
+            }
+            _ => {}
+        }
+    }
+
+    fn push_unique_borrow_source(out: &mut Vec<BorrowSource>, src: BorrowSource) {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|s| s.target == src.target && s.field_key == src.field_key)
+        {
+            existing.mutable |= src.mutable;
+            existing.depth = existing.depth.max(src.depth);
+        } else {
+            out.push(src);
+        }
+    }
+
+    fn origins_from_sources(sources: &[BorrowSource]) -> Vec<BorrowOrigin> {
+        let mut out: Vec<BorrowOrigin> = Vec::new();
+        for src in sources {
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|o| o.target == src.target && o.depth == src.depth)
+            {
+                existing.mutable |= src.mutable;
+            } else {
+                out.push(BorrowOrigin {
+                    target: src.target.clone(),
+                    depth: src.depth,
+                    mutable: src.mutable,
+                });
+            }
+        }
+        out
+    }
+
+    fn extract_borrow_sources_detailed(
+        &self,
+        expr: &Expression,
+        state: &FlowState,
+    ) -> Vec<BorrowSource> {
+        let mut sources = Vec::new();
+        match &expr.kind {
+            ExprKind::Borrow { mutable, operand } => {
+                if let Some((target, depth)) = self.place_root_var(operand, state) {
+                    Self::push_unique_borrow_source(
+                        &mut sources,
+                        BorrowSource {
+                            target,
+                            depth,
+                            field_key: Self::direct_field_key(operand),
+                            mutable: *mutable,
+                            span: expr.span,
+                        },
+                    );
+                }
+            }
+            ExprKind::Ident(name) => {
+                if let Some(vs) = state.lookup(name) {
+                    for origin in &vs.borrows_from {
+                        Self::push_unique_borrow_source(
+                            &mut sources,
+                            BorrowSource {
+                                target: origin.target.clone(),
+                                depth: origin.depth,
+                                field_key: None,
+                                mutable: origin.mutable,
+                                span: expr.span,
+                            },
+                        );
+                    }
+                }
+            }
+            ExprKind::StructInit { fields, .. } => {
+                for (_, fexpr) in fields {
+                    for src in self.extract_borrow_sources_detailed(fexpr, state) {
+                        Self::push_unique_borrow_source(&mut sources, src);
+                    }
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                for elem in elems {
+                    for src in self.extract_borrow_sources_detailed(elem, state) {
+                        Self::push_unique_borrow_source(&mut sources, src);
+                    }
+                }
+            }
+            ExprKind::FieldAccess { receiver, .. } | ExprKind::TupleIndex { receiver, .. } => {
+                if self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .map(|t| self.type_may_contain_ref(t))
+                    .unwrap_or(false)
+                {
+                    for src in self.extract_borrow_sources_detailed(receiver, state) {
+                        Self::push_unique_borrow_source(&mut sources, src);
+                    }
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                if let Some(param_indices) = self.fn_ref_param_returns.get(callee) {
+                    let ret_mut_override = match self.type_info.expr_types.get(&expr.id) {
+                        Some(Type::Ref { mutable, .. }) => Some(*mutable),
+                        _ => None,
+                    };
+                    for &idx in param_indices {
+                        if let Some(arg) = args.get(idx) {
+                            for mut src in self.extract_borrow_sources_detailed(arg, state) {
+                                if let Some(rm) = ret_mut_override {
+                                    src.mutable = rm;
+                                }
+                                Self::push_unique_borrow_source(&mut sources, src);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                if let Some(ResolvedMethod::StructMethod {
+                    type_name,
+                    method_name,
+                    has_self,
+                    self_is_mut,
+                }) = self.type_info.method_resolutions.get(&expr.id)
+                {
+                    if let Some(param_indices) = self
+                        .method_ref_param_returns
+                        .get(&(type_name.clone(), method_name.clone()))
+                    {
+                        let ret_mut_override = match self.type_info.expr_types.get(&expr.id) {
+                            Some(Type::Ref { mutable, .. }) => Some(*mutable),
+                            _ => None,
+                        };
+                        for &idx in param_indices {
+                            if *has_self && idx == 0 {
+                                let recv_srcs = self.extract_borrow_sources_detailed(receiver, state);
+                                if !recv_srcs.is_empty() {
+                                    for mut src in recv_srcs {
+                                        if let Some(rm) = ret_mut_override {
+                                            src.mutable = rm;
+                                        }
+                                        Self::push_unique_borrow_source(&mut sources, src);
+                                    }
+                                } else if let Some((target, depth)) =
+                                    self.place_root_var(receiver, state)
+                                {
+                                    Self::push_unique_borrow_source(
+                                        &mut sources,
+                                        BorrowSource {
+                                            target,
+                                            depth,
+                                            field_key: Self::direct_field_key(receiver),
+                                            mutable: ret_mut_override.unwrap_or(*self_is_mut),
+                                            span: receiver.span,
+                                        },
+                                    );
+                                }
+                            } else {
+                                let arg_idx = if *has_self { idx - 1 } else { idx };
+                                if let Some(arg) = args.get(arg_idx) {
+                                    for mut src in self.extract_borrow_sources_detailed(arg, state) {
+                                        if let Some(rm) = ret_mut_override {
+                                            src.mutable = rm;
+                                        }
+                                        Self::push_unique_borrow_source(&mut sources, src);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             ExprKind::If {
                 then_expr,
                 else_expr,
                 ..
             } => {
-                let mut sources = self.extract_borrow_sources(then_expr, state);
-                for src in self.extract_borrow_sources(else_expr, state) {
-                    if !sources.contains(&src) {
-                        sources.push(src);
-                    }
+                for src in self.extract_borrow_sources_detailed(then_expr, state) {
+                    Self::push_unique_borrow_source(&mut sources, src);
                 }
-                sources
+                for src in self.extract_borrow_sources_detailed(else_expr, state) {
+                    Self::push_unique_borrow_source(&mut sources, src);
+                }
             }
             ExprKind::Match { arms, .. } => {
-                let mut sources = Vec::new();
                 for arm in arms {
-                    for src in self.extract_borrow_sources(&arm.value, state) {
-                        if !sources.contains(&src) {
-                            sources.push(src);
-                        }
+                    for src in self.extract_borrow_sources_detailed(&arm.value, state) {
+                        Self::push_unique_borrow_source(&mut sources, src);
                     }
                 }
-                sources
             }
-            _ => Vec::new(),
+            ExprKind::Block { tail, .. } => {
+                for src in self.extract_borrow_sources_detailed(tail, state) {
+                    Self::push_unique_borrow_source(&mut sources, src);
+                }
+            }
+            _ => {}
         }
+        sources
     }
 
     fn direct_field_key(expr: &Expression) -> Option<String> {
@@ -1884,11 +2415,11 @@ impl<'a> OwnershipChecker<'a> {
                 let mut cl_state = FlowState::new();
                 cl_state.enter_scope(); // scope 0: captures + parameters
                 for (cap_name, cap_ty) in &captures {
-                    cl_state.bind(cap_name.clone(), cap_ty.clone(), false, true, None);
+                    cl_state.bind(cap_name.clone(), cap_ty.clone(), false, true, Vec::new());
                 }
                 for p in params {
                     let p_mut = matches!(p.ty, Type::Ref { mutable: true, .. });
-                    cl_state.bind(p.name.clone(), p.ty.clone(), p_mut, true, None);
+                    cl_state.bind(p.name.clone(), p.ty.clone(), p_mut, true, Vec::new());
                 }
                 cl_state.enter_scope(); // scope 1: body
                 self.check_expr(body, true, &mut cl_state, record_plan);
@@ -2263,5 +2794,288 @@ mod tests {
         let fixed = crate::diagnostics::apply_suggested_edits(src, &diag.suggestions).unwrap();
         assert!(fixed.contains("for s in &items"));
         assert!(run_ownership(&fixed).is_ok());
+    }
+
+    #[test]
+    fn test_struct_holding_ref_dangling_return_and_mutation_caught() {
+        // Direct return of struct containing reference to local variable -> E0407
+        let dangling_direct = r#"
+            type Holder { r: &i32 }
+            fn bad() -> Holder {
+                let x = 10;
+                return Holder { r: &x };
+            }
+            fn main() {}
+        "#;
+        let err = run_ownership(dangling_direct).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0407"));
+
+        // Return of local struct binding holding reference to local -> E0407
+        let dangling_via_binding = r#"
+            type Holder { r: &i32 }
+            fn bad() -> Holder {
+                let x = 10;
+                let h = Holder { r: &x };
+                return h;
+            }
+            fn main() {}
+        "#;
+        let err = run_ownership(dangling_via_binding).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0407"));
+
+        // Returning struct ref field referencing local -> E0407
+        let dangling_field = r#"
+            type Holder { r: &i32 }
+            fn bad() -> &i32 {
+                let x = 10;
+                let h = Holder { r: &x };
+                return h.r;
+            }
+            fn main() {}
+        "#;
+        let err = run_ownership(dangling_field).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0407"));
+
+        // Mutating referent while struct borrowing it is live -> E0405
+        let mutate_referent = r#"
+            type Holder { r: &i32 }
+            fn main() {
+                var x = 1;
+                let h = Holder { r: &x };
+                x = 2;
+                print(*h.r);
+            }
+        "#;
+        let err = run_ownership(mutate_referent).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0405"));
+
+        // Mutating Vec while struct borrows element -> E0404
+        let mutate_vec = r#"
+            type Holder { r: &i32 }
+            fn main() {
+                var v = vec_new<i32>();
+                v.push(1);
+                let h = Holder { r: &v[0] };
+                v.push(2);
+                print(*h.r);
+            }
+        "#;
+        let err = run_ownership(mutate_vec).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0404"));
+
+        // Dropping referent while struct borrowing it is live -> E0405
+        let drop_referent = r#"
+            type StrHolder { r: &String }
+            fn main() {
+                let s = string_from("hello");
+                let h = StrHolder { r: &s };
+                drop(s);
+                print(string_len(h.r));
+            }
+        "#;
+        let err = run_ownership(drop_referent).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0405"));
+    }
+
+    #[test]
+    fn test_loop_break_and_continue_move_tracking() {
+        // Move before break inside if, then use after loop -> E0402
+        let break_use_after = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                let s = string_from("a");
+                var i = 0;
+                while i < 3 {
+                    if i == 1 {
+                        consume(s);
+                        break;
+                    }
+                    i = i + 1;
+                }
+                print(s);
+            }
+        "#;
+        let err = run_ownership(break_use_after).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401" || d.code == "E0402"));
+
+        // Move before continue inside if -> next iteration sees possible move (E0402)
+        let continue_next_iter = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                let s = string_from("a");
+                var i = 0;
+                while i < 3 {
+                    if i == 1 {
+                        consume(s);
+                        continue;
+                    }
+                    i = i + 1;
+                }
+            }
+        "#;
+        let err = run_ownership(continue_next_iter).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401" || d.code == "E0402"));
+
+        // Move before break inside for-range, then use after loop -> E0402
+        let for_break_use_after = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                let s = string_from("a");
+                for i in 0..3 {
+                    if i == 1 {
+                        consume(s);
+                        break;
+                    }
+                }
+                print(s);
+            }
+        "#;
+        let err = run_ownership(for_break_use_after).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0401" || d.code == "E0402"));
+
+        // Re-initializing before continue keeps loop valid
+        let reinit_before_continue = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                var s = string_from("first");
+                var i = 0;
+                while i < 3 {
+                    if i == 1 {
+                        consume(s);
+                        s = string_from("second");
+                        continue;
+                    }
+                    i = i + 1;
+                }
+                print(s);
+            }
+        "#;
+        assert!(run_ownership(reinit_before_continue).is_ok());
+
+        // Borrow created inside loop does not leak past break
+        let break_releases_inner_borrow = r#"
+            fn main() {
+                var x = 1;
+                var i = 0;
+                while i < 3 {
+                    let r = &x;
+                    if i == 1 {
+                        print(*r);
+                        break;
+                    }
+                    i = i + 1;
+                }
+                x = 2;
+                print(x);
+            }
+        "#;
+        assert!(run_ownership(break_releases_inner_borrow).is_ok());
+    }
+
+    #[test]
+    fn test_reference_reassignment_releases_old_and_borrows_new() {
+        // After `r = &y`, `x` is released and can be mutated
+        let release_old_ok = r#"
+            fn main() {
+                var x = 1;
+                var y = 2;
+                var r = &x;
+                r = &y;
+                x = 10;
+                print(*r);
+                print(x);
+            }
+        "#;
+        assert!(run_ownership(release_old_ok).is_ok());
+
+        // After `r = &y`, `y` is now borrowed and cannot be mutated (E0405)
+        let enforce_new_mut = r#"
+            fn main() {
+                var x = 1;
+                var y = 2;
+                var r = &x;
+                r = &y;
+                y = 20;
+                print(*r);
+            }
+        "#;
+        let err = run_ownership(enforce_new_mut).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0405"));
+
+        // After `r = &y`, `y` cannot be mutably borrowed (E0404)
+        let enforce_new_borrow = r#"
+            fn main() {
+                var x = 1;
+                var y = 2;
+                var r = &x;
+                r = &y;
+                let ry = &mut y;
+                print(*r);
+                print(*ry);
+            }
+        "#;
+        let err = run_ownership(enforce_new_borrow).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0404"));
+
+        // Reassigning `r` to inner-scope local `&y` -> E0407
+        let dangling_reassign = r#"
+            fn main() {
+                var x = 1;
+                var r = &x;
+                if true {
+                    let y = 2;
+                    r = &y;
+                }
+                print(*r);
+            }
+        "#;
+        let err = run_ownership(dangling_reassign).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0407"));
+    }
+
+    #[test]
+    fn test_direct_and_indirect_vec_element_borrow_blocks_push() {
+        // Direct borrow of Vec element blocks `push` -> E0404
+        let direct_src = r#"
+            fn main() {
+                var v = vec_new<i32>();
+                v.push(10);
+                let r = &v[0];
+                v.push(20);
+                print(*r);
+            }
+        "#;
+        let err = run_ownership(direct_src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0404"));
+
+        // Indirect borrow through ref-returning function blocks `push` -> E0404
+        let indirect_src = r#"
+            fn id_ref(x: &i32) -> &i32 { return x; }
+            fn main() {
+                var v = vec_new<i32>();
+                v.push(10);
+                let r = id_ref(&v[0]);
+                v.push(20);
+                print(*r);
+            }
+        "#;
+        let err = run_ownership(indirect_src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0404"));
+
+        // Method returning `&self` field blocks mutating receiver while borrow is live -> E0405
+        let method_ref_src = r#"
+            type BoxVal { val: i32 }
+            impl BoxVal {
+                fn get_ref(&self) -> &i32 { return &self.val; }
+            }
+            fn main() {
+                var b = BoxVal { val: 7 };
+                let r = b.get_ref();
+                b.val = 9;
+                print(*r);
+            }
+        "#;
+        let err = run_ownership(method_ref_src).unwrap_err();
+        assert!(err.iter().any(|d| d.code == "E0405"));
     }
 }

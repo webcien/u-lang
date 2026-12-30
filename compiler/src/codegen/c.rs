@@ -286,6 +286,33 @@ impl<'a> CGenerator<'a> {
 #include <string.h>
 #include <errno.h>
 
+/* Well-defined two's-complement wrapping arithmetic and masked shifts for signed
+ * integers in ISO C99 (avoids signed overflow and shift-count UB without -fwrapv). */
+static inline U_MAYBE_UNUSED int8_t u_wrap_add_i8(int8_t a, int8_t b) { return (int8_t)((uint32_t)(uint8_t)a + (uint32_t)(uint8_t)b); }
+static inline U_MAYBE_UNUSED int8_t u_wrap_sub_i8(int8_t a, int8_t b) { return (int8_t)((uint32_t)(uint8_t)a - (uint32_t)(uint8_t)b); }
+static inline U_MAYBE_UNUSED int8_t u_wrap_mul_i8(int8_t a, int8_t b) { return (int8_t)((uint32_t)(uint8_t)a * (uint32_t)(uint8_t)b); }
+static inline U_MAYBE_UNUSED int8_t u_wrap_neg_i8(int8_t a) { return (int8_t)(0u - (uint32_t)(uint8_t)a); }
+static inline U_MAYBE_UNUSED int16_t u_wrap_add_i16(int16_t a, int16_t b) { return (int16_t)((uint32_t)(uint16_t)a + (uint32_t)(uint16_t)b); }
+static inline U_MAYBE_UNUSED int16_t u_wrap_sub_i16(int16_t a, int16_t b) { return (int16_t)((uint32_t)(uint16_t)a - (uint32_t)(uint16_t)b); }
+static inline U_MAYBE_UNUSED int16_t u_wrap_mul_i16(int16_t a, int16_t b) { return (int16_t)((uint32_t)(uint16_t)a * (uint32_t)(uint16_t)b); }
+static inline U_MAYBE_UNUSED int16_t u_wrap_neg_i16(int16_t a) { return (int16_t)(0u - (uint32_t)(uint16_t)a); }
+static inline U_MAYBE_UNUSED int32_t u_wrap_add_i32(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+static inline U_MAYBE_UNUSED int32_t u_wrap_sub_i32(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
+static inline U_MAYBE_UNUSED int32_t u_wrap_mul_i32(int32_t a, int32_t b) { return (int32_t)((uint32_t)a * (uint32_t)b); }
+static inline U_MAYBE_UNUSED int32_t u_wrap_neg_i32(int32_t a) { return (int32_t)(0u - (uint32_t)a); }
+static inline U_MAYBE_UNUSED int64_t u_wrap_add_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline U_MAYBE_UNUSED int64_t u_wrap_sub_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline U_MAYBE_UNUSED int64_t u_wrap_mul_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline U_MAYBE_UNUSED int64_t u_wrap_neg_i64(int64_t a) { return (int64_t)(0ULL - (uint64_t)a); }
+static inline U_MAYBE_UNUSED int8_t u_shl_i8(int8_t a, uint32_t b) { return (int8_t)((uint32_t)(uint8_t)a << (b & 7u)); }
+static inline U_MAYBE_UNUSED int16_t u_shl_i16(int16_t a, uint32_t b) { return (int16_t)((uint32_t)(uint16_t)a << (b & 15u)); }
+static inline U_MAYBE_UNUSED int32_t u_shl_i32(int32_t a, uint32_t b) { return (int32_t)((uint32_t)a << (b & 31u)); }
+static inline U_MAYBE_UNUSED int64_t u_shl_i64(int64_t a, uint32_t b) { return (int64_t)((uint64_t)a << (b & 63u)); }
+static inline U_MAYBE_UNUSED int8_t u_shr_i8(int8_t a, uint32_t b) { return (int8_t)(a >> (b & 7u)); }
+static inline U_MAYBE_UNUSED int16_t u_shr_i16(int16_t a, uint32_t b) { return (int16_t)(a >> (b & 15u)); }
+static inline U_MAYBE_UNUSED int32_t u_shr_i32(int32_t a, uint32_t b) { return a >> (b & 31u); }
+static inline U_MAYBE_UNUSED int64_t u_shr_i64(int64_t a, uint32_t b) { return a >> (b & 63u); }
+
 #ifdef U_CHECK_LEAKS
 #if defined(__GNUC__) || defined(__clang__)
 static volatile int64_t u__live_allocs = 0;
@@ -1503,6 +1530,12 @@ static inline U_MAYBE_UNUSED void u_async_await_flag(volatile bool* done_flag) {
 #ifndef U_ACTOR_MBOX_CAPACITY
 #define U_ACTOR_MBOX_CAPACITY 1024u
 #endif
+/* Hard backpressure cap for fire-and-forget enqueueing. Soft cap U_ACTOR_MBOX_CAPACITY
+ * remains the threshold checked by actor_send_timeout / actor_call_timeout so callers
+ * can observe mailbox-full timeouts cleanly before hitting blocking backpressure. */
+#ifndef U_ACTOR_MBOX_HARD_CAPACITY
+#define U_ACTOR_MBOX_HARD_CAPACITY (U_ACTOR_MBOX_CAPACITY * 2u)
+#endif
 
 typedef struct u_actor_msg {
     void (*dispatch)(void* actor, void* msg);
@@ -1526,6 +1559,22 @@ typedef struct {
     int cancelled;
     int terminated;
 } u_actor_mbox_t;
+
+typedef struct u_actor_frame {
+    const u_actor_mbox_t* mbox;
+    struct u_actor_frame* prev;
+} u_actor_frame_t;
+
+static U_THREAD_LOCAL u_actor_frame_t* u__tls_actor_stack = NULL;
+
+static inline U_MAYBE_UNUSED bool u_actor_is_on_current_thread(const u_actor_mbox_t* target) {
+    for (u_actor_frame_t* cur = u__tls_actor_stack; cur != NULL; cur = cur->prev) {
+        if (cur->mbox == target) {
+            return true;
+        }
+    }
+    return false;
+}
 
 typedef struct u_actor_reg_node {
     void* actor;
@@ -1565,7 +1614,12 @@ static U_MAYBE_UNUSED void u_actor_mbox_pump(void* raw_mbox) {
         u_async_unlock();
 
         bool has_reply = msg->has_reply;
+        u_actor_frame_t frame;
+        frame.mbox = mbox;
+        frame.prev = u__tls_actor_stack;
+        u__tls_actor_stack = &frame;
         msg->dispatch(msg->actor, msg);
+        u__tls_actor_stack = frame.prev;
 
         if (has_reply) {
             u_async_lock();
@@ -1586,6 +1640,25 @@ static inline U_MAYBE_UNUSED void u_actor_enqueue_mbox(u_actor_mbox_t* mbox, u_a
     u_async_pool_ensure_init();
     bool need_schedule = false;
     u_async_lock();
+#if !defined(__wasi__)
+    /* Apply bounded backpressure with cooperative pool draining on other threads;
+     * never block an actor posting to itself to avoid self-deadlock. */
+    while (mbox->count >= U_ACTOR_MBOX_HARD_CAPACITY && !mbox->cancelled && !mbox->terminated &&
+           !u_actor_is_on_current_thread(mbox)) {
+        if (u__async_pool.count > 0) {
+            u_async_task_t task = u__async_pool.queue[u__async_pool.head];
+            u__async_pool.head = (u__async_pool.head + 1) % U_ASYNC_QUEUE_CAP;
+            u__async_pool.count--;
+            u_async_unlock();
+            task.fn(task.arg);
+            u_async_lock();
+        } else {
+            mbox->full_waiters++;
+            u_async_wait_done();
+            mbox->full_waiters--;
+        }
+    }
+#endif
     msg->next = NULL;
     if (mbox->tail) {
         mbox->tail->next = msg;
@@ -1612,12 +1685,20 @@ static inline U_MAYBE_UNUSED void u_actor_post(u_actor_mbox_t* mbox, u_actor_msg
     u_actor_enqueue_mbox(mbox, msg);
 }
 
-static inline U_MAYBE_UNUSED void u_actor_call(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+static inline U_MAYBE_UNUSED bool u_actor_call(u_actor_mbox_t* mbox, u_actor_msg_t* msg) {
+    if (u_actor_is_on_current_thread(mbox)) {
+        fprintf(stderr, "u actor runtime: re-entrant actor call cycle detected; aborting call\n");
+        msg->has_reply = true;
+        msg->done = true;
+        msg->timed_out = false;
+        return false;
+    }
     msg->has_reply = true;
     msg->done = false;
     msg->timed_out = false;
     u_actor_enqueue_mbox(mbox, msg);
     u_async_await_flag(&msg->done);
+    return true;
 }
 
 static inline U_MAYBE_UNUSED bool u_actor_send_timeout_ms(void* actor, int64_t timeout_ms) {
@@ -1660,7 +1741,7 @@ static inline U_MAYBE_UNUSED bool u_actor_call_timeout_ms(void* actor, int64_t t
 
     u_async_lock();
     for (;;) {
-        if (mbox->cancelled || mbox->terminated) {
+        if (mbox->cancelled || mbox->terminated || u_actor_is_on_current_thread(mbox)) {
             u_async_unlock();
             u_dealloc(msg);
             return false;
@@ -3549,6 +3630,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         } else {
             self.type_to_c(&f.return_type)
         };
+        // Keep `u_fn_*` unmangled for WASM/C export compatibility (e.g. `wasm_exports.c`).
         let c_name = match owner {
             Some(o) if is_actor => format!("u_actor_{}__{}", o, f.name),
             Some(o) => format!("u_method_{}__{}", o, f.name),
@@ -5252,14 +5334,70 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 None => format!("u_make_{}__{}()", enum_name, variant_name),
             },
             ExprKind::Binary { left, op, right } => {
-                let l = self.emit_expr(left);
-                let r = self.emit_expr(right);
-                format!("({} {} {})", l, op, r)
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let l = self.emit_expr(left);
+                    let saved = std::mem::take(&mut self.pre_stmts);
+                    let r = self.emit_expr(right);
+                    let rhs_pre = std::mem::replace(&mut self.pre_stmts, saved);
+                    if rhs_pre.is_empty() {
+                        format!("({} {} {})", l, op, r)
+                    } else {
+                        let tmp = self.next_tmp("sc");
+                        self.pre_stmts.push(format!("bool {} = ({});", tmp, l));
+                        if *op == BinaryOp::And {
+                            self.pre_stmts.push(format!("if ({}) {{", tmp));
+                        } else {
+                            self.pre_stmts.push(format!("if (!{}) {{", tmp));
+                        }
+                        for line in rhs_pre {
+                            self.pre_stmts.push(format!("    {}", line));
+                        }
+                        self.pre_stmts.push(format!("    {} = ({});", tmp, r));
+                        self.pre_stmts.push("}".to_string());
+                        tmp
+                    }
+                } else {
+                    let need_hoist =
+                        expr_may_have_side_effects(left) || expr_may_have_side_effects(right);
+                    let (l, r) = if need_hoist {
+                        let l_val = self.emit_expr_hoisted(left, "lhs");
+                        let r_val = self.emit_expr_hoisted(right, "rhs");
+                        (l_val, r_val)
+                    } else {
+                        (self.emit_expr(left), self.emit_expr(right))
+                    };
+                    let res_ty = self.type_info.expr_types.get(&expr.id);
+                    let signed_suffix = match res_ty {
+                        Some(Type::I8) => Some("i8"),
+                        Some(Type::I16) => Some("i16"),
+                        Some(Type::I32) => Some("i32"),
+                        Some(Type::I64) => Some("i64"),
+                        _ => None,
+                    };
+                    match (op, signed_suffix) {
+                        (BinaryOp::Add, Some(sfx)) => format!("u_wrap_add_{}({}, {})", sfx, l, r),
+                        (BinaryOp::Sub, Some(sfx)) => format!("u_wrap_sub_{}({}, {})", sfx, l, r),
+                        (BinaryOp::Mul, Some(sfx)) => format!("u_wrap_mul_{}({}, {})", sfx, l, r),
+                        (BinaryOp::Shl, Some(sfx)) => {
+                            format!("u_shl_{}({}, (uint32_t)({}))", sfx, l, r)
+                        }
+                        (BinaryOp::Shr, Some(sfx)) => {
+                            format!("u_shr_{}({}, (uint32_t)({}))", sfx, l, r)
+                        }
+                        _ => format!("({} {} {})", l, op, r),
+                    }
+                }
             }
             ExprKind::Unary { op, operand } => {
                 let o = self.emit_expr(operand);
                 match op {
-                    UnaryOp::Neg => format!("(-({}))", o),
+                    UnaryOp::Neg => match self.type_info.expr_types.get(&expr.id) {
+                        Some(Type::I8) => format!("u_wrap_neg_i8({})", o),
+                        Some(Type::I16) => format!("u_wrap_neg_i16({})", o),
+                        Some(Type::I32) => format!("u_wrap_neg_i32({})", o),
+                        Some(Type::I64) => format!("u_wrap_neg_i64({})", o),
+                        _ => format!("(-({}))", o),
+                    },
                     UnaryOp::Not => format!("(!({}))", o),
                     UnaryOp::BitNot => format!("(~({}))", o),
                     UnaryOp::Deref => format!("(*({}))", o),
@@ -6029,9 +6167,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                     fn_val
                 ));
                 let mut call_args = vec![format!("(const void*){}.env", fn_tmp)];
-                for a in args {
-                    call_args.push(self.emit_expr(a));
-                }
+                call_args.extend(self.emit_args_ordered(args));
                 format!("{}.call({})", fn_tmp, call_args.join(", "))
             }
             ExprKind::Closure { .. } => {
@@ -6094,6 +6230,39 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         }
     }
 
+    fn emit_expr_hoisted(&mut self, expr: &Expression, prefix: &str) -> String {
+        let val = self.emit_expr(expr);
+        if matches!(expr.kind, ExprKind::Literal(_)) {
+            return val;
+        }
+        if let Some((_, trait_name, _)) = self.type_info.dyn_coercions.get(&expr.id).cloned() {
+            let tmp = self.next_tmp(prefix);
+            self.pre_stmts
+                .push(format!("u_dyn_{} {} = {};", trait_name, tmp, val));
+            return tmp;
+        }
+        let Some(ty) = self.type_info.expr_types.get(&expr.id).cloned() else {
+            return val;
+        };
+        if matches!(ty, Type::Void | Type::DynTrait(_)) {
+            return val;
+        }
+        let tmp = self.next_tmp(prefix);
+        self.pre_stmts
+            .push(format!("{} = {};", self.param_to_c(&tmp, &ty), val));
+        tmp
+    }
+
+    fn emit_args_ordered(&mut self, args: &[Expression]) -> Vec<String> {
+        let need_hoist = args.len() >= 2 && args.iter().any(expr_may_have_side_effects);
+        if !need_hoist {
+            return args.iter().map(|a| self.emit_expr(a)).collect();
+        }
+        args.iter()
+            .map(|a| self.emit_expr_hoisted(a, "arg"))
+            .collect()
+    }
+
     fn emit_call(&mut self, call_id: NodeId, callee: &str, args: &[Expression]) -> String {
         if self.type_info.indirect_calls.contains(&call_id) {
             let fn_var = if self.current_actor_state.contains(callee) {
@@ -6104,9 +6273,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 c_ident(callee)
             };
             let mut call_args = vec![format!("(const void*){}.env", fn_var)];
-            for a in args {
-                call_args.push(self.emit_expr(a));
-            }
+            call_args.extend(self.emit_args_ordered(args));
             return format!("{}.call({})", fn_var, call_args.join(", "));
         }
         match callee {
@@ -6180,29 +6347,25 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 }
             }
             "string_from" => format!("u_string_from({})", self.emit_expr(&args[0])),
-            "string_concat" => format!(
-                "u_string_concat({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "string_concat" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_string_concat({}, {})", ordered[0], ordered[1])
+            }
             "string_len" => format!("u_string_len({})", self.emit_expr(&args[0])),
-            "str_byte_at" => format!(
-                "u_str_byte_at({}, (int64_t)({}))",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "str_byte_at" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_str_byte_at({}, (int64_t)({}))", ordered[0], ordered[1])
+            }
             "str_utf8_len" => format!("u_str_utf8_len({})", self.emit_expr(&args[0])),
-            "string_eq" => format!(
-                "u_string_eq({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "string_eq" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_string_eq({}, {})", ordered[0], ordered[1])
+            }
             "fs_read_raw" => format!("u_fs_read_raw({})", self.emit_expr(&args[0])),
-            "fs_write_raw" => format!(
-                "u_fs_write_raw({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "fs_write_raw" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_fs_write_raw({}, {})", ordered[0], ordered[1])
+            }
             "fs_exists" => format!("u_fs_exists({})", self.emit_expr(&args[0])),
             "fs_remove" => format!("u_fs_remove({})", self.emit_expr(&args[0])),
             "io_last_ok" => "u_io_last_ok()".to_string(),
@@ -6225,26 +6388,31 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                     self.emit_expr(&args[0])
                 )
             }
-            "actor_send_timeout" => format!(
-                "u_actor_send_timeout_ms((void*)({}), (int64_t)({}))",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
-            "actor_call_timeout" => format!(
-                "u_actor_call_timeout_ms((void*)({}), (int64_t)({}))",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "actor_send_timeout" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_actor_send_timeout_ms((void*)({}), (int64_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
+            "actor_call_timeout" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_actor_call_timeout_ms((void*)({}), (int64_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
             "int_to_string" => format!("u_int_to_string((int64_t)({}))", self.emit_expr(&args[0])),
             "float_to_string" => {
                 format!("u_float_to_string((double)({}))", self.emit_expr(&args[0]))
             }
-            "str_replace" => format!(
-                "u_str_replace({}, {}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1]),
-                self.emit_expr(&args[2])
-            ),
+            "str_replace" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_str_replace({}, {}, {})",
+                    ordered[0], ordered[1], ordered[2]
+                )
+            }
             "str_to_upper" => format!("u_str_to_upper({})", self.emit_expr(&args[0])),
             "str_to_lower" => format!("u_str_to_lower({})", self.emit_expr(&args[0])),
             "str_parse_f64" => format!("u_str_parse_f64({})", self.emit_expr(&args[0])),
@@ -6325,63 +6493,56 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 }
                 "u_gui_active_set_on_change(NULL)".to_string()
             }
-            "str_slice" => format!(
-                "u_str_slice({}, (int64_t)({}), (int64_t)({}))",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1]),
-                self.emit_expr(&args[2])
-            ),
-            "str_find" => format!(
-                "u_str_find({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
-            "str_contains" => format!(
-                "u_str_contains({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
-            "str_starts_with" => format!(
-                "u_str_starts_with({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
-            "str_ends_with" => format!(
-                "u_str_ends_with({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "str_slice" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_str_slice({}, (int64_t)({}), (int64_t)({}))",
+                    ordered[0], ordered[1], ordered[2]
+                )
+            }
+            "str_find" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_str_find({}, {})", ordered[0], ordered[1])
+            }
+            "str_contains" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_str_contains({}, {})", ordered[0], ordered[1])
+            }
+            "str_starts_with" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_str_starts_with({}, {})", ordered[0], ordered[1])
+            }
+            "str_ends_with" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_str_ends_with({}, {})", ordered[0], ordered[1])
+            }
             "str_trim" => format!("u_str_trim({})", self.emit_expr(&args[0])),
             "str_parse_i64" => format!("u_str_parse_i64({})", self.emit_expr(&args[0])),
-            "str_split" => format!(
-                "u_str_split({}, {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "str_split" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_str_split({}, {})", ordered[0], ordered[1])
+            }
             "env_args" => "u_env_args()".to_string(),
             "proc_exec" => format!("u_proc_exec({})", self.emit_expr(&args[0])),
             "proc_exit" => format!("u_proc_exit((int32_t)({}))", self.emit_expr(&args[0])),
-            "net_tcp_listen" => format!(
-                "u_net_tcp_listen({}, (int32_t)({}))",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "net_tcp_listen" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_net_tcp_listen({}, (int32_t)({}))", ordered[0], ordered[1])
+            }
             "net_tcp_local_port" => {
                 format!("u_net_tcp_local_port((int64_t)({}))", self.emit_expr(&args[0]))
             }
             "net_tcp_accept" => {
                 format!("u_net_tcp_accept((int64_t)({}))", self.emit_expr(&args[0]))
             }
-            "net_tcp_connect" => format!(
-                "u_net_tcp_connect({}, (int32_t)({}))",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
-            "net_tcp_write" => format!(
-                "u_net_tcp_write((int64_t)({}), {})",
-                self.emit_expr(&args[0]),
-                self.emit_expr(&args[1])
-            ),
+            "net_tcp_connect" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_net_tcp_connect({}, (int32_t)({}))", ordered[0], ordered[1])
+            }
+            "net_tcp_write" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_net_tcp_write((int64_t)({}), {})", ordered[0], ordered[1])
+            }
             "net_tcp_read" => format!(
                 "u_net_tcp_read((int64_t)({}), (int64_t)({}))",
                 self.emit_expr(&args[0]),
@@ -6422,7 +6583,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 } else {
                     format!("u_fn_{}", callee)
                 };
-                let emitted_args: Vec<String> = args.iter().map(|a| self.emit_expr(a)).collect();
+                let emitted_args = self.emit_args_ordered(args);
                 format!("{}({})", c_name, emitted_args.join(", "))
             }
         }
@@ -6456,9 +6617,31 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 ..
             }) => {
                 let m = mangle_type(&elem_type);
-                let vptr = self.emit_vec_ptr(receiver);
+                let vptr_raw = self.emit_vec_ptr(receiver);
+                let has_side_effects = expr_may_have_side_effects(receiver)
+                    || args.iter().any(expr_may_have_side_effects);
+                let vptr = if !args.is_empty() && has_side_effects {
+                    let recv_ty = self.type_info.expr_types.get(&receiver.id);
+                    let ptr_ty = match recv_ty {
+                        Some(rt @ (Type::Ref { .. } | Type::Box(_))) => self.type_to_c(rt),
+                        _ => format!("u_vec_{}*", m),
+                    };
+                    let tmp = self.next_tmp("vec");
+                    self.pre_stmts
+                        .push(format!("{} {} = {};", ptr_ty, tmp, vptr_raw));
+                    tmp
+                } else {
+                    vptr_raw
+                };
                 match method_name.as_str() {
-                    "push" => format!("u_vec_push_{}({}, {})", m, vptr, self.emit_expr(&args[0])),
+                    "push" => {
+                        let v = if has_side_effects {
+                            self.emit_expr_hoisted(&args[0], "arg")
+                        } else {
+                            self.emit_expr(&args[0])
+                        };
+                        format!("u_vec_push_{}({}, {})", m, vptr, v)
+                    }
                     "pop" => format!("u_vec_pop_{}({})", m, vptr),
                     "len" => format!("((int64_t)({})->len)", vptr),
                     "is_empty" => format!("(({})->len == 0)", vptr),
@@ -6473,34 +6656,36 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 ..
             }) => {
                 let tag = format!("{}_{}", mangle_type(&key_type), mangle_type(&val_type));
-                let mptr = self.emit_vec_ptr(receiver);
+                let mptr_raw = self.emit_vec_ptr(receiver);
+                let has_side_effects = expr_may_have_side_effects(receiver)
+                    || args.iter().any(expr_may_have_side_effects);
+                let mptr = if !args.is_empty() && has_side_effects {
+                    let recv_ty = self.type_info.expr_types.get(&receiver.id);
+                    let ptr_ty = match recv_ty {
+                        Some(rt @ (Type::Ref { .. } | Type::Box(_))) => self.type_to_c(rt),
+                        _ => format!("u_hm_{}*", tag),
+                    };
+                    let tmp = self.next_tmp("hm");
+                    self.pre_stmts
+                        .push(format!("{} {} = {};", ptr_ty, tmp, mptr_raw));
+                    tmp
+                } else {
+                    mptr_raw
+                };
+                let ordered = if has_side_effects && args.len() >= 2 {
+                    args.iter()
+                        .map(|a| self.emit_expr_hoisted(a, "arg"))
+                        .collect()
+                } else if has_side_effects && args.len() == 1 {
+                    vec![self.emit_expr_hoisted(&args[0], "arg")]
+                } else {
+                    args.iter().map(|a| self.emit_expr(a)).collect()
+                };
                 match method_name.as_str() {
-                    "insert" => format!(
-                        "u_hm_insert_{}({}, {}, {})",
-                        tag,
-                        mptr,
-                        self.emit_expr(&args[0]),
-                        self.emit_expr(&args[1])
-                    ),
-                    "contains_key" => format!(
-                        "u_hm_contains_{}({}, {})",
-                        tag,
-                        mptr,
-                        self.emit_expr(&args[0])
-                    ),
-                    "get_or" => format!(
-                        "u_hm_get_or_{}({}, {}, {})",
-                        tag,
-                        mptr,
-                        self.emit_expr(&args[0]),
-                        self.emit_expr(&args[1])
-                    ),
-                    "remove" => format!(
-                        "u_hm_remove_{}({}, {})",
-                        tag,
-                        mptr,
-                        self.emit_expr(&args[0])
-                    ),
+                    "insert" => format!("u_hm_insert_{}({}, {}, {})", tag, mptr, ordered[0], ordered[1]),
+                    "contains_key" => format!("u_hm_contains_{}({}, {})", tag, mptr, ordered[0]),
+                    "get_or" => format!("u_hm_get_or_{}({}, {}, {})", tag, mptr, ordered[0], ordered[1]),
+                    "remove" => format!("u_hm_remove_{}({}, {})", tag, mptr, ordered[0]),
                     "len" => format!("((int64_t)({})->len)", mptr),
                     "clear" => format!("u_hm_clear_{}({})", tag, mptr),
                     "keys" => format!("u_hm_keys_{}({})", tag, mptr),
@@ -6514,18 +6699,38 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 has_self,
                 ..
             }) => {
+                let has_side_effects = expr_may_have_side_effects(receiver)
+                    || args.iter().any(expr_may_have_side_effects);
                 let mut call_args = Vec::new();
                 if has_self {
                     let recv_ty = self.type_info.expr_types.get(&receiver.id).cloned();
                     let r = self.emit_expr(receiver);
-                    if matches!(recv_ty, Some(Type::Ref { .. } | Type::Box(_))) {
-                        call_args.push(r);
+                    let ptr_expr = if matches!(recv_ty, Some(Type::Ref { .. } | Type::Box(_))) {
+                        r
                     } else {
-                        call_args.push(format!("(&({}))", r));
+                        format!("(&({}))", r)
+                    };
+                    if !args.is_empty() && has_side_effects {
+                        let ptr_ty = match &recv_ty {
+                            Some(rt @ (Type::Ref { .. } | Type::Box(_))) => self.type_to_c(rt),
+                            _ => format!("u_type_{}*", type_name),
+                        };
+                        let tmp = self.next_tmp("recv");
+                        self.pre_stmts
+                            .push(format!("{} {} = {};", ptr_ty, tmp, ptr_expr));
+                        call_args.push(tmp);
+                    } else {
+                        call_args.push(ptr_expr);
                     }
                 }
-                for a in args {
-                    call_args.push(self.emit_expr(a));
+                if has_side_effects && (has_self || args.len() >= 2) {
+                    for a in args {
+                        call_args.push(self.emit_expr_hoisted(a, "arg"));
+                    }
+                } else {
+                    for a in args {
+                        call_args.push(self.emit_expr(a));
+                    }
                 }
                 format!("u_method_{}__{}({})", type_name, method_name, call_args.join(", "))
             }
@@ -6535,9 +6740,26 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             }) => {
                 let is_self_call = self.current_actor_name.as_deref() == Some(actor_name.as_str())
                     && matches!(receiver.kind, ExprKind::SelfValue);
-                let mut call_args = vec![self.emit_expr(receiver)];
-                for a in args {
-                    call_args.push(self.emit_expr(a));
+                let has_side_effects = expr_may_have_side_effects(receiver)
+                    || args.iter().any(expr_may_have_side_effects);
+                let mut call_args = Vec::new();
+                let r = self.emit_expr(receiver);
+                if !args.is_empty() && has_side_effects {
+                    let tmp = self.next_tmp("act");
+                    self.pre_stmts
+                        .push(format!("u_actor_{}* {} = {};", actor_name, tmp, r));
+                    call_args.push(tmp);
+                } else {
+                    call_args.push(r);
+                }
+                if has_side_effects && !args.is_empty() {
+                    for a in args {
+                        call_args.push(self.emit_expr_hoisted(a, "arg"));
+                    }
+                } else {
+                    for a in args {
+                        call_args.push(self.emit_expr(a));
+                    }
                 }
                 if is_self_call {
                     format!(
@@ -6577,9 +6799,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                     field_expr
                 ));
                 let mut call_args = vec![format!("(const void*){}.env", fn_tmp)];
-                for a in args {
-                    call_args.push(self.emit_expr(a));
-                }
+                call_args.extend(self.emit_args_ordered(args));
                 format!("{}.call({})", fn_tmp, call_args.join(", "))
             }
             Some(ResolvedMethod::DynTraitMethod {
@@ -6592,9 +6812,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 self.pre_stmts
                     .push(format!("u_dyn_{} {} = {};", trait_name, dyn_tmp, recv));
                 let mut call_args = vec![format!("{}.data", dyn_tmp)];
-                for a in args {
-                    call_args.push(self.emit_expr(a));
-                }
+                call_args.extend(self.emit_args_ordered(args));
                 format!(
                     "{}.vtable->{}({})",
                     dyn_tmp,
@@ -7322,6 +7540,9 @@ fn program_uses_gui_state(program: &Program) -> bool {
 }
 
 /// Escape C99 reserved keywords so valid U identifiers like `default` or `union` compile cleanly.
+/// Note: top-level `u_fn_*` symbols intentionally remain unmangled for WASM/C export compatibility
+/// (e.g., `wasm_exports.c` and C ABI callbacks). Double-underscore (`__`) mangling is not applied
+/// here because `FieldAccess` emits raw field names alongside `c_ident` in `StructInit`.
 fn c_ident(name: &str) -> String {
     match name {
         "auto" | "case" | "char" | "const" | "default" | "do" | "double" | "enum" | "extern"
@@ -7329,6 +7550,50 @@ fn c_ident(name: &str) -> String {
         | "signed" | "sizeof" | "static" | "struct" | "switch" | "typedef" | "union"
         | "unsigned" | "void" | "volatile" => format!("u_kw_{}", name),
         other => other.to_string(),
+    }
+}
+
+/// Returns true if evaluating `expr` may produce observable side effects or emit `pre_stmts`,
+/// requiring left-to-right hoisting to avoid C99 unspecified evaluation order.
+fn expr_may_have_side_effects(expr: &Expression) -> bool {
+    match &expr.kind {
+        ExprKind::Call { .. }
+        | ExprKind::CallExpr { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Spawn { .. }
+        | ExprKind::Await(_)
+        | ExprKind::Try(_)
+        | ExprKind::Block { .. }
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::FormatString { .. } => true,
+        ExprKind::Binary { left, right, .. } => {
+            expr_may_have_side_effects(left) || expr_may_have_side_effects(right)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Borrow { operand, .. }
+        | ExprKind::Cast { expr: operand, .. }
+        | ExprKind::FieldAccess {
+            receiver: operand, ..
+        }
+        | ExprKind::TupleIndex {
+            receiver: operand, ..
+        } => expr_may_have_side_effects(operand),
+        ExprKind::Index { target, index } => {
+            expr_may_have_side_effects(target) || expr_may_have_side_effects(index)
+        }
+        ExprKind::StructInit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_may_have_side_effects(v))
+        }
+        ExprKind::EnumInit { payload, .. } => payload
+            .as_deref()
+            .map(expr_may_have_side_effects)
+            .unwrap_or(false),
+        ExprKind::Tuple(elems) => elems.iter().any(expr_may_have_side_effects),
+        ExprKind::Literal(_)
+        | ExprKind::Ident(_)
+        | ExprKind::SelfValue
+        | ExprKind::Closure { .. } => false,
     }
 }
 
@@ -8660,7 +8925,8 @@ mod tests {
             c_code
         );
         assert!(!c_code.contains("while ((checksum == 0))"));
-        assert!(c_code.contains("if ((checksum + 1) == 0) {"));
+        assert!(c_code.contains("if (u_wrap_add_i32(checksum, 1) == 0) {"));
+        assert!(!c_code.contains("if ((u_wrap_add_i32(checksum, 1) == 0))"));
         assert!(c_code.contains("if ((checksum == 0) && (flag == 1)) {"));
         assert!(!c_code.contains("if ((__u_match_"));
         assert_eq!(strip_outer_parens("(checksum == 0)"), "checksum == 0");
@@ -8670,5 +8936,90 @@ mod tests {
             strip_outer_parens(r#"(f("(")) == (g(")"))"#),
             r#"(f("(")) == (g(")"))"#
         );
+    }
+
+    #[test]
+    fn test_codegen_wrapping_signed_arith_and_masked_shifts() {
+        let src = r#"
+            fn calc(a: i32, b: i32, c: i64, d: i64) -> i32 {
+                let s = (a + b) - (a * b);
+                let n = -s;
+                let sh = (n << 35) >> 2;
+                let _big = (c + d) * (-c);
+                return sh;
+            }
+            fn main() {
+                print(calc(1, 2, 3, 4));
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("u_wrap_add_i32(a, b)"));
+        assert!(c_code.contains("u_wrap_sub_i32("));
+        assert!(c_code.contains("u_wrap_mul_i32(a, b)"));
+        assert!(c_code.contains("u_wrap_neg_i32(s)"));
+        assert!(c_code.contains("u_shl_i32(n, (uint32_t)(35))"));
+        assert!(c_code.contains("u_shr_i32("));
+        assert!(c_code.contains("u_wrap_add_i64(c, d)"));
+        assert!(c_code.contains("u_wrap_mul_i64("));
+        assert!(c_code.contains("u_wrap_neg_i64(c)"));
+    }
+
+    #[test]
+    fn test_codegen_left_to_right_hoisting_and_short_circuit() {
+        let src = r#"
+            fn f(x: i32) -> i32 { return x + 1; }
+            fn g(x: i32) -> i32 { return x + 2; }
+            fn pair(a: i32, b: i32) -> i32 { return a + b; }
+            fn pure_add(a: i32, b: i32) -> i32 { return a + b; }
+            fn main() {
+                let x: i32 = 1;
+                let y: i32 = 2;
+                let _p = pure_add(x, y);
+                let _q = pair(f(x), g(y));
+                let _b = f(x) + g(y);
+                let _sc = (x > 0) && (f(x) + g(y) > 0);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("u_fn_pure_add(x, y)"));
+        assert!(c_code.contains("__u_arg_"));
+        assert!(c_code.contains("__u_lhs_"));
+        assert!(c_code.contains("__u_rhs_"));
+        assert!(c_code.contains("__u_sc_"));
+    }
+
+    #[test]
+    fn test_codegen_inline_actor_cycle_guard_and_hard_cap() {
+        let src = r#"
+            actor Counter {
+                var n: i32 = 0;
+                fn inc(self) { self.n = self.n + 1; }
+                fn get(self) -> i32 { return self.n; }
+            }
+            fn main() {
+                let c = spawn Counter;
+                c.inc();
+                print(c.get());
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("U_ACTOR_MBOX_HARD_CAPACITY"));
+        assert!(c_code.contains("u__tls_actor_stack"));
+        assert!(c_code.contains("u_actor_is_on_current_thread(mbox)"));
     }
 }

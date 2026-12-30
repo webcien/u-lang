@@ -1,6 +1,9 @@
 # U Language - Windows GUI Examples
 
-Este directorio contiene ejemplos de aplicaciones GUI para Windows usando U Language.
+> [!WARNING]
+> **Obsoleto / Histórico:** Los ejemplos `hello_gui.ul` y `calculator_gui.ul` de este directorio referencian APIs legadas y eliminadas de Skia (como `skia_save_png`) y ya no son representativos de la GUI nativa actual de U-Lang. Para aplicaciones GUI funcionales en Windows (sin dependencias externas), utiliza [`examples/native_ui_hello.ul`](../native_ui_hello.ul) y [`apps/percentage-calc-windows/`](../../apps/percentage-calc-windows/).
+
+Este directorio contiene ejemplos históricos de aplicaciones GUI para Windows usando U Language.
 
 ## Requisitos
 

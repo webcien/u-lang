@@ -1181,7 +1181,7 @@ path = "src/main.ul"
             .unwrap_or_else(|| Path::new("."))
             .join(LOCKFILE_NAME);
         let mut lockfile = if lock_path.is_file() {
-            Lockfile::read_from(&lock_path).unwrap_or_else(|_| Lockfile::new())
+            Lockfile::read_from(&lock_path)?
         } else {
             Lockfile::new()
         };
@@ -1397,6 +1397,37 @@ path = "src/main.ul"
                         "Locked package '{} {}' has missing or invalid SHA-256 checksum in ul.lock",
                         pkg.name, pkg.version
                     ));
+                }
+
+                if validate_package_name(&pkg.name).is_ok() {
+                    let cache_path = self.cache_dir.join(&pkg.name).join(&pkg.version);
+                    if cache_path.is_dir() {
+                        let manifest_content =
+                            fs::read_to_string(cache_path.join("ul.toml")).unwrap_or_default();
+                        let files = self.collect_package_files(&cache_path)?;
+                        let actual_sha = compute_bundle_sha256(&manifest_content, &files);
+                        if !pkg.sha256.eq_ignore_ascii_case(&actual_sha) {
+                            return Err(format!(
+                                "SHA-256 checksum mismatch for cached package '{} {}': locked {}, computed {}",
+                                pkg.name, pkg.version, pkg.sha256, actual_sha
+                            ));
+                        }
+                    } else if cache_path.is_file() {
+                        let bytes = fs::read(&cache_path).map_err(|e| {
+                            format!(
+                                "Failed to read cached artifact '{}': {}",
+                                cache_path.display(),
+                                e
+                            )
+                        })?;
+                        let actual_sha = sha256_hex(&bytes);
+                        if !pkg.sha256.eq_ignore_ascii_case(&actual_sha) {
+                            return Err(format!(
+                                "SHA-256 checksum mismatch for cached package '{} {}': locked {}, computed {}",
+                                pkg.name, pkg.version, pkg.sha256, actual_sha
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -2492,5 +2523,177 @@ version = "0.1.0"
 store_pass = "env:ANDROID_STORE_PASS"
 "#;
         assert!(validate_manifest_secrets(env_ref_android).is_ok());
+    }
+
+    #[test]
+    fn test_update_rejects_corrupt_lockfile() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "u_lang_pm_corrupt_lock_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&tmp_root).unwrap();
+
+        let manifest_path = tmp_root.join("ul.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[package]
+name = "corrupt-lock-app"
+version = "0.1.0"
+
+[dependencies]
+foo = "^1.0.0"
+"#,
+        )
+        .unwrap();
+
+        let lock_path = tmp_root.join(LOCKFILE_NAME);
+        let corrupt_content = "not valid toml {{{";
+        fs::write(&lock_path, corrupt_content).unwrap();
+
+        let pm = PackageManager {
+            registry_url: "http://127.0.0.1:1".to_string(),
+            cache_dir: tmp_root.join("cache"),
+        };
+
+        let err = pm
+            .update(&manifest_path)
+            .expect_err("corrupt ul.lock must fail update");
+        assert!(
+            err.to_lowercase().contains("lockfile"),
+            "unexpected error: {}",
+            err
+        );
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            corrupt_content,
+            "corrupt ul.lock must not be silently overwritten"
+        );
+
+        fs::write(&lock_path, "version = 99\n").unwrap();
+        let err_ver = pm
+            .update(&manifest_path)
+            .expect_err("unsupported lockfile version must fail update");
+        assert!(
+            err_ver.contains("Unsupported lockfile version"),
+            "unexpected error: {}",
+            err_ver
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_verify_lockfile_rehashes_cached_artifacts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "u_lang_pm_cache_hash_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let app_dir = tmp_root.join("app");
+        let cache_dir = tmp_root.join("cache");
+        let pkg_dir = cache_dir.join("cached-pkg").join("1.2.3");
+        let pkg_src = pkg_dir.join("src");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&pkg_src).unwrap();
+
+        let pkg_manifest = "[package]\nname = \"cached-pkg\"\nversion = \"1.2.3\"\n";
+        let pkg_lib = "pub fn answer() -> i32 { return 42; }\n";
+        fs::write(pkg_dir.join("ul.toml"), pkg_manifest).unwrap();
+        fs::write(pkg_src.join("lib.ul"), pkg_lib).unwrap();
+
+        let mut files = HashMap::new();
+        files.insert("ul.toml".to_string(), pkg_manifest.to_string());
+        files.insert("src/lib.ul".to_string(), pkg_lib.to_string());
+        let expected_sha = compute_bundle_sha256(pkg_manifest, &files);
+
+        let file_pkg_dir = cache_dir.join("file-pkg");
+        fs::create_dir_all(&file_pkg_dir).unwrap();
+        let file_pkg_bytes = b"cached-archive-bytes";
+        fs::write(file_pkg_dir.join("1.0.0"), file_pkg_bytes).unwrap();
+        let expected_file_sha = sha256_hex(file_pkg_bytes);
+
+        let app_manifest = app_dir.join("ul.toml");
+        fs::write(
+            &app_manifest,
+            r#"
+[package]
+name = "hash-app"
+version = "0.1.0"
+
+[dependencies]
+cached-pkg = "^1.0.0"
+file-pkg = "1.0.0"
+"#,
+        )
+        .unwrap();
+
+        let lock_path = app_dir.join(LOCKFILE_NAME);
+        let mut lockfile = Lockfile::new();
+        lockfile.upsert_package(LockedPackage {
+            name: "cached-pkg".to_string(),
+            version: "1.2.3".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: expected_sha.clone(),
+            dependencies: vec![],
+        });
+        lockfile.upsert_package(LockedPackage {
+            name: "file-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: expected_file_sha.clone(),
+            dependencies: vec![],
+        });
+        lockfile.write_to(&lock_path).unwrap();
+
+        let pm = PackageManager {
+            registry_url: "http://127.0.0.1:1".to_string(),
+            cache_dir,
+        };
+
+        // Matching cached directory and file artifacts pass verification.
+        assert!(pm.verify_lockfile(&app_manifest).is_ok());
+
+        // Mismatched checksum for a cached file artifact fails verification.
+        let mut bad_file_lock = lockfile.clone();
+        bad_file_lock.upsert_package(LockedPackage {
+            name: "file-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: "0".repeat(64),
+            dependencies: vec![],
+        });
+        bad_file_lock.write_to(&lock_path).unwrap();
+        let err_file = pm
+            .verify_lockfile(&app_manifest)
+            .expect_err("mismatched cached file checksum must fail");
+        assert!(
+            err_file.contains("SHA-256 checksum mismatch") && err_file.contains("file-pkg"),
+            "unexpected error: {}",
+            err_file
+        );
+
+        // Tampering with a cached directory artifact fails verification even with the original lockfile.
+        lockfile.write_to(&lock_path).unwrap();
+        fs::write(pkg_src.join("lib.ul"), "pub fn answer() -> i32 { return 99; }\n").unwrap();
+        let err_dir = pm
+            .verify_lockfile(&app_manifest)
+            .expect_err("tampered cached package directory must fail");
+        assert!(
+            err_dir.contains("SHA-256 checksum mismatch") && err_dir.contains("cached-pkg"),
+            "unexpected error: {}",
+            err_dir
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

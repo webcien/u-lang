@@ -532,6 +532,82 @@ fn e2e_rejects_ownership_borrow_and_type_errors() {
 }
 
 #[test]
+fn e2e_ownership_soundness_regressions() {
+    // 1. Struct containing reference to local cannot be returned (`E0407`)
+    expect_error_code(
+        r#"
+            type Holder { r: &i32 }
+            fn bad() -> Holder {
+                let x = 1;
+                return Holder { r: &x };
+            }
+            fn main() {}
+        "#,
+        "E0407",
+    );
+    // 2. Referent cannot be mutated while struct borrowing it is live (`E0405`)
+    expect_error_code(
+        r#"
+            type Holder { r: &i32 }
+            fn main() {
+                var x = 1;
+                let h = Holder { r: &x };
+                x = 2;
+                print(*h.r);
+            }
+        "#,
+        "E0405",
+    );
+    // 3. Moving before `break` inside `if` and using after the loop (`E0402`)
+    expect_error_code(
+        r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                let s = string_from("a");
+                var i = 0;
+                while i < 3 {
+                    if i == 1 {
+                        consume(s);
+                        break;
+                    }
+                    i = i + 1;
+                }
+                print(s);
+            }
+        "#,
+        "E0402",
+    );
+    // 4. Reassigning `r = &y` enforces new borrow on `y` (`E0405`)
+    expect_error_code(
+        r#"
+            fn main() {
+                var x = 1;
+                var y = 2;
+                var r = &x;
+                r = &y;
+                y = 20;
+                print(*r);
+            }
+        "#,
+        "E0405",
+    );
+    // 5. Indirect borrow via ref-returning function blocks `v.push(...)` (`E0404`)
+    expect_error_code(
+        r#"
+            fn id_ref(x: &i32) -> &i32 { return x; }
+            fn main() {
+                var v = vec_new<i32>();
+                v.push(10);
+                let r = id_ref(&v[0]);
+                v.push(20);
+                print(*r);
+            }
+        "#,
+        "E0404",
+    );
+}
+
+#[test]
 fn e2e_generic_type_inference_and_trait_bounds() {
     let src = r#"
         import std.option;

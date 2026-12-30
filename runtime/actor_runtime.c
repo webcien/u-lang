@@ -1785,6 +1785,17 @@ u_future_t* u_async_spawn(void* (*fn)(void*), void* arg) {
     task->next = NULL;
 
     u_mutex_lock(&rt_state.lock);
+    // Bound queued + in-flight async tasks; run inline (caller-runs fallback) when saturated
+    if (rt_state.pending_async_tasks >= U_ASYNC_QUEUE_MAX) {
+        u_mutex_unlock(&rt_state.lock);
+        void* result = fn(arg);
+        free(task);
+        u_mutex_lock(&rt_state.lock);
+        u_future_resolve_locked(fut, result);
+        u_mutex_unlock(&rt_state.lock);
+        return fut;
+    }
+
     u_future_retain_locked(fut);
     u_async_queue_push_locked(task);
 

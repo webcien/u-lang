@@ -27,7 +27,6 @@ fn main() {
         printf("Allocated buffer at: %p\n", buffer);
         free(buffer);
     }
-    return 0;
 }
 ```
 

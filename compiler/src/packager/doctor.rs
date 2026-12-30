@@ -178,6 +178,38 @@ fn find_clang() -> Option<PathBuf> {
     None
 }
 
+/// Zig version pinned in CI workflows (`.github/workflows/test.yml`).
+pub const CI_ZIG_VERSION: &str = "0.13.0";
+
+fn zig_version_note(detail: &str) -> Option<String> {
+    let detected = detail.split_whitespace().next()?;
+    // Skip fallback entries where `probe_version` only returned the binary path.
+    if !detected
+        .as_bytes()
+        .first()
+        .map_or(false, |b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if detected != CI_ZIG_VERSION {
+        Some(format!(
+            "note: CI pins Zig {CI_ZIG_VERSION}; detected {detected}"
+        ))
+    } else {
+        None
+    }
+}
+
+fn check_zig(path: Option<PathBuf>) -> ToolCheck {
+    let mut check = check_simple("zig", path, &["version"]);
+    if check.found {
+        if let Some(note) = zig_version_note(&check.detail) {
+            check.detail = format!("{}; {note}", check.detail);
+        }
+    }
+    check
+}
+
 fn find_zig() -> Option<PathBuf> {
     super::web::find_zig_exe()
 }
@@ -268,7 +300,7 @@ pub fn detect_tools() -> Vec<ToolCheck> {
         check_simple("cargo", find_in_path("cargo"), &["--version"]),
         check_simple("gcc", find_in_path("gcc"), &["--version"]),
         check_simple("clang", find_clang(), &["--version"]),
-        check_simple("zig", find_zig(), &["version"]),
+        check_zig(find_zig()),
         check_simple("node", find_in_path("node"), &["--version"]),
     ];
 
@@ -426,5 +458,21 @@ mod tests {
         assert!(lines[0].contains("rustc 1.80.0"));
         assert!(lines[1].starts_with("[--] android-ndk"));
         assert!(lines[1].contains("incomplete (missing toolchains)"));
+    }
+
+    #[test]
+    fn zig_version_note_reports_mismatch_only_for_detected_versions() {
+        assert_eq!(zig_version_note("0.13.0 (/usr/bin/zig)"), None);
+        assert_eq!(
+            zig_version_note("0.11.0 (/usr/bin/zig)"),
+            Some("note: CI pins Zig 0.13.0; detected 0.11.0".to_string())
+        );
+        assert_eq!(
+            zig_version_note("0.14.0-dev.123+abc (/opt/zig/zig)"),
+            Some("note: CI pins Zig 0.13.0; detected 0.14.0-dev.123+abc".to_string())
+        );
+        assert_eq!(zig_version_note("/usr/bin/zig"), None);
+        assert_eq!(zig_version_note(r"C:\Program Files\zig\zig.exe"), None);
+        assert_eq!(zig_version_note("not found"), None);
     }
 }

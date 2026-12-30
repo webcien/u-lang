@@ -555,6 +555,28 @@ jobs:
             ./target/debug/ul run --check-leaks "${ex}"
           done
 
+      - name: Check README.md fenced U-Lang code blocks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, subprocess, tempfile
+
+          text = pathlib.Path("README.md").read_text(encoding="utf-8")
+          blocks = re.findall(r"^```(?:u|ul|ulang)\s*\n(.*?)^```", text, re.M | re.S)
+          if not blocks:
+              raise SystemExit("ERROR: no fenced u/ul/ulang code blocks found in README.md")
+
+          with tempfile.TemporaryDirectory() as td:
+              for idx, body in enumerate(blocks):
+                  snippet = pathlib.Path(td) / f"readme_block_{idx}.ul"
+                  snippet.write_text(body, encoding="utf-8")
+                  print(f"=== Checking README.md block {idx} ===")
+                  subprocess.run(["./target/debug/ul", "check", str(snippet)], check=True)
+
+          print(f"Verified {len(blocks)} fenced U-Lang block(s) in README.md.")
+          PY
+
       - name: Verify ul explain and ul doc stdlib JSON outputs
         shell: bash
         run: |
@@ -720,3 +742,49 @@ jobs:
           '
           done
           echo "Verified ul clean idempotency"
+
+  # AddressSanitizer + UndefinedBehaviorSanitizer checks on emitted C99 examples.
+  asan-ubsan-verify:
+    name: ASan + UBSan C99 Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build ul compiler
+        run: cargo build -p u --bin ul
+
+      - name: Compile and run representative examples under ASan + UBSan
+        shell: bash
+        env:
+          ASAN_OPTIONS: "detect_leaks=1"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+        run: |
+          set -euo pipefail
+          for ex in hello generics_adt functional_closures stdlib_usage tuples_demo actor_counter async_concurrent; do
+            c_file="/tmp/${ex}_san.c"
+            bin_file="/tmp/${ex}_san"
+            echo "=== ASan+UBSan: examples/${ex}.ul ==="
+            ./target/debug/ul build --no-link "examples/${ex}.ul" -o "${c_file}"
+            gcc -std=c99 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -Wall -Wextra -Werror -DU_CHECK_LEAKS \
+              "${c_file}" -o "${bin_file}" -pthread -lm
+            "${bin_file}"
+            rm -f "${c_file}" "${bin_file}"
+          done

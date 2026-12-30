@@ -26,6 +26,9 @@ extern "C" {
 #define U_ACTOR_MAX_MAILBOX_SIZE 4096
 #define U_ACTOR_DEFAULT_MAILBOX_SIZE 1024
 #define U_ACTOR_MAX_MESSAGE_SIZE 256
+#ifndef U_ASYNC_QUEUE_MAX
+#define U_ASYNC_QUEUE_MAX 4096
+#endif
 
 // Opaque internal synchronization primitive
 typedef struct u_mutex u_mutex_t;

@@ -108,15 +108,9 @@ If `u-dap` is not on your `PATH`, set `"u.dap.path"` in your VS Code settings to
 ## Example
 
 ```u
-extern "C" {
-    fn printf(format: ptr, ...) -> i32;
-}
-
 fn main() {
     let message = "Hello, U Language!";
-    unsafe {
-        printf("%s\n", message);
-    }
+    print(message);
 }
 ```
 
