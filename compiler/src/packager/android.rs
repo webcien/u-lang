@@ -2,6 +2,7 @@
 
 use super::doctor;
 use crate::ai_assistant::sanitize_child_command;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,15 @@ pub struct AndroidAabResult {
     pub staging_dir: PathBuf,
     pub signed: bool,
     pub notes: Vec<String>,
+}
+
+/// Optional automatic `.ul` build mode for Android packaging helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AndroidUlMode {
+    #[default]
+    None,
+    Wasm,
+    NativeSo,
 }
 
 fn require_java_bin() -> Result<(PathBuf, PathBuf), String> {
@@ -218,6 +228,264 @@ pub fn bump_manifest_version_code(manifest_path: &Path) -> Result<u32, String> {
     Ok(next)
 }
 
+fn xml_escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape_attr(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn skip_xml_comment(bytes: &[u8], start: usize) -> usize {
+    let mut j = start + 4;
+    while j + 3 <= bytes.len() {
+        if bytes[j..].starts_with(b"-->") {
+            return j + 3;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn is_tag_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b'>' || b == b'/'
+}
+
+fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_android_name_attr(tag: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = b"android:name";
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if bytes[i..].starts_with(needle) {
+            let preceded_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if preceded_ok {
+                let mut pos = i + needle.len();
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b'=' {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                        let q = bytes[pos];
+                        let val_start = pos + 1;
+                        let mut val_end = val_start;
+                        while val_end < bytes.len() && bytes[val_end] != q {
+                            val_end += 1;
+                        }
+                        if val_end < bytes.len() {
+                            return Some(xml_unescape_attr(&tag[val_start..val_end]));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn collect_existing_uses_names(xml: &str, tag_name: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let bytes = xml.as_bytes();
+    let needle = format!("<{tag_name}");
+    let needle_bytes = needle.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            i = skip_xml_comment(bytes, i);
+            continue;
+        }
+        if bytes[i..].starts_with(needle_bytes) {
+            let after = i + needle_bytes.len();
+            if after < bytes.len() && is_tag_boundary(bytes[after]) {
+                if let Some(end) = find_tag_end(bytes, after) {
+                    if let Some(name) = extract_android_name_attr(&xml[i..end]) {
+                        names.insert(name);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    names
+}
+
+fn find_non_comment_tag(xml: &str, needle: &[u8], require_boundary: bool) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            i = skip_xml_comment(bytes, i);
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let after = i + needle.len();
+            let boundary_ok = !require_boundary
+                || after >= bytes.len()
+                || is_tag_boundary(bytes[after]);
+            if boundary_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn merge_manifest_inner(
+    manifest_xml: &str,
+    permissions: &[String],
+    features: &[String],
+) -> Result<(String, usize), String> {
+    let mut existing_perms = collect_existing_uses_names(manifest_xml, "uses-permission");
+    let mut existing_feats = collect_existing_uses_names(manifest_xml, "uses-feature");
+
+    let mut new_tags = Vec::new();
+    for perm in permissions {
+        let trimmed = perm.trim();
+        if trimmed.is_empty() || !existing_perms.insert(trimmed.to_string()) {
+            continue;
+        }
+        new_tags.push(format!(
+            "<uses-permission android:name=\"{}\" />",
+            xml_escape_attr(trimmed)
+        ));
+    }
+    for feat in features {
+        let trimmed = feat.trim();
+        if trimmed.is_empty() || !existing_feats.insert(trimmed.to_string()) {
+            continue;
+        }
+        new_tags.push(format!(
+            "<uses-feature android:name=\"{}\" android:required=\"false\" />",
+            xml_escape_attr(trimmed)
+        ));
+    }
+
+    if new_tags.is_empty() {
+        return Ok((manifest_xml.to_string(), 0));
+    }
+
+    let insert_pos = find_non_comment_tag(manifest_xml, b"<application", true)
+        .or_else(|| find_non_comment_tag(manifest_xml, b"</manifest", true))
+        .ok_or_else(|| {
+            "Invalid AndroidManifest.xml: missing <application> and </manifest> tags".to_string()
+        })?;
+
+    let added = new_tags.len();
+    let line_start = manifest_xml[..insert_pos]
+        .rfind('\n')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let prefix = &manifest_xml[line_start..insert_pos];
+    let has_only_indent = prefix.bytes().all(|b| b == b' ' || b == b'\t');
+
+    let mut block = String::new();
+    let (split_at, indent) = if has_only_indent {
+        let ind = if prefix.is_empty() && insert_pos > 0 {
+            "    "
+        } else {
+            prefix
+        };
+        (line_start, ind)
+    } else {
+        block.push('\n');
+        (insert_pos, "    ")
+    };
+    for tag in &new_tags {
+        block.push_str(indent);
+        block.push_str(tag);
+        block.push('\n');
+    }
+
+    let mut out = String::with_capacity(manifest_xml.len() + block.len());
+    out.push_str(&manifest_xml[..split_at]);
+    out.push_str(&block);
+    out.push_str(&manifest_xml[split_at..]);
+    Ok((out, added))
+}
+
+/// Idempotently insert `<uses-permission>` and `<uses-feature android:required="false">`
+/// entries before `<application>` (or before `</manifest>` if absent), skipping entries
+/// already present outside XML comments.
+pub fn merge_manifest_permissions_and_features(
+    manifest_xml: &str,
+    permissions: &[String],
+    features: &[String],
+) -> Result<String, String> {
+    merge_manifest_inner(manifest_xml, permissions, features).map(|(xml, _)| xml)
+}
+
+/// Merge permissions and features into an `AndroidManifest.xml` file on disk.
+/// Returns the number of newly added entries and writes the file only when modified.
+pub fn merge_manifest_file(
+    manifest_path: &Path,
+    permissions: &[String],
+    features: &[String],
+) -> Result<usize, String> {
+    let content = fs::read_to_string(manifest_path).map_err(|e| {
+        format!(
+            "Failed to read manifest {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+    let (updated, added) = merge_manifest_inner(&content, permissions, features)?;
+    if added > 0 {
+        fs::write(manifest_path, updated).map_err(|e| {
+            format!(
+                "Failed to write updated manifest {}: {e}",
+                manifest_path.display()
+            )
+        })?;
+    }
+    Ok(added)
+}
+
 fn find_mipmap_dirs(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut dirs = Vec::new();
     let entries = fs::read_dir(dir)
@@ -332,6 +600,405 @@ fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Resu
         }
     }
     Ok(())
+}
+
+struct BuildTempDirGuard(PathBuf);
+
+impl Drop for BuildTempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Collect `lib/<abi>/*.so` native libraries under `app_dir/lib`, sorted deterministically
+/// by their archive-relative forward-slash path (e.g. `lib/arm64-v8a/libuapp.so`).
+pub(crate) fn collect_native_so_entries(app_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let lib_root = app_dir.join("lib");
+    if !lib_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for abi_entry in fs::read_dir(&lib_root)
+        .map_err(|e| format!("Failed to read directory {}: {e}", lib_root.display()))?
+    {
+        let abi_entry = abi_entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+        let abi_path = abi_entry.path();
+        if !abi_path.is_dir() {
+            continue;
+        }
+        let abi_name = abi_entry.file_name().to_string_lossy().into_owned();
+        for file_entry in fs::read_dir(&abi_path)
+            .map_err(|e| format!("Failed to read directory {}: {e}", abi_path.display()))?
+        {
+            let file_entry =
+                file_entry.map_err(|e| format!("Failed to read directory entry: {e}"))?;
+            let file_path = file_entry.path();
+            if !file_path.is_file() {
+                continue;
+            }
+            let is_so = file_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("so"))
+                .unwrap_or(false);
+            if is_so {
+                let file_name = file_entry.file_name().to_string_lossy().into_owned();
+                entries.push((format!("lib/{abi_name}/{file_name}"), file_path));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+fn find_android_ndk() -> Option<PathBuf> {
+    for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"] {
+        if let Some(val) = env::var_os(var) {
+            if !val.is_empty() {
+                let p = PathBuf::from(val);
+                if p.join("toolchains").is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    let sdk = doctor::find_android_sdk()?;
+    let ndk_root = sdk.join("ndk");
+    if !ndk_root.is_dir() {
+        return None;
+    }
+
+    let mut candidates: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&ndk_root).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if name.starts_with('.') || !path.is_dir() || !path.join("toolchains").is_dir() {
+            continue;
+        }
+        let ver: Vec<u64> = name
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        candidates.push((ver, name, path));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.pop().map(|(_, _, path)| path)
+}
+
+fn ndk_prebuilt_bin_dir(ndk: &Path) -> Option<PathBuf> {
+    let prebuilt = ndk.join("toolchains").join("llvm").join("prebuilt");
+    if !prebuilt.is_dir() {
+        return None;
+    }
+    let preferred: &[&str] = if cfg!(target_os = "windows") {
+        &["windows-x86_64"]
+    } else if cfg!(target_os = "macos") {
+        &["darwin-arm64", "darwin-x86_64"]
+    } else {
+        &["linux-x86_64"]
+    };
+    for tag in preferred {
+        let bin = prebuilt.join(tag).join("bin");
+        if bin.is_dir() {
+            return Some(bin);
+        }
+    }
+    for entry in fs::read_dir(&prebuilt).ok()?.flatten() {
+        let bin = entry.path().join("bin");
+        if bin.is_dir() {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn abi_target_info(abi: &str) -> Result<(&'static str, &'static str, &'static str), String> {
+    match abi {
+        "arm64-v8a" => Ok(("aarch64-linux-android", "aarch64", "64")),
+        "armeabi-v7a" => Ok(("armv7a-linux-androideabi", "arm", "32")),
+        "x86_64" => Ok(("x86_64-linux-android", "x86_64", "64")),
+        other => Err(format!(
+            "Unsupported Android ABI '{other}'. Expected one of: arm64-v8a, armeabi-v7a, x86_64"
+        )),
+    }
+}
+
+fn find_runtime_file(name: &str) -> Option<PathBuf> {
+    let direct = Path::new("runtime").join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..5 {
+            let Some(current) = dir else {
+                break;
+            };
+            let candidate = current.join("runtime").join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            dir = current.parent();
+        }
+    }
+    let manifest_parent = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+    let candidate = manifest_parent.join("runtime").join(name);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    None
+}
+
+/// Compile a `.ul` entry file directly to a freestanding `wasm32` asset for Android WebView
+/// using `WasmCGenerator` (`#[export]` functions exported automatically) and `zig cc`.
+pub fn build_android_wasm_asset(
+    entry_ul: &Path,
+    out_wasm: &Path,
+    release: bool,
+    heap_bytes: Option<usize>,
+) -> Result<PathBuf, String> {
+    if !entry_ul.is_file() {
+        return Err(format!("Entry .ul file not found: {}", entry_ul.display()));
+    }
+    let src = fs::read_to_string(entry_ul)
+        .map_err(|e| format!("Failed to read entry file {}: {e}", entry_ul.display()))?;
+    let filename = entry_ul.display().to_string();
+
+    let options = crate::CompileOptions {
+        target_os: "wasm".to_string(),
+        optimize: release,
+        ..crate::CompileOptions::default()
+    };
+    let compiled = if let Some(hb) = heap_bytes {
+        let mut fs_cfg = crate::codegen::wasm::FreestandingConfig::wasm32();
+        fs_cfg.heap_bytes = hb;
+        crate::compile_to_freestanding_c_with_options(
+            &src,
+            entry_ul.parent(),
+            &options,
+            fs_cfg,
+            "wasm32",
+            "32",
+            "freestanding",
+            false,
+        )
+    } else {
+        crate::compile_to_wasm_c_with_options(&src, entry_ul.parent(), &options)
+    }
+    .map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| d.format_with_source(&filename, Some(&src)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+
+    let zig = super::web::find_zig_exe().ok_or_else(|| {
+        "zig compiler not found. Set ZIG_HOME, add zig to PATH, or place zig under ./zig/."
+            .to_string()
+    })?;
+
+    let out_parent = match out_wasm.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    fs::create_dir_all(&out_parent).map_err(|e| {
+        format!(
+            "Failed to create output directory {}: {e}",
+            out_parent.display()
+        )
+    })?;
+
+    let temp_dir = out_parent.join(format!(".ul_android_wasm_{}", std::process::id()));
+    if temp_dir.exists() {
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+    fs::create_dir_all(&temp_dir).map_err(|e| {
+        format!(
+            "Failed to create temp build directory {}: {e}",
+            temp_dir.display()
+        )
+    })?;
+    let _guard = BuildTempDirGuard(temp_dir.clone());
+
+    let temp_c = temp_dir.join("app.c");
+    fs::write(&temp_c, &compiled.c_code).map_err(|e| {
+        format!(
+            "Failed to write generated WASM C file {}: {e}",
+            temp_c.display()
+        )
+    })?;
+
+    let mut cmd = Command::new(&zig);
+    cmd.arg("cc")
+        .arg("-target")
+        .arg("wasm32-freestanding")
+        .arg("-std=c99")
+        .arg(if release { "-Oz" } else { "-O2" })
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-nostdlib")
+        .arg("-shared")
+        .arg("-Wl,--export-dynamic")
+        .arg("-o")
+        .arg(out_wasm)
+        .arg(&temp_c);
+    run_step(&mut cmd, "zig cc wasm32-freestanding")?;
+
+    Ok(out_wasm.to_path_buf())
+}
+
+/// Compile a `.ul` entry file to Android native `libuapp.so` shared libraries linked with
+/// `runtime/mobile_entry.c` for each requested ABI using the Android NDK LLVM toolchain.
+pub fn build_android_native_so(
+    entry_ul: &Path,
+    out_jni_libs_dir: &Path,
+    abis: &[&str],
+    min_sdk: u32,
+    release: bool,
+) -> Result<Vec<PathBuf>, String> {
+    if !entry_ul.is_file() {
+        return Err(format!("Entry .ul file not found: {}", entry_ul.display()));
+    }
+    if abis.is_empty() {
+        return Err("At least one Android ABI must be specified.".to_string());
+    }
+
+    let ndk = find_android_ndk().ok_or_else(|| {
+        "Android NDK not found. Install the NDK via Android Studio/sdkmanager or set ANDROID_NDK_HOME (or ANDROID_HOME/ndk/<version>).".to_string()
+    })?;
+    let bin_dir = ndk_prebuilt_bin_dir(&ndk).ok_or_else(|| {
+        format!(
+            "Android NDK LLVM prebuilt bin directory not found under {}",
+            ndk.join("toolchains/llvm/prebuilt").display()
+        )
+    })?;
+    let mobile_entry_c = find_runtime_file("mobile_entry.c").ok_or_else(|| {
+        "Could not locate runtime/mobile_entry.c required to link libuapp.so.".to_string()
+    })?;
+    let clang_exe = bin_dir.join(doctor::exe_name("clang"));
+    let llvm_strip = bin_dir.join(doctor::exe_name("llvm-strip"));
+
+    let src = fs::read_to_string(entry_ul)
+        .map_err(|e| format!("Failed to read entry file {}: {e}", entry_ul.display()))?;
+    let filename = entry_ul.display().to_string();
+
+    fs::create_dir_all(out_jni_libs_dir).map_err(|e| {
+        format!(
+            "Failed to create jniLibs output directory {}: {e}",
+            out_jni_libs_dir.display()
+        )
+    })?;
+
+    let temp_dir = out_jni_libs_dir.join(format!(".ul_android_so_{}", std::process::id()));
+    if temp_dir.exists() {
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+    fs::create_dir_all(&temp_dir).map_err(|e| {
+        format!(
+            "Failed to create temp build directory {}: {e}",
+            temp_dir.display()
+        )
+    })?;
+    let _guard = BuildTempDirGuard(temp_dir.clone());
+
+    let mut outputs = Vec::new();
+    for abi in abis {
+        let (triple, arch, ptr_width) = abi_target_info(abi)?;
+        let options = crate::CompileOptions {
+            target_os: "android".to_string(),
+            optimize: release,
+            ..crate::CompileOptions::default()
+        };
+        let compiled = crate::compile_to_c_with_target_meta(
+            &src,
+            entry_ul.parent(),
+            &options,
+            None,
+            arch,
+            ptr_width,
+            "android",
+        )
+        .map_err(|diags| {
+            diags
+                .iter()
+                .map(|d| d.format_with_source(&filename, Some(&src)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+
+        let c_file = temp_dir.join(format!("uapp_{abi}.c"));
+        fs::write(&c_file, &compiled.c_code).map_err(|e| {
+            format!("Failed to write generated C file {}: {e}", c_file.display())
+        })?;
+
+        let abi_out_dir = out_jni_libs_dir.join(abi);
+        fs::create_dir_all(&abi_out_dir).map_err(|e| {
+            format!(
+                "Failed to create ABI directory {}: {e}",
+                abi_out_dir.display()
+            )
+        })?;
+        let out_so = abi_out_dir.join("libuapp.so");
+
+        let mut cmd = if clang_exe.is_file() {
+            let mut c = Command::new(&clang_exe);
+            c.arg(format!("--target={triple}{min_sdk}"));
+            c
+        } else {
+            let wrapper_name = if cfg!(target_os = "windows") {
+                format!("{triple}{min_sdk}-clang.cmd")
+            } else {
+                format!("{triple}{min_sdk}-clang")
+            };
+            let wrapper = bin_dir.join(&wrapper_name);
+            if !wrapper.is_file() {
+                return Err(format!(
+                    "Android NDK clang not found for {triple}{min_sdk} under {}",
+                    bin_dir.display()
+                ));
+            }
+            Command::new(&wrapper)
+        };
+
+        cmd.arg("-std=c99")
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg(if release { "-O2" } else { "-O0" })
+            .arg("-Dmain=u_program_main")
+            .arg("-DU_PROGRAM_MAIN=u_program_main")
+            .arg(&c_file)
+            .arg(&mobile_entry_c);
+
+        if compiled.uses_actors || compiled.uses_async {
+            if let Some(actor_c) = find_runtime_file("actor_runtime.c") {
+                if let Some(rt_dir) = actor_c.parent() {
+                    cmd.arg("-I").arg(rt_dir);
+                }
+                cmd.arg(&actor_c);
+            }
+        }
+
+        if release && !llvm_strip.is_file() {
+            cmd.arg("-Wl,--strip-all");
+        }
+        cmd.arg("-llog").arg("-lm").arg("-o").arg(&out_so);
+        run_step(&mut cmd, &format!("ndk clang ({abi})"))?;
+
+        if release && llvm_strip.is_file() {
+            let mut strip_cmd = Command::new(&llvm_strip);
+            strip_cmd.arg("--strip-unneeded").arg(&out_so);
+            run_step(&mut strip_cmd, &format!("llvm-strip ({abi})"))?;
+        }
+
+        outputs.push(out_so);
+    }
+
+    Ok(outputs)
 }
 
 pub fn create_keystore(
@@ -603,6 +1270,20 @@ pub fn package_android_apk(cfg: &AndroidPackageConfig) -> Result<PathBuf, String
         .arg("classes.dex");
     run_step(&mut jar_cmd, "jar uf")?;
 
+    // 5b. Add native lib/<abi>/*.so libraries if present under app_dir/lib/
+    let native_sos = collect_native_so_entries(&cfg.app_dir)?;
+    if !native_sos.is_empty() {
+        let mut so_cmd = Command::new(&artifacts.jar);
+        so_cmd
+            .env("JAVA_HOME", &artifacts.java_home)
+            .arg("uf")
+            .arg(&artifacts.linked_apk);
+        for (rel_path, _) in &native_sos {
+            so_cmd.arg("-C").arg(&cfg.app_dir).arg(rel_path);
+        }
+        run_step(&mut so_cmd, "jar uf lib/*.so")?;
+    }
+
     // 6. zipalign
     let mut zipalign_cmd = Command::new(&zipalign);
     zipalign_cmd
@@ -783,6 +1464,28 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
         copy_dir_recursive(&proto_assets, &base_dir.join("assets"), &mut ignored_copies)?;
         top_entries.push("assets");
     }
+    let native_sos = collect_native_so_entries(&config.app_dir)?;
+    if !native_sos.is_empty() {
+        for (rel_path, src_path) in &native_sos {
+            let dst_path = base_dir.join(rel_path);
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create AAB native lib directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            fs::copy(src_path, &dst_path).map_err(|e| {
+                format!(
+                    "Failed to copy {} into AAB {}: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+        top_entries.push("lib");
+    }
 
     // Zip the base module directory as base.zip (no META-INF/MANIFEST.MF via `cMf`).
     let base_zip = out_parent.join("base.zip");
@@ -942,19 +1645,33 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
     })
 }
 
-pub fn deploy_android_apk(apk_path: &Path, package_id: Option<&str>) -> Result<(), String> {
+/// Install an APK onto a specific device (when `device_serial` is `Some`) and optionally
+/// launch `<package_name>/.MainActivity`.
+pub fn deploy_android_apk_to_device(
+    apk_path: &Path,
+    package_name: &str,
+    device_serial: Option<&str>,
+) -> Result<(), String> {
     if !apk_path.is_file() {
         return Err(format!("APK not found: {}", apk_path.display()));
     }
     let adb = doctor::find_adb()
         .ok_or_else(|| "adb not found in Android SDK platform-tools or PATH.".to_string())?;
+    let serial = device_serial.map(str::trim).filter(|s| !s.is_empty());
 
     let mut install_cmd = Command::new(&adb);
+    if let Some(s) = serial {
+        install_cmd.arg("-s").arg(s);
+    }
     install_cmd.arg("install").arg("-r").arg(apk_path);
     run_step(&mut install_cmd, "adb install")?;
 
-    if let Some(pkg) = package_id.filter(|s| !s.is_empty()) {
+    let pkg = package_name.trim();
+    if !pkg.is_empty() {
         let mut start_cmd = Command::new(&adb);
+        if let Some(s) = serial {
+            start_cmd.arg("-s").arg(s);
+        }
         start_cmd
             .arg("shell")
             .arg("am")
@@ -965,6 +1682,52 @@ pub fn deploy_android_apk(apk_path: &Path, package_id: Option<&str>) -> Result<(
     }
 
     Ok(())
+}
+
+pub fn deploy_android_apk(apk_path: &Path, package_id: Option<&str>) -> Result<(), String> {
+    deploy_android_apk_to_device(apk_path, package_id.unwrap_or(""), None)
+}
+
+fn resolve_android_pid(adb: &Path, device_serial: Option<&str>, package_name: &str) -> Option<String> {
+    let mut cmd = Command::new(adb);
+    sanitize_child_command(&mut cmd);
+    if let Some(s) = device_serial.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("-s").arg(s);
+    }
+    cmd.arg("shell").arg("pidof").arg("-s").arg(package_name);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// Build an `adb [-s <serial>] logcat` command ready for streaming live device logs.
+pub fn android_logcat_command(
+    package_name: Option<&str>,
+    device_serial: Option<&str>,
+) -> Result<Command, String> {
+    let adb = doctor::find_adb()
+        .ok_or_else(|| "adb not found in Android SDK platform-tools or PATH.".to_string())?;
+    let mut cmd = Command::new(&adb);
+    sanitize_child_command(&mut cmd);
+    if let Some(s) = device_serial.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("-s").arg(s);
+    }
+    cmd.arg("logcat").arg("-T").arg("1");
+    if let Some(pkg) = package_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pid) = resolve_android_pid(&adb, device_serial, pkg) {
+            cmd.arg(format!("--pid={pid}"));
+        } else {
+            cmd.arg("-s").arg("ULang:V").arg("AndroidRuntime:E");
+        }
+    }
+    Ok(cmd)
 }
 
 #[cfg(test)]
@@ -1115,5 +1878,106 @@ mod tests {
         assert_eq!(scrubbed_both.matches("[REDACTED]").count(), 3);
 
         assert_eq!(scrub_secret("hello", ""), "hello");
+    }
+
+    #[test]
+    fn merge_manifest_permissions_and_features_idempotent_and_ignores_comments() {
+        let original = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.ulang.demo"
+    android:versionCode="1">
+    <!-- <uses-permission android:name="android.permission.CAMERA" /> -->
+    <!-- <uses-feature android:name="android.hardware.camera" android:required="false" /> -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Demo" />
+</manifest>
+"#;
+        let perms = vec![
+            "android.permission.INTERNET".to_string(),
+            "android.permission.CAMERA".to_string(),
+            "android.permission.CAMERA".to_string(),
+        ];
+        let feats = vec!["android.hardware.camera".to_string()];
+
+        let merged = merge_manifest_permissions_and_features(original, &perms, &feats).unwrap();
+        assert_eq!(merged.matches("<uses-permission android:name=\"android.permission.INTERNET\"").count(), 1);
+        let active_part = merged.replace(
+            "<!-- <uses-permission android:name=\"android.permission.CAMERA\" /> -->",
+            "",
+        );
+        assert_eq!(
+            active_part
+                .matches("<uses-permission android:name=\"android.permission.CAMERA\" />")
+                .count(),
+            1
+        );
+        assert!(merged.contains(
+            "    <uses-feature android:name=\"android.hardware.camera\" android:required=\"false\" />"
+        ));
+        let cam_pos = merged.find("    <uses-permission android:name=\"android.permission.CAMERA\"").unwrap();
+        let app_pos = merged.find("    <application").unwrap();
+        assert!(cam_pos < app_pos);
+
+        // Idempotent second pass.
+        let merged_again = merge_manifest_permissions_and_features(&merged, &perms, &feats).unwrap();
+        assert_eq!(merged_again, merged);
+
+        // File helper returns count and avoids rewriting when unchanged.
+        let tmp = TempDirGuard::new("merge_file");
+        let manifest = tmp.path().join("AndroidManifest.xml");
+        fs::write(&manifest, original).unwrap();
+        assert_eq!(merge_manifest_file(&manifest, &perms, &feats).unwrap(), 2);
+        assert_eq!(merge_manifest_file(&manifest, &perms, &feats).unwrap(), 0);
+    }
+
+    #[test]
+    fn merge_manifest_permissions_and_features_xml_escapes_and_handles_missing_application() {
+        let minimal = r#"<manifest package="dev.ulang.demo">
+</manifest>
+"#;
+        let perms = vec!["com.example.PERM&<\"A\">'".to_string()];
+        let feats = vec!["android.hardware.foo&bar".to_string()];
+        let merged = merge_manifest_permissions_and_features(minimal, &perms, &feats).unwrap();
+        let expected_perm =
+            "<uses-permission android:name=\"com.example.PERM&amp;&lt;&quot;A&quot;&gt;&apos;\" />";
+        let expected_feat =
+            "<uses-feature android:name=\"android.hardware.foo&amp;bar\" android:required=\"false\" />";
+        assert!(merged.contains(expected_perm), "got:\n{merged}");
+        assert!(merged.contains(expected_feat), "got:\n{merged}");
+        assert!(merged.find(expected_perm).unwrap() < merged.find("</manifest>").unwrap());
+
+        // Re-merging with the same unescaped name skips the escaped existing tag.
+        let merged_twice = merge_manifest_permissions_and_features(&merged, &perms, &feats).unwrap();
+        assert_eq!(merged_twice, merged);
+
+        // Missing both <application> and </manifest> errors clearly.
+        let err = merge_manifest_permissions_and_features("<broken />", &perms, &[]).unwrap_err();
+        assert!(err.contains("missing <application> and </manifest>"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn collect_native_so_entries_finds_abi_libs_sorted() {
+        let tmp = TempDirGuard::new("native_sos");
+        let app_dir = tmp.path().join("app");
+        assert!(collect_native_so_entries(&app_dir).unwrap().is_empty());
+
+        fs::create_dir_all(app_dir.join("lib/x86_64")).unwrap();
+        fs::create_dir_all(app_dir.join("lib/arm64-v8a")).unwrap();
+        fs::write(app_dir.join("lib/x86_64/libuapp.so"), b"x86").unwrap();
+        fs::write(app_dir.join("lib/arm64-v8a/libuapp.so"), b"arm64").unwrap();
+        fs::write(app_dir.join("lib/arm64-v8a/libextra.so"), b"extra").unwrap();
+        fs::write(app_dir.join("lib/arm64-v8a/README.txt"), b"ignore").unwrap();
+        fs::write(app_dir.join("lib/stray.so"), b"ignore").unwrap();
+
+        let entries = collect_native_so_entries(&app_dir).unwrap();
+        let rels: Vec<&str> = entries.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "lib/arm64-v8a/libextra.so",
+                "lib/arm64-v8a/libuapp.so",
+                "lib/x86_64/libuapp.so",
+            ]
+        );
     }
 }

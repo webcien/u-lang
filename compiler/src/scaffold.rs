@@ -14,10 +14,12 @@ pub enum ProjectTemplate {
     WebApp,
     Gui,
     Embedded,
+    Android,
+    Ios,
 }
 
 impl ProjectTemplate {
-    /// Parses a template name (`cli`, `lib`, `web-app`/`web`, `gui`, `embedded`).
+    /// Parses a template name (`cli`, `lib`, `web-app`/`web`, `gui`, `embedded`, `android`, `ios`).
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "cli" => Ok(Self::Cli),
@@ -25,8 +27,10 @@ impl ProjectTemplate {
             "web-app" | "web" => Ok(Self::WebApp),
             "gui" => Ok(Self::Gui),
             "embedded" => Ok(Self::Embedded),
+            "android" => Ok(Self::Android),
+            "ios" => Ok(Self::Ios),
             other => Err(format!(
-                "Unknown template '{}'. Valid templates: cli, lib, web-app (or web), gui, embedded",
+                "Unknown template '{}'. Valid templates: cli, lib, web-app (or web), gui, embedded, android, ios",
                 other
             )),
         }
@@ -40,6 +44,8 @@ impl ProjectTemplate {
             Self::WebApp => "web-app",
             Self::Gui => "gui",
             Self::Embedded => "embedded",
+            Self::Android => "android",
+            Self::Ios => "ios",
         }
     }
 
@@ -51,6 +57,8 @@ impl ProjectTemplate {
             Self::WebApp,
             Self::Gui,
             Self::Embedded,
+            Self::Android,
+            Self::Ios,
         ]
     }
 }
@@ -195,7 +203,7 @@ pub fn scaffold_project(
     let mut files_created = Vec::with_capacity(files.len());
 
     for (rel_path, content) in files {
-        let dest = root.join(rel_path);
+        let dest = root.join(&rel_path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 format!("Failed to create directory '{}': {}", parent.display(), e)
@@ -203,7 +211,7 @@ pub fn scaffold_project(
         }
         fs::write(&dest, content)
             .map_err(|e| format!("Failed to write '{}': {}", dest.display(), e))?;
-        files_created.push(rel_path.to_string());
+        files_created.push(rel_path);
     }
 
     Ok(ScaffoldResult {
@@ -214,40 +222,83 @@ pub fn scaffold_project(
     })
 }
 
-fn template_files(name: &str, template: ProjectTemplate) -> Vec<(&'static str, String)> {
+fn template_files(name: &str, template: ProjectTemplate) -> Vec<(String, String)> {
     let gitignore = common_gitignore().to_string();
 
     match template {
         ProjectTemplate::Cli => vec![
-            ("ul.toml", cli_manifest(name)),
-            ("src/main.ul", cli_main_ul().to_string()),
-            (".gitignore", gitignore),
-            ("README.md", cli_readme(name)),
+            ("ul.toml".to_string(), cli_manifest(name)),
+            ("src/main.ul".to_string(), cli_main_ul().to_string()),
+            (".gitignore".to_string(), gitignore),
+            ("README.md".to_string(), cli_readme(name)),
         ],
         ProjectTemplate::Lib => vec![
-            ("ul.toml", lib_manifest(name)),
-            ("src/lib.ul", lib_ul().to_string()),
-            (".gitignore", gitignore),
-            ("README.md", lib_readme(name)),
+            ("ul.toml".to_string(), lib_manifest(name)),
+            ("src/lib.ul".to_string(), lib_ul().to_string()),
+            (".gitignore".to_string(), gitignore),
+            ("README.md".to_string(), lib_readme(name)),
         ],
         ProjectTemplate::WebApp => vec![
-            ("ul.toml", web_manifest(name)),
-            ("src/main.ul", web_main_ul(name)),
-            ("web/index.html", web_index_html(name)),
-            (".gitignore", gitignore),
-            ("README.md", web_readme(name)),
+            ("ul.toml".to_string(), web_manifest(name)),
+            ("src/main.ul".to_string(), web_main_ul(name)),
+            ("web/index.html".to_string(), web_index_html(name)),
+            (".gitignore".to_string(), gitignore),
+            ("README.md".to_string(), web_readme(name)),
         ],
         ProjectTemplate::Gui => vec![
-            ("ul.toml", gui_manifest(name)),
-            ("src/main.ul", gui_main_ul(name)),
-            (".gitignore", gitignore),
-            ("README.md", gui_readme(name)),
+            ("ul.toml".to_string(), gui_manifest(name)),
+            ("src/main.ul".to_string(), gui_main_ul(name)),
+            (".gitignore".to_string(), gitignore),
+            ("README.md".to_string(), gui_readme(name)),
         ],
         ProjectTemplate::Embedded => vec![
-            ("ul.toml", embedded_manifest(name)),
-            ("src/main.ul", embedded_main_ul().to_string()),
-            (".gitignore", gitignore),
-            ("README.md", embedded_readme(name)),
+            ("ul.toml".to_string(), embedded_manifest(name)),
+            ("src/main.ul".to_string(), embedded_main_ul().to_string()),
+            (".gitignore".to_string(), gitignore),
+            ("README.md".to_string(), embedded_readme(name)),
+        ],
+        ProjectTemplate::Android => {
+            let pkg_segment = android_pkg_segment(name);
+            let main_activity_path =
+                format!("src/dev/ulang/{pkg_segment}/MainActivity.java");
+            vec![
+                ("ul.toml".to_string(), android_manifest_toml(name, &pkg_segment)),
+                ("src/main.ul".to_string(), android_main_ul().to_string()),
+                (
+                    "AndroidManifest.xml".to_string(),
+                    android_manifest_xml(&pkg_segment),
+                ),
+                (
+                    "res/values/strings.xml".to_string(),
+                    android_strings_xml(name),
+                ),
+                (
+                    main_activity_path,
+                    android_main_activity_java(&pkg_segment),
+                ),
+                ("assets/index.html".to_string(), android_index_html(name)),
+                (".gitignore".to_string(), android_gitignore().to_string()),
+                ("README.md".to_string(), android_readme(name)),
+            ]
+        }
+        ProjectTemplate::Ios => vec![
+            ("ul.toml".to_string(), ios_manifest_toml(name)),
+            ("src/main.ul".to_string(), ios_main_ul().to_string()),
+            ("Package.swift".to_string(), ios_package_swift().to_string()),
+            (
+                "Sources/CUApp/include/u_bridge.h".to_string(),
+                ios_bridge_h().to_string(),
+            ),
+            (
+                "Sources/CUApp/include/module.modulemap".to_string(),
+                ios_modulemap().to_string(),
+            ),
+            (
+                "Sources/UApp/AppDelegate.swift".to_string(),
+                ios_app_delegate_swift().to_string(),
+            ),
+            (".gitignore".to_string(), ios_gitignore().to_string()),
+            ("README.md".to_string(), ios_readme(name)),
         ],
     }
 }
@@ -258,6 +309,23 @@ fn app_id_segment(name: &str) -> String {
 
 fn ul_identifier(name: &str) -> String {
     name.replace('-', "_")
+}
+
+fn android_pkg_segment(name: &str) -> String {
+    let seg = ul_identifier(name);
+    const JAVA_KEYWORDS: &[&str] = &[
+        "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+        "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
+        "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int",
+        "interface", "long", "native", "new", "package", "private", "protected", "public",
+        "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this",
+        "throw", "throws", "transient", "try", "void", "volatile", "while",
+    ];
+    if JAVA_KEYWORDS.contains(&seg.as_str()) {
+        format!("{seg}_app")
+    } else {
+        seg
+    }
 }
 
 fn common_gitignore() -> &'static str {
@@ -703,10 +771,537 @@ ul fmt --check src/main.ul
     )
 }
 
+fn android_gitignore() -> &'static str {
+    "build/\ntarget/\ndist/\n*.keystore\n*.jks\n*.apk\n*.aab\n*.wasm\n*.o\n*.obj\n*.pdb\n"
+}
+
+fn android_manifest_toml(name: &str, pkg_segment: &str) -> String {
+    format!(
+        r#"[package]
+name = "{name}"
+version = "0.1.0"
+authors = []
+edition = "2025"
+description = "A U-Lang Android application"
+license = "MIT"
+
+[dependencies]
+
+[app]
+display_name = "{name}"
+id = "dev.ulang.{pkg_segment}"
+entry = "src/main.ul"
+
+[app.android]
+min_sdk = 24
+target_sdk = 35
+version_code = 1
+"#
+    )
+}
+
+fn android_main_ul() -> &'static str {
+    r#"#[export]
+pub fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn main() {
+    let result = add(2, 3);
+    print(result);
+}
+"#
+}
+
+fn android_manifest_xml(pkg_segment: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.ulang.{pkg_segment}"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:hardwareAccelerated="true">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"#
+    )
+}
+
+fn android_strings_xml(name: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">{name}</string>
+</resources>
+"#
+    )
+}
+
+fn android_main_activity_java(pkg_segment: &str) -> String {
+    format!(
+        r##"package dev.ulang.{pkg_segment};
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.view.Window;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Collections;
+import java.util.Locale;
+
+public class MainActivity extends Activity {{
+    private static final String ASSET_HOST = "appassets.androidplatform.net";
+    private static final String ASSET_PREFIX = "/assets/";
+    private static final String ENTRY_URL = "https://" + ASSET_HOST + ASSET_PREFIX + "index.html";
+
+    private WebView webView;
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+
+        Window window = getWindow();
+        window.setStatusBarColor(Color.parseColor("#0f172a"));
+        window.setNavigationBarColor(Color.parseColor("#0f172a"));
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#0f172a"));
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+        settings.setTextZoom(100);
+
+        webView.setWebViewClient(new WebViewClient() {{
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {{
+                Uri uri = request.getUrl();
+                if (uri == null || !ASSET_HOST.equalsIgnoreCase(uri.getHost())) {{
+                    return null;
+                }}
+                String path = uri.getPath();
+                if (path == null) {{
+                    return notFound();
+                }}
+                if (path.startsWith(ASSET_PREFIX)) {{
+                    path = path.substring(ASSET_PREFIX.length());
+                }} else if (path.startsWith("/")) {{
+                    path = path.substring(1);
+                }}
+                if (path.isEmpty() || path.contains("..")) {{
+                    return notFound();
+                }}
+                try {{
+                    InputStream stream = getAssets().open(path);
+                    String mime = mimeTypeFor(path);
+                    String encoding = isTextMime(mime) ? "utf-8" : null;
+                    return new WebResourceResponse(
+                            mime,
+                            encoding,
+                            200,
+                            "OK",
+                            Collections.emptyMap(),
+                            stream
+                    );
+                }} catch (IOException e) {{
+                    return notFound();
+                }}
+            }}
+        }});
+
+        webView.loadUrl(ENTRY_URL);
+        setContentView(webView);
+    }}
+
+    private static String mimeTypeFor(String path) {{
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".wasm")) return "application/wasm";
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
+        if (lower.endsWith(".css")) return "text/css";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        return "application/octet-stream";
+    }}
+
+    private static boolean isTextMime(String mime) {{
+        return mime.startsWith("text/")
+                || "application/javascript".equals(mime)
+                || "application/json".equals(mime)
+                || "image/svg+xml".equals(mime);
+    }}
+
+    private static WebResourceResponse notFound() {{
+        return new WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                404,
+                "Not Found",
+                Collections.emptyMap(),
+                new ByteArrayInputStream(new byte[0])
+        );
+    }}
+
+    @Override
+    public void onBackPressed() {{
+        if (webView != null && webView.canGoBack()) {{
+            webView.goBack();
+        }} else {{
+            super.onBackPressed();
+        }}
+    }}
+}}
+"##
+    )
+}
+
+fn android_index_html(name: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>{name}</title>
+    <style>
+        :root {{
+            color-scheme: dark;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        }}
+        * {{
+            box-sizing: border-box;
+        }}
+        body {{
+            margin: 0;
+            min-height: 100vh;
+            padding: 1.5rem;
+            background: #0f172a;
+            color: #e2e8f0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }}
+        main {{
+            width: 100%;
+            max-width: 420px;
+            background: #1e293b;
+            border: 1px solid #334155;
+            border-radius: 16px;
+            padding: 1.5rem;
+            text-align: center;
+        }}
+        h1 {{
+            margin: 0 0 0.5rem;
+            font-size: 1.5rem;
+        }}
+        p {{
+            margin: 0 0 1.25rem;
+            color: #94a3b8;
+            font-size: 0.95rem;
+        }}
+        #result {{
+            padding: 1rem;
+            background: #020617;
+            border: 1px solid #334155;
+            border-radius: 12px;
+            font-size: 1.25rem;
+            font-weight: 600;
+            min-height: 3.5rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }}
+        #status {{
+            margin-top: 0.75rem;
+            font-size: 0.85rem;
+            color: #94a3b8;
+        }}
+    </style>
+</head>
+<body>
+    <main>
+        <h1>{name}</h1>
+        <p>Powered by U-Lang &amp; WebAssembly</p>
+        <div id="result">Loading...</div>
+        <div id="status">Initializing app.wasm</div>
+    </main>
+    <script type="module">
+        const decoder = new TextDecoder("utf-8");
+        const resultEl = document.getElementById("result");
+        const statusEl = document.getElementById("status");
+
+        async function start() {{
+            let wasmMemory = null;
+            const imports = {{
+                env: {{
+                    u_host_log(ptr, len) {{
+                        if (!wasmMemory) return;
+                        const bytes = new Uint8Array(wasmMemory.buffer, ptr >>> 0, len >>> 0);
+                        console.log(decoder.decode(bytes));
+                    }},
+                }},
+            }};
+            try {{
+                const response = await fetch("./app.wasm");
+                if (!response.ok) {{
+                    throw new Error(`HTTP ${{response.status}} ${{response.statusText}}`);
+                }}
+                const buffer = await response.arrayBuffer();
+                const {{ instance }} = await WebAssembly.instantiate(buffer, imports);
+                wasmMemory = instance.exports.memory;
+                if (typeof instance.exports.add !== "function") {{
+                    throw new Error("app.wasm does not export add(i32, i32)");
+                }}
+                const sum = instance.exports.add(2, 3);
+                resultEl.textContent = `add(2, 3) = ${{sum}}`;
+                statusEl.textContent = "Ready";
+            }} catch (err) {{
+                resultEl.textContent = "Error";
+                statusEl.textContent = err.message;
+            }}
+        }}
+
+        start();
+    </script>
+</body>
+</html>
+"#
+    )
+}
+
+fn android_readme(name: &str) -> String {
+    format!(
+        r#"# {name}
+
+A U-Lang Android application hosting a freestanding WebAssembly module inside an offline `WebView`.
+
+Functions marked `#[export]` in `src/main.ul` are exported directly from `assets/app.wasm` with no manual C bridge file required.
+
+## Quick Start
+
+```sh
+ul check src/main.ul
+ul build --target wasm32-freestanding -o assets/app.wasm src/main.ul
+ul package --target android-apk
+ul deploy --target android
+```
+
+## Notes
+
+- Requires the Android SDK (`ANDROID_HOME` or `ANDROID_SDK_ROOT`) and a Java JDK (`JAVA_HOME`) for APK packaging.
+- Never commit signing keystores (`*.keystore`, `*.jks`) to version control.
+"#
+    )
+}
+
+fn ios_gitignore() -> &'static str {
+    "build/\n.build/\ntarget/\ndist/\n*.ipa\n*.xcframework\n*.o\n*.obj\n*.pdb\n"
+}
+
+fn ios_manifest_toml(name: &str) -> String {
+    let app_id = app_id_segment(name);
+    format!(
+        r#"[package]
+name = "{name}"
+version = "0.1.0"
+authors = []
+edition = "2025"
+description = "A U-Lang iOS application"
+license = "MIT"
+
+[dependencies]
+
+[app]
+display_name = "{name}"
+id = "dev.ulang.{app_id}"
+entry = "src/main.ul"
+
+[app.ios]
+bundle_id = "dev.ulang.{app_id}"
+min_ios = "15.0"
+"#
+    )
+}
+
+fn ios_main_ul() -> &'static str {
+    r#"#[export]
+pub fn app_version() -> i32 {
+    return 1;
+}
+
+fn main() {
+    let version = app_version();
+    print(version);
+}
+"#
+}
+
+fn ios_package_swift() -> &'static str {
+    r#"// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "UApp",
+    platforms: [
+        .iOS(.v15)
+    ],
+    products: [
+        .library(name: "UApp", targets: ["UApp"])
+    ],
+    targets: [
+        .target(
+            name: "CUApp",
+            publicHeadersPath: "include"
+        ),
+        .target(
+            name: "UApp",
+            dependencies: ["CUApp"]
+        )
+    ]
+)
+"#
+}
+
+fn ios_bridge_h() -> &'static str {
+    r#"#ifndef U_BRIDGE_H
+#define U_BRIDGE_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int u_ios_start(void);
+int app_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* U_BRIDGE_H */
+"#
+}
+
+fn ios_modulemap() -> &'static str {
+    r#"module CUApp {
+    header "u_bridge.h"
+    export *
+}
+"#
+}
+
+fn ios_app_delegate_swift() -> &'static str {
+    r#"import UIKit
+import CUApp
+
+@main
+class AppDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+    ) -> Bool {
+        let controller = UIViewController()
+        controller.view.backgroundColor = UIColor(
+            red: 0.059, green: 0.090, blue: 0.165, alpha: 1.0
+        )
+
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.textColor = .white
+        label.textAlignment = .center
+        label.numberOfLines = 0
+        label.text = "Starting U-Lang runtime..."
+        controller.view.addSubview(label)
+
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: controller.view.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: controller.view.leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: controller.view.trailingAnchor, constant: -24)
+        ])
+
+        let win = UIWindow(frame: UIScreen.main.bounds)
+        win.rootViewController = controller
+        win.makeKeyAndVisible()
+        self.window = win
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let exitCode = u_ios_start()
+            let version = app_version()
+            DispatchQueue.main.async {
+                label.text = "U-Lang ready (v\(version), exit \(exitCode))"
+            }
+        }
+
+        return true
+    }
+}
+"#
+}
+
+fn ios_readme(name: &str) -> String {
+    format!(
+        r#"# {name}
+
+A U-Lang iOS application scaffold with a Swift Package Manager host wrapper (`CUApp` + `UApp`).
+
+## Platform Support
+
+- **Any OS (Windows, Linux, macOS):** project staging, `ul check`, `ul fmt`, and C99 emission work locally.
+- **macOS with Xcode / `xcodebuild`:** required to compile `.xcframework` slices, run on the iOS Simulator, and sign/export `.ipa` archives.
+
+## Quick Start
+
+```sh
+ul check src/main.ul
+ul build --emit-c -o build/u_app.c src/main.ul
+ul package --target ios-sim
+ul package --target ios
+```
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexer::Lexer;
     use crate::package_manager::{validate_manifest_secrets, Package};
+    use crate::parser::Parser;
+    use crate::type_checker::TypeChecker;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -798,8 +1393,17 @@ mod tests {
             ProjectTemplate::Embedded
         );
         assert_eq!(
+            ProjectTemplate::parse("android").unwrap(),
+            ProjectTemplate::Android
+        );
+        assert_eq!(ProjectTemplate::parse("ios").unwrap(), ProjectTemplate::Ios);
+        assert_eq!(
             ProjectTemplate::parse(" WEB-APP ").unwrap(),
             ProjectTemplate::WebApp
+        );
+        assert_eq!(
+            ProjectTemplate::parse(" ANDROID ").unwrap(),
+            ProjectTemplate::Android
         );
         assert!(ProjectTemplate::parse("unknown").is_err());
         assert!(ProjectTemplate::parse("").is_err());
@@ -889,6 +1493,103 @@ mod tests {
                             "embedded template must not contain '{}'",
                             forbidden
                         );
+                    }
+                }
+                ProjectTemplate::Android => {
+                    let android_cfg = parsed
+                        .app
+                        .as_ref()
+                        .and_then(|a| a.android.as_ref())
+                        .expect("expected [app.android]");
+                    assert_eq!(android_cfg.min_sdk, Some(24));
+                    assert_eq!(android_cfg.target_sdk, Some(35));
+                    assert_eq!(android_cfg.version_code, Some(1));
+
+                    let pkg_seg = android_pkg_segment(&pkg_name);
+                    let src = fs::read_to_string(root.join("src/main.ul")).unwrap();
+                    assert!(!src.contains("return 0;"));
+                    assert!(!src.contains("wasm_exports.c"));
+                    assert!(src.contains("#[export]"));
+                    assert!(src.contains("pub fn add(a: i32, b: i32) -> i32"));
+                    let tokens = Lexer::new(&src).tokenize().expect("tokenize android main.ul");
+                    let program = Parser::new(tokens).parse().expect("parse android main.ul");
+                    TypeChecker::new()
+                        .check(&program)
+                        .expect("type-check android main.ul");
+
+                    let manifest_xml =
+                        fs::read_to_string(root.join("AndroidManifest.xml")).unwrap();
+                    assert!(manifest_xml.contains(&format!("package=\"dev.ulang.{}\"", pkg_seg)));
+                    assert!(manifest_xml.contains("android:exported=\"true\""));
+                    assert!(!manifest_xml.contains("@mipmap/ic_launcher"));
+
+                    let java_path =
+                        root.join(format!("src/dev/ulang/{}/MainActivity.java", pkg_seg));
+                    let java = fs::read_to_string(java_path).unwrap();
+                    assert!(java.contains(&format!("package dev.ulang.{};", pkg_seg)));
+                    assert!(java.contains("appassets.androidplatform.net"));
+                    assert!(java.contains("application/wasm"));
+                    assert!(java.contains("setAllowFileAccess(false)"));
+                    assert!(java.contains("setAllowContentAccess(false)"));
+
+                    let html = fs::read_to_string(root.join("assets/index.html")).unwrap();
+                    assert!(!html.contains("http://"));
+                    assert!(!html.contains("https://"));
+                    assert!(html.contains("./app.wasm"));
+                    assert!(html.contains(".add(2, 3)"));
+
+                    let gitignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+                    for pattern in ["*.keystore", "*.jks", "build/", "target/", "*.apk", "*.aab"] {
+                        assert!(gitignore.contains(pattern));
+                    }
+                }
+                ProjectTemplate::Ios => {
+                    let ios_cfg = parsed
+                        .app
+                        .as_ref()
+                        .and_then(|a| a.ios.as_ref())
+                        .expect("expected [app.ios]");
+                    assert_eq!(
+                        ios_cfg.bundle_id.as_deref(),
+                        Some(format!("dev.ulang.{}", app_id_segment(&pkg_name)).as_str())
+                    );
+                    assert_eq!(ios_cfg.min_ios.as_deref(), Some("15.0"));
+
+                    let src = fs::read_to_string(root.join("src/main.ul")).unwrap();
+                    assert!(!src.contains("return 0;"));
+                    assert!(src.contains("#[export]"));
+                    assert!(src.contains("pub fn app_version() -> i32"));
+                    let tokens = Lexer::new(&src).tokenize().expect("tokenize ios main.ul");
+                    let program = Parser::new(tokens).parse().expect("parse ios main.ul");
+                    TypeChecker::new()
+                        .check(&program)
+                        .expect("type-check ios main.ul");
+
+                    let swift_pkg = fs::read_to_string(root.join("Package.swift")).unwrap();
+                    assert!(swift_pkg.contains("swift-tools-version: 5.9"));
+                    assert!(swift_pkg.contains(".iOS(.v15)"));
+                    assert!(swift_pkg.contains("\"CUApp\""));
+                    assert!(swift_pkg.contains("\"UApp\""));
+
+                    let bridge =
+                        fs::read_to_string(root.join("Sources/CUApp/include/u_bridge.h")).unwrap();
+                    assert!(bridge.contains("int u_ios_start(void);"));
+
+                    let modulemap =
+                        fs::read_to_string(root.join("Sources/CUApp/include/module.modulemap"))
+                            .unwrap();
+                    assert!(modulemap.contains("module CUApp"));
+                    assert!(modulemap.contains("header \"u_bridge.h\""));
+
+                    let delegate =
+                        fs::read_to_string(root.join("Sources/UApp/AppDelegate.swift")).unwrap();
+                    assert!(delegate.contains("DispatchQueue.global("));
+                    assert!(delegate.contains("u_ios_start()"));
+                    assert!(delegate.contains("DispatchQueue.main.async"));
+
+                    let gitignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+                    for pattern in ["build/", ".build/", "target/", "*.ipa", "*.xcframework"] {
+                        assert!(gitignore.contains(pattern));
                     }
                 }
             }

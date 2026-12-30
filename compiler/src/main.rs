@@ -262,7 +262,7 @@ enum Commands {
         /// Package / directory name (lowercase ASCII, digits, `-`, `_`)
         name: String,
 
-        /// Project template (`cli`, `lib`, `web-app`/`web`, `gui`, `embedded`)
+        /// Project template (`cli`, `lib`, `web-app`/`web`, `gui`, `embedded`, `android`, `ios`)
         #[arg(long, default_value = "cli")]
         template: String,
 

@@ -2008,6 +2008,8 @@ dialog.modal::backdrop {
         <option value="web-app">web-app — Web/WASM app</option>
         <option value="gui">gui — Desktop GUI app</option>
         <option value="embedded">embedded — Bare-metal no-alloc</option>
+        <option value="android">android — Hybrid Android APK (WebView + WASM32)</option>
+        <option value="ios">ios — iOS SwiftPM / XCFramework template</option>
       </select>
     </div>
     <div class="modal-field">
