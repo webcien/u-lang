@@ -41,6 +41,61 @@ pub struct LockedPackage {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yanked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+}
+
+impl LockedPackage {
+    /// Returns `true` if this locked package entry is marked as yanked.
+    pub fn is_yanked(&self) -> bool {
+        self.yanked.unwrap_or(false)
+    }
+}
+
+/// Validate the format of a lockfile package signature string.
+///
+/// Accepted schemes:
+/// - `ed25519:<hex>` where `<hex>` is an even-length ASCII hex string of at least 128 chars (64 bytes).
+/// - `sigstore:<ref>` where `<ref>` is non-empty.
+/// - `sha256-minisign:<ref>` where `<ref>` is non-empty.
+///
+/// Rejects empty strings, whitespace, control characters (including CRLF), and unknown schemes.
+pub fn validate_signature_format(sig: &str) -> Result<(), String> {
+    if sig.is_empty() {
+        return Err("signature must not be empty".to_string());
+    }
+    if sig.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("signature contains invalid control or whitespace characters".to_string());
+    }
+    if let Some(hex) = sig.strip_prefix("ed25519:") {
+        if hex.len() < 128 || hex.len() % 2 != 0 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(
+                "ed25519 signature must contain an even number of ASCII hex digits (>= 128 chars / 64 bytes)"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    if let Some(reference) = sig.strip_prefix("sigstore:") {
+        if reference.is_empty() {
+            return Err("sigstore signature reference must not be empty".to_string());
+        }
+        return Ok(());
+    }
+    if let Some(payload) = sig.strip_prefix("sha256-minisign:") {
+        if payload.is_empty() {
+            return Err("sha256-minisign signature payload must not be empty".to_string());
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "unsupported signature scheme in '{}' (expected 'ed25519:', 'sigstore:', or 'sha256-minisign:')",
+        sig
+    ))
 }
 
 impl Default for Lockfile {
@@ -181,6 +236,9 @@ mod tests {
                     source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
                     sha256: sample_sha('c'),
                     dependencies: vec!["alpha 1.0.0".to_string(), "alpha 0.9.0".to_string()],
+                    signature: None,
+                    yanked: None,
+                    published_at: None,
                 },
                 LockedPackage {
                     name: "alpha".to_string(),
@@ -188,6 +246,9 @@ mod tests {
                     source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
                     sha256: sample_sha('b'),
                     dependencies: vec![],
+                    signature: None,
+                    yanked: None,
+                    published_at: None,
                 },
                 LockedPackage {
                     name: "alpha".to_string(),
@@ -195,6 +256,9 @@ mod tests {
                     source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
                     sha256: sample_sha('a'),
                     dependencies: vec![],
+                    signature: None,
+                    yanked: None,
+                    published_at: None,
                 },
             ],
         };
@@ -248,6 +312,9 @@ mod tests {
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: expected_hash.to_string(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
 
         // Exact match and case-insensitive match succeed.
@@ -295,6 +362,9 @@ mod tests {
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: sample_sha('f'),
             dependencies: vec!["u-std 1.0.0".to_string()],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
 
         let tmp_path = std::env::temp_dir().join(format!(
@@ -306,5 +376,99 @@ mod tests {
         let _ = fs::remove_file(&tmp_path);
 
         assert_eq!(loaded, lock);
+    }
+
+    #[test]
+    fn test_provenance_fields_round_trip_and_omission_when_none() {
+        let sig = format!("ed25519:{}", "ab".repeat(64));
+        let mut lock = Lockfile::new();
+        lock.upsert_package(LockedPackage {
+            name: "signed-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: sample_sha('d'),
+            dependencies: vec![],
+            signature: Some(sig.clone()),
+            yanked: Some(true),
+            published_at: Some("2026-04-01T12:00:00Z".to_string()),
+        });
+
+        let toml_signed = lock.to_toml_string().expect("serialize signed lockfile");
+        assert!(toml_signed.contains(&format!("signature = \"{}\"", sig)));
+        assert!(toml_signed.contains("yanked = true"));
+        assert!(toml_signed.contains("published_at = \"2026-04-01T12:00:00Z\""));
+
+        let parsed = Lockfile::from_toml_str(&toml_signed).expect("parse signed lockfile");
+        assert_eq!(parsed, lock);
+        let entry = parsed.find_package("signed-pkg", "1.0.0").unwrap();
+        assert_eq!(entry.signature.as_deref(), Some(sig.as_str()));
+        assert_eq!(entry.yanked, Some(true));
+        assert!(entry.is_yanked());
+        assert_eq!(entry.published_at.as_deref(), Some("2026-04-01T12:00:00Z"));
+
+        let mut unsigned = Lockfile::new();
+        unsigned.upsert_package(LockedPackage {
+            name: "plain-pkg".to_string(),
+            version: "0.2.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: sample_sha('e'),
+            dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
+        });
+        let toml_plain = unsigned.to_toml_string().expect("serialize unsigned lockfile");
+        assert!(!toml_plain.contains("signature"));
+        assert!(!toml_plain.contains("yanked"));
+        assert!(!toml_plain.contains("published_at"));
+        let parsed_plain = Lockfile::from_toml_str(&toml_plain).unwrap();
+        assert!(!parsed_plain.find_package("plain-pkg", "0.2.0").unwrap().is_yanked());
+    }
+
+    #[test]
+    fn test_legacy_lockfile_without_provenance_fields_parses() {
+        let legacy = format!(
+            "version = 1\n\n[[package]]\nname = \"legacy-pkg\"\nversion = \"1.0.0\"\nsource = \"registry+https://packages.u-lang.dev/api/v1\"\nsha256 = \"{}\"\n",
+            sample_sha('1')
+        );
+        let parsed = Lockfile::from_toml_str(&legacy).expect("legacy lockfile must parse");
+        let entry = parsed
+            .find_package("legacy-pkg", "1.0.0")
+            .expect("legacy package present");
+        assert_eq!(entry.signature, None);
+        assert_eq!(entry.yanked, None);
+        assert_eq!(entry.published_at, None);
+        assert!(!entry.is_yanked());
+
+        let reserialized = parsed.to_toml_string().expect("re-serialize legacy lockfile");
+        assert!(!reserialized.contains("signature"));
+        assert!(!reserialized.contains("yanked"));
+        assert!(!reserialized.contains("published_at"));
+    }
+
+    #[test]
+    fn test_validate_signature_format() {
+        let valid_ed25519 = format!("ed25519:{}", "a1".repeat(64));
+        let valid_ed25519_upper = format!("ed25519:{}", "AB".repeat(64));
+        let valid_ed25519_longer = format!("ed25519:{}", "0f".repeat(65));
+        assert!(validate_signature_format(&valid_ed25519).is_ok());
+        assert!(validate_signature_format(&valid_ed25519_upper).is_ok());
+        assert!(validate_signature_format(&valid_ed25519_longer).is_ok());
+        assert!(validate_signature_format("sigstore:https://rekor.sigstore.dev/api/v1/log/entries/abc123").is_ok());
+        assert!(validate_signature_format("sha256-minisign:RWR0abcdef").is_ok());
+
+        assert!(validate_signature_format("").is_err());
+        assert!(validate_signature_format("ed25519:").is_err());
+        assert!(validate_signature_format("ed25519:short").is_err());
+        assert!(validate_signature_format(&format!("ed25519:{}", "a".repeat(129))).is_err());
+        assert!(validate_signature_format(&format!("ed25519:{}g", "a".repeat(127))).is_err());
+        assert!(validate_signature_format("sigstore:").is_err());
+        assert!(validate_signature_format("sha256-minisign:").is_err());
+        assert!(validate_signature_format("unknown:abc").is_err());
+        assert!(validate_signature_format("no-colon-scheme").is_err());
+        assert!(validate_signature_format(&format!("{}\r\n", valid_ed25519)).is_err());
+        assert!(validate_signature_format(&format!("{} ", valid_ed25519)).is_err());
+        assert!(validate_signature_format("sigstore:bad ref").is_err());
+        assert!(validate_signature_format("sigstore:bad\nref").is_err());
     }
 }

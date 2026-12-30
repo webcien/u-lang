@@ -7,7 +7,7 @@
 // - ul publish: Publish to registry
 // - ul update: Update dependencies
 
-use crate::lockfile::{LockedPackage, Lockfile, LOCKFILE_NAME};
+use crate::lockfile::{validate_signature_format, LockedPackage, Lockfile, LOCKFILE_NAME};
 use crate::semver::{DependencySolver, Version, VersionReq};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -787,11 +787,15 @@ path = "src/main.ul"
         let cache_path = self.cache_dir.join(package_name).join(&version);
         if cache_path.exists() {
             println!("Package already in cache: {}", cache_path.display());
-            let existing_sha = lockfile
+            let existing_entry = lockfile
                 .as_ref()
-                .and_then(|lf| lf.find_package(package_name, &version))
+                .and_then(|lf| lf.find_package(package_name, &version));
+            let existing_sha = existing_entry
                 .map(|p| p.sha256.clone())
                 .filter(|s| !s.is_empty());
+            let signature = existing_entry.and_then(|p| p.signature.clone());
+            let yanked = existing_entry.and_then(|p| p.yanked);
+            let published_at = existing_entry.and_then(|p| p.published_at.clone());
             let sha256 = existing_sha.unwrap_or_else(|| {
                 let manifest = fs::read_to_string(cache_path.join("ul.toml")).unwrap_or_default();
                 let files = self.collect_package_files(&cache_path).unwrap_or_default();
@@ -803,6 +807,9 @@ path = "src/main.ul"
                 source: format!("registry+{}", self.registry_url),
                 sha256,
                 dependencies: Vec::new(),
+                signature,
+                yanked,
+                published_at,
             };
             if let Some(lf) = lockfile {
                 lf.upsert_package(locked.clone());
@@ -870,6 +877,9 @@ path = "src/main.ul"
             source: format!("registry+{}", self.registry_url),
             sha256: actual_hash,
             dependencies: Vec::new(),
+            signature: None,
+            yanked: None,
+            published_at: None,
         };
         if let Some(lf) = lockfile {
             lf.upsert_package(locked.clone());
@@ -1397,6 +1407,22 @@ path = "src/main.ul"
                         "Locked package '{} {}' has missing or invalid SHA-256 checksum in ul.lock",
                         pkg.name, pkg.version
                     ));
+                }
+
+                if let Some(sig) = pkg.signature.as_deref() {
+                    validate_signature_format(sig).map_err(|e| {
+                        format!(
+                            "Locked package '{} {}' has invalid signature in ul.lock: {}",
+                            pkg.name, pkg.version, e
+                        )
+                    })?;
+                }
+
+                if pkg.is_yanked() {
+                    eprintln!(
+                        "warning: locked package '{} {}' is marked as yanked in ul.lock",
+                        pkg.name, pkg.version
+                    );
                 }
 
                 if validate_package_name(&pkg.name).is_ok() {
@@ -2124,6 +2150,9 @@ local-lib = { path = "../local-lib" }
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: valid_sha.to_string(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         lockfile.upsert_package(LockedPackage {
             name: "u-json".to_string(),
@@ -2131,6 +2160,9 @@ local-lib = { path = "../local-lib" }
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: valid_sha.to_string(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         lockfile.write_to(&lock_path).unwrap();
         assert!(pm.verify_lockfile(&reg_manifest).is_ok());
@@ -2143,6 +2175,9 @@ local-lib = { path = "../local-lib" }
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: valid_sha.to_string(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         bad_ver_lock.upsert_package(LockedPackage {
             name: "u-json".to_string(),
@@ -2150,6 +2185,9 @@ local-lib = { path = "../local-lib" }
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: valid_sha.to_string(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         bad_ver_lock.write_to(&lock_path).unwrap();
         let err_ver = pm
@@ -2169,6 +2207,9 @@ local-lib = { path = "../local-lib" }
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: String::new(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         empty_sha_lock.write_to(&lock_path).unwrap();
         let err_empty_sha = pm
@@ -2188,6 +2229,9 @@ local-lib = { path = "../local-lib" }
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: "z".repeat(64),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         bad_sha_lock.write_to(&lock_path).unwrap();
         let err_bad_sha = pm
@@ -2645,6 +2689,9 @@ file-pkg = "1.0.0"
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: expected_sha.clone(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         lockfile.upsert_package(LockedPackage {
             name: "file-pkg".to_string(),
@@ -2652,6 +2699,9 @@ file-pkg = "1.0.0"
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: expected_file_sha.clone(),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         lockfile.write_to(&lock_path).unwrap();
 
@@ -2671,6 +2721,9 @@ file-pkg = "1.0.0"
             source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
             sha256: "0".repeat(64),
             dependencies: vec![],
+            signature: None,
+            yanked: None,
+            published_at: None,
         });
         bad_file_lock.write_to(&lock_path).unwrap();
         let err_file = pm
@@ -2692,6 +2745,146 @@ file-pkg = "1.0.0"
             err_dir.contains("SHA-256 checksum mismatch") && err_dir.contains("cached-pkg"),
             "unexpected error: {}",
             err_dir
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_verify_lockfile_signature_and_yanked() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "u_lang_pm_sig_lock_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&tmp_root).unwrap();
+
+        let manifest_path = tmp_root.join("ul.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[package]
+name = "sig-app"
+version = "0.1.0"
+
+[dependencies]
+u-http = "^1.0.0"
+u-json = "^0.5.0"
+"#,
+        )
+        .unwrap();
+
+        let lock_path = tmp_root.join(LOCKFILE_NAME);
+        let valid_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let pm = PackageManager {
+            registry_url: "http://127.0.0.1:1".to_string(),
+            cache_dir: tmp_root.join("cache"),
+        };
+
+        // 1. Legacy unsigned lockfile without provenance fields passes.
+        fs::write(
+            &lock_path,
+            format!(
+                "version = 1\n\n[[package]]\nname = \"u-http\"\nversion = \"1.2.3\"\nsource = \"registry+https://packages.u-lang.dev/api/v1\"\nsha256 = \"{}\"\n\n[[package]]\nname = \"u-json\"\nversion = \"0.5.0\"\nsource = \"registry+https://packages.u-lang.dev/api/v1\"\nsha256 = \"{}\"\n",
+                valid_sha, valid_sha
+            ),
+        )
+        .unwrap();
+        assert!(pm.verify_lockfile(&manifest_path).is_ok());
+
+        // 2. Valid ed25519 and sigstore signatures pass (including yanked warning).
+        let mut signed = Lockfile::new();
+        signed.upsert_package(LockedPackage {
+            name: "u-http".to_string(),
+            version: "1.2.3".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+            signature: Some(format!("ed25519:{}", "ab".repeat(64))),
+            yanked: Some(true),
+            published_at: Some("2026-04-01T00:00:00Z".to_string()),
+        });
+        signed.upsert_package(LockedPackage {
+            name: "u-json".to_string(),
+            version: "0.5.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+            signature: Some("sigstore:https://rekor.sigstore.dev/api/v1/log/entries/xyz".to_string()),
+            yanked: Some(false),
+            published_at: None,
+        });
+        signed.write_to(&lock_path).unwrap();
+        assert!(pm.verify_lockfile(&manifest_path).is_ok());
+
+        // 3. Invalid ed25519 signature (too short) fails.
+        let mut bad_short = signed.clone();
+        bad_short.upsert_package(LockedPackage {
+            name: "u-http".to_string(),
+            version: "1.2.3".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+            signature: Some("ed25519:short".to_string()),
+            yanked: None,
+            published_at: None,
+        });
+        bad_short.write_to(&lock_path).unwrap();
+        let err_short = pm
+            .verify_lockfile(&manifest_path)
+            .expect_err("short ed25519 signature must fail");
+        assert!(
+            err_short.contains("u-http") && err_short.contains("signature"),
+            "unexpected error: {}",
+            err_short
+        );
+
+        // 4. Unknown signature scheme fails.
+        let mut bad_scheme = signed.clone();
+        bad_scheme.upsert_package(LockedPackage {
+            name: "u-json".to_string(),
+            version: "0.5.0".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+            signature: Some("unknown:abc".to_string()),
+            yanked: None,
+            published_at: None,
+        });
+        bad_scheme.write_to(&lock_path).unwrap();
+        let err_scheme = pm
+            .verify_lockfile(&manifest_path)
+            .expect_err("unknown signature scheme must fail");
+        assert!(
+            err_scheme.contains("u-json") && err_scheme.contains("signature"),
+            "unexpected error: {}",
+            err_scheme
+        );
+
+        // 5. CRLF / whitespace in signature fails.
+        let mut bad_crlf = signed.clone();
+        bad_crlf.upsert_package(LockedPackage {
+            name: "u-http".to_string(),
+            version: "1.2.3".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: valid_sha.to_string(),
+            dependencies: vec![],
+            signature: Some(format!("ed25519:{}\r\n", "ab".repeat(64))),
+            yanked: None,
+            published_at: None,
+        });
+        bad_crlf.write_to(&lock_path).unwrap();
+        let err_crlf = pm
+            .verify_lockfile(&manifest_path)
+            .expect_err("CRLF in signature must fail");
+        assert!(
+            err_crlf.contains("u-http") && err_crlf.contains("signature"),
+            "unexpected error: {}",
+            err_crlf
         );
 
         let _ = fs::remove_dir_all(&tmp_root);

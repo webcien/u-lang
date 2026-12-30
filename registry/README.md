@@ -1,6 +1,6 @@
 # Deploying `u-registry`
 
-`u-registry` is the hardened HTTP package registry server for U-Lang. It stores immutable package bundles as JSON files under `<data-dir>/<name>/<version>.json`, computes/verifies FIPS 180-4 SHA-256 digests, validates package names, SemVer versions, and relative file paths, and protects publishing (`PUT`/`POST`) with constant-time Bearer token authentication.
+`u-registry` is the hardened HTTP package registry server for U-Lang. It stores immutable package bundles as JSON files under `<data-dir>/<name>/<version>.json`, computes/verifies FIPS 180-4 SHA-256 digests, validates package names, SemVer versions, and relative file paths, supports scoped RBAC tokens and version yanking/unyanking, enforces per-IP rate limiting, emits structured JSON audit logs, and shuts down gracefully on `SIGINT`/`SIGTERM`.
 
 ## Runtime Interface
 
@@ -10,7 +10,10 @@
 |---|---|---|
 | `--addr`, `-a <HOST:PORT>` | `127.0.0.1:7878` | TCP bind address and port (no env var override; pass `0.0.0.0:7878` in containers). |
 | `--data-dir`, `-d <DIR>` | `registry-data` | Directory where published packages are stored (pass `/data` in containers). |
-| `--token <SECRET>` | `UL_REGISTRY_TOKEN` | Bearer token for `PUT`/`POST` publishing. Prefer the env var so the secret does not appear in process arguments. |
+| `--token <SECRET>` | `UL_REGISTRY_TOKEN` | Legacy Bearer token granting `publish`, `yank`, and `admin` on `*`. Prefer the env var or `--tokens-file` so secrets do not appear in process arguments. |
+| `--tokens-file <PATH>` | `UL_REGISTRY_TOKENS_FILE` | Path to a JSON file containing SHA-256-hashed scoped RBAC tokens. |
+| `--audit-log <PATH>` | `UL_REGISTRY_AUDIT_LOG` | Optional file path to append single-line JSON audit records (defaults to `stderr`). |
+| `--rate-limit <N>` | `UL_REGISTRY_RATE_LIMIT_PER_MIN` (`120`) | Max HTTP requests per minute per client IP (`0` disables rate limiting). |
 | `--help`, `-h` | — | Print usage and exit. |
 
 Unknown arguments exit with status `2`.
@@ -19,7 +22,10 @@ Unknown arguments exit with status `2`.
 
 | Variable | Used by | Description |
 |---|---|---|
-| `UL_REGISTRY_TOKEN` | `u-registry` (server) | Required Bearer token for `PUT`/`POST` publishing. If unset or empty, publishing is disabled (`401 Unauthorized`). |
+| `UL_REGISTRY_TOKEN` | `u-registry` (server) | Legacy Bearer token granting `publish`, `yank`, and `admin` on `*`. Kept for backwards compatibility. If neither `UL_REGISTRY_TOKEN` nor `UL_REGISTRY_TOKENS_FILE` is set, mutating endpoints return `401 Unauthorized`. |
+| `UL_REGISTRY_TOKENS_FILE` | `u-registry` (server) | Path to JSON file of SHA-256-hashed scoped tokens (`publish`, `yank`, `admin`) restricted by package patterns (`"*"`, `"prefix*"`, or exact name). |
+| `UL_REGISTRY_RATE_LIMIT_PER_MIN` | `u-registry` (server) | Fixed-window per-IP request limit per minute (default: `120`; `0` disables). Exceeding the limit returns `429 Too Many Requests` with `Retry-After`. |
+| `UL_REGISTRY_AUDIT_LOG` | `u-registry` (server) | File path for appending structured JSON audit logs. When unset or empty, audit records are written to `stderr`. |
 | `UL_REGISTRY` | `ul pkg` (client) | Base registry URL **including `/api/v1` and without a trailing slash** (default: `https://packages.u-lang.dev/api/v1`). |
 | `UL_REGISTRY_TOKEN` | `ul pkg` (client) | Sent as `Authorization: Bearer <token>` on package requests such as `ul pkg publish`. |
 
@@ -28,20 +34,77 @@ Unknown arguments exit with status `2`.
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | `GET` | `/health` | None | Returns `200 OK` with `{"status":"ok","packages":<count>}`. |
-| `GET` | `/api/v1/packages` | None | Returns JSON array of all indexed packages. |
+| `GET` | `/api/v1/packages` | None | Returns JSON array of all indexed packages. `latest` excludes yanked versions; `yanked_versions` is included when non-empty. |
 | `GET` | `/api/v1/search?q=<query>` | None | Matches package name, description, and keywords (empty `q` returns all). |
-| `GET` | `/api/v1/packages/<name>` | None | Returns package metadata (`versions`, `latest`, `description`, `keywords`). |
-| `GET` | `/api/v1/packages/<name>/<version>` | None | Returns stored package bundle JSON (including `sha256`). |
-| `PUT` / `POST` | `/api/v1/packages/<name>/<version>` | Bearer | Publishes a bundle (`201 Created`). Overwrites return `409 Conflict`. |
+| `GET` | `/api/v1/packages/<name>` | None | Returns package metadata (`versions`, `latest`, `description`, `keywords`, optional `yanked_versions`). |
+| `GET` | `/api/v1/packages/<name>/<version>` | None | Returns stored package bundle JSON (including `sha256` and `yanked`). Yanked versions remain downloadable by exact version for `ul.lock` reproducibility. |
+| `PUT` / `POST` | `/api/v1/packages/<name>/<version>` | Bearer (`publish` or `admin`) | Publishes a bundle (`201 Created`). Overwrites return `409 Conflict`. Insufficient scope/package returns `403 Forbidden`. |
+| `POST` | `/api/v1/packages/<name>/<version>/yank` | Bearer (`yank` or `admin`) | Marks an existing version as `yanked: true` (`200 OK`), excludes it from `latest`, and persists to disk atomically. |
+| `POST` | `/api/v1/packages/<name>/<version>/unyank` | Bearer (`yank` or `admin`) | Marks an existing version as `yanked: false` (`200 OK`) and restores it as eligible for `latest`. |
 
-### Built-in Limits
+### Built-in Limits & Shutdown
 
 - Request body cap: `8 MiB` (`413 Payload Too Large`).
 - Concurrent connections cap: `64` (`503 Service Unavailable`).
+- Rate limit: `120` req/min/IP by default (`429 Too Many Requests` with `Retry-After` header); expired buckets are evicted lazily to keep memory bounded.
 - Socket read/write timeout: `10s`.
 - Header limits: `8192` bytes per request line, `128` headers max.
 - Plain HTTP/1.1 (`Connection: close`): always terminate TLS in front of `u-registry` using a platform proxy or reverse proxy.
-- Shutdown behavior: `u-registry` accepts connections directly without custom `SIGTERM`/`SIGINT` draining. Because each version is written as an individual immutable `<name>/<version>.json` file and the index is rebuilt from disk on startup, restarts are straightforward.
+- Graceful shutdown: `u-registry` polls its listener with a short timeout and handles `SIGINT`/`SIGTERM` (Unix) and console control events (Windows), stopping new accepts and draining active connections (up to `10s`) before exiting.
+
+### Scoped RBAC Tokens (`UL_REGISTRY_TOKENS_FILE`)
+
+Tokens are stored **only as 64-character SHA-256 hex digests** (case-insensitive on load). Incoming `Authorization: Bearer <token>` values are hashed with SHA-256 and compared in constant time across all configured entries.
+
+Both a JSON array and a JSON object map (keyed by username) are accepted:
+
+```json
+[
+  {
+    "token_sha256": "<64-char-sha256-hex>",
+    "user": "ci-bot",
+    "scopes": ["publish"],
+    "packages": ["acme-*", "my-pkg"]
+  },
+  {
+    "token_sha256": "<64-char-sha256-hex>",
+    "user": "release-mgr",
+    "scopes": ["yank"],
+    "packages": ["*"]
+  }
+]
+```
+
+```json
+{
+  "ops-admin": {
+    "token_sha256": "<64-char-sha256-hex>",
+    "scopes": ["admin"],
+    "packages": ["*"]
+  }
+}
+```
+
+Valid scopes are `"publish"`, `"yank"`, and `"admin"` (`"admin"` implies all scopes). Package patterns accept `"*"` (all packages), `"prefix*"` (prefix match), or an exact package name. Generate a token hash with:
+
+```sh
+TOKEN="$(openssl rand -hex 32)"
+printf '%s' "$TOKEN" | sha256sum | awk '{print $1}'
+```
+
+When `UL_REGISTRY_TOKEN` is also set, it continues to work as a legacy full-access token (`actor: "legacy-token"`).
+
+### Structured Audit Logging
+
+Every `publish`, `yank`, `unyank`, and authentication failure (`401`/`403`) emits a single-line JSON record to `stderr` (or appends to `UL_REGISTRY_AUDIT_LOG` when set):
+
+```json
+{"ts":"2026-12-30T21:54:38Z","action":"publish","actor":"ci-bot","pkg":"acme-core","version":"1.2.0","status":201,"ip":"127.0.0.1"}
+{"ts":"2026-12-30T21:55:01Z","action":"yank","actor":"release-mgr","pkg":"acme-core","version":"1.2.0","status":200,"ip":"127.0.0.1"}
+{"ts":"2026-12-30T21:55:12Z","action":"auth_failure","actor":"anonymous","pkg":"acme-core","version":"1.2.0","status":401,"ip":"10.0.0.5"}
+```
+
+Plaintext Bearer tokens are **never** written to audit logs, startup logs, or error responses.
 
 ## Local Run
 
