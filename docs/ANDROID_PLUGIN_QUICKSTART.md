@@ -36,15 +36,42 @@ fn main() {
 
 ---
 
-## 2. Build, Package, and Deploy
+## 2. Build, Package, and Deploy (Single Command)
+
+Configure the orchestration declaratively inside `[app.android]` in `ul.toml`:
+
+```toml
+[app]
+display_name = "My App"
+id = "dev.ulang.my_app"
+entry = "src/main.ul"
+
+[app.android]
+min_sdk = 24
+target_sdk = 35
+version_code = 1
+ul_mode = "wasm" # "none" (default) | "wasm" | "native-so"
+wasm_out = "assets/app.wasm"
+# heap_bytes = 262144
+# abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+permissions = ["android.permission.INTERNET"]
+# features = ["android.hardware.nfc"]
+plugins = ["plugins/ul-mobile-nfc"]
+```
+
+Then run a single command to load `ul-plugin.toml` manifests, merge permissions/features into `build/AndroidManifest.merged.xml`, stage plugin `.java` sources into `build/plugin_src/<plugin>/` (without modifying `AndroidManifest.xml` or `src/`), compile `.ul` to `assets/app.wasm` (or `lib/<abi>/libuapp.so`), and package the APK/AAB:
 
 ```bash
-# Type-check and compile directly to freestanding WASM32 (Zig toolchain required)
+# Type-check first (optional)
 ul check src/main.ul
-ul build --target wasm32-freestanding -o assets/app.wasm src/main.ul
 
-# Package a debug APK (uses ANDROID_HOME / ANDROID_SDK_ROOT and JAVA_HOME)
+# Single-command debug APK (uses ul.toml [app.android] + ANDROID_HOME / JAVA_HOME)
 ul package --target android-apk
+
+# Override any [app.android] setting directly from the CLI
+ul package --target android-apk --ul-mode wasm --wasm-out assets/app.wasm \
+  --permission android.permission.INTERNET --feature android.hardware.nfc \
+  --plugin plugins/ul-mobile-nfc
 
 # Optional: bump versionCode or build a signed release APK / AAB
 ul package --target android-apk --bump-version-code --release \
@@ -58,13 +85,21 @@ ul deploy --target android --apk app-debug.apk --package-id dev.ulang.my_app
 
 > **Note:** Never commit keystores (`*.keystore`, `*.jks`) or plaintext passwords. Pass secrets via environment variables (`--pass-env`, `UL_ANDROID_KEY_PASS`).
 
-The packager helper `build_android_wasm_asset(entry_ul, out_wasm, release, heap_bytes)` in `compiler/src/packager/android.rs` provides the same `wasm32-freestanding` build flow programmatically (using `-Oz` in release mode and optional custom heap sizing).
+For manual compilation, you can still run `ul build --target wasm32-freestanding -o assets/app.wasm src/main.ul` directly. Programmatically, `build_android_wasm_asset(entry_ul, out_wasm, release, heap_bytes)` in `compiler/src/packager/android.rs` provides the same `wasm32-freestanding` build flow (using `-Oz` in release mode and optional custom heap sizing).
 
 ---
 
 ## 3. Native Multi-ABI `.so` Path & Bidirectional ABI
 
-When an app needs native OS libraries, background threads, actors/async, or direct JNI plugins, compile the U-Lang core to shared libraries (`libuapp.so`) via `build_android_native_so` in `compiler/src/packager/android.rs`:
+When an app needs native OS libraries, background threads, actors/async, or direct JNI plugins, enable `ul_mode = "native-so"` in `ul.toml` or pass CLI flags directly:
+
+```bash
+ul package --target android-apk --ul-mode native-so --abi arm64-v8a --abi x86_64
+```
+
+This compiles `libuapp.so` for each requested ABI into `build/native_libs/<abi>/libuapp.so` and bundles them inside the APK/AAB under `lib/<abi>/libuapp.so`.
+
+You can also invoke `build_android_native_so` programmatically from Rust:
 
 ```rust
 use std::path::Path;
@@ -140,7 +175,9 @@ entitlements = ["com.apple.developer.nfc.readersession.formats"]
 NFCReaderUsageDescription = "Read and write NFC tags requested by the user."
 ```
 
-Merge plugin manifests deterministically with `merge_android_plugins(&plugins)` (deduplicated `BTreeSet` outputs and max `min_sdk`), then apply permissions and features idempotently to `AndroidManifest.xml`:
+When listed under `[app.android].plugins` or passed via `--plugin`, `ul package --target android-apk` (and `android-aab`) automatically validates and merges every `ul-plugin.toml`, writes the merged manifest to `build/AndroidManifest.merged.xml`, and copies declared `java_sources` into `build/plugin_src/<plugin>/` without mutating your project's `AndroidManifest.xml` or `src/`.
+
+For programmatic use, merge plugin manifests deterministically with `merge_android_plugins(&plugins)` (deduplicated `BTreeSet` outputs and max `min_sdk`), then apply permissions and features idempotently to `AndroidManifest.xml`:
 
 ```rust
 use std::path::Path;

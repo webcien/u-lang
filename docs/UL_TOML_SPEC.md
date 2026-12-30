@@ -205,6 +205,32 @@ Optional multiplatform application packaging metadata (see `AppConfig` and sub-s
 | `version_code` | Integer | No | Android integer `versionCode` |
 | `keystore` | String | No | Keystore path or `env:<VAR_NAME>` reference |
 | `alias` | String | No | Key alias or `env:<VAR_NAME>` reference |
+| `ul_mode` | String | No | U-Lang payload mode: `"none"`, `"wasm"`, or `"native-so"` |
+| `wasm_out` | String | No | Safe relative path for the compiled WASM module (e.g. `"assets/app.wasm"`) |
+| `heap_bytes` | Integer | No | Optional WASM heap pool size in bytes |
+| `abis` | `Array<String>` | No | Optional ABI list for `native-so` (`"arm64-v8a"`, `"armeabi-v7a"`, `"x86_64"`) |
+| `permissions` | `Array<String>` | No | Dotted Android `<uses-permission>` names (e.g. `"android.permission.NFC"`) |
+| `features` | `Array<String>` | No | Dotted Android `<uses-feature>` names (e.g. `"android.hardware.nfc"`) |
+| `plugins` | `Array<String>` | No | Safe relative paths to plugin directories containing `ul-plugin.toml` or direct `.toml` manifest paths |
+
+`AndroidAppConfig::validate()` rejects unknown `ul_mode` or ABI values, absolute/drive-prefixed/traversal (`..`)/control-character paths in `wasm_out` and `plugins`, and non-dotted or malformed `permissions`/`features` entries.
+
+Example Android orchestration configuration (NFC app using WASM mode):
+
+```toml
+[app.android]
+min_sdk = 26
+target_sdk = 34
+version_code = 1
+keystore = "env:UL_ANDROID_KEYSTORE"
+alias = "env:UL_ANDROID_KEY_ALIAS"
+ul_mode = "wasm"
+wasm_out = "assets/app.wasm"
+heap_bytes = 262144
+permissions = ["android.permission.NFC", "android.permission.INTERNET"]
+features = ["android.hardware.nfc"]
+plugins = ["plugins/nfc"]
+```
 
 #### `[app.ios]`
 

@@ -180,6 +180,113 @@ pub struct AndroidAppConfig {
     pub keystore: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ul_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_out: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heap_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abis: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+impl AndroidAppConfig {
+    /// Validate Android orchestration fields in `[app.android]`.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(mode) = self.ul_mode.as_deref() {
+            if !matches!(mode, "none" | "wasm" | "native-so") {
+                return Err(format!(
+                    "Invalid [app.android].ul_mode '{}': expected one of \"none\", \"wasm\", \"native-so\"",
+                    mode
+                ));
+            }
+        }
+
+        if let Some(wasm_out) = self.wasm_out.as_deref() {
+            validate_safe_relative_path("wasm_out", wasm_out)?;
+        }
+
+        for abi in &self.abis {
+            if !matches!(abi.as_str(), "arm64-v8a" | "armeabi-v7a" | "x86_64") {
+                return Err(format!(
+                    "Invalid [app.android].abis entry '{}': expected one of \"arm64-v8a\", \"armeabi-v7a\", \"x86_64\"",
+                    abi
+                ));
+            }
+        }
+
+        for perm in &self.permissions {
+            validate_dotted_android_name("permissions", perm)?;
+        }
+
+        for feat in &self.features {
+            validate_dotted_android_name("features", feat)?;
+        }
+
+        for plugin in &self.plugins {
+            validate_safe_relative_path("plugins", plugin)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_safe_relative_path(field: &str, raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err(format!("[app.android].{} must not be empty", field));
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "[app.android].{} contains invalid control characters: {:?}",
+            field, raw
+        ));
+    }
+    let bytes = raw.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if raw.starts_with('/')
+        || raw.starts_with('\\')
+        || has_drive_prefix
+        || Path::new(raw).is_absolute()
+    {
+        return Err(format!(
+            "[app.android].{} must be a relative path, got '{}'",
+            field, raw
+        ));
+    }
+    if raw.split(|c| c == '/' || c == '\\').any(|seg| seg == "..") {
+        return Err(format!(
+            "[app.android].{} must not contain '..' traversal segments: '{}'",
+            field, raw
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dotted_android_name(field: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "Invalid [app.android].{} entry '{}': must be a non-empty dotted identifier",
+            field, name
+        ));
+    }
+    let segments: Vec<&str> = name.split('.').collect();
+    if segments.len() < 2
+        || segments
+            .iter()
+            .any(|seg| seg.is_empty() || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err(format!(
+            "Invalid [app.android].{} entry '{}': expected dot-separated alphanumeric/underscore segments (e.g. 'android.permission.NFC')",
+            field, name
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2888,5 +2995,181 @@ u-json = "^0.5.0"
         );
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_android_app_config_orchestration_fields_and_validation() {
+        // Legacy [app.android] without new fields parses and validates cleanly, and omits them on serialize.
+        let legacy_toml = r#"
+[package]
+name = "legacy-android"
+version = "0.1.0"
+
+[app.android]
+min_sdk = 24
+target_sdk = 34
+"#;
+        let legacy_pkg: Package = toml::from_str(legacy_toml).expect("legacy android manifest");
+        let legacy_android = legacy_pkg
+            .app
+            .as_ref()
+            .and_then(|a| a.android.as_ref())
+            .expect("[app.android]");
+        assert_eq!(legacy_android.ul_mode, None);
+        assert_eq!(legacy_android.wasm_out, None);
+        assert_eq!(legacy_android.heap_bytes, None);
+        assert!(legacy_android.abis.is_empty());
+        assert!(legacy_android.permissions.is_empty());
+        assert!(legacy_android.features.is_empty());
+        assert!(legacy_android.plugins.is_empty());
+        assert!(legacy_android.validate().is_ok());
+
+        let serialized_legacy = toml::to_string_pretty(&legacy_pkg).expect("serialize legacy");
+        let android_section = serialized_legacy
+            .split("[app.android]")
+            .nth(1)
+            .expect("missing [app.android] section");
+        for absent in [
+            "ul_mode",
+            "wasm_out",
+            "heap_bytes",
+            "abis",
+            "permissions",
+            "features",
+            "plugins",
+        ] {
+            assert!(
+                !android_section.contains(absent),
+                "unexpected field '{}' in legacy [app.android] serialization:\n{}",
+                absent,
+                android_section
+            );
+        }
+
+        // Full [app.android] with all Phase 3 orchestration fields.
+        let full_toml = r#"
+[package]
+name = "nfc-wallet"
+version = "1.0.0"
+
+[app.android]
+min_sdk = 26
+target_sdk = 34
+version_code = 7
+ul_mode = "wasm"
+wasm_out = "assets/app.wasm"
+heap_bytes = 262144
+abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+permissions = ["android.permission.NFC", "android.permission.INTERNET"]
+features = ["android.hardware.nfc"]
+plugins = ["plugins/nfc", "plugins/biometric/ul-plugin.toml"]
+"#;
+        let full_pkg: Package = toml::from_str(full_toml).expect("full android manifest");
+        let android = full_pkg
+            .app
+            .as_ref()
+            .and_then(|a| a.android.as_ref())
+            .expect("[app.android]");
+        assert_eq!(android.ul_mode.as_deref(), Some("wasm"));
+        assert_eq!(android.wasm_out.as_deref(), Some("assets/app.wasm"));
+        assert_eq!(android.heap_bytes, Some(262144));
+        assert_eq!(android.abis, vec!["arm64-v8a", "armeabi-v7a", "x86_64"]);
+        assert_eq!(
+            android.permissions,
+            vec!["android.permission.NFC", "android.permission.INTERNET"]
+        );
+        assert_eq!(android.features, vec!["android.hardware.nfc"]);
+        assert_eq!(
+            android.plugins,
+            vec!["plugins/nfc", "plugins/biometric/ul-plugin.toml"]
+        );
+        assert!(android.validate().is_ok());
+
+        for mode in ["none", "wasm", "native-so"] {
+            let cfg = AndroidAppConfig {
+                ul_mode: Some(mode.to_string()),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_ok(), "mode '{}' should be valid", mode);
+        }
+
+        // Invalid ul_mode
+        let bad_mode = AndroidAppConfig {
+            ul_mode: Some("jit".to_string()),
+            ..Default::default()
+        };
+        assert!(bad_mode.validate().is_err());
+
+        // Path traversal, absolute, drive prefix, CRLF, and empty in wasm_out / plugins
+        for bad_path in [
+            "",
+            "../evil.wasm",
+            "assets/../../evil.wasm",
+            "assets\\..\\evil.wasm",
+            "/abs/path.wasm",
+            "\\abs\\path.wasm",
+            "C:\\abs\\path.wasm",
+            "C:/abs/path.wasm",
+            "assets/app.wasm\r\n",
+            "assets/app\0.wasm",
+        ] {
+            let bad_wasm = AndroidAppConfig {
+                wasm_out: Some(bad_path.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                bad_wasm.validate().is_err(),
+                "wasm_out {:?} must be rejected",
+                bad_path
+            );
+
+            let bad_plugin = AndroidAppConfig {
+                plugins: vec![bad_path.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                bad_plugin.validate().is_err(),
+                "plugins {:?} must be rejected",
+                bad_path
+            );
+        }
+
+        // Invalid ABI
+        let bad_abi = AndroidAppConfig {
+            abis: vec!["arm64-v8a".to_string(), "mips64".to_string()],
+            ..Default::default()
+        };
+        assert!(bad_abi.validate().is_err());
+
+        // Invalid permissions and features
+        for bad_name in [
+            "",
+            "NFC",
+            ".android.permission.NFC",
+            "android.permission.NFC.",
+            "android..permission.NFC",
+            "android.permission.NFC\" /><bad",
+            "android.permission.NFC\r\n",
+        ] {
+            let bad_perm = AndroidAppConfig {
+                permissions: vec![bad_name.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                bad_perm.validate().is_err(),
+                "permission {:?} must be rejected",
+                bad_name
+            );
+
+            let bad_feat = AndroidAppConfig {
+                features: vec![bad_name.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                bad_feat.validate().is_err(),
+                "feature {:?} must be rejected",
+                bad_name
+            );
+        }
     }
 }

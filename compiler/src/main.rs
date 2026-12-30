@@ -466,6 +466,34 @@ enum Commands {
         /// Build a release-signed package (requires `--keystore` and password env var)
         #[arg(long)]
         release: bool,
+
+        /// Android `.ul` build mode (`none`, `wasm`, or `native-so`; defaults to `ul.toml` `[app.android].ul_mode` or `none`)
+        #[arg(long)]
+        ul_mode: Option<String>,
+
+        /// Output path relative to `app_dir` for compiled Android WASM asset (default: `assets/app.wasm`)
+        #[arg(long)]
+        wasm_out: Option<PathBuf>,
+
+        /// Optional initial linear heap size in bytes for Android WASM builds
+        #[arg(long)]
+        heap_bytes: Option<usize>,
+
+        /// Target Android ABIs for `native-so` mode (repeatable: `arm64-v8a`, `armeabi-v7a`, `x86_64`)
+        #[arg(long = "abi")]
+        abis: Vec<String>,
+
+        /// Extra Android `<uses-permission>` entries to merge (repeatable)
+        #[arg(long = "permission")]
+        permissions: Vec<String>,
+
+        /// Extra Android `<uses-feature>` entries to merge (repeatable)
+        #[arg(long = "feature")]
+        features: Vec<String>,
+
+        /// Plugin directory containing `ul-plugin.toml` or direct manifest path (repeatable)
+        #[arg(long = "plugin")]
+        plugins: Vec<PathBuf>,
     },
 
     /// Start a local development server with live reload (`--target web`)
@@ -892,6 +920,13 @@ fn main() -> ExitCode {
             pass_env,
             package_id,
             release,
+            ul_mode,
+            wasm_out,
+            heap_bytes,
+            abis,
+            permissions,
+            features,
+            plugins,
         } => cmd_package(
             &target,
             app_dir.as_deref(),
@@ -922,6 +957,13 @@ fn main() -> ExitCode {
             pass_env.as_deref(),
             package_id.as_deref(),
             release,
+            ul_mode.as_deref(),
+            wasm_out.as_deref(),
+            heap_bytes,
+            &abis,
+            &permissions,
+            &features,
+            &plugins,
         ),
         Commands::Dev {
             target,
@@ -3459,6 +3501,13 @@ fn cmd_package(
     pass_env: Option<&str>,
     package_id: Option<&str>,
     release: bool,
+    ul_mode: Option<&str>,
+    wasm_out: Option<&Path>,
+    heap_bytes: Option<usize>,
+    cli_abis: &[String],
+    cli_permissions: &[String],
+    cli_features: &[String],
+    cli_plugins: &[PathBuf],
 ) -> Result<ExitCode, String> {
     let app_dir = app_dir
         .map(PathBuf::from)
@@ -3663,6 +3712,82 @@ fn cmd_package(
         .ok()
         .filter(|v| !v.is_empty());
 
+    let manifest = load_manifest_if_present(&app_dir);
+    let manifest_app = manifest.as_ref().and_then(|m| m.app.as_ref());
+    let manifest_android = manifest_app.and_then(|a| a.android.as_ref());
+    if let Some(android_cfg) = manifest_android {
+        android_cfg.validate()?;
+    }
+
+    let effective_ul_mode = if let Some(m) = ul_mode {
+        u_compiler::packager::android::AndroidUlMode::parse(m)?
+    } else if let Some(m) = manifest_android.and_then(|a| a.ul_mode.as_deref()) {
+        u_compiler::packager::android::AndroidUlMode::parse(m)?
+    } else {
+        u_compiler::packager::android::AndroidUlMode::None
+    };
+
+    let effective_entry = entry
+        .map(Path::to_path_buf)
+        .or_else(|| manifest_app.and_then(|a| a.entry.as_deref()).map(PathBuf::from));
+    let effective_wasm_out = wasm_out
+        .map(Path::to_path_buf)
+        .or_else(|| manifest_android.and_then(|a| a.wasm_out.as_deref()).map(PathBuf::from));
+    let effective_heap_bytes = heap_bytes.or_else(|| manifest_android.and_then(|a| a.heap_bytes));
+    let effective_min_sdk = manifest_android.and_then(|a| a.min_sdk).unwrap_or(24);
+    let effective_package_id = package_id
+        .map(str::to_string)
+        .or_else(|| manifest_app.and_then(|a| a.id.clone()));
+
+    let mut effective_abis = if !cli_abis.is_empty() {
+        cli_abis.to_vec()
+    } else {
+        manifest_android
+            .map(|a| a.abis.clone())
+            .unwrap_or_default()
+    };
+    effective_abis.dedup();
+
+    let mut effective_permissions = manifest_android
+        .map(|a| a.permissions.clone())
+        .unwrap_or_default();
+    for p in cli_permissions {
+        if !effective_permissions.contains(p) {
+            effective_permissions.push(p.clone());
+        }
+    }
+
+    let mut effective_features = manifest_android
+        .map(|a| a.features.clone())
+        .unwrap_or_default();
+    for f in cli_features {
+        if !effective_features.contains(f) {
+            effective_features.push(f.clone());
+        }
+    }
+
+    let mut effective_plugins: Vec<PathBuf> = manifest_android
+        .map(|a| a.plugins.iter().map(PathBuf::from).collect())
+        .unwrap_or_default();
+    for pl in cli_plugins {
+        if !effective_plugins.contains(pl) {
+            effective_plugins.push(pl.clone());
+        }
+    }
+
+    let build_opts = u_compiler::packager::android::AndroidBuildOptions {
+        ul_mode: effective_ul_mode,
+        entry_ul: effective_entry,
+        wasm_out: effective_wasm_out,
+        heap_bytes: effective_heap_bytes,
+        abis: effective_abis,
+        min_sdk: effective_min_sdk,
+        release,
+        permissions: effective_permissions,
+        features: effective_features,
+        plugin_paths: effective_plugins,
+    };
+
     let cfg = u_compiler::packager::android::AndroidPackageConfig {
         app_dir,
         out_apk,
@@ -3670,26 +3795,41 @@ fn cmd_package(
         key_alias,
         store_pass,
         key_pass,
-        package_id: package_id.map(str::to_string),
+        package_id: effective_package_id,
         auto_create_debug_keystore,
     };
 
-    if is_aab {
-        let res = u_compiler::packager::android::package_android_aab(&cfg)?;
-        if let Some(aab) = &res.aab_path {
-            println!("Packaged AAB: {} (signed: {})", aab.display(), res.signed);
-        } else {
-            println!(
-                "Staged AAB base module: {}",
-                res.staging_dir.display()
-            );
-        }
-        for note in &res.notes {
-            println!("note: {}", note);
-        }
+    let summary = if is_aab {
+        u_compiler::packager::android::package_android_aab_with_options(&cfg, &build_opts)?
     } else {
-        let apk = u_compiler::packager::android::package_android_apk(&cfg)?;
+        u_compiler::packager::android::package_android_apk_with_options(&cfg, &build_opts)?
+    };
+    if is_aab {
+        if let Some(aab) = &summary.artifact_path {
+            println!("Packaged AAB: {} (signed: {})", aab.display(), summary.signed);
+        } else if let Some(staging) = &summary.staging_dir {
+            println!("Staged AAB base module: {}", staging.display());
+        }
+    } else if let Some(apk) = &summary.artifact_path {
         println!("Packaged: {}", apk.display());
+    }
+    if !summary.plugins_loaded.is_empty() {
+        println!("Plugins loaded: {}", summary.plugins_loaded.join(", "));
+    }
+    if summary.permissions_merged > 0 {
+        println!("Permissions/features merged: {}", summary.permissions_merged);
+    }
+    if summary.java_sources_staged > 0 {
+        println!("Plugin Java sources staged: {}", summary.java_sources_staged);
+    }
+    if let Some(wasm) = &summary.wasm_output {
+        println!("WASM asset built: {}", wasm.display());
+    }
+    if !summary.native_sos.is_empty() {
+        println!("Native .so built: {} ABI(s)", summary.native_sos.len());
+    }
+    for note in &summary.notes {
+        println!("note: {}", note);
     }
     Ok(ExitCode::SUCCESS)
 }

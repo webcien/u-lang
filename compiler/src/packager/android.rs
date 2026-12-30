@@ -2,11 +2,12 @@
 
 use super::doctor;
 use crate::ai_assistant::sanitize_child_command;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::str::FromStr;
 
 const DEFAULT_DEBUG_DNAME: &str = "CN=U-Lang Debug,O=U-Lang,C=US";
 
@@ -37,6 +38,58 @@ pub enum AndroidUlMode {
     None,
     Wasm,
     NativeSo,
+}
+
+impl AndroidUlMode {
+    /// Parse an Android U-Lang build mode (`none`, `wasm`, or `native-so`, case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "wasm" => Ok(Self::Wasm),
+            "native-so" => Ok(Self::NativeSo),
+            other => Err(format!(
+                "Invalid Android U-Lang mode '{other}'. Expected one of: none, wasm, native-so"
+            )),
+        }
+    }
+}
+
+impl FromStr for AndroidUlMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Options for single-command Android build orchestration (`.ul` compilation,
+/// plugin manifest loading/staging, and non-destructive manifest merging).
+#[derive(Debug, Clone, Default)]
+pub struct AndroidBuildOptions {
+    pub ul_mode: AndroidUlMode,
+    pub entry_ul: Option<PathBuf>,
+    pub wasm_out: Option<PathBuf>,
+    pub heap_bytes: Option<usize>,
+    pub abis: Vec<String>,
+    pub min_sdk: u32,
+    pub release: bool,
+    pub permissions: Vec<String>,
+    pub features: Vec<String>,
+    pub plugin_paths: Vec<PathBuf>,
+}
+
+/// Summary returned by orchestrated Android APK/AAB packaging.
+#[derive(Debug, Clone)]
+pub struct AndroidOrchestrationSummary {
+    pub artifact_path: Option<PathBuf>,
+    pub staging_dir: Option<PathBuf>,
+    pub signed: bool,
+    pub plugins_loaded: Vec<String>,
+    pub permissions_merged: usize,
+    pub java_sources_staged: usize,
+    pub wasm_output: Option<PathBuf>,
+    pub native_sos: Vec<PathBuf>,
+    pub notes: Vec<String>,
 }
 
 fn require_java_bin() -> Result<(PathBuf, PathBuf), String> {
@@ -1071,6 +1124,291 @@ pub fn keystore_info(ks_path: &Path, store_pass: &str) -> Result<String, String>
     run_step_with_secrets(&mut cmd, "keytool -list -v", &[store_pass])
 }
 
+const DEFAULT_ANDROID_MIN_SDK: u32 = 24;
+const DEFAULT_ANDROID_ABIS: &[&str] = &["arm64-v8a", "armeabi-v7a", "x86_64"];
+
+fn validate_safe_relative_path(label: &str, path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{label} path must not be empty"));
+    }
+    if path.is_absolute() {
+        return Err(format!(
+            "{label} path '{}' must be relative, not absolute",
+            path.display()
+        ));
+    }
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "{label} path '{}' must be relative, not drive-qualified",
+            path.display()
+        ));
+    }
+    for segment in raw.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(format!(
+                "{label} path '{}' must not contain parent-directory traversal ('..')",
+                path.display()
+            ));
+        }
+    }
+    for comp in path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(format!(
+                "{label} path '{}' is not a safe relative path",
+                path.display()
+            ));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+struct PreparedAndroidBuild {
+    manifest_override: Option<PathBuf>,
+    extra_java_dirs: Vec<PathBuf>,
+    extra_native_so_entries: Vec<(String, PathBuf)>,
+    plugins_loaded: Vec<String>,
+    permissions_merged: usize,
+    java_sources_staged: usize,
+    wasm_output: Option<PathBuf>,
+    native_sos: Vec<PathBuf>,
+    notes: Vec<String>,
+}
+
+fn resolve_entry_ul(app_dir: &Path, entry_ul: Option<&Path>) -> Result<PathBuf, String> {
+    let resolved = match entry_ul {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => app_dir.join(p),
+        None => app_dir.join("src").join("main.ul"),
+    };
+    if !resolved.is_file() {
+        return Err(format!("Entry .ul file not found: {}", resolved.display()));
+    }
+    Ok(resolved)
+}
+
+fn prepare_android_plugins_and_ul(
+    app_dir: &Path,
+    build_dir: &Path,
+    opts: &AndroidBuildOptions,
+) -> Result<PreparedAndroidBuild, String> {
+    fs::create_dir_all(build_dir).map_err(|e| {
+        format!(
+            "Failed to create build directory {}: {e}",
+            build_dir.display()
+        )
+    })?;
+
+    let mut loaded_entries: Vec<(super::plugin::PluginManifest, PathBuf)> = Vec::new();
+    let mut plugins_loaded: Vec<String> = Vec::new();
+
+    for raw_path in &opts.plugin_paths {
+        let resolved = if raw_path.is_absolute() {
+            raw_path.clone()
+        } else {
+            app_dir.join(raw_path)
+        };
+        let (manifest_path, base_dir) = if resolved.is_dir() {
+            (resolved.join("ul-plugin.toml"), resolved)
+        } else {
+            let parent = resolved
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (resolved, parent)
+        };
+        let manifest = super::plugin::PluginManifest::load(&manifest_path)?;
+        plugins_loaded.push(manifest.plugin.name.clone());
+        loaded_entries.push((manifest, base_dir));
+    }
+
+    let manifests_only: Vec<super::plugin::PluginManifest> =
+        loaded_entries.iter().map(|(m, _)| m.clone()).collect();
+    let merged = super::plugin::merge_android_plugins(&manifests_only)?;
+
+    let mut notes = Vec::new();
+    let mut extra_java_dirs = Vec::new();
+    let mut java_sources_staged = 0usize;
+
+    let plugin_src_root = build_dir.join("plugin_src");
+    for (manifest, base_dir) in &loaded_entries {
+        let Some(ref android_cfg) = manifest.android else {
+            continue;
+        };
+        let base_canon = fs::canonicalize(base_dir).ok();
+        for rel_str in &android_cfg.java_sources {
+            let rel_path = validate_safe_relative_path(
+                &format!("plugin '{}' java_sources", manifest.plugin.name),
+                Path::new(rel_str),
+            )?;
+            let src_file = base_dir.join(&rel_path);
+            if !src_file.is_file() {
+                return Err(format!(
+                    "Plugin '{}' Java source not found: {}",
+                    manifest.plugin.name,
+                    src_file.display()
+                ));
+            }
+            if let (Some(ref b_canon), Ok(s_canon)) = (&base_canon, fs::canonicalize(&src_file)) {
+                if !s_canon.starts_with(b_canon) {
+                    return Err(format!(
+                        "Plugin '{}' Java source escapes plugin directory: {}",
+                        manifest.plugin.name,
+                        src_file.display()
+                    ));
+                }
+            }
+            let dst_file = plugin_src_root.join(&manifest.plugin.name).join(&rel_path);
+            if let Some(parent) = dst_file.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create plugin Java staging dir {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            fs::copy(&src_file, &dst_file).map_err(|e| {
+                format!(
+                    "Failed to stage plugin Java source {} to {}: {e}",
+                    src_file.display(),
+                    dst_file.display()
+                )
+            })?;
+            java_sources_staged += 1;
+        }
+    }
+    if java_sources_staged > 0 {
+        extra_java_dirs.push(plugin_src_root);
+    }
+
+    if !merged.kotlin_sources.is_empty() {
+        notes.push(format!(
+            "CLI SDK mode compiles Java sources only; {} Kotlin source file(s) skipped (use the Gradle template for Kotlin compilation).",
+            merged.kotlin_sources.len()
+        ));
+    }
+    if !merged.maven_deps.is_empty() {
+        notes.push(format!(
+            "CLI SDK mode does not resolve Maven dependencies; {} dependency coordinate(s) skipped (use the Gradle template for Maven deps).",
+            merged.maven_deps.len()
+        ));
+    }
+    if !merged.proguard_rules.is_empty() {
+        notes.push(format!(
+            "CLI SDK mode does not apply ProGuard/R8 rules; {} rule file(s) skipped (use the Gradle template for ProGuard).",
+            merged.proguard_rules.len()
+        ));
+    }
+    if !merged.manifest_snippets.is_empty() {
+        notes.push(format!(
+            "CLI SDK mode merges permissions and features only; {} raw manifest snippet(s) skipped (use the Gradle template or AndroidManifest.xml).",
+            merged.manifest_snippets.len()
+        ));
+    }
+
+    let mut effective_min_sdk = if opts.min_sdk == 0 {
+        DEFAULT_ANDROID_MIN_SDK
+    } else {
+        opts.min_sdk
+    };
+    if let Some(plugin_min_sdk) = merged.min_sdk {
+        if plugin_min_sdk > effective_min_sdk {
+            notes.push(format!(
+                "Plugin min_sdk ({plugin_min_sdk}) exceeds requested min_sdk ({effective_min_sdk}); using API {plugin_min_sdk} for native compilation."
+            ));
+            effective_min_sdk = plugin_min_sdk;
+        }
+    }
+
+    let mut all_permissions = opts.permissions.clone();
+    all_permissions.extend(merged.permissions.iter().cloned());
+    let mut all_features = opts.features.clone();
+    all_features.extend(merged.features.iter().cloned());
+
+    let mut manifest_override = None;
+    let mut permissions_merged = 0usize;
+    if !all_permissions.is_empty() || !all_features.is_empty() {
+        let src_manifest = app_dir.join("AndroidManifest.xml");
+        let manifest_xml = fs::read_to_string(&src_manifest).map_err(|e| {
+            format!(
+                "Failed to read manifest {}: {e}",
+                src_manifest.display()
+            )
+        })?;
+        let (updated_xml, added_count) =
+            merge_manifest_inner(&manifest_xml, &all_permissions, &all_features)?;
+        let merged_manifest = build_dir.join("AndroidManifest.merged.xml");
+        fs::write(&merged_manifest, updated_xml).map_err(|e| {
+            format!(
+                "Failed to write merged manifest {}: {e}",
+                merged_manifest.display()
+            )
+        })?;
+        permissions_merged = added_count;
+        manifest_override = Some(merged_manifest);
+    }
+
+    let mut wasm_output = None;
+    let mut native_sos = Vec::new();
+    let mut extra_native_so_entries = Vec::new();
+
+    match opts.ul_mode {
+        AndroidUlMode::None => {}
+        AndroidUlMode::Wasm => {
+            let entry_ul = resolve_entry_ul(app_dir, opts.entry_ul.as_deref())?;
+            let wasm_rel = match opts.wasm_out.as_deref() {
+                Some(p) => validate_safe_relative_path("wasm_out", p)?,
+                None => PathBuf::from("assets").join("app.wasm"),
+            };
+            let out_wasm = app_dir.join(&wasm_rel);
+            let built = build_android_wasm_asset(
+                &entry_ul,
+                &out_wasm,
+                opts.release,
+                opts.heap_bytes,
+            )?;
+            wasm_output = Some(built);
+        }
+        AndroidUlMode::NativeSo => {
+            let entry_ul = resolve_entry_ul(app_dir, opts.entry_ul.as_deref())?;
+            let abi_refs: Vec<&str> = if opts.abis.is_empty() {
+                DEFAULT_ANDROID_ABIS.to_vec()
+            } else {
+                opts.abis.iter().map(String::as_str).collect()
+            };
+            let native_libs_dir = build_dir.join("native_libs");
+            let built_sos = build_android_native_so(
+                &entry_ul,
+                &native_libs_dir,
+                &abi_refs,
+                effective_min_sdk,
+                opts.release,
+            )?;
+            for (abi, so_path) in abi_refs.iter().zip(built_sos.iter()) {
+                extra_native_so_entries.push((format!("lib/{abi}/libuapp.so"), so_path.clone()));
+            }
+            native_sos = built_sos;
+        }
+    }
+
+    Ok(PreparedAndroidBuild {
+        manifest_override,
+        extra_java_dirs,
+        extra_native_so_entries,
+        plugins_loaded,
+        permissions_merged,
+        java_sources_staged,
+        wasm_output,
+        native_sos,
+        notes,
+    })
+}
+
 struct AndroidBuildArtifacts {
     java_home: PathBuf,
     java_bin: PathBuf,
@@ -1078,12 +1416,14 @@ struct AndroidBuildArtifacts {
     build_dir: PathBuf,
     linked_apk: PathBuf,
     dex_dir: PathBuf,
+    prepared: PreparedAndroidBuild,
 }
 
 fn build_linked_and_dex(
     app_dir: &Path,
     proto_format: bool,
     extra_build_tools: &[&str],
+    opts: &AndroidBuildOptions,
 ) -> Result<AndroidBuildArtifacts, String> {
     let res_dir = app_dir.join("res");
     let manifest_path = app_dir.join("AndroidManifest.xml");
@@ -1145,6 +1485,14 @@ fn build_linked_and_dex(
             .map_err(|e| format!("Failed to create directory {}: {e}", dir.display()))?;
     }
 
+    // Prepare plugins, non-destructive merged manifest, and optional .ul build
+    // AFTER cleaning build_dir so staged artifacts are preserved.
+    let prepared = prepare_android_plugins_and_ul(app_dir, &build_dir, opts)?;
+    let effective_manifest = prepared
+        .manifest_override
+        .as_deref()
+        .unwrap_or(&manifest_path);
+
     let resources_zip = res_compiled_dir.join("resources.zip");
     let linked_apk = if proto_format {
         build_dir.join("proto.apk")
@@ -1172,7 +1520,7 @@ fn build_linked_and_dex(
         .arg("-I")
         .arg(&android_jar)
         .arg("--manifest")
-        .arg(&manifest_path)
+        .arg(effective_manifest)
         .arg("--java")
         .arg(&gen_dir);
     if assets_dir.is_dir() {
@@ -1192,6 +1540,9 @@ fn build_linked_and_dex(
     let mut java_files = Vec::new();
     collect_files_with_ext(&gen_dir, "java", &mut java_files)?;
     collect_files_with_ext(&src_dir, "java", &mut java_files)?;
+    for extra_dir in &prepared.extra_java_dirs {
+        collect_files_with_ext(extra_dir, "java", &mut java_files)?;
+    }
     java_files.sort();
     if java_files.is_empty() {
         return Err(format!(
@@ -1249,11 +1600,29 @@ fn build_linked_and_dex(
         build_dir,
         linked_apk,
         dex_dir,
+        prepared,
     })
 }
 
-pub fn package_android_apk(cfg: &AndroidPackageConfig) -> Result<PathBuf, String> {
-    let artifacts = build_linked_and_dex(&cfg.app_dir, false, &["zipalign", "apksigner"])?;
+fn merge_native_so_entries(
+    app_dir: &Path,
+    extra: &[(String, PathBuf)],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (rel, path) in collect_native_so_entries(app_dir)? {
+        map.insert(rel, path);
+    }
+    for (rel, path) in extra {
+        map.insert(rel.clone(), path.clone());
+    }
+    Ok(map.into_iter().collect())
+}
+
+pub fn package_android_apk_with_options(
+    cfg: &AndroidPackageConfig,
+    opts: &AndroidBuildOptions,
+) -> Result<AndroidOrchestrationSummary, String> {
+    let artifacts = build_linked_and_dex(&cfg.app_dir, false, &["zipalign", "apksigner"], opts)?;
     let (build_tools, _) = require_android_toolchain()?;
     let zipalign = build_tools.join(doctor::exe_name("zipalign"));
     let apksigner = build_tools.join(doctor::script_name("apksigner"));
@@ -1270,16 +1639,39 @@ pub fn package_android_apk(cfg: &AndroidPackageConfig) -> Result<PathBuf, String
         .arg("classes.dex");
     run_step(&mut jar_cmd, "jar uf")?;
 
-    // 5b. Add native lib/<abi>/*.so libraries if present under app_dir/lib/
-    let native_sos = collect_native_so_entries(&cfg.app_dir)?;
+    // 5b. Add native lib/<abi>/*.so libraries from app_dir/lib/ and compiled .ul outputs.
+    let native_sos = merge_native_so_entries(&cfg.app_dir, &artifacts.prepared.extra_native_so_entries)?;
     if !native_sos.is_empty() {
         let mut so_cmd = Command::new(&artifacts.jar);
         so_cmd
             .env("JAVA_HOME", &artifacts.java_home)
             .arg("uf")
             .arg(&artifacts.linked_apk);
-        for (rel_path, _) in &native_sos {
-            so_cmd.arg("-C").arg(&cfg.app_dir).arg(rel_path);
+        if artifacts.prepared.extra_native_so_entries.is_empty() {
+            for (rel_path, _) in &native_sos {
+                so_cmd.arg("-C").arg(&cfg.app_dir).arg(rel_path);
+            }
+        } else {
+            let apk_libs_root = artifacts.build_dir.join("apk_libs");
+            for (rel_path, src_path) in &native_sos {
+                let dst_path = apk_libs_root.join(rel_path);
+                if let Some(parent) = dst_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "Failed to create APK native lib staging directory {}: {e}",
+                            parent.display()
+                        )
+                    })?;
+                }
+                fs::copy(src_path, &dst_path).map_err(|e| {
+                    format!(
+                        "Failed to stage native library {} to {}: {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )
+                })?;
+                so_cmd.arg("-C").arg(&apk_libs_root).arg(rel_path);
+            }
         }
         run_step(&mut so_cmd, "jar uf lib/*.so")?;
     }
@@ -1342,10 +1734,28 @@ pub fn package_android_apk(cfg: &AndroidPackageConfig) -> Result<PathBuf, String
         &[cfg.store_pass.as_str(), key_pass],
     )?;
 
-    Ok(cfg.out_apk.clone())
+    Ok(AndroidOrchestrationSummary {
+        artifact_path: Some(cfg.out_apk.clone()),
+        staging_dir: None,
+        signed: true,
+        plugins_loaded: artifacts.prepared.plugins_loaded,
+        permissions_merged: artifacts.prepared.permissions_merged,
+        java_sources_staged: artifacts.prepared.java_sources_staged,
+        wasm_output: artifacts.prepared.wasm_output,
+        native_sos: artifacts.prepared.native_sos,
+        notes: artifacts.prepared.notes,
+    })
 }
 
-pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabResult, String> {
+pub fn package_android_apk(cfg: &AndroidPackageConfig) -> Result<PathBuf, String> {
+    let summary = package_android_apk_with_options(cfg, &AndroidBuildOptions::default())?;
+    Ok(summary.artifact_path.unwrap_or_else(|| cfg.out_apk.clone()))
+}
+
+pub fn package_android_aab_with_options(
+    config: &AndroidPackageConfig,
+    opts: &AndroidBuildOptions,
+) -> Result<AndroidOrchestrationSummary, String> {
     let out_aab = {
         let is_aab = config
             .out_apk
@@ -1371,7 +1781,7 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
         .to_string();
 
     let bundletool = find_bundletool();
-    let artifacts = build_linked_and_dex(&config.app_dir, true, &[])?;
+    let artifacts = build_linked_and_dex(&config.app_dir, true, &[], opts)?;
 
     fs::create_dir_all(&out_parent).map_err(|e| {
         format!(
@@ -1464,7 +1874,7 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
         copy_dir_recursive(&proto_assets, &base_dir.join("assets"), &mut ignored_copies)?;
         top_entries.push("assets");
     }
-    let native_sos = collect_native_so_entries(&config.app_dir)?;
+    let native_sos = merge_native_so_entries(&config.app_dir, &artifacts.prepared.extra_native_so_entries)?;
     if !native_sos.is_empty() {
         for (rel_path, src_path) in &native_sos {
             let dst_path = base_dir.join(rel_path);
@@ -1503,6 +1913,8 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
         .args(&top_entries);
     run_step(&mut zip_cmd, "jar cMf base.zip")?;
 
+    let mut notes = artifacts.prepared.notes;
+
     let Some(bt_path) = bundletool else {
         let staging_dir = out_parent.join(format!("{out_stem}-aab-base"));
         if staging_dir.exists() {
@@ -1526,7 +1938,7 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
         } else {
             config.key_alias.as_str()
         };
-        let notes = vec![
+        notes.extend([
             "bundletool not found (set BUNDLETOOL_JAR or add bundletool to PATH).".to_string(),
             format!(
                 "Staged AAB base module at {} and archive at {}.",
@@ -1546,12 +1958,17 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
                 out_aab.display(),
                 key_alias
             ),
-        ];
+        ]);
 
-        return Ok(AndroidAabResult {
-            aab_path: None,
-            staging_dir,
+        return Ok(AndroidOrchestrationSummary {
+            artifact_path: None,
+            staging_dir: Some(staging_dir),
             signed: false,
+            plugins_loaded: artifacts.prepared.plugins_loaded,
+            permissions_merged: artifacts.prepared.permissions_merged,
+            java_sources_staged: artifacts.prepared.java_sources_staged,
+            wasm_output: artifacts.prepared.wasm_output,
+            native_sos: artifacts.prepared.native_sos,
             notes,
         });
     };
@@ -1630,18 +2047,33 @@ pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabRe
         &[config.store_pass.as_str(), key_pass],
     )?;
 
-    let notes = vec![format!(
+    notes.push(format!(
         "Built and signed AAB using {} and jarsigner.",
         bt_path.display()
-    )];
+    ));
     let _ = fs::remove_file(&base_zip);
     let _ = fs::remove_dir_all(&base_dir);
 
-    Ok(AndroidAabResult {
-        aab_path: Some(out_aab),
-        staging_dir: base_dir,
+    Ok(AndroidOrchestrationSummary {
+        artifact_path: Some(out_aab),
+        staging_dir: Some(base_dir),
         signed: true,
+        plugins_loaded: artifacts.prepared.plugins_loaded,
+        permissions_merged: artifacts.prepared.permissions_merged,
+        java_sources_staged: artifacts.prepared.java_sources_staged,
+        wasm_output: artifacts.prepared.wasm_output,
+        native_sos: artifacts.prepared.native_sos,
         notes,
+    })
+}
+
+pub fn package_android_aab(config: &AndroidPackageConfig) -> Result<AndroidAabResult, String> {
+    let summary = package_android_aab_with_options(config, &AndroidBuildOptions::default())?;
+    Ok(AndroidAabResult {
+        aab_path: summary.artifact_path,
+        staging_dir: summary.staging_dir.unwrap_or_default(),
+        signed: summary.signed,
+        notes: summary.notes,
     })
 }
 
@@ -1979,5 +2411,126 @@ mod tests {
                 "lib/x86_64/libuapp.so",
             ]
         );
+    }
+
+    #[test]
+    fn android_ul_mode_parse_valid_and_invalid() {
+        assert_eq!(AndroidUlMode::parse("none").unwrap(), AndroidUlMode::None);
+        assert_eq!(AndroidUlMode::parse("NONE").unwrap(), AndroidUlMode::None);
+        assert_eq!(AndroidUlMode::parse("  Wasm ").unwrap(), AndroidUlMode::Wasm);
+        assert_eq!(
+            AndroidUlMode::parse("native-so").unwrap(),
+            AndroidUlMode::NativeSo
+        );
+        assert_eq!(
+            AndroidUlMode::parse("Native-SO").unwrap(),
+            AndroidUlMode::NativeSo
+        );
+        assert_eq!(
+            "native-so".parse::<AndroidUlMode>().unwrap(),
+            AndroidUlMode::NativeSo
+        );
+        assert!(AndroidUlMode::parse("").is_err());
+        assert!(AndroidUlMode::parse("native_so").is_err());
+        assert!(AndroidUlMode::parse("apk").is_err());
+    }
+
+    #[test]
+    fn prepare_plugins_merges_manifest_and_stages_java_non_destructively() {
+        let tmp = TempDirGuard::new("prepare_plugins");
+        let app_dir = tmp.path().join("app");
+        let src_dir = app_dir.join("src");
+        let build_dir = app_dir.join("build");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let manifest_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.ulang.demo"
+    android:versionCode="1">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Demo" />
+</manifest>
+"#;
+        let manifest_path = app_dir.join("AndroidManifest.xml");
+        fs::write(&manifest_path, manifest_xml).unwrap();
+        let main_java = src_dir.join("MainActivity.java");
+        fs::write(&main_java, "class MainActivity {}\n").unwrap();
+
+        let plugin_dir = app_dir.join("plugins/nfc");
+        fs::create_dir_all(plugin_dir.join("src")).unwrap();
+        let plugin_toml = r#"
+[plugin]
+name = "ul-nfc"
+version = "0.1.0"
+
+[android]
+min_sdk = 26
+permissions = ["android.permission.NFC", "android.permission.INTERNET"]
+features = ["android.hardware.nfc"]
+java_sources = ["src/NfcBridge.java"]
+kotlin_sources = ["src/NfcHelper.kt"]
+maven_deps = ["androidx.annotation:annotation:1.8.2"]
+proguard_rules = ["consumer-rules.pro"]
+manifest_snippets = ['<meta-data android:name="ul.nfc" android:value="1" />']
+"#;
+        fs::write(plugin_dir.join("ul-plugin.toml"), plugin_toml).unwrap();
+        fs::write(
+            plugin_dir.join("src/NfcBridge.java"),
+            "class NfcBridge {}\n",
+        )
+        .unwrap();
+
+        let opts = AndroidBuildOptions {
+            permissions: vec!["android.permission.VIBRATE".to_string()],
+            features: vec!["android.hardware.usb.host".to_string()],
+            plugin_paths: vec![PathBuf::from("plugins/nfc")],
+            ..AndroidBuildOptions::default()
+        };
+
+        let prepared = prepare_android_plugins_and_ul(&app_dir, &build_dir, &opts).unwrap();
+        assert_eq!(prepared.plugins_loaded, vec!["ul-nfc"]);
+        assert_eq!(prepared.permissions_merged, 4);
+        assert_eq!(prepared.java_sources_staged, 1);
+        assert_eq!(prepared.wasm_output, None);
+        assert!(prepared.native_sos.is_empty());
+
+        // User's original manifest and src/ remain completely untouched.
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest_xml);
+        assert!(!src_dir.join("NfcBridge.java").exists());
+        assert_eq!(
+            fs::read_to_string(&main_java).unwrap(),
+            "class MainActivity {}\n"
+        );
+
+        // Merged manifest written under build/AndroidManifest.merged.xml.
+        let merged_path = build_dir.join("AndroidManifest.merged.xml");
+        assert_eq!(prepared.manifest_override.as_deref(), Some(merged_path.as_path()));
+        let merged_xml = fs::read_to_string(&merged_path).unwrap();
+        assert!(merged_xml.contains("android.permission.NFC"));
+        assert!(merged_xml.contains("android.permission.VIBRATE"));
+        assert!(merged_xml.contains("android.hardware.nfc"));
+        assert!(merged_xml.contains("android.hardware.usb.host"));
+        assert_eq!(
+            merged_xml
+                .matches("android.permission.INTERNET")
+                .count(),
+            1
+        );
+
+        // Plugin Java source staged under build/plugin_src/<plugin>/<rel_path>.
+        let staged_java = build_dir.join("plugin_src/ul-nfc/src/NfcBridge.java");
+        assert!(staged_java.is_file());
+        assert_eq!(
+            fs::read_to_string(&staged_java).unwrap(),
+            "class NfcBridge {}\n"
+        );
+        assert_eq!(prepared.extra_java_dirs, vec![build_dir.join("plugin_src")]);
+
+        // Honest notes emitted for unsupported CLI SDK features.
+        let joined_notes = prepared.notes.join("\n");
+        assert!(joined_notes.contains("Kotlin"), "notes: {joined_notes}");
+        assert!(joined_notes.contains("Maven"), "notes: {joined_notes}");
+        assert!(joined_notes.contains("ProGuard"), "notes: {joined_notes}");
+        assert!(joined_notes.contains("manifest snippet"), "notes: {joined_notes}");
     }
 }

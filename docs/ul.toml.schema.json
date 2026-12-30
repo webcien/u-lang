@@ -323,6 +323,57 @@
         "alias": {
           "type": "string",
           "description": "Key alias or env:<VAR_NAME> reference."
+        },
+        "ul_mode": {
+          "type": "string",
+          "enum": ["none", "wasm", "native-so"],
+          "description": "U-Lang payload packaging mode for Android builds."
+        },
+        "wasm_out": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative output path for the compiled WASM module (e.g., 'assets/app.wasm')."
+        },
+        "heap_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional WASM heap pool size in bytes."
+        },
+        "abis": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["arm64-v8a", "armeabi-v7a", "x86_64"]
+          },
+          "default": [],
+          "description": "Optional Android ABI list for native-so builds."
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$"
+          },
+          "default": [],
+          "description": "Android manifest uses-permission entries (e.g., 'android.permission.NFC')."
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$"
+          },
+          "default": [],
+          "description": "Android manifest uses-feature entries (e.g., 'android.hardware.nfc')."
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Relative paths to plugin directories containing ul-plugin.toml or direct .toml plugin manifest paths."
         }
       }
     },
