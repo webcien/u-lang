@@ -37,6 +37,8 @@ pub struct CGenerator<'a> {
     current_sm_await_results: HashMap<NodeId, String>,
     current_fn_return: Type,
     current_is_main: bool,
+    source_file: Option<String>,
+    last_emitted_line: usize,
 }
 
 impl<'a> CGenerator<'a> {
@@ -73,7 +75,15 @@ impl<'a> CGenerator<'a> {
             current_sm_await_results: HashMap::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
+            source_file: None,
+            last_emitted_line: 0,
         }
+    }
+
+    /// Opt-in source file path for emitting C99 `#line` debug mapping directives.
+    pub fn with_source_file(mut self, path: impl Into<String>) -> Self {
+        self.source_file = Some(path.into());
+        self
     }
 
     pub fn generate(mut self, program: &Program) -> String {
@@ -314,27 +324,98 @@ static inline U_MAYBE_UNUSED int32_t u_shr_i32(int32_t a, uint32_t b) { return a
 static inline U_MAYBE_UNUSED int64_t u_shr_i64(int64_t a, uint32_t b) { return a >> (b & 63u); }
 
 #ifdef U_CHECK_LEAKS
+typedef struct {
+    size_t size;
+    size_t magic;
+} u_alloc_hdr_t;
+#define U_ALLOC_HDR_SIZE ((sizeof(u_alloc_hdr_t) + 15u) & ~(size_t)15u)
+#define U_ALLOC_HDR_MAGIC ((size_t)0x554C4D45UL)
 #if defined(__GNUC__) || defined(__clang__)
 static volatile int64_t u__live_allocs = 0;
-#define U_ALLOC_INC() ((void)__sync_fetch_and_add(&u__live_allocs, 1))
-#define U_ALLOC_DEC() ((void)__sync_fetch_and_sub(&u__live_allocs, 1))
+static volatile int64_t u__total_allocs = 0;
+static volatile int64_t u__total_frees = 0;
+static volatile int64_t u__peak_live_allocs = 0;
+static volatile int64_t u__live_bytes = 0;
+static volatile int64_t u__peak_live_bytes = 0;
+static inline U_MAYBE_UNUSED void u__record_alloc(size_t sz) {
+    int64_t live = __sync_add_and_fetch(&u__live_allocs, 1);
+    (void)__sync_fetch_and_add(&u__total_allocs, 1);
+    int64_t bytes = __sync_add_and_fetch(&u__live_bytes, (int64_t)sz);
+    int64_t peak = u__peak_live_allocs;
+    while (live > peak && !__sync_bool_compare_and_swap(&u__peak_live_allocs, peak, live)) {
+        peak = u__peak_live_allocs;
+    }
+    int64_t peak_b = u__peak_live_bytes;
+    while (bytes > peak_b && !__sync_bool_compare_and_swap(&u__peak_live_bytes, peak_b, bytes)) {
+        peak_b = u__peak_live_bytes;
+    }
+}
+static inline U_MAYBE_UNUSED void u__record_free(size_t sz) {
+    (void)__sync_fetch_and_sub(&u__live_allocs, 1);
+    (void)__sync_fetch_and_add(&u__total_frees, 1);
+    (void)__sync_fetch_and_sub(&u__live_bytes, (int64_t)sz);
+}
 #else
 static int64_t u__live_allocs = 0;
-#define U_ALLOC_INC() ((void)(u__live_allocs++))
-#define U_ALLOC_DEC() ((void)(u__live_allocs--))
+static int64_t u__total_allocs = 0;
+static int64_t u__total_frees = 0;
+static int64_t u__peak_live_allocs = 0;
+static int64_t u__live_bytes = 0;
+static int64_t u__peak_live_bytes = 0;
+static inline U_MAYBE_UNUSED void u__record_alloc(size_t sz) {
+    u__live_allocs++;
+    u__total_allocs++;
+    u__live_bytes += (int64_t)sz;
+    if (u__live_allocs > u__peak_live_allocs) u__peak_live_allocs = u__live_allocs;
+    if (u__live_bytes > u__peak_live_bytes) u__peak_live_bytes = u__live_bytes;
+}
+static inline U_MAYBE_UNUSED void u__record_free(size_t sz) {
+    u__live_allocs--;
+    u__total_frees++;
+    u__live_bytes -= (int64_t)sz;
+}
 #endif
+#define U_ALLOC_INC() u__record_alloc(0)
+#define U_ALLOC_DEC() u__record_free(0)
 static inline U_MAYBE_UNUSED void* u_alloc(size_t sz) {
-    void* p = malloc(sz ? sz : 1);
-    if (!p) { fprintf(stderr, "u runtime: out of memory\n"); abort(); }
-    U_ALLOC_INC();
-    return p;
+    size_t req = sz ? sz : 1;
+    if (req > (size_t)-1 - U_ALLOC_HDR_SIZE) {
+        fprintf(stderr, "u runtime: allocation size overflow\n");
+        abort();
+    }
+    unsigned char* raw = (unsigned char*)malloc(U_ALLOC_HDR_SIZE + req);
+    if (!raw) { fprintf(stderr, "u runtime: out of memory\n"); abort(); }
+    u_alloc_hdr_t* hdr = (u_alloc_hdr_t*)raw;
+    hdr->size = req;
+    hdr->magic = U_ALLOC_HDR_MAGIC;
+    u__record_alloc(req);
+    return (void*)(raw + U_ALLOC_HDR_SIZE);
 }
 static inline U_MAYBE_UNUSED void u_dealloc(void* p) {
-    if (p) { U_ALLOC_DEC(); free(p); }
+    if (!p) return;
+    unsigned char* raw = ((unsigned char*)p) - U_ALLOC_HDR_SIZE;
+    u_alloc_hdr_t* hdr = (u_alloc_hdr_t*)raw;
+    if (hdr->magic != U_ALLOC_HDR_MAGIC) {
+        fprintf(stderr, "[U_CHECK_LEAKS] U_LEAK_DETECTED: invalid or double free in u_dealloc\n");
+        _Exit(99);
+    }
+    size_t sz = hdr->size;
+    hdr->magic = 0;
+    u__record_free(sz);
+    free(raw);
 }
 static void U_MAYBE_UNUSED u__check_leaks_atexit(void) {
-    if (u__live_allocs != 0) {
-        fprintf(stderr, "U_LEAK_DETECTED: %lld live allocation(s) not freed\n", (long long)u__live_allocs);
+    if (u__live_allocs != 0 || u__live_bytes != 0) {
+        fprintf(
+            stderr,
+            "[U_CHECK_LEAKS] U_LEAK_DETECTED: %lld live allocation(s), %lld live byte(s) not freed (total allocs=%lld, frees=%lld, peak_allocs=%lld, peak_bytes=%lld)\n",
+            (long long)u__live_allocs,
+            (long long)u__live_bytes,
+            (long long)u__total_allocs,
+            (long long)u__total_frees,
+            (long long)u__peak_live_allocs,
+            (long long)u__peak_live_bytes
+        );
         _Exit(99);
     }
 }
@@ -3433,6 +3514,8 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
             let saved_actor_state = std::mem::take(&mut self.current_actor_state);
             self.current_is_main = false;
             self.current_fn_return = cinfo.return_type.clone();
+            self.last_emitted_line = 0;
+            self.emit_line_directive(body.span.line);
 
             let val = self.emit_expr(body);
             self.flush_pre_stmts();
@@ -3515,6 +3598,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
     fn emit_actor_method(&mut self, actor_name: &str, m: &FunctionDecl) {
         self.current_is_main = false;
         self.current_fn_return = m.return_type.clone();
+        self.last_emitted_line = 0;
 
         // 1. Synchronous internal implementation (invoked exclusively by mailbox pump or self-call)
         let impl_sig = self.actor_impl_signature(m, actor_name);
@@ -3672,6 +3756,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         }
         self.current_is_main = owner.is_none() && f.name == "main";
         self.current_fn_return = f.return_type.clone();
+        self.last_emitted_line = 0;
 
         let sig = self.fn_signature(f, owner, is_actor);
         self.emit_line(&format!("{} {{", sig));
@@ -3741,6 +3826,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         // 1. Synchronous worker body function returning `T`
         self.current_is_main = false;
         self.current_fn_return = f.return_type.clone();
+        self.last_emitted_line = 0;
         self.emit_line(&format!(
             "static inline U_MAYBE_UNUSED {} u_async_body_{}({}) {{",
             inner_ret_c, f.name, pstr
@@ -3949,6 +4035,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         self.current_is_main = false;
         self.current_fn_return = f.return_type.clone();
         self.current_in_sm = true;
+        self.last_emitted_line = 0;
 
         self.emit_line(&format!(
             "static U_MAYBE_UNUSED void u_sm_poll_{}(void* __raw) {{",
@@ -4073,6 +4160,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
     // ==================== Statements ====================
 
     fn emit_stmt(&mut self, stmt: &Statement) {
+        self.emit_line_directive(stmt.span.line);
         match &stmt.kind {
             StmtKind::Let { name, value, .. } => {
                 let ty = self
@@ -6048,6 +6136,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 let saved_indent = self.indent;
                 let saved_pre = std::mem::take(&mut self.pre_stmts);
                 self.indent = 1;
+                self.last_emitted_line = 0;
                 for s in stmts {
                     self.emit_stmt(s);
                 }
@@ -6064,6 +6153,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 let block_body = std::mem::replace(&mut self.out, saved_out);
                 self.indent = saved_indent;
                 self.pre_stmts = saved_pre;
+                self.last_emitted_line = 0;
 
                 self.pre_stmts.push("{".to_string());
                 for line in block_body.lines() {
@@ -7180,6 +7270,19 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
 
     fn param_to_c(&self, name: &str, ty: &Type) -> String {
         format!("{} {}", self.type_to_c(ty), name)
+    }
+
+    fn emit_line_directive(&mut self, line: usize) {
+        if line == 0 {
+            return;
+        }
+        if let Some(ref path) = self.source_file {
+            if self.last_emitted_line != line {
+                let escaped = escape_c_string(path);
+                self.out.push_str(&format!("#line {} \"{}\"\n", line, escaped));
+                self.last_emitted_line = line;
+            }
+        }
     }
 
     fn emit_line(&mut self, line: &str) {
@@ -9021,5 +9124,66 @@ mod tests {
         assert!(c_code.contains("U_ACTOR_MBOX_HARD_CAPACITY"));
         assert!(c_code.contains("u__tls_actor_stack"));
         assert!(c_code.contains("u_actor_is_on_current_thread(mbox)"));
+    }
+
+    #[test]
+    fn test_codegen_line_directives_opt_in_and_escaped() {
+        let src = "fn main() {\n    let a: i32 = 1;\n    let b: i32 = 2; let c: i32 = 3;\n    print(a + b + c);\n}\n";
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+
+        // Default (no source file) emits zero `#line` directives.
+        let default_c = CGenerator::new(&tinfo, &plan).generate(&prog);
+        assert!(
+            !default_c.contains("#line "),
+            "default CGenerator must not emit #line directives"
+        );
+
+        // Opt-in `with_source_file` emits escaped `#line` directives and deduplicates same-line stmts.
+        let mapped_c = CGenerator::new(&tinfo, &plan)
+            .with_source_file(r#"C:\proj\my "app".ul"#)
+            .generate(&prog);
+        let expected_path = r#"C:\\proj\\my \"app\".ul"#;
+        assert!(mapped_c.contains(&format!("#line 2 \"{}\"", expected_path)));
+        assert_eq!(
+            mapped_c
+                .matches(&format!("#line 3 \"{}\"", expected_path))
+                .count(),
+            1,
+            "two statements on line 3 must emit only one #line 3 directive:\n{}",
+            mapped_c
+        );
+        assert!(mapped_c.contains(&format!("#line 4 \"{}\"", expected_path)));
+    }
+
+    #[test]
+    fn test_codegen_enhanced_u_check_leaks_runtime() {
+        let src = r#"
+            fn main() {
+                let s = string_from("ok");
+                print(s);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("typedef struct {\n    size_t size;\n    size_t magic;\n} u_alloc_hdr_t;"));
+        assert!(c_code.contains("U_ALLOC_HDR_SIZE"));
+        assert!(c_code.contains("U_ALLOC_HDR_MAGIC"));
+        assert!(c_code.contains("u__live_allocs"));
+        assert!(c_code.contains("u__total_allocs"));
+        assert!(c_code.contains("u__total_frees"));
+        assert!(c_code.contains("u__peak_live_allocs"));
+        assert!(c_code.contains("u__live_bytes"));
+        assert!(c_code.contains("u__peak_live_bytes"));
+        assert!(c_code.contains("u__check_leaks_atexit"));
+        assert!(c_code.contains("[U_CHECK_LEAKS] U_LEAK_DETECTED:"));
+        assert!(c_code.contains("total allocs=%lld, frees=%lld, peak_allocs=%lld, peak_bytes=%lld"));
+        assert!(c_code.contains("_Exit(99);"));
     }
 }

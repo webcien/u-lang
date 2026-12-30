@@ -1025,11 +1025,18 @@ U_UNUSED static inline u_string_t u_str_trim(const u_string_t* s) {
 
 static bool u__io_last_ok = true;
 U_UNUSED static inline bool u_io_last_ok(void) { return u__io_last_ok; }
+/* Actor mailbox timeouts are unsupported on single-threaded freestanding
+ * targets (wasm32-freestanding / bare-metal); always return false instead of
+ * pretending a timed send or call succeeded. */
 U_UNUSED static inline bool u_actor_send_timeout_ms(void* actor, int64_t timeout_ms) {
-    return actor != NULL && timeout_ms >= 0;
+    (void)actor;
+    (void)timeout_ms;
+    return false;
 }
 U_UNUSED static inline bool u_actor_call_timeout_ms(void* actor, int64_t timeout_ms) {
-    return actor != NULL && timeout_ms >= 0;
+    (void)actor;
+    (void)timeout_ms;
+    return false;
 }
 
 U_UNUSED static inline int64_t u_str_parse_i64(const u_string_t* s) {
@@ -4045,7 +4052,41 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 format!("(&({}))", place)
             }
             ExprKind::Spawn { actor_name } => format!("u_spawn_{}()", actor_name),
-            ExprKind::Await(operand) => self.emit_expr(operand),
+            ExprKind::Await(_) => {
+                // Freestanding targets (wasm32-freestanding / bare-metal) have no
+                // async executor or thread pool. Emit a compile-time C #error and a
+                // trap rather than silently evaluating the operand synchronously.
+                // (WasmCGenerator::generate returns String, so compile-time rejection
+                // is surfaced through the emitted C preprocessor directive.)
+                self.pre_stmts.push(
+                    "#error \"async/await is not supported on freestanding targets (wasm32-freestanding / bare-metal)\""
+                        .to_string(),
+                );
+                let res_ty = self
+                    .type_info
+                    .expr_types
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or(Type::Void);
+                if res_ty == Type::Void {
+                    self.pre_stmts.push(
+                        "u_wasm_trap(\"async/await is not supported on freestanding targets\");"
+                            .to_string(),
+                    );
+                    "((void)0)".to_string()
+                } else {
+                    let tmp = self.next_tmp("await_unsupported");
+                    self.pre_stmts
+                        .push(format!("{};", self.param_to_c(&tmp, &res_ty)));
+                    self.pre_stmts
+                        .push(format!("u_memset(&{}, 0, sizeof({}));", tmp, tmp));
+                    self.pre_stmts.push(
+                        "u_wasm_trap(\"async/await is not supported on freestanding targets\");"
+                            .to_string(),
+                    );
+                    tmp
+                }
+            }
             ExprKind::Try(operand) => {
                 let val = self.emit_expr(operand);
                 let early_drops = self
@@ -6354,5 +6395,91 @@ mod tests {
         );
         assert!(c.contains("#define U_CLOSURE_ENV_BYTES 0u"));
         assert!(c.contains("uint64_t env[1u];"));
+    }
+
+    #[test]
+    fn test_wasm_actor_timeouts_return_false_instead_of_stub_true() {
+        let c = compile_wasm_c(
+            r#"
+            actor Worker {
+                var count: i32 = 0;
+                fn ping(&self) -> i32 {
+                    return self.count;
+                }
+            }
+
+            fn main() {
+                let w = spawn Worker;
+                let s = actor_send_timeout(w, 100);
+                let r = actor_call_timeout(w, 100);
+                print(s);
+                print(r);
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(!c.contains("actor != NULL && timeout_ms >= 0"));
+        let send_pos = c
+            .find("u_actor_send_timeout_ms(void* actor, int64_t timeout_ms)")
+            .expect("missing u_actor_send_timeout_ms");
+        let send_end = send_pos + c[send_pos..].find('}').expect("unclosed send fn");
+        let send_body = &c[send_pos..send_end];
+        assert!(send_body.contains("(void)actor;"));
+        assert!(send_body.contains("(void)timeout_ms;"));
+        assert!(send_body.contains("return false;"));
+
+        let call_pos = c
+            .find("u_actor_call_timeout_ms(void* actor, int64_t timeout_ms)")
+            .expect("missing u_actor_call_timeout_ms");
+        let call_end = call_pos + c[call_pos..].find('}').expect("unclosed call fn");
+        let call_body = &c[call_pos..call_end];
+        assert!(call_body.contains("(void)actor;"));
+        assert!(call_body.contains("(void)timeout_ms;"));
+        assert!(call_body.contains("return false;"));
+    }
+
+    #[test]
+    fn test_wasm_await_emits_error_and_trap_for_value_and_void_futures() {
+        let c = compile_wasm_c(
+            r#"
+            async fn compute(x: i32) -> i32 {
+                return x + 1;
+            }
+
+            async fn label() -> String {
+                return string_from("hi");
+            }
+
+            async fn noop() {
+            }
+
+            fn main() {
+                let v = await compute(41);
+                let s = await label();
+                await noop();
+                print(v);
+                print(&s);
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+        let main_pos = c.find("int32_t u_main(void) {").expect("missing u_main");
+        let main_body = &c[main_pos..];
+        let err_count = main_body
+            .matches("#error \"async/await is not supported on freestanding targets (wasm32-freestanding / bare-metal)\"")
+            .count();
+        assert_eq!(err_count, 3);
+        let trap_count = main_body
+            .matches("u_wasm_trap(\"async/await is not supported on freestanding targets\");")
+            .count();
+        assert_eq!(trap_count, 3);
+        assert!(main_body.contains("int32_t __u_await_unsupported_1;"));
+        assert!(main_body.contains("u_memset(&__u_await_unsupported_1, 0, sizeof(__u_await_unsupported_1));"));
+        assert!(main_body.contains("u_string_t __u_await_unsupported_2;"));
+        assert!(main_body.contains("u_memset(&__u_await_unsupported_2, 0, sizeof(__u_await_unsupported_2));"));
+        assert!(main_body.contains("((void)0);"));
+        assert!(!main_body.contains("u_fn_compute("));
+        assert!(!main_body.contains("u_fn_label("));
+        assert!(!main_body.contains("u_fn_noop("));
     }
 }

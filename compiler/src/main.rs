@@ -176,9 +176,9 @@ enum Commands {
         no_default_features: bool,
     },
 
-    /// Discover and run `fn test_*()` unit tests in a `.ul` file (with `-DU_CHECK_LEAKS`)
+    /// Discover and run `fn test_*()` unit tests in a `.ul` file or directory (with `-DU_CHECK_LEAKS`)
     Test {
-        /// Input `.ul` source file (defaults to `ul.toml` lib/bin entry if omitted)
+        /// Input `.ul` source file or directory (defaults to `ul.toml` lib/bin entry if omitted)
         file: Option<PathBuf>,
 
         /// Only run tests whose name contains this substring
@@ -1016,6 +1016,9 @@ fn resolve_test_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
+    if Path::new("tests").is_dir() {
+        return Ok(PathBuf::from("tests"));
+    }
     Err("no test file specified and no 'ul.toml' / src/lib.ul / src/main.ul found".to_string())
 }
 
@@ -1817,14 +1820,92 @@ fn cmd_run(
     Ok(ExitCode::from(code.clamp(0, 255) as u8))
 }
 
-fn cmd_test(
+const TEST_SKIP_DIRS: &[&str] = &["target", ".git", "build", "node_modules"];
+
+fn source_has_test_functions(source: &str) -> bool {
+    if !source.contains("test_") {
+        return false;
+    }
+    let Ok(tokens) = u_compiler::lexer::Lexer::new(source).tokenize() else {
+        return false;
+    };
+    let Ok(program) = u_compiler::parser::Parser::new(tokens).parse() else {
+        return false;
+    };
+    program.declarations.iter().any(|decl| {
+        matches!(
+            decl,
+            u_compiler::ast::Declaration::Function(f)
+                if f.name.starts_with("test_")
+                    && f.params.is_empty()
+                    && f.type_params.is_empty()
+                    && !f.is_async
+                    && f.return_type == u_compiler::ast::Type::Void
+        )
+    })
+}
+
+fn collect_ul_test_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {}", dir.display(), e))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("failed to read entry in '{}': {}", dir.display(), e))?;
+        let path = entry.path();
+        if path.is_dir() {
+            let skip = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| TEST_SKIP_DIRS.contains(&n))
+                .unwrap_or(false);
+            if !skip {
+                collect_ul_test_files(&path, out)?;
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("ul") {
+            let source = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+            if source_has_test_functions(&source) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn discover_ul_test_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if dir.is_file() {
+        return Ok(vec![dir.to_path_buf()]);
+    }
+    if dir.is_dir() {
+        let mut files = Vec::new();
+        collect_ul_test_files(dir, &mut files)?;
+        files.sort();
+        return Ok(files);
+    }
+    Err(format!("test target '{}' does not exist", dir.display()))
+}
+
+struct SingleTestRun {
+    ok: bool,
+    total: usize,
+    passed: usize,
+    failed: usize,
+    error_count: usize,
+    warning_count: usize,
+    compile_failed: bool,
+    payload: serde_json::Value,
+}
+
+fn run_single_test_file(
     file: &Path,
     filter: Option<&str>,
     check_leaks: bool,
     cli_features: &[String],
     no_default_features: bool,
     json_mode: bool,
-) -> Result<ExitCode, String> {
+    capture_output: bool,
+    skip_empty_output: bool,
+) -> Result<SingleTestRun, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
@@ -1851,54 +1932,70 @@ fn cmd_test(
     let (compiled, tests) = match compiled_res {
         Ok(res) => res,
         Err(diags) => {
-            if json_mode {
-                let (error_count, warning_count) = count_diagnostics(&diags);
-                let payload = serde_json::json!({
-                    "ok": false,
-                    "success": false,
-                    "command": "test",
-                    "file": display,
-                    "total": 0,
-                    "passed": 0,
-                    "failed": 0,
-                    "tests": [],
-                    "error_count": error_count,
-                    "warning_count": warning_count,
-                    "diagnostics": diags
-                });
-                print_json(&payload)?;
-            } else {
+            let (error_count, warning_count) = count_diagnostics(&diags);
+            if !json_mode {
                 for d in &diags {
                     eprint!("{}", d.format_with_source(&display, Some(&source)));
                 }
             }
-            return Ok(ExitCode::FAILURE);
-        }
-    };
-
-    if !json_mode {
-        println!("running {} test(s) from {}", tests.len(), display);
-    }
-    if tests.is_empty() {
-        if json_mode {
             let payload = serde_json::json!({
-                "ok": true,
-                "success": true,
+                "ok": false,
+                "success": false,
                 "command": "test",
                 "file": display,
                 "total": 0,
                 "passed": 0,
                 "failed": 0,
                 "tests": [],
-                "error_count": 0,
-                "warning_count": 0,
-                "diagnostics": []
+                "error_count": error_count,
+                "warning_count": warning_count,
+                "diagnostics": diags
             });
-            print_json(&payload)?;
-        } else {
+            return Ok(SingleTestRun {
+                ok: false,
+                total: 0,
+                passed: 0,
+                failed: 0,
+                error_count,
+                warning_count,
+                compile_failed: true,
+                payload,
+            });
+        }
+    };
+
+    if tests.is_empty() {
+        if !json_mode && !skip_empty_output {
+            println!("running 0 test(s) from {}", display);
             println!("test result: ok. 0 passed; 0 failed");
         }
-        return Ok(ExitCode::SUCCESS);
+        let payload = serde_json::json!({
+            "ok": true,
+            "success": true,
+            "command": "test",
+            "file": display,
+            "total": 0,
+            "passed": 0,
+            "failed": 0,
+            "tests": [],
+            "error_count": 0,
+            "warning_count": 0,
+            "diagnostics": []
+        });
+        return Ok(SingleTestRun {
+            ok: true,
+            total: 0,
+            passed: 0,
+            failed: 0,
+            error_count: 0,
+            warning_count: 0,
+            compile_failed: false,
+            payload,
+        });
+    }
+
+    if !json_mode {
+        println!("running {} test(s) from {}", tests.len(), display);
     }
 
     let tmp_dir = create_temp_build_dir()?;
@@ -1935,13 +2032,17 @@ fn cmd_test(
 
     let mut test_cmd = Command::new(&bin_path);
     u_compiler::ai_assistant::sanitize_child_command(&mut test_cmd);
-    if json_mode {
+    if capture_output {
         let output = test_cmd
             .output()
             .map_err(|e| format!("failed to run test harness '{}': {}", bin_path.display(), e))?;
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let stdout_str = String::from_utf8_lossy(&output.stdout);
         let stderr_str = String::from_utf8_lossy(&output.stderr);
+        if !json_mode {
+            print!("{}", stdout_str);
+            eprint!("{}", stderr_str);
+        }
         let ok = output.status.success();
         let mut passed_names: HashSet<String> = HashSet::new();
         for line in stdout_str.lines() {
@@ -1982,23 +2083,192 @@ fn cmd_test(
             "warning_count": 0,
             "diagnostics": []
         });
-        print_json(&payload)?;
-        Ok(if ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
+        Ok(SingleTestRun {
+            ok,
+            total: tests.len(),
+            passed,
+            failed,
+            error_count: 0,
+            warning_count: 0,
+            compile_failed: false,
+            payload,
         })
     } else {
         let status = test_cmd
             .status()
             .map_err(|e| format!("failed to run test harness '{}': {}", bin_path.display(), e))?;
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        if status.success() {
-            Ok(ExitCode::SUCCESS)
+        let ok = status.success();
+        Ok(SingleTestRun {
+            ok,
+            total: tests.len(),
+            passed: if ok { tests.len() } else { 0 },
+            failed: if ok { 0 } else { tests.len() },
+            error_count: 0,
+            warning_count: 0,
+            compile_failed: false,
+            payload: serde_json::Value::Null,
+        })
+    }
+}
+
+fn cmd_test(
+    file: &Path,
+    filter: Option<&str>,
+    check_leaks: bool,
+    cli_features: &[String],
+    no_default_features: bool,
+    json_mode: bool,
+) -> Result<ExitCode, String> {
+    if !file.is_dir() {
+        let res = run_single_test_file(
+            file,
+            filter,
+            check_leaks,
+            cli_features,
+            no_default_features,
+            json_mode,
+            json_mode,
+            false,
+        )?;
+        if json_mode {
+            print_json(&res.payload)?;
+        }
+        return Ok(if res.ok {
+            ExitCode::SUCCESS
         } else {
-            Ok(ExitCode::FAILURE)
+            ExitCode::FAILURE
+        });
+    }
+
+    let discovered = discover_ul_test_files(file)?;
+    let dir_display = file.display().to_string();
+    if discovered.is_empty() {
+        if json_mode {
+            let payload = serde_json::json!({
+                "ok": true,
+                "success": true,
+                "command": "test",
+                "directory": dir_display,
+                "files_run": 0,
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "files": [],
+                "error_count": 0,
+                "warning_count": 0,
+                "diagnostics": []
+            });
+            print_json(&payload)?;
+        } else {
+            println!("running 0 test(s) across 0 file(s) in {}", dir_display);
+            println!("test result: ok. 0 passed; 0 failed; 0 file(s)");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let mut all_ok = true;
+    let mut files_run = 0usize;
+    let mut file_errors = 0usize;
+    let mut total_tests = 0usize;
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+    let mut file_reports: Vec<serde_json::Value> = Vec::new();
+
+    for path in &discovered {
+        let path_display = path.display().to_string();
+        match run_single_test_file(
+            path,
+            filter,
+            check_leaks,
+            cli_features,
+            no_default_features,
+            json_mode,
+            true,
+            true,
+        ) {
+            Ok(res) => {
+                if filter.is_some() && res.total == 0 && !res.compile_failed {
+                    continue;
+                }
+                files_run += 1;
+                total_tests += res.total;
+                total_passed += res.passed;
+                total_failed += res.failed;
+                total_errors += res.error_count;
+                total_warnings += res.warning_count;
+                if !res.ok {
+                    all_ok = false;
+                    if res.compile_failed {
+                        file_errors += 1;
+                    }
+                }
+                if json_mode {
+                    file_reports.push(res.payload);
+                }
+            }
+            Err(msg) => {
+                all_ok = false;
+                files_run += 1;
+                file_errors += 1;
+                total_errors += 1;
+                if json_mode {
+                    file_reports.push(serde_json::json!({
+                        "ok": false,
+                        "success": false,
+                        "command": "test",
+                        "file": path_display,
+                        "total": 0,
+                        "passed": 0,
+                        "failed": 0,
+                        "tests": [],
+                        "error": msg,
+                        "error_count": 1,
+                        "warning_count": 0,
+                        "diagnostics": []
+                    }));
+                } else {
+                    eprintln!("error: {}: {}", path_display, msg);
+                }
+            }
         }
     }
+
+    if json_mode {
+        let payload = serde_json::json!({
+            "ok": all_ok,
+            "success": all_ok,
+            "command": "test",
+            "directory": dir_display,
+            "files_run": files_run,
+            "total": total_tests,
+            "passed": total_passed,
+            "failed": total_failed,
+            "files": file_reports,
+            "error_count": total_errors,
+            "warning_count": total_warnings
+        });
+        print_json(&payload)?;
+    } else if file_errors > 0 {
+        println!(
+            "test result: FAILED. {} passed; {} failed; {} file error(s); {} file(s)",
+            total_passed, total_failed, file_errors, files_run
+        );
+    } else {
+        let status = if all_ok { "ok" } else { "FAILED" };
+        println!(
+            "test result: {}. {} passed; {} failed; {} file(s)",
+            status, total_passed, total_failed, files_run
+        );
+    }
+
+    Ok(if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn cmd_fmt(file: &Path, write: bool, check: bool, json_mode: bool) -> Result<ExitCode, String> {
@@ -3962,9 +4232,10 @@ fn invoke_c_compiler(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_suggested_edits, cpu_flag_for_toolchain, is_freestanding_wasm_target, is_wasi_target,
-        normalize_zig_target_triple, partition_c_flags, partition_non_overlapping_edits,
-        target_meta_from_triple, target_os_from_triple, validate_cpu_flag, SuggestedEdit,
+        apply_suggested_edits, cpu_flag_for_toolchain, discover_ul_test_files,
+        is_freestanding_wasm_target, is_wasi_target, normalize_zig_target_triple,
+        partition_c_flags, partition_non_overlapping_edits, target_meta_from_triple,
+        target_os_from_triple, validate_cpu_flag, SuggestedEdit,
     };
 
     #[test]
@@ -4212,5 +4483,57 @@ mod tests {
         assert_eq!(skipped.len(), 3);
         let updated = apply_suggested_edits(src, &applied).expect("apply non-overlapping edits");
         assert_eq!(updated, "let x = 1;\nfor i in &items {}");
+    }
+
+    #[test]
+    fn test_discover_ul_test_files_recursion_skip_sort_and_passthrough() {
+        let unique = format!(
+            "u_test_discover_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let nested = root.join("nested");
+        let target_dir = root.join("target");
+        let git_dir = root.join(".git");
+        let build_dir = root.join("build");
+        let node_modules_dir = root.join("node_modules");
+
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::create_dir_all(&node_modules_dir).unwrap();
+
+        let file_z = root.join("z_test.ul");
+        let file_a = nested.join("a_test.ul");
+        let file_no_test = root.join("helper.ul");
+        let file_comment_only = root.join("comment_only.ul");
+        let file_target = target_dir.join("ignored_test.ul");
+        let file_git = git_dir.join("ignored_test.ul");
+        let file_build = build_dir.join("ignored_test.ul");
+        let file_nm = node_modules_dir.join("ignored_test.ul");
+
+        std::fs::write(&file_z, "fn test_zeta() {}\n").unwrap();
+        std::fs::write(&file_a, "fn test_alpha() {}\n").unwrap();
+        std::fs::write(&file_no_test, "fn main() {}\nfn test_with_arg(x: i32) {}\n").unwrap();
+        std::fs::write(&file_comment_only, "// fn test_commented() {}\nfn main() {}\n").unwrap();
+        std::fs::write(&file_target, "fn test_target() {}\n").unwrap();
+        std::fs::write(&file_git, "fn test_git() {}\n").unwrap();
+        std::fs::write(&file_build, "fn test_build() {}\n").unwrap();
+        std::fs::write(&file_nm, "fn test_nm() {}\n").unwrap();
+
+        let discovered = discover_ul_test_files(&root).unwrap();
+        let mut expected = vec![file_a.clone(), file_z.clone()];
+        expected.sort();
+        assert_eq!(discovered, expected);
+
+        let passthrough = discover_ul_test_files(&file_no_test).unwrap();
+        assert_eq!(passthrough, vec![file_no_test.clone()]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

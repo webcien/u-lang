@@ -31,3 +31,48 @@ pub fn option_unwrap_or<T>(opt: Option<T>, default: T) -> T {
         Option::None => { return default; }
     }
 }
+
+/// Transforms the inner value of `Some(v)` by applying `f`, leaving `None` unchanged.
+pub fn option_map<T, U>(opt: Option<T>, f: fn(T) -> U) -> Option<U> {
+    match opt {
+        Option::Some(v) => { return Option<U>::Some(f(v)); }
+        Option::None => { return Option<U>::None; }
+    }
+}
+
+/// Calls `f` with the inner value if `opt` is `Some` and returns its result, or returns `None`.
+pub fn option_and_then<T, U>(opt: Option<T>, f: fn(T) -> Option<U>) -> Option<U> {
+    match opt {
+        Option::Some(v) => { return f(v); }
+        Option::None => { return Option<U>::None; }
+    }
+}
+
+/// Returns `opt` if it is `Some`, otherwise returns `fallback`.
+pub fn option_or<T>(opt: Option<T>, fallback: Option<T>) -> Option<T> {
+    match opt {
+        Option::Some(v) => { return Option<T>::Some(v); }
+        Option::None => { return fallback; }
+    }
+}
+
+/// Returns `opt` if it is `Some`, otherwise calls `f()` and returns its result.
+pub fn option_or_else<T>(opt: Option<T>, f: fn() -> Option<T>) -> Option<T> {
+    match opt {
+        Option::Some(v) => { return Option<T>::Some(v); }
+        Option::None => { return f(); }
+    }
+}
+
+/// Returns `opt` if it is `Some(v)` and `pred(v)` returns `true`, otherwise returns `None`.
+pub fn option_filter<T: Copy>(opt: Option<T>, pred: fn(T) -> bool) -> Option<T> {
+    match opt {
+        Option::Some(v) => {
+            if pred(v) {
+                return Option<T>::Some(v);
+            }
+            return Option<T>::None;
+        }
+        Option::None => { return Option<T>::None; }
+    }
+}

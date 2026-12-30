@@ -1,5 +1,7 @@
 // U-Lang Standard Library: Generic Result<T, E>
 
+import std.option;
+
 /// Represents the outcome of a fallible operation as either `Ok(T)` or `Err(E)`.
 pub enum Result<T, E> {
     /// Contains the success value of type `T`.
@@ -29,5 +31,53 @@ pub fn result_unwrap_or<T, E>(res: Result<T, E>, default: T) -> T {
     match res {
         Result::Ok(v) => { return v; }
         Result::Err(_) => { return default; }
+    }
+}
+
+/// Transforms the `Ok` value by applying `f`, leaving `Err` unchanged.
+pub fn result_map<T, E, U>(res: Result<T, E>, f: fn(T) -> U) -> Result<U, E> {
+    match res {
+        Result::Ok(v) => { return Result<U, E>::Ok(f(v)); }
+        Result::Err(e) => { return Result<U, E>::Err(e); }
+    }
+}
+
+/// Transforms the `Err` value by applying `f`, leaving `Ok` unchanged.
+pub fn result_map_err<T, E, F>(res: Result<T, E>, f: fn(E) -> F) -> Result<T, F> {
+    match res {
+        Result::Ok(v) => { return Result<T, F>::Ok(v); }
+        Result::Err(e) => { return Result<T, F>::Err(f(e)); }
+    }
+}
+
+/// Calls `f` with the `Ok` value and returns its result, leaving `Err` unchanged.
+pub fn result_and_then<T, E, U>(res: Result<T, E>, f: fn(T) -> Result<U, E>) -> Result<U, E> {
+    match res {
+        Result::Ok(v) => { return f(v); }
+        Result::Err(e) => { return Result<U, E>::Err(e); }
+    }
+}
+
+/// Returns `res` if it is `Ok`, otherwise returns `fallback`.
+pub fn result_or<T, E>(res: Result<T, E>, fallback: Result<T, E>) -> Result<T, E> {
+    match res {
+        Result::Ok(v) => { return Result<T, E>::Ok(v); }
+        Result::Err(_) => { return fallback; }
+    }
+}
+
+/// Converts `res` into `Option<T>`, returning `Some(v)` for `Ok(v)` and `None` for `Err(_)`.
+pub fn result_ok<T, E>(res: Result<T, E>) -> Option<T> {
+    match res {
+        Result::Ok(v) => { return Option<T>::Some(v); }
+        Result::Err(_) => { return Option<T>::None; }
+    }
+}
+
+/// Converts `res` into `Option<E>`, returning `Some(e)` for `Err(e)` and `None` for `Ok(_)`.
+pub fn result_err<T, E>(res: Result<T, E>) -> Option<E> {
+    match res {
+        Result::Ok(_) => { return Option<E>::None; }
+        Result::Err(e) => { return Option<E>::Some(e); }
     }
 }
