@@ -1,0 +1,758 @@
+// U-Lang Standard Library: Pure-U portable regular expressions (bounded backtracking VM)
+
+import std.option;
+import std.result;
+
+// Bytecode opcodes for the flat NFA backtracking VM.
+const RX_OP_MATCH: i32 = 0;
+const RX_OP_CHAR: i32 = 1;
+const RX_OP_DOT: i32 = 2;
+const RX_OP_CLASS: i32 = 3;
+const RX_OP_SHORT: i32 = 4;
+const RX_OP_ANCHOR_START: i32 = 5;
+const RX_OP_ANCHOR_END: i32 = 6;
+const RX_OP_JUMP: i32 = 7;
+const RX_OP_SPLIT: i32 = 8;
+const RX_OP_GUARD_SET: i32 = 9;
+const RX_OP_GUARD_CHECK: i32 = 10;
+
+// Shorthand character class identifiers.
+const RX_SH_DIGIT: i32 = 0;
+const RX_SH_WORD: i32 = 1;
+const RX_SH_SPACE: i32 = 2;
+const RX_SH_NDIGIT: i32 = 3;
+const RX_SH_NWORD: i32 = 4;
+const RX_SH_NSPACE: i32 = 5;
+
+// Character class item kinds stored in `cls_kind`.
+const RX_CLS_CHAR: i32 = 0;
+const RX_CLS_RANGE: i32 = 1;
+const RX_CLS_SHORT: i32 = 2;
+
+// Backtrack stack frame kinds.
+const RX_FRAME_TRY: i32 = 0;
+const RX_FRAME_UNDO: i32 = 1;
+
+// Resource limits guarding against ReDoS and pathological patterns.
+const RX_MAX_STEPS: i64 = 200000;
+const RX_MAX_DEPTH: i64 = 64;
+
+type RxProgram {
+    ops: Vec<i32>,
+    a: Vec<i64>,
+    b: Vec<i64>,
+    c: Vec<i32>,
+    cls_kind: Vec<i32>,
+    cls_lo: Vec<i32>,
+    cls_hi: Vec<i32>,
+    loop_count: i64,
+}
+
+type RxCursor {
+    pos: i64,
+    len: i64,
+}
+
+fn rx_program_new() -> RxProgram {
+    return RxProgram {
+        ops: vec_new<i32>(),
+        a: vec_new<i64>(),
+        b: vec_new<i64>(),
+        c: vec_new<i32>(),
+        cls_kind: vec_new<i32>(),
+        cls_lo: vec_new<i32>(),
+        cls_hi: vec_new<i32>(),
+        loop_count: 0,
+    };
+}
+
+fn rx_byte(s: &String, i: i64) -> i32 {
+    return str_byte_at(s, i) & 0xFF;
+}
+
+fn rx_emit(prog: &mut RxProgram, op: i32, a: i64, b: i64, c: i32) -> i64 {
+    let idx = prog.ops.len();
+    prog.ops.push(op);
+    prog.a.push(a);
+    prog.b.push(b);
+    prog.c.push(c);
+    return idx;
+}
+
+fn rx_shift_right(prog: &mut RxProgram, insert_at: i64, count: i64) {
+    let old_len = prog.ops.len();
+    var k: i64 = 0;
+    while k < count {
+        prog.ops.push(RX_OP_MATCH);
+        prog.a.push(0);
+        prog.b.push(0);
+        prog.c.push(0);
+        k = k + 1;
+    }
+    var i: i64 = old_len - 1;
+    while i >= insert_at {
+        let op = prog.ops[i];
+        var av = prog.a[i];
+        var bv = prog.b[i];
+        let cv = prog.c[i];
+        if op == RX_OP_JUMP {
+            av = av + count;
+        } else if op == RX_OP_SPLIT {
+            av = av + count;
+            bv = bv + count;
+        } else if op == RX_OP_GUARD_CHECK {
+            bv = bv + count;
+        }
+        let dst = i + count;
+        prog.ops[dst] = op;
+        prog.a[dst] = av;
+        prog.b[dst] = bv;
+        prog.c[dst] = cv;
+        i = i - 1;
+    }
+}
+
+fn rx_write_inst(prog: &mut RxProgram, idx: i64, op: i32, a: i64, b: i64, c: i32) {
+    prog.ops[idx] = op;
+    prog.a[idx] = a;
+    prog.b[idx] = b;
+    prog.c[idx] = c;
+}
+
+fn rx_is_quantifier(b: i32) -> bool {
+    return b == 42 || b == 43 || b == 63;
+}
+
+fn rx_is_digit(b: i32) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn rx_is_word(b: i32) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn rx_is_space(b: i32) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+}
+
+fn rx_match_shorthand(kind: i32, b: i32) -> bool {
+    if kind == RX_SH_DIGIT {
+        return rx_is_digit(b);
+    }
+    if kind == RX_SH_WORD {
+        return rx_is_word(b);
+    }
+    if kind == RX_SH_SPACE {
+        return rx_is_space(b);
+    }
+    if kind == RX_SH_NDIGIT {
+        return !rx_is_digit(b);
+    }
+    if kind == RX_SH_NWORD {
+        return !rx_is_word(b);
+    }
+    if kind == RX_SH_NSPACE {
+        return !rx_is_space(b);
+    }
+    return false;
+}
+
+fn rx_decode_shorthand(esc: i32) -> i32 {
+    if esc == 100 {
+        return RX_SH_DIGIT;
+    }
+    if esc == 119 {
+        return RX_SH_WORD;
+    }
+    if esc == 115 {
+        return RX_SH_SPACE;
+    }
+    if esc == 68 {
+        return RX_SH_NDIGIT;
+    }
+    if esc == 87 {
+        return RX_SH_NWORD;
+    }
+    if esc == 83 {
+        return RX_SH_NSPACE;
+    }
+    return -1;
+}
+
+fn rx_decode_literal_escape(esc: i32) -> i32 {
+    if esc == 46 || esc == 42 || esc == 43 || esc == 63 || esc == 40 || esc == 41 || esc == 91 || esc == 93 || esc == 124 || esc == 94 || esc == 36 || esc == 92 || esc == 45 {
+        return esc;
+    }
+    if esc == 110 {
+        return 10;
+    }
+    if esc == 114 {
+        return 13;
+    }
+    if esc == 116 {
+        return 9;
+    }
+    return -1;
+}
+
+fn rx_parse_escape(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, in_class: bool) -> Result<(i32, i32), String> {
+    // Returns (is_shorthand, value).
+    if cur.pos + 1 >= cur.len {
+        return Result<(i32, i32), String>::Err(string_from("trailing backslash in regex pattern"));
+    }
+    let esc = rx_byte(pat, cur.pos + 1);
+    let sh = rx_decode_shorthand(esc);
+    if sh >= 0 {
+        cur.pos = cur.pos + 2;
+        if !in_class {
+            rx_emit(&mut *prog, RX_OP_SHORT, sh as i64, 0, 0);
+        }
+        return Result<(i32, i32), String>::Ok((1, sh));
+    }
+    let lit = rx_decode_literal_escape(esc);
+    if lit >= 0 {
+        cur.pos = cur.pos + 2;
+        if !in_class {
+            rx_emit(&mut *prog, RX_OP_CHAR, lit as i64, 0, 0);
+        }
+        return Result<(i32, i32), String>::Ok((0, lit));
+    }
+    if in_class {
+        return Result<(i32, i32), String>::Err(string_from("unsupported escape sequence in character class"));
+    }
+    return Result<(i32, i32), String>::Err(string_from("unsupported escape sequence in regex pattern"));
+}
+
+fn rx_parse_class(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram) -> Result<bool, String> {
+    // Consume '['.
+    cur.pos = cur.pos + 1;
+    if cur.pos >= cur.len {
+        return Result<bool, String>::Err(string_from("unterminated character class in regex pattern"));
+    }
+    var negated: i32 = 0;
+    if rx_byte(pat, cur.pos) == 94 {
+        negated = 1;
+        cur.pos = cur.pos + 1;
+        if cur.pos >= cur.len {
+            return Result<bool, String>::Err(string_from("unterminated character class in regex pattern"));
+        }
+    }
+    if rx_byte(pat, cur.pos) == 93 {
+        return Result<bool, String>::Err(string_from("empty character class in regex pattern"));
+    }
+    let cls_start = prog.cls_kind.len();
+    var closed = false;
+    while cur.pos < cur.len && !closed {
+        let ch = rx_byte(pat, cur.pos);
+        if ch == 93 {
+            cur.pos = cur.pos + 1;
+            closed = true;
+        } else {
+            var is_sh: i32 = 0;
+            var lo: i32 = ch;
+            if ch == 92 {
+                let esc_res = rx_parse_escape(pat, &mut *cur, &mut *prog, true)?;
+                is_sh = esc_res.0;
+                lo = esc_res.1;
+            } else {
+                cur.pos = cur.pos + 1;
+            }
+            if is_sh == 1 {
+                prog.cls_kind.push(RX_CLS_SHORT);
+                prog.cls_lo.push(lo);
+                prog.cls_hi.push(0);
+            } else if cur.pos + 1 < cur.len && rx_byte(pat, cur.pos) == 45 && rx_byte(pat, cur.pos + 1) != 93 {
+                cur.pos = cur.pos + 1;
+                let hi_raw = rx_byte(pat, cur.pos);
+                var hi: i32 = hi_raw;
+                if hi_raw == 92 {
+                    let hi_res = rx_parse_escape(pat, &mut *cur, &mut *prog, true)?;
+                    if hi_res.0 == 1 {
+                        return Result<bool, String>::Err(string_from("invalid character range in regex pattern"));
+                    }
+                    hi = hi_res.1;
+                } else {
+                    cur.pos = cur.pos + 1;
+                }
+                if lo > hi {
+                    return Result<bool, String>::Err(string_from("invalid character range in regex pattern"));
+                }
+                prog.cls_kind.push(RX_CLS_RANGE);
+                prog.cls_lo.push(lo);
+                prog.cls_hi.push(hi);
+            } else {
+                prog.cls_kind.push(RX_CLS_CHAR);
+                prog.cls_lo.push(lo);
+                prog.cls_hi.push(lo);
+            }
+        }
+    }
+    if !closed {
+        return Result<bool, String>::Err(string_from("unterminated character class in regex pattern"));
+    }
+    let cls_len = prog.cls_kind.len() - cls_start;
+    rx_emit(&mut *prog, RX_OP_CLASS, cls_start, cls_len, negated);
+    return Result<bool, String>::Ok(true);
+}
+
+fn rx_parse_atom(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: i64) -> Result<(bool, bool), String> {
+    // Returns (is_simple_single_byte, is_anchor).
+    let b = rx_byte(pat, cur.pos);
+    if rx_is_quantifier(b) {
+        return Result<(bool, bool), String>::Err(string_from("quantifier has nothing to repeat"));
+    }
+    if b == 40 {
+        if depth >= RX_MAX_DEPTH {
+            return Result<(bool, bool), String>::Err(string_from("regex nesting depth exceeded"));
+        }
+        cur.pos = cur.pos + 1;
+        let _ = rx_parse_alt(pat, &mut *cur, &mut *prog, depth + 1)?;
+        if cur.pos >= cur.len || rx_byte(pat, cur.pos) != 41 {
+            return Result<(bool, bool), String>::Err(string_from("unclosed '(' in regex pattern"));
+        }
+        cur.pos = cur.pos + 1;
+        return Result<(bool, bool), String>::Ok((false, false));
+    }
+    if b == 91 {
+        let _ = rx_parse_class(pat, &mut *cur, &mut *prog)?;
+        return Result<(bool, bool), String>::Ok((true, false));
+    }
+    if b == 92 {
+        let _ = rx_parse_escape(pat, &mut *cur, &mut *prog, false)?;
+        return Result<(bool, bool), String>::Ok((true, false));
+    }
+    if b == 46 {
+        cur.pos = cur.pos + 1;
+        rx_emit(&mut *prog, RX_OP_DOT, 0, 0, 0);
+        return Result<(bool, bool), String>::Ok((true, false));
+    }
+    if b == 94 {
+        cur.pos = cur.pos + 1;
+        rx_emit(&mut *prog, RX_OP_ANCHOR_START, 0, 0, 0);
+        return Result<(bool, bool), String>::Ok((false, true));
+    }
+    if b == 36 {
+        cur.pos = cur.pos + 1;
+        rx_emit(&mut *prog, RX_OP_ANCHOR_END, 0, 0, 0);
+        return Result<(bool, bool), String>::Ok((false, true));
+    }
+    cur.pos = cur.pos + 1;
+    rx_emit(&mut *prog, RX_OP_CHAR, b as i64, 0, 0);
+    return Result<(bool, bool), String>::Ok((true, false));
+}
+
+fn rx_parse_concat(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: i64) -> Result<bool, String> {
+    var done = false;
+    while cur.pos < cur.len && !done {
+        let b = rx_byte(pat, cur.pos);
+        if b == 124 || b == 41 {
+            done = true;
+        } else {
+            let atom_start = prog.ops.len();
+            let flags = rx_parse_atom(pat, &mut *cur, &mut *prog, depth)?;
+            let is_simple = flags.0;
+            let is_anchor = flags.1;
+            if cur.pos < cur.len {
+                let q = rx_byte(pat, cur.pos);
+                if rx_is_quantifier(q) {
+                    if is_anchor {
+                        return Result<bool, String>::Err(string_from("quantifier has nothing to repeat"));
+                    }
+                    cur.pos = cur.pos + 1;
+                    if cur.pos < cur.len && rx_is_quantifier(rx_byte(pat, cur.pos)) {
+                        return Result<bool, String>::Err(string_from("unexpected quantifier in regex pattern"));
+                    }
+                    if q == 42 {
+                        if is_simple {
+                            rx_shift_right(&mut *prog, atom_start, 1);
+                            rx_write_inst(&mut *prog, atom_start, RX_OP_SPLIT, atom_start + 1, atom_start + 3, 0);
+                            rx_emit(&mut *prog, RX_OP_JUMP, atom_start, 0, 0);
+                        } else {
+                            let slot = prog.loop_count;
+                            prog.loop_count = slot + 1;
+                            rx_shift_right(&mut *prog, atom_start, 2);
+                            rx_write_inst(&mut *prog, atom_start, RX_OP_SPLIT, atom_start + 1, 0, 0);
+                            rx_write_inst(&mut *prog, atom_start + 1, RX_OP_GUARD_SET, slot, 0, 0);
+                            rx_emit(&mut *prog, RX_OP_GUARD_CHECK, slot, atom_start, 0);
+                            prog.b[atom_start] = prog.ops.len();
+                        }
+                    } else if q == 43 {
+                        if is_simple {
+                            rx_emit(&mut *prog, RX_OP_SPLIT, atom_start, atom_start + 2, 0);
+                        } else {
+                            let slot = prog.loop_count;
+                            prog.loop_count = slot + 1;
+                            rx_shift_right(&mut *prog, atom_start, 1);
+                            rx_write_inst(&mut *prog, atom_start, RX_OP_GUARD_SET, slot, 0, 0);
+                            let split_pc = prog.ops.len();
+                            rx_emit(&mut *prog, RX_OP_SPLIT, split_pc + 1, split_pc + 2, 0);
+                            rx_emit(&mut *prog, RX_OP_GUARD_CHECK, slot, atom_start, 0);
+                        }
+                    } else {
+                        rx_shift_right(&mut *prog, atom_start, 1);
+                        let after_pc = prog.ops.len();
+                        rx_write_inst(&mut *prog, atom_start, RX_OP_SPLIT, atom_start + 1, after_pc, 0);
+                    }
+                }
+            }
+        }
+    }
+    return Result<bool, String>::Ok(true);
+}
+
+fn rx_parse_alt(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: i64) -> Result<bool, String> {
+    var end_jmps = vec_new<i64>();
+    var done = false;
+    while !done {
+        let branch_start = prog.ops.len();
+        let _ = rx_parse_concat(pat, &mut *cur, &mut *prog, depth)?;
+        if cur.pos < cur.len && rx_byte(pat, cur.pos) == 124 {
+            rx_shift_right(&mut *prog, branch_start, 1);
+            rx_write_inst(&mut *prog, branch_start, RX_OP_SPLIT, branch_start + 1, 0, 0);
+            let jmp_idx = rx_emit(&mut *prog, RX_OP_JUMP, 0, 0, 0);
+            end_jmps.push(jmp_idx);
+            prog.b[branch_start] = prog.ops.len();
+            cur.pos = cur.pos + 1;
+        } else {
+            done = true;
+        }
+    }
+    let end_pc = prog.ops.len();
+    var i: i64 = 0;
+    while i < end_jmps.len() {
+        let j = end_jmps[i];
+        prog.a[j] = end_pc;
+        i = i + 1;
+    }
+    return Result<bool, String>::Ok(true);
+}
+
+fn rx_compile(pattern: &String, prog: &mut RxProgram) -> Result<bool, String> {
+    var cur = RxCursor { pos: 0, len: string_len(pattern) };
+    let _ = rx_parse_alt(pattern, &mut cur, &mut *prog, 0)?;
+    if cur.pos < cur.len {
+        if rx_byte(pattern, cur.pos) == 41 {
+            return Result<bool, String>::Err(string_from("unmatched ')' in regex pattern"));
+        }
+        return Result<bool, String>::Err(string_from("unexpected character in regex pattern"));
+    }
+    rx_emit(&mut *prog, RX_OP_MATCH, 0, 0, 0);
+    return Result<bool, String>::Ok(true);
+}
+
+fn rx_match_class(prog: &RxProgram, start: i64, count: i64, negated: i32, b: i32) -> bool {
+    var matched = false;
+    var i: i64 = 0;
+    while i < count && !matched {
+        let idx = start + i;
+        let kind = prog.cls_kind[idx];
+        let lo = prog.cls_lo[idx];
+        if kind == RX_CLS_CHAR {
+            if b == lo {
+                matched = true;
+            }
+        } else if kind == RX_CLS_RANGE {
+            let hi = prog.cls_hi[idx];
+            if b >= lo && b <= hi {
+                matched = true;
+            }
+        } else {
+            if rx_match_shorthand(lo, b) {
+                matched = true;
+            }
+        }
+        i = i + 1;
+    }
+    if negated != 0 {
+        return !matched;
+    }
+    return matched;
+}
+
+fn rx_push_frame(bt_kind: &mut Vec<i32>, bt_a: &mut Vec<i64>, bt_b: &mut Vec<i64>, sp: &mut i64, kind: i32, a: i64, b: i64) {
+    let idx = *sp;
+    if idx < bt_kind.len() {
+        bt_kind[idx] = kind;
+        bt_a[idx] = a;
+        bt_b[idx] = b;
+    } else {
+        bt_kind.push(kind);
+        bt_a.push(a);
+        bt_b.push(b);
+    }
+    *sp = idx + 1;
+}
+
+fn rx_match_at(
+prog: &RxProgram,
+text: &String,
+text_len: i64,
+start_pos: i64,
+steps: &mut i64,
+bt_kind: &mut Vec<i32>,
+bt_a: &mut Vec<i64>,
+bt_b: &mut Vec<i64>,
+saved: &mut Vec<i64>,
+) -> Result<i64, String> {
+    var li: i64 = 0;
+    while li < prog.loop_count {
+        saved[li] = -1;
+        li = li + 1;
+    }
+    var sp: i64 = 0;
+    var pc: i64 = 0;
+    var pos: i64 = start_pos;
+    var done = false;
+    while !done {
+        let next_steps = *steps + 1;
+        *steps = next_steps;
+        if next_steps > RX_MAX_STEPS {
+            return Result<i64, String>::Err(string_from("regex step limit exceeded"));
+        }
+        let op = prog.ops[pc];
+        var failed = false;
+        if op == RX_OP_MATCH {
+            return Result<i64, String>::Ok(pos);
+        } else if op == RX_OP_CHAR {
+            if pos < text_len && rx_byte(text, pos) == (prog.a[pc] as i32) {
+                pos = pos + 1;
+                pc = pc + 1;
+            } else {
+                failed = true;
+            }
+        } else if op == RX_OP_DOT {
+            if pos < text_len && rx_byte(text, pos) != 10 {
+                pos = pos + 1;
+                pc = pc + 1;
+            } else {
+                failed = true;
+            }
+        } else if op == RX_OP_CLASS {
+            if pos < text_len && rx_match_class(prog, prog.a[pc], prog.b[pc], prog.c[pc], rx_byte(text, pos)) {
+                pos = pos + 1;
+                pc = pc + 1;
+            } else {
+                failed = true;
+            }
+        } else if op == RX_OP_SHORT {
+            if pos < text_len && rx_match_shorthand(prog.a[pc] as i32, rx_byte(text, pos)) {
+                pos = pos + 1;
+                pc = pc + 1;
+            } else {
+                failed = true;
+            }
+        } else if op == RX_OP_ANCHOR_START {
+            if pos == 0 {
+                pc = pc + 1;
+            } else {
+                failed = true;
+            }
+        } else if op == RX_OP_ANCHOR_END {
+            if pos == text_len {
+                pc = pc + 1;
+            } else {
+                failed = true;
+            }
+        } else if op == RX_OP_JUMP {
+            pc = prog.a[pc];
+        } else if op == RX_OP_SPLIT {
+            rx_push_frame(&mut *bt_kind, &mut *bt_a, &mut *bt_b, &mut sp, RX_FRAME_TRY, prog.b[pc], pos);
+            pc = prog.a[pc];
+        } else if op == RX_OP_GUARD_SET {
+            let slot = prog.a[pc];
+            rx_push_frame(&mut *bt_kind, &mut *bt_a, &mut *bt_b, &mut sp, RX_FRAME_UNDO, slot, saved[slot]);
+            saved[slot] = pos;
+            pc = pc + 1;
+        } else if op == RX_OP_GUARD_CHECK {
+            let slot = prog.a[pc];
+            if pos > saved[slot] {
+                pc = prog.b[pc];
+            } else {
+                failed = true;
+            }
+        } else {
+            failed = true;
+        }
+        if failed {
+            var found_try = false;
+            while sp > 0 && !found_try {
+                sp = sp - 1;
+                let fk = bt_kind[sp];
+                if fk == RX_FRAME_UNDO {
+                    saved[bt_a[sp]] = bt_b[sp];
+                } else {
+                    pc = bt_a[sp];
+                    pos = bt_b[sp];
+                    found_try = true;
+                }
+            }
+            if !found_try {
+                done = true;
+            }
+        }
+    }
+    return Result<i64, String>::Ok(-1);
+}
+
+fn rx_find_from(
+prog: &RxProgram,
+text: &String,
+text_len: i64,
+search_from: i64,
+steps: &mut i64,
+bt_kind: &mut Vec<i32>,
+bt_a: &mut Vec<i64>,
+bt_b: &mut Vec<i64>,
+saved: &mut Vec<i64>,
+) -> Result<Option<(i64, i64)>, String> {
+    var max_start = text_len;
+    if prog.ops.len() > 0 && prog.ops[0] == RX_OP_ANCHOR_START {
+        if search_from > 0 {
+            return Result<Option<(i64, i64)>, String>::Ok(Option<(i64, i64)>::None);
+        }
+        max_start = 0;
+    }
+    var start = search_from;
+    while start <= max_start {
+        let end_pos = rx_match_at(prog, text, text_len, start, &mut *steps, &mut *bt_kind, &mut *bt_a, &mut *bt_b, &mut *saved)?;
+        if end_pos >= 0 {
+            return Result<Option<(i64, i64)>, String>::Ok(Option<(i64, i64)>::Some((start, end_pos)));
+        }
+        start = start + 1;
+    }
+    return Result<Option<(i64, i64)>, String>::Ok(Option<(i64, i64)>::None);
+}
+
+fn rx_make_saved(loop_count: i64) -> Vec<i64> {
+    var saved = vec_new<i64>();
+    var i: i64 = 0;
+    while i < loop_count {
+        saved.push(-1);
+        i = i + 1;
+    }
+    return saved;
+}
+
+fn rx_find_all_compiled(prog: &RxProgram, text: &String) -> Result<Vec<(i64, i64)>, String> {
+    let text_len = string_len(text);
+    var out = vec_new<(i64, i64)>();
+    var bt_kind = vec_new<i32>();
+    var bt_a = vec_new<i64>();
+    var bt_b = vec_new<i64>();
+    var saved = rx_make_saved(prog.loop_count);
+    var steps: i64 = 0;
+    var search_from: i64 = 0;
+    while search_from <= text_len {
+        let found = rx_find_from(prog, text, text_len, search_from, &mut steps, &mut bt_kind, &mut bt_a, &mut bt_b, &mut saved)?;
+        match found {
+            Option::Some(range) => {
+                out.push(range);
+                if range.1 > range.0 {
+                    search_from = range.1;
+                } else {
+                    search_from = range.1 + 1;
+                }
+            }
+            Option::None => {
+                return Result<Vec<(i64, i64)>, String>::Ok(out);
+            }
+        }
+    }
+    return Result<Vec<(i64, i64)>, String>::Ok(out);
+}
+
+/// Returns `Ok(true)` if `pattern` matches anywhere in `text`, or `Err` on invalid pattern or step limit overflow.
+pub fn regex_is_match(pattern: &String, text: &String) -> Result<bool, String> {
+    let found = regex_find(pattern, text)?;
+    match found {
+        Option::Some(_) => { return Result<bool, String>::Ok(true); }
+        Option::None => { return Result<bool, String>::Ok(false); }
+    }
+}
+
+/// Finds the leftmost match of `pattern` in `text`, returning its byte range `Some((start, end))` or `None`.
+pub fn regex_find(pattern: &String, text: &String) -> Result<Option<(i64, i64)>, String> {
+    var prog = rx_program_new();
+    let _ = rx_compile(pattern, &mut prog)?;
+    let text_len = string_len(text);
+    var bt_kind = vec_new<i32>();
+    var bt_a = vec_new<i64>();
+    var bt_b = vec_new<i64>();
+    var saved = rx_make_saved(prog.loop_count);
+    var steps: i64 = 0;
+    return rx_find_from(&prog, text, text_len, 0, &mut steps, &mut bt_kind, &mut bt_a, &mut bt_b, &mut saved);
+}
+
+/// Finds all non-overlapping matches of `pattern` in `text` as byte ranges `(start, end)`.
+pub fn regex_find_all(pattern: &String, text: &String) -> Result<Vec<(i64, i64)>, String> {
+    var prog = rx_program_new();
+    let _ = rx_compile(pattern, &mut prog)?;
+    return rx_find_all_compiled(&prog, text);
+}
+
+/// Replaces the first match of `pattern` in `text` with `replacement`, returning a copy of `text` if absent.
+pub fn regex_replace(pattern: &String, text: &String, replacement: &String) -> Result<String, String> {
+    let text_len = string_len(text);
+    let found = regex_find(pattern, text)?;
+    match found {
+        Option::Some(range) => {
+            let prefix = str_slice(text, 0, range.0);
+            let suffix = str_slice(text, range.1, text_len);
+            let head = string_concat(&prefix, replacement);
+            return Result<String, String>::Ok(string_concat(&head, &suffix));
+        }
+        Option::None => {
+            return Result<String, String>::Ok(str_slice(text, 0, text_len));
+        }
+    }
+}
+
+/// Replaces all non-overlapping matches of `pattern` in `text` with `replacement`.
+pub fn regex_replace_all(pattern: &String, text: &String, replacement: &String) -> Result<String, String> {
+    var prog = rx_program_new();
+    let _ = rx_compile(pattern, &mut prog)?;
+    let matches = rx_find_all_compiled(&prog, text)?;
+    let text_len = string_len(text);
+    if matches.len() == 0 {
+        return Result<String, String>::Ok(str_slice(text, 0, text_len));
+    }
+    var out = string_from("");
+    var cursor: i64 = 0;
+    var i: i64 = 0;
+    while i < matches.len() {
+        let range = matches[i];
+        if range.0 > cursor {
+            let chunk = str_slice(text, cursor, range.0);
+            out = string_concat(&out, &chunk);
+        }
+        out = string_concat(&out, replacement);
+        cursor = range.1;
+        i = i + 1;
+    }
+    if cursor < text_len {
+        let tail = str_slice(text, cursor, text_len);
+        out = string_concat(&out, &tail);
+    }
+    return Result<String, String>::Ok(out);
+}
+
+/// Splits `text` on every non-overlapping match of `pattern`, returning the resulting segments.
+pub fn regex_split(pattern: &String, text: &String) -> Result<Vec<String>, String> {
+    var prog = rx_program_new();
+    let _ = rx_compile(pattern, &mut prog)?;
+    let matches = rx_find_all_compiled(&prog, text)?;
+    let text_len = string_len(text);
+    var out = vec_new<String>();
+    var cursor: i64 = 0;
+    var i: i64 = 0;
+    while i < matches.len() {
+        let range = matches[i];
+        let part = str_slice(text, cursor, range.0);
+        out.push(part);
+        cursor = range.1;
+        i = i + 1;
+    }
+    let tail = str_slice(text, cursor, text_len);
+    out.push(tail);
+    return Result<Vec<String>, String>::Ok(out);
+}

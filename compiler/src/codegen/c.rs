@@ -27,6 +27,8 @@ pub struct CGenerator<'a> {
     uses_actors: bool,
     uses_sys_time: bool,
     uses_net: bool,
+    uses_fs_os: bool,
+    uses_crypto_rand: bool,
     uses_gui: bool,
     uses_gui_state: bool,
     pre_stmts: Vec<String>,
@@ -67,6 +69,8 @@ impl<'a> CGenerator<'a> {
             uses_actors: false,
             uses_sys_time: false,
             uses_net: false,
+            uses_fs_os: false,
+            uses_crypto_rand: false,
             uses_gui: false,
             uses_gui_state: false,
             pre_stmts: Vec::new(),
@@ -103,6 +107,8 @@ impl<'a> CGenerator<'a> {
             .any(|d| matches!(d, Declaration::Actor(_)));
         self.uses_sys_time = program_uses_time(program);
         self.uses_net = program_uses_net(program);
+        self.uses_fs_os = program_uses_fs_os(program);
+        self.uses_crypto_rand = program_uses_crypto_rand(program);
         self.uses_gui = program
             .declarations
             .iter()
@@ -923,6 +929,33 @@ static inline U_MAYBE_UNUSED bool u_fs_write_raw(const u_string_t* path, const u
     return true;
 }
 
+static inline U_MAYBE_UNUSED bool u_fs_append_raw(const u_string_t* path, const u_string_t* content) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data || !content) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    FILE* f = fopen(path->data, "ab");
+    if (!f) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    size_t written = (content->len > 0 && content->data) ? fwrite(content->data, 1, content->len, f) : 0;
+    int write_err = (written != content->len) ? (errno ? errno : EIO) : 0;
+    errno = 0;
+    int rc = fclose(f);
+    int close_err = (rc != 0) ? (errno ? errno : EIO) : 0;
+    if (write_err || close_err) {
+        u__io_last_errno = (int32_t)(write_err ? write_err : close_err);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+
 static inline U_MAYBE_UNUSED bool u_fs_exists(const u_string_t* path) {
     if (!path || !path->data) {
         u__io_last_errno = EINVAL;
@@ -1064,6 +1097,7 @@ static inline U_MAYBE_UNUSED void u_proc_exit(int32_t code) {
 /* WASI preview1 has no POSIX BSD sockets; return error stubs */
 static inline U_MAYBE_UNUSED int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
     (void)host; (void)port;
+    u__io_last_ok = false; u__io_last_errno = EIO;
     return -1;
 }
 static inline U_MAYBE_UNUSED int32_t u_net_tcp_local_port(int64_t fd) {
@@ -1072,26 +1106,49 @@ static inline U_MAYBE_UNUSED int32_t u_net_tcp_local_port(int64_t fd) {
 }
 static inline U_MAYBE_UNUSED int64_t u_net_tcp_accept(int64_t fd) {
     (void)fd;
+    u__io_last_ok = false; u__io_last_errno = EIO;
     return -1;
 }
 static inline U_MAYBE_UNUSED int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
     (void)host; (void)port;
+    u__io_last_ok = false; u__io_last_errno = EIO;
     return -1;
 }
 static inline U_MAYBE_UNUSED int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
     (void)fd; (void)data;
+    u__io_last_ok = false; u__io_last_errno = EIO;
     return -1;
 }
 static inline U_MAYBE_UNUSED u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
     (void)fd; (void)max_bytes;
-    u__io_last_ok = false;
+    u__io_last_ok = false; u__io_last_errno = EIO;
+    return u_string_from("");
+}
+static inline U_MAYBE_UNUSED bool u_net_tcp_set_timeout_ms(int64_t fd, int32_t timeout_ms) {
+    (void)fd; (void)timeout_ms;
+    u__io_last_ok = false; u__io_last_errno = EIO;
+    return false;
+}
+static inline U_MAYBE_UNUSED int64_t u_net_udp_bind(const u_string_t* host, int32_t port) {
+    (void)host; (void)port;
+    u__io_last_ok = false; u__io_last_errno = EIO;
+    return -1;
+}
+static inline U_MAYBE_UNUSED int64_t u_net_udp_send_to(int64_t fd, const u_string_t* host, int32_t port, const u_string_t* data) {
+    (void)fd; (void)host; (void)port; (void)data;
+    u__io_last_ok = false; u__io_last_errno = EIO;
+    return -1;
+}
+static inline U_MAYBE_UNUSED u_string_t u_net_udp_recv_from(int64_t fd, int64_t max_bytes) {
+    (void)fd; (void)max_bytes;
+    u__io_last_ok = false; u__io_last_errno = EIO;
     return u_string_from("");
 }
 static inline U_MAYBE_UNUSED void u_net_tcp_close(int64_t fd) {
     (void)fd;
 }
 #else
-/* Portable TCP Networking runtime (Winsock2 / POSIX sockets) */
+/* Portable TCP/UDP/DNS Networking runtime (Winsock2 / POSIX sockets, IPv4+IPv6 dual-stack) */
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1101,14 +1158,24 @@ static inline U_MAYBE_UNUSED void u_net_tcp_close(int64_t fd) {
 typedef SOCKET u_sock_t;
 #define U_INVALID_SOCK INVALID_SOCKET
 typedef int u_socklen_t;
+static U_MAYBE_UNUSED int u__wsa_ready = 0;
 static inline U_MAYBE_UNUSED void u_net_init(void) {
-    WSADATA wsa;
-    (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (!u__wsa_ready) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+            u__wsa_ready = 1;
+        }
+    }
+}
+static inline U_MAYBE_UNUSED int32_t u_net_last_err(void) {
+    int e = WSAGetLastError();
+    return (int32_t)(e ? e : EIO);
 }
 static inline U_MAYBE_UNUSED void u_sock_close_raw(u_sock_t s) { closesocket(s); }
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -1117,88 +1184,154 @@ typedef int u_sock_t;
 #define U_INVALID_SOCK (-1)
 typedef socklen_t u_socklen_t;
 static inline U_MAYBE_UNUSED void u_net_init(void) {}
+static inline U_MAYBE_UNUSED int32_t u_net_last_err(void) {
+    int e = errno;
+    return (int32_t)(e ? e : EIO);
+}
 static inline U_MAYBE_UNUSED void u_sock_close_raw(u_sock_t s) { close(s); }
 #endif
 
-static inline U_MAYBE_UNUSED bool u_net_fill_ipv4(const char* host, int32_t port, struct sockaddr_in* out) {
-    memset(out, 0, sizeof(*out));
-    out->sin_family = AF_INET;
-    out->sin_port = htons((uint16_t)port);
-    if (!host || host[0] == '\0' || strcmp(host, "0.0.0.0") == 0) {
-        out->sin_addr.s_addr = htonl(INADDR_ANY);
-        return true;
+static inline U_MAYBE_UNUSED int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (port < 0 || port > 65535) {
+        u__io_last_errno = EINVAL;
+        return -1;
     }
-    if (strcmp(host, "localhost") == 0) {
-        out->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        return true;
-    }
-    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) {
-        return true;
-    }
+    u_net_init();
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%d", (int)port);
+    const char* node = (host && host->data && host->data[0] != '\0') ? host->data : NULL;
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
     struct addrinfo* res = NULL;
-    if (getaddrinfo(host, NULL, &hints, &res) == 0 && res) {
-        struct sockaddr_in* sin = (struct sockaddr_in*)res->ai_addr;
-        out->sin_addr = sin->sin_addr;
-        freeaddrinfo(res);
-        return true;
-    }
-    return false;
-}
-
-static inline U_MAYBE_UNUSED int64_t u_net_tcp_listen(const u_string_t* host, int32_t port) {
-    u_net_init();
-    struct sockaddr_in addr;
-    if (!u_net_fill_ipv4(host ? host->data : NULL, port, &addr)) return -1;
-    u_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == U_INVALID_SOCK) return -1;
-    int opt = 1;
-    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, (u_socklen_t)sizeof(opt));
-    if (bind(s, (struct sockaddr*)&addr, (u_socklen_t)sizeof(addr)) != 0) {
-        u_sock_close_raw(s);
+    if (getaddrinfo(node, port_buf, &hints, &res) != 0 || !res) {
+        u__io_last_errno = u_net_last_err();
         return -1;
     }
-    if (listen(s, 64) != 0) {
+    u_sock_t bound = U_INVALID_SOCK;
+    int32_t last_err = EIO;
+    for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+        u_sock_t s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == U_INVALID_SOCK) {
+            last_err = u_net_last_err();
+            continue;
+        }
+        int opt = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, (u_socklen_t)sizeof(opt));
+#ifdef IPV6_V6ONLY
+        if (rp->ai_family == AF_INET6) {
+            int v6only = 0;
+            (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, (u_socklen_t)sizeof(v6only));
+        }
+#endif
+        if (bind(s, rp->ai_addr, (u_socklen_t)rp->ai_addrlen) == 0 && listen(s, 64) == 0) {
+            bound = s;
+            break;
+        }
+        last_err = u_net_last_err();
         u_sock_close_raw(s);
+    }
+    freeaddrinfo(res);
+    if (bound == U_INVALID_SOCK) {
+        u__io_last_errno = last_err;
         return -1;
     }
-    return (int64_t)s;
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return (int64_t)bound;
 }
 
 static inline U_MAYBE_UNUSED int32_t u_net_tcp_local_port(int64_t fd) {
     if (fd < 0) return -1;
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     u_socklen_t len = (u_socklen_t)sizeof(addr);
     memset(&addr, 0, sizeof(addr));
     if (getsockname((u_sock_t)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
-    return (int32_t)ntohs(addr.sin_port);
+    if (addr.ss_family == AF_INET) {
+        struct sockaddr_in sin;
+        memcpy(&sin, &addr, sizeof(sin));
+        return (int32_t)ntohs(sin.sin_port);
+    }
+    if (addr.ss_family == AF_INET6) {
+        struct sockaddr_in6 sin6;
+        memcpy(&sin6, &addr, sizeof(sin6));
+        return (int32_t)ntohs(sin6.sin6_port);
+    }
+    return -1;
 }
 
 static inline U_MAYBE_UNUSED int64_t u_net_tcp_accept(int64_t fd) {
-    if (fd < 0) return -1;
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (fd < 0) {
+        u__io_last_errno = EINVAL;
+        return -1;
+    }
     u_sock_t c = accept((u_sock_t)fd, NULL, NULL);
-    if (c == U_INVALID_SOCK) return -1;
+    if (c == U_INVALID_SOCK) {
+        u__io_last_errno = u_net_last_err();
+        return -1;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
     return (int64_t)c;
 }
 
 static inline U_MAYBE_UNUSED int64_t u_net_tcp_connect(const u_string_t* host, int32_t port) {
-    u_net_init();
-    struct sockaddr_in addr;
-    if (!u_net_fill_ipv4(host ? host->data : NULL, port, &addr)) return -1;
-    u_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == U_INVALID_SOCK) return -1;
-    if (connect(s, (struct sockaddr*)&addr, (u_socklen_t)sizeof(addr)) != 0) {
-        u_sock_close_raw(s);
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!host || !host->data || host->data[0] == '\0' || port < 0 || port > 65535) {
+        u__io_last_errno = EINVAL;
         return -1;
     }
-    return (int64_t)s;
+    u_net_init();
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%d", (int)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host->data, port_buf, &hints, &res) != 0 || !res) {
+        u__io_last_errno = u_net_last_err();
+        return -1;
+    }
+    u_sock_t conn = U_INVALID_SOCK;
+    int32_t last_err = EIO;
+    for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+        u_sock_t s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == U_INVALID_SOCK) {
+            last_err = u_net_last_err();
+            continue;
+        }
+        if (connect(s, rp->ai_addr, (u_socklen_t)rp->ai_addrlen) == 0) {
+            conn = s;
+            break;
+        }
+        last_err = u_net_last_err();
+        u_sock_close_raw(s);
+    }
+    freeaddrinfo(res);
+    if (conn == U_INVALID_SOCK) {
+        u__io_last_errno = last_err;
+        return -1;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return (int64_t)conn;
 }
 
 static inline U_MAYBE_UNUSED int64_t u_net_tcp_write(int64_t fd, const u_string_t* data) {
-    if (fd < 0 || !data) return -1;
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (fd < 0 || !data) {
+        u__io_last_errno = EINVAL;
+        return -1;
+    }
     size_t sent = 0;
     while (sent < data->len) {
         size_t rem = data->len - sent;
@@ -1208,15 +1341,24 @@ static inline U_MAYBE_UNUSED int64_t u_net_tcp_write(int64_t fd, const u_string_
 #else
         ssize_t n = send((u_sock_t)fd, data->data + sent, rem, 0);
 #endif
-        if (n <= 0) return -1;
+        if (n <= 0) {
+            u__io_last_errno = u_net_last_err();
+            return -1;
+        }
         sent += (size_t)n;
     }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
     return (int64_t)sent;
 }
 
 static inline U_MAYBE_UNUSED u_string_t u_net_tcp_read(int64_t fd, int64_t max_bytes) {
     u__io_last_ok = false;
-    if (fd < 0 || max_bytes <= 0) return u_string_from("");
+    u__io_last_errno = 0;
+    if (fd < 0 || max_bytes <= 0 || (uint64_t)max_bytes >= (uint64_t)SIZE_MAX) {
+        u__io_last_errno = EINVAL;
+        return u_string_from("");
+    }
     size_t cap = (size_t)max_bytes;
     char* buf = (char*)u_alloc(cap + 1);
 #ifdef _WIN32
@@ -1226,11 +1368,187 @@ static inline U_MAYBE_UNUSED u_string_t u_net_tcp_read(int64_t fd, int64_t max_b
     ssize_t n = recv((u_sock_t)fd, buf, cap, 0);
 #endif
     if (n < 0) {
+        u__io_last_errno = u_net_last_err();
         u_dealloc(buf);
         return u_string_from("");
     }
     buf[(size_t)n] = '\0';
     u__io_last_ok = true;
+    u__io_last_errno = 0;
+    u_string_t out;
+    out.data = buf;
+    out.len = (size_t)n;
+    return out;
+}
+
+static inline U_MAYBE_UNUSED bool u_net_tcp_set_timeout_ms(int64_t fd, int32_t timeout_ms) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (fd < 0 || timeout_ms < 0) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+#ifdef _WIN32
+    DWORD tv = (DWORD)timeout_ms;
+    int r1 = setsockopt((u_sock_t)fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, (u_socklen_t)sizeof(tv));
+    int r2 = setsockopt((u_sock_t)fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, (u_socklen_t)sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
+    int r1 = setsockopt((u_sock_t)fd, SOL_SOCKET, SO_RCVTIMEO, (const void*)&tv, (u_socklen_t)sizeof(tv));
+    int r2 = setsockopt((u_sock_t)fd, SOL_SOCKET, SO_SNDTIMEO, (const void*)&tv, (u_socklen_t)sizeof(tv));
+#endif
+    if (r1 != 0 || r2 != 0) {
+        u__io_last_errno = u_net_last_err();
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+
+static inline U_MAYBE_UNUSED int64_t u_net_udp_bind(const u_string_t* host, int32_t port) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (port < 0 || port > 65535) {
+        u__io_last_errno = EINVAL;
+        return -1;
+    }
+    u_net_init();
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%d", (int)port);
+    const char* node = (host && host->data && host->data[0] != '\0') ? host->data : NULL;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(node, port_buf, &hints, &res) != 0 || !res) {
+        u__io_last_errno = u_net_last_err();
+        return -1;
+    }
+    u_sock_t bound = U_INVALID_SOCK;
+    int32_t last_err = EIO;
+    for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+        u_sock_t s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == U_INVALID_SOCK) {
+            last_err = u_net_last_err();
+            continue;
+        }
+#ifdef IPV6_V6ONLY
+        if (rp->ai_family == AF_INET6) {
+            int v6only = 0;
+            (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, (u_socklen_t)sizeof(v6only));
+        }
+#endif
+        if (bind(s, rp->ai_addr, (u_socklen_t)rp->ai_addrlen) == 0) {
+            bound = s;
+            break;
+        }
+        last_err = u_net_last_err();
+        u_sock_close_raw(s);
+    }
+    freeaddrinfo(res);
+    if (bound == U_INVALID_SOCK) {
+        u__io_last_errno = last_err;
+        return -1;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return (int64_t)bound;
+}
+
+static inline U_MAYBE_UNUSED int64_t u_net_udp_send_to(int64_t fd, const u_string_t* host, int32_t port, const u_string_t* data) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (fd < 0 || !host || !host->data || host->data[0] == '\0' || !data || port < 0 || port > 65535) {
+        u__io_last_errno = EINVAL;
+        return -1;
+    }
+#ifdef _WIN32
+    if (data->len > 2147483647u) {
+        u__io_last_errno = EINVAL;
+        return -1;
+    }
+#endif
+    u_net_init();
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%d", (int)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host->data, port_buf, &hints, &res) != 0 || !res) {
+        u__io_last_errno = u_net_last_err();
+        return -1;
+    }
+    int sock_family = AF_UNSPEC;
+    struct sockaddr_storage local_addr;
+    u_socklen_t local_len = (u_socklen_t)sizeof(local_addr);
+    memset(&local_addr, 0, sizeof(local_addr));
+    if (getsockname((u_sock_t)fd, (struct sockaddr*)&local_addr, &local_len) == 0) {
+        sock_family = (int)local_addr.ss_family;
+    }
+    const char* payload = data->data ? data->data : "";
+    int64_t result = -1;
+    int32_t last_err = EIO;
+    for (int pass = 0; pass < 2 && result < 0; pass++) {
+        for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+            if (pass == 0 && sock_family != AF_UNSPEC && rp->ai_family != sock_family) continue;
+            if (pass == 1 && sock_family != AF_UNSPEC && rp->ai_family == sock_family) continue;
+#ifdef _WIN32
+            int n = sendto((u_sock_t)fd, payload, (int)data->len, 0, rp->ai_addr, (u_socklen_t)rp->ai_addrlen);
+#else
+            ssize_t n = sendto((u_sock_t)fd, payload, data->len, 0, rp->ai_addr, (u_socklen_t)rp->ai_addrlen);
+#endif
+            if (n >= 0) {
+                result = (int64_t)n;
+                break;
+            }
+            last_err = u_net_last_err();
+        }
+    }
+    freeaddrinfo(res);
+    if (result < 0) {
+        u__io_last_errno = last_err;
+        return -1;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return result;
+}
+
+static inline U_MAYBE_UNUSED u_string_t u_net_udp_recv_from(int64_t fd, int64_t max_bytes) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (fd < 0 || max_bytes <= 0 || (uint64_t)max_bytes >= (uint64_t)SIZE_MAX) {
+        u__io_last_errno = EINVAL;
+        return u_string_from("");
+    }
+#ifdef _WIN32
+    if ((uint64_t)max_bytes > 2147483647ULL) {
+        u__io_last_errno = EINVAL;
+        return u_string_from("");
+    }
+#endif
+    size_t cap = (size_t)max_bytes;
+    char* buf = (char*)u_alloc(cap + 1);
+#ifdef _WIN32
+    int n = recvfrom((u_sock_t)fd, buf, (int)cap, 0, NULL, NULL);
+#else
+    ssize_t n = recvfrom((u_sock_t)fd, buf, cap, 0, NULL, NULL);
+#endif
+    if (n < 0) {
+        u__io_last_errno = u_net_last_err();
+        u_dealloc(buf);
+        return u_string_from("");
+    }
+    buf[(size_t)n] = '\0';
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
     u_string_t out;
     out.data = buf;
     out.len = (size_t)n;
@@ -1240,6 +1558,250 @@ static inline U_MAYBE_UNUSED u_string_t u_net_tcp_read(int64_t fd, int64_t max_b
 static inline U_MAYBE_UNUSED void u_net_tcp_close(int64_t fd) {
     if (fd >= 0) u_sock_close_raw((u_sock_t)fd);
 }
+#endif
+
+"#,
+            );
+        }
+        if self.uses_fs_os {
+            self.out.push_str(
+                r#"/* Extended portable filesystem metadata and directory helpers */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+static inline U_MAYBE_UNUSED bool u_fs_create_dir_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    if (_mkdir(path->data) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_fs_remove_dir_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    if (_rmdir(path->data) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_fs_rename_raw(const u_string_t* from, const u_string_t* to) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!from || !from->data || !to || !to->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    if (!MoveFileExA(from->data, to->data, MOVEFILE_REPLACE_EXISTING)) {
+        DWORD err = GetLastError();
+        u__io_last_errno = (int32_t)((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_fs_is_dir_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    DWORD attrs = GetFileAttributesA(path->data);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        u__io_last_errno = (int32_t)((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+static inline U_MAYBE_UNUSED bool u_fs_is_file_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    DWORD attrs = GetFileAttributesA(path->data);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        u__io_last_errno = (int32_t)((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+static inline U_MAYBE_UNUSED int64_t u_fs_file_size_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return -1;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!GetFileAttributesExA(path->data, GetFileExInfoStandard, &info)) {
+        DWORD err = GetLastError();
+        u__io_last_errno = (int32_t)((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT : EIO);
+        return -1;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        u__io_last_errno = EISDIR;
+        return -1;
+    }
+    uint64_t sz = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+    if (sz > (uint64_t)INT64_MAX) {
+        u__io_last_errno = ERANGE;
+        return -1;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return (int64_t)sz;
+}
+#else
+#include <sys/stat.h>
+#include <dirent.h>
+#include <unistd.h>
+static inline U_MAYBE_UNUSED bool u_fs_create_dir_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    if (mkdir(path->data, 0755) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_fs_remove_dir_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    if (rmdir(path->data) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_fs_rename_raw(const u_string_t* from, const u_string_t* to) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!from || !from->data || !to || !to->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    if (rename(from->data, to->data) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_fs_is_dir_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    struct stat st;
+    errno = 0;
+    if (stat(path->data, &st) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : ENOENT);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return S_ISDIR(st.st_mode);
+}
+static inline U_MAYBE_UNUSED bool u_fs_is_file_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    struct stat st;
+    errno = 0;
+    if (stat(path->data, &st) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : ENOENT);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return S_ISREG(st.st_mode);
+}
+static inline U_MAYBE_UNUSED int64_t u_fs_file_size_raw(const u_string_t* path) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return -1;
+    }
+    struct stat st;
+    errno = 0;
+    if (stat(path->data, &st) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : ENOENT);
+        return -1;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        u__io_last_errno = EISDIR;
+        return -1;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return (int64_t)st.st_size;
+}
+#endif
+
+"#,
+            );
+        }
+        if self.uses_crypto_rand {
+            self.out.push_str(
+                r#"#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef LONG (WINAPI *u_bcrypt_gen_random_fn)(PVOID, PUCHAR, ULONG, ULONG);
+static U_MAYBE_UNUSED u_bcrypt_gen_random_fn u__bcrypt_gen_random = NULL;
+static U_MAYBE_UNUSED int u__bcrypt_tried = 0;
 #endif
 
 "#,
@@ -2817,6 +3379,307 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
 
 "#,
             );
+            if self.uses_fs_os {
+                self.out.push_str(
+                    r#"static inline U_MAYBE_UNUSED u_vec_String u_fs_read_dir_raw(const u_string_t* path) {
+    u_vec_String out = u_vec_new_String();
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data || path->len == 0) {
+        u__io_last_errno = EINVAL;
+        return out;
+    }
+#ifdef _WIN32
+    char last_ch = path->data[path->len - 1];
+    bool has_sep = (last_ch == '/' || last_ch == '\\');
+    size_t pat_len = path->len + (has_sep ? 1u : 2u);
+    char* pattern = (char*)u_alloc(pat_len + 1u);
+    memcpy(pattern, path->data, path->len);
+    if (!has_sep) {
+        pattern[path->len] = '\\';
+        pattern[path->len + 1u] = '*';
+    } else {
+        pattern[path->len] = '*';
+    }
+    pattern[pat_len] = '\0';
+    WIN32_FIND_DATAA ffd;
+    HANDLE h = FindFirstFileA(pattern, &ffd);
+    u_dealloc(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND && u_fs_is_dir_raw(path)) {
+            u__io_last_ok = true;
+            u__io_last_errno = 0;
+            return out;
+        }
+        u__io_last_errno = (int32_t)((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ENOENT : EIO);
+        return out;
+    }
+    do {
+        if (strcmp(ffd.cFileName, ".") != 0 && strcmp(ffd.cFileName, "..") != 0) {
+            u_vec_push_String(&out, u_string_from(ffd.cFileName));
+        }
+    } while (FindNextFileA(h, &ffd) != 0);
+    DWORD end_err = GetLastError();
+    FindClose(h);
+    if (end_err != ERROR_NO_MORE_FILES) {
+        u__io_last_errno = EIO;
+        return out;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return out;
+#else
+    errno = 0;
+    DIR* dir = opendir(path->data);
+    if (!dir) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return out;
+    }
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+            u_vec_push_String(&out, u_string_from(ent->d_name));
+        }
+    }
+    closedir(dir);
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return out;
+#endif
+}
+
+"#,
+                );
+            }
+            if self.uses_net {
+                self.out.push_str(
+                    r#"static inline U_MAYBE_UNUSED u_vec_String u_net_dns_resolve(const u_string_t* host) {
+    u_vec_String out = u_vec_new_String();
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+#if defined(__wasi__)
+    (void)host;
+    u__io_last_errno = EIO;
+    return out;
+#else
+    if (!host || !host->data || host->data[0] == '\0') {
+        u__io_last_errno = EINVAL;
+        return out;
+    }
+    u_net_init();
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host->data, NULL, &hints, &res) != 0 || !res) {
+        u__io_last_errno = u_net_last_err();
+        return out;
+    }
+    for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+        char num[NI_MAXHOST];
+        if (getnameinfo(rp->ai_addr, (u_socklen_t)rp->ai_addrlen, num, (u_socklen_t)sizeof(num), NULL, 0, NI_NUMERICHOST) == 0) {
+            u_string_t cand = u_string_from(num);
+            bool dup = false;
+            for (size_t i = 0; i < out.len; i++) {
+                if (u_string_eq(&out.data[i], &cand)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                u_string_drop(&cand);
+            } else {
+                u_vec_push_String(&out, cand);
+            }
+        }
+    }
+    freeaddrinfo(res);
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return out;
+#endif
+}
+
+"#,
+                );
+            }
+        }
+        if self.vec_types_seen.contains("u8") {
+            self.out.push_str(
+                r#"static inline U_MAYBE_UNUSED u_vec_u8 u_fs_read_bytes_raw(const u_string_t* path) {
+    u_vec_u8 out = u_vec_new_u8();
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data) {
+        u__io_last_errno = EINVAL;
+        return out;
+    }
+    errno = 0;
+    FILE* f = fopen(path->data, "rb");
+    if (!f) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return out;
+    }
+    if (u_fseek64(f, 0, SEEK_END) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        fclose(f);
+        return out;
+    }
+    int64_t sz = u_ftell64(f);
+    if (sz < 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        fclose(f);
+        return out;
+    }
+    if ((uint64_t)sz > (uint64_t)SIZE_MAX) {
+        u__io_last_errno = ERANGE;
+        fclose(f);
+        return out;
+    }
+    if (u_fseek64(f, 0, SEEK_SET) != 0) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        fclose(f);
+        return out;
+    }
+    if (sz == 0) {
+        fclose(f);
+        u__io_last_ok = true;
+        u__io_last_errno = 0;
+        return out;
+    }
+    size_t want = (size_t)sz;
+    uint8_t* buf = (uint8_t*)u_alloc(want);
+    size_t nread = fread(buf, 1, want, f);
+    int read_err = ferror(f);
+    int saved_err = errno;
+    fclose(f);
+    if (read_err) {
+        u_dealloc(buf);
+        u__io_last_errno = (int32_t)(saved_err ? saved_err : EIO);
+        return out;
+    }
+    out.data = buf;
+    out.len = nread;
+    out.cap = want;
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return out;
+}
+
+static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, const u_vec_u8* data) {
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (!path || !path->data || !data) {
+        u__io_last_errno = EINVAL;
+        return false;
+    }
+    errno = 0;
+    FILE* f = fopen(path->data, "wb");
+    if (!f) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return false;
+    }
+    size_t written = (data->len > 0 && data->data) ? fwrite(data->data, 1, data->len, f) : 0;
+    int write_err = (written != data->len) ? (errno ? errno : EIO) : 0;
+    errno = 0;
+    int rc = fclose(f);
+    int close_err = (rc != 0) ? (errno ? errno : EIO) : 0;
+    if (write_err || close_err) {
+        u__io_last_errno = (int32_t)(write_err ? write_err : close_err);
+        return false;
+    }
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return true;
+}
+
+"#,
+            );
+            if self.uses_crypto_rand {
+                self.out.push_str(
+                    r#"static inline U_MAYBE_UNUSED u_vec_u8 u_crypto_random_bytes_raw(int64_t n) {
+    u_vec_u8 out = u_vec_new_u8();
+    u__io_last_ok = false;
+    u__io_last_errno = 0;
+    if (n < 0 || n > 67108864LL) {
+        u__io_last_errno = EINVAL;
+        return out;
+    }
+    if (n == 0) {
+        u__io_last_ok = true;
+        u__io_last_errno = 0;
+        return out;
+    }
+#if defined(__wasi__)
+    u__io_last_errno = EIO;
+    return out;
+#elif defined(_WIN32)
+    if (!u__bcrypt_tried) {
+        u__bcrypt_tried = 1;
+        HMODULE hmod = LoadLibraryA("bcrypt.dll");
+        if (hmod) {
+            FARPROC proc = GetProcAddress(hmod, "BCryptGenRandom");
+            if (proc) {
+                u_bcrypt_gen_random_fn fn = NULL;
+                memcpy(&fn, &proc, sizeof(fn));
+                u__bcrypt_gen_random = fn;
+            }
+        }
+    }
+    if (!u__bcrypt_gen_random) {
+        u__io_last_errno = EIO;
+        return out;
+    }
+    size_t want = (size_t)n;
+    uint8_t* buf = (uint8_t*)u_alloc(want);
+    LONG status = u__bcrypt_gen_random(NULL, (PUCHAR)buf, (ULONG)want, 0x00000002UL);
+    if (status != 0) {
+        u_dealloc(buf);
+        u__io_last_errno = EIO;
+        return out;
+    }
+    out.data = buf;
+    out.len = want;
+    out.cap = want;
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return out;
+#else
+    errno = 0;
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) {
+        u__io_last_errno = (int32_t)(errno ? errno : EIO);
+        return out;
+    }
+    size_t want = (size_t)n;
+    uint8_t* buf = (uint8_t*)u_alloc(want);
+    size_t got = 0;
+    while (got < want) {
+        size_t r = fread(buf + got, 1, want - got, f);
+        if (r == 0) {
+            int saved = errno;
+            fclose(f);
+            u_dealloc(buf);
+            u__io_last_errno = (int32_t)(saved ? saved : EIO);
+            return out;
+        }
+        got += r;
+    }
+    fclose(f);
+    out.data = buf;
+    out.len = want;
+    out.cap = want;
+    u__io_last_ok = true;
+    u__io_last_errno = 0;
+    return out;
+#endif
+}
+
+"#,
+                );
+            }
         }
     }
 
@@ -7430,12 +8293,35 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 format!("u_string_eq({}, {})", ordered[0], ordered[1])
             }
             "fs_read_raw" => format!("u_fs_read_raw({})", self.emit_expr(&args[0])),
+            "fs_read_bytes_raw" => format!("u_fs_read_bytes_raw({})", self.emit_expr(&args[0])),
             "fs_write_raw" => {
                 let ordered = self.emit_args_ordered(args);
                 format!("u_fs_write_raw({}, {})", ordered[0], ordered[1])
             }
+            "fs_write_bytes_raw" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_fs_write_bytes_raw({}, {})", ordered[0], ordered[1])
+            }
+            "fs_append_raw" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_fs_append_raw({}, {})", ordered[0], ordered[1])
+            }
             "fs_exists" => format!("u_fs_exists({})", self.emit_expr(&args[0])),
             "fs_remove" => format!("u_fs_remove({})", self.emit_expr(&args[0])),
+            "fs_create_dir_raw" => format!("u_fs_create_dir_raw({})", self.emit_expr(&args[0])),
+            "fs_remove_dir_raw" => format!("u_fs_remove_dir_raw({})", self.emit_expr(&args[0])),
+            "fs_read_dir_raw" => format!("u_fs_read_dir_raw({})", self.emit_expr(&args[0])),
+            "fs_rename_raw" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_fs_rename_raw({}, {})", ordered[0], ordered[1])
+            }
+            "fs_is_dir_raw" => format!("u_fs_is_dir_raw({})", self.emit_expr(&args[0])),
+            "fs_is_file_raw" => format!("u_fs_is_file_raw({})", self.emit_expr(&args[0])),
+            "fs_file_size_raw" => format!("u_fs_file_size_raw({})", self.emit_expr(&args[0])),
+            "crypto_random_bytes_raw" => format!(
+                "u_crypto_random_bytes_raw((int64_t)({}))",
+                self.emit_expr(&args[0])
+            ),
             "io_last_ok" => "u_io_last_ok()".to_string(),
             "io_last_errno" => "u_io_last_errno()".to_string(),
             "io_read_line" => "u_io_read_line()".to_string(),
@@ -7619,6 +8505,32 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 self.emit_expr(&args[0]),
                 self.emit_expr(&args[1])
             ),
+            "net_tcp_set_timeout_ms" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_net_tcp_set_timeout_ms((int64_t)({}), (int32_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
+            "net_dns_resolve" => format!("u_net_dns_resolve({})", self.emit_expr(&args[0])),
+            "net_udp_bind" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_net_udp_bind({}, (int32_t)({}))", ordered[0], ordered[1])
+            }
+            "net_udp_send_to" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_net_udp_send_to((int64_t)({}), {}, (int32_t)({}), {})",
+                    ordered[0], ordered[1], ordered[2], ordered[3]
+                )
+            }
+            "net_udp_recv_from" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_net_udp_recv_from((int64_t)({}), (int64_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
             "net_tcp_close" => format!("u_net_tcp_close((int64_t)({}))", self.emit_expr(&args[0])),
             "vec_new" => {
                 let inner_ty = match self.type_info.expr_types.get(&call_id) {
@@ -8414,90 +9326,141 @@ fn program_uses_time(program: &Program) -> bool {
 }
 
 pub fn program_uses_net(program: &Program) -> bool {
-    fn expr_uses_net(e: &Expression) -> bool {
+    fn is_net_callee(callee: &str) -> bool {
+        callee.starts_with("net_tcp_")
+            || callee.starts_with("net_udp_")
+            || callee == "net_dns_resolve"
+    }
+    program_uses_callee(program, is_net_callee)
+}
+
+fn program_uses_fs_os(program: &Program) -> bool {
+    fn is_fs_os_callee(callee: &str) -> bool {
+        matches!(
+            callee,
+            "fs_create_dir_raw"
+                | "fs_remove_dir_raw"
+                | "fs_read_dir_raw"
+                | "fs_rename_raw"
+                | "fs_is_dir_raw"
+                | "fs_is_file_raw"
+                | "fs_file_size_raw"
+        )
+    }
+    program_uses_callee(program, is_fs_os_callee)
+}
+
+fn program_uses_crypto_rand(program: &Program) -> bool {
+    fn is_crypto_rand_callee(callee: &str) -> bool {
+        callee == "crypto_random_bytes_raw"
+    }
+    program_uses_callee(program, is_crypto_rand_callee)
+}
+
+fn program_uses_callee(program: &Program, pred: fn(&str) -> bool) -> bool {
+    fn expr_uses_net(e: &Expression, pred: fn(&str) -> bool) -> bool {
         match &e.kind {
             ExprKind::Call { callee, args, .. } => {
-                callee.starts_with("net_tcp_") || args.iter().any(expr_uses_net)
+                pred(callee) || args.iter().any(|a| expr_uses_net(a, pred))
             }
-            ExprKind::Binary { left, right, .. } => expr_uses_net(left) || expr_uses_net(right),
+            ExprKind::Binary { left, right, .. } => {
+                expr_uses_net(left, pred) || expr_uses_net(right, pred)
+            }
             ExprKind::Unary { operand, .. }
             | ExprKind::Borrow { operand, .. }
             | ExprKind::Await(operand)
             | ExprKind::Try(operand)
-            | ExprKind::Cast { expr: operand, .. } => expr_uses_net(operand),
+            | ExprKind::Cast { expr: operand, .. } => expr_uses_net(operand, pred),
             ExprKind::MethodCall { receiver, args, .. } => {
-                expr_uses_net(receiver) || args.iter().any(expr_uses_net)
+                expr_uses_net(receiver, pred) || args.iter().any(|a| expr_uses_net(a, pred))
             }
             ExprKind::FieldAccess { receiver, .. }
-            | ExprKind::TupleIndex { receiver, .. } => expr_uses_net(receiver),
-            ExprKind::Tuple(elems) => elems.iter().any(expr_uses_net),
-            ExprKind::Index { target, index } => expr_uses_net(target) || expr_uses_net(index),
-            ExprKind::StructInit { fields, .. } => fields.iter().any(|(_, v)| expr_uses_net(v)),
-            ExprKind::EnumInit { payload, .. } => {
-                payload.as_ref().map(|p| expr_uses_net(p)).unwrap_or(false)
+            | ExprKind::TupleIndex { receiver, .. } => expr_uses_net(receiver, pred),
+            ExprKind::Tuple(elems) => elems.iter().any(|a| expr_uses_net(a, pred)),
+            ExprKind::Index { target, index } => {
+                expr_uses_net(target, pred) || expr_uses_net(index, pred)
             }
+            ExprKind::StructInit { fields, .. } => {
+                fields.iter().any(|(_, v)| expr_uses_net(v, pred))
+            }
+            ExprKind::EnumInit { payload, .. } => payload
+                .as_ref()
+                .map(|p| expr_uses_net(p, pred))
+                .unwrap_or(false),
             ExprKind::Match { scrutinee, arms } => {
-                expr_uses_net(scrutinee)
+                expr_uses_net(scrutinee, pred)
                     || arms.iter().any(|a| {
-                        a.guard.as_ref().map_or(false, expr_uses_net) || expr_uses_net(&a.value)
+                        a.guard.as_ref().map_or(false, |g| expr_uses_net(g, pred))
+                            || expr_uses_net(&a.value, pred)
                     })
             }
             ExprKind::If {
                 condition,
                 then_expr,
                 else_expr,
-            } => expr_uses_net(condition) || expr_uses_net(then_expr) || expr_uses_net(else_expr),
-            ExprKind::Block { stmts, tail } => stmts_use_net(stmts) || expr_uses_net(tail),
-            ExprKind::CallExpr { callee, args } => {
-                expr_uses_net(callee) || args.iter().any(expr_uses_net)
+            } => {
+                expr_uses_net(condition, pred)
+                    || expr_uses_net(then_expr, pred)
+                    || expr_uses_net(else_expr, pred)
             }
-            ExprKind::Closure { body, .. } => expr_uses_net(body),
+            ExprKind::Block { stmts, tail } => {
+                stmts_use_net(stmts, pred) || expr_uses_net(tail, pred)
+            }
+            ExprKind::CallExpr { callee, args } => {
+                expr_uses_net(callee, pred) || args.iter().any(|a| expr_uses_net(a, pred))
+            }
+            ExprKind::Closure { body, .. } => expr_uses_net(body, pred),
             ExprKind::FormatString { parts } => parts.iter().any(|p| match p {
                 FormatPart::Literal(_) => false,
-                FormatPart::Expr(inner) => expr_uses_net(inner),
+                FormatPart::Expr(inner) => expr_uses_net(inner, pred),
             }),
             _ => false,
         }
     }
-    fn stmts_use_net(stmts: &[Statement]) -> bool {
+    fn stmts_use_net(stmts: &[Statement], pred: fn(&str) -> bool) -> bool {
         for s in stmts {
             let hit = match &s.kind {
                 StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
-                    expr_uses_net(value)
+                    expr_uses_net(value, pred)
                 }
                 StmtKind::Assign { target, value } => {
-                    expr_uses_net(target) || expr_uses_net(value)
+                    expr_uses_net(target, pred) || expr_uses_net(value, pred)
                 }
                 StmtKind::If {
                     condition,
                     then_branch,
                     else_branch,
                 } => {
-                    expr_uses_net(condition)
-                        || stmts_use_net(then_branch)
+                    expr_uses_net(condition, pred)
+                        || stmts_use_net(then_branch, pred)
                         || else_branch
                             .as_ref()
-                            .map(|b| stmts_use_net(b))
+                            .map(|b| stmts_use_net(b, pred))
                             .unwrap_or(false)
                 }
                 StmtKind::Match { scrutinee, arms } => {
-                    expr_uses_net(scrutinee)
+                    expr_uses_net(scrutinee, pred)
                         || arms.iter().any(|a| {
-                            a.guard.as_ref().map_or(false, expr_uses_net) || stmts_use_net(&a.body)
+                            a.guard.as_ref().map_or(false, |g| expr_uses_net(g, pred))
+                                || stmts_use_net(&a.body, pred)
                         })
                 }
                 StmtKind::While { condition, body } => {
-                    expr_uses_net(condition) || stmts_use_net(body)
+                    expr_uses_net(condition, pred) || stmts_use_net(body, pred)
                 }
                 StmtKind::ForRange {
                     start, end, body, ..
-                } => expr_uses_net(start) || expr_uses_net(end) || stmts_use_net(body),
-                StmtKind::ForEach { iterable, body, .. } => {
-                    expr_uses_net(iterable) || stmts_use_net(body)
+                } => {
+                    expr_uses_net(start, pred)
+                        || expr_uses_net(end, pred)
+                        || stmts_use_net(body, pred)
                 }
-                StmtKind::Return(opt) => opt.as_ref().map(expr_uses_net).unwrap_or(false),
-                StmtKind::Unsafe(body) => stmts_use_net(body),
-                StmtKind::Expr(e) => expr_uses_net(e),
+                StmtKind::ForEach { iterable, body, .. } => {
+                    expr_uses_net(iterable, pred) || stmts_use_net(body, pred)
+                }
+                StmtKind::Return(opt) => opt.as_ref().map(|e| expr_uses_net(e, pred)).unwrap_or(false),
+                StmtKind::Unsafe(body) => stmts_use_net(body, pred),
+                StmtKind::Expr(e) => expr_uses_net(e, pred),
                 StmtKind::Break | StmtKind::Continue => false,
             };
             if hit {
@@ -8508,13 +9471,13 @@ pub fn program_uses_net(program: &Program) -> bool {
     }
     for decl in &program.declarations {
         match decl {
-            Declaration::Function(f) if stmts_use_net(&f.body) => return true,
-            Declaration::Impl(imp) if imp.methods.iter().any(|m| stmts_use_net(&m.body)) => {
+            Declaration::Function(f) if stmts_use_net(&f.body, pred) => return true,
+            Declaration::Impl(imp) if imp.methods.iter().any(|m| stmts_use_net(&m.body, pred)) => {
                 return true;
             }
             Declaration::Actor(a)
-                if a.state_vars.iter().any(|sv| expr_uses_net(&sv.initializer))
-                    || a.methods.iter().any(|m| stmts_use_net(&m.body)) =>
+                if a.state_vars.iter().any(|sv| expr_uses_net(&sv.initializer, pred))
+                    || a.methods.iter().any(|m| stmts_use_net(&m.body, pred)) =>
             {
                 return true;
             }

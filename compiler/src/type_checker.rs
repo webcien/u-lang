@@ -3808,7 +3808,121 @@ impl TypeChecker {
                 }
                 return Type::OwnedStr;
             }
-            "fs_exists" | "fs_remove" | "env_has" => {
+            "fs_read_bytes_raw" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "fs_read_bytes_raw() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.report_arg_type_mismatch(
+                            format!("fs_read_bytes_raw() expects '&String', found '{}'", t),
+                            &args[0],
+                            &ref_str,
+                            &t,
+                        );
+                    }
+                }
+                return Type::Vec(Box::new(Type::U8));
+            }
+            "fs_write_bytes_raw" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                let ref_bytes = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::Vec(Box::new(Type::U8))),
+                };
+                if args.len() != 2 {
+                    self.error("E0315", "fs_write_bytes_raw() expects 2 arguments (&String, &Vec<u8>)", span);
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t0) {
+                        self.report_arg_type_mismatch(
+                            format!("fs_write_bytes_raw() arg 1 expects '&String', found '{}'", t0),
+                            &args[0],
+                            &ref_str,
+                            &t0,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&ref_bytes), ctx);
+                    if !self.types_compatible(&ref_bytes, &t1) {
+                        self.report_arg_type_mismatch(
+                            format!("fs_write_bytes_raw() arg 2 expects '&Vec<u8>', found '{}'", t1),
+                            &args[1],
+                            &ref_bytes,
+                            &t1,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
+            "fs_read_dir_raw" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "fs_read_dir_raw() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.report_arg_type_mismatch(
+                            format!("fs_read_dir_raw() expects '&String', found '{}'", t),
+                            &args[0],
+                            &ref_str,
+                            &t,
+                        );
+                    }
+                }
+                return Type::Vec(Box::new(Type::OwnedStr));
+            }
+            "fs_file_size_raw" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "fs_file_size_raw() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.report_arg_type_mismatch(
+                            format!("fs_file_size_raw() expects '&String', found '{}'", t),
+                            &args[0],
+                            &ref_str,
+                            &t,
+                        );
+                    }
+                }
+                return Type::I64;
+            }
+            "crypto_random_bytes_raw" => {
+                if args.len() != 1 {
+                    self.error("E0315", "crypto_random_bytes_raw() expects 1 'i64' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("crypto_random_bytes_raw() expects integer, found '{}'", t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Vec(Box::new(Type::U8));
+            }
+            "fs_exists"
+            | "fs_remove"
+            | "fs_create_dir_raw"
+            | "fs_remove_dir_raw"
+            | "fs_is_dir_raw"
+            | "fs_is_file_raw"
+            | "env_has" => {
                 let ref_str = Type::Ref {
                     mutable: false,
                     inner: Box::new(Type::OwnedStr),
@@ -3850,7 +3964,12 @@ impl TypeChecker {
                 }
                 return Type::I64;
             }
-            "fs_write_raw" | "str_contains" | "str_starts_with" | "str_ends_with" => {
+            "fs_write_raw"
+            | "fs_append_raw"
+            | "fs_rename_raw"
+            | "str_contains"
+            | "str_starts_with"
+            | "str_ends_with" => {
                 let ref_str = Type::Ref {
                     mutable: false,
                     inner: Box::new(Type::OwnedStr),
@@ -4342,7 +4461,7 @@ impl TypeChecker {
                 }
                 return Type::Void;
             }
-            "net_tcp_listen" | "net_tcp_connect" => {
+            "net_tcp_listen" | "net_tcp_connect" | "net_udp_bind" => {
                 let ref_str = Type::Ref {
                     mutable: false,
                     inner: Box::new(Type::OwnedStr),
@@ -4437,6 +4556,121 @@ impl TypeChecker {
                     }
                 }
                 return Type::Void;
+            }
+            "net_tcp_set_timeout_ms" => {
+                if args.len() != 2 {
+                    self.error("E0315", "net_tcp_set_timeout_ms() expects 2 arguments (i64, i32)", span);
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("net_tcp_set_timeout_ms() arg 1 expects i64, found '{}'", t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I32), ctx);
+                    if !t1.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("net_tcp_set_timeout_ms() arg 2 expects i32, found '{}'", t1),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
+            "net_dns_resolve" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 1 {
+                    self.error("E0315", "net_dns_resolve() expects 1 '&String' argument", span);
+                } else {
+                    let t = self.check_expr(&args[0], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t) {
+                        self.report_arg_type_mismatch(
+                            format!("net_dns_resolve() expects '&String', found '{}'", t),
+                            &args[0],
+                            &ref_str,
+                            &t,
+                        );
+                    }
+                }
+                return Type::Vec(Box::new(Type::OwnedStr));
+            }
+            "net_udp_send_to" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 4 {
+                    self.error(
+                        "E0315",
+                        "net_udp_send_to() expects 4 arguments (i64, &String, i32, &String)",
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("net_udp_send_to() arg 1 expects i64, found '{}'", t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t1) {
+                        self.report_arg_type_mismatch(
+                            format!("net_udp_send_to() arg 2 expects '&String', found '{}'", t1),
+                            &args[1],
+                            &ref_str,
+                            &t1,
+                        );
+                    }
+                    let t2 = self.check_expr(&args[2], Some(&Type::I32), ctx);
+                    if !t2.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("net_udp_send_to() arg 3 expects i32, found '{}'", t2),
+                            args[2].span,
+                        );
+                    }
+                    let t3 = self.check_expr(&args[3], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t3) {
+                        self.report_arg_type_mismatch(
+                            format!("net_udp_send_to() arg 4 expects '&String', found '{}'", t3),
+                            &args[3],
+                            &ref_str,
+                            &t3,
+                        );
+                    }
+                }
+                return Type::I64;
+            }
+            "net_udp_recv_from" => {
+                if args.len() != 2 {
+                    self.error("E0315", "net_udp_recv_from() expects 2 arguments (i64, i64)", span);
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("net_udp_recv_from() arg 1 expects i64, found '{}'", t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !t1.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("net_udp_recv_from() arg 2 expects i64, found '{}'", t1),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::OwnedStr;
             }
             _ => {}
         }

@@ -39,3 +39,233 @@ pub fn remove_file(path: &String) -> Result<bool, String> {
 pub fn last_io_errno() -> i32 {
     return io_last_errno();
 }
+
+/// Reads the entire file at `path` into a raw byte vector (`Vec<u8>`), preserving embedded NUL bytes.
+pub fn read_bytes(path: &String) -> Result<Vec<u8>, String> {
+    let data = fs_read_bytes_raw(path);
+    if io_last_ok() {
+        return Result<Vec<u8>, String>::Ok(data);
+    }
+    let prefix = string_from("failed to read bytes from file: ");
+    return Result<Vec<u8>, String>::Err(string_concat(&prefix, path));
+}
+
+/// Writes raw bytes `data` to `path`, returning `Ok(true)` on success or `Err` with a message naming `path`.
+pub fn write_bytes(path: &String, data: &Vec<u8>) -> Result<bool, String> {
+    if fs_write_bytes_raw(path, data) {
+        return Result<bool, String>::Ok(true);
+    }
+    let prefix = string_from("failed to write bytes to file: ");
+    return Result<bool, String>::Err(string_concat(&prefix, path));
+}
+
+/// Appends `content` to `path` (creating the file if needed), returning `Ok(true)` or `Err`.
+pub fn append_string(path: &String, content: &String) -> Result<bool, String> {
+    if fs_append_raw(path, content) {
+        return Result<bool, String>::Ok(true);
+    }
+    let prefix = string_from("failed to append to file: ");
+    return Result<bool, String>::Err(string_concat(&prefix, path));
+}
+
+/// Creates a directory at `path`, returning `Ok(true)` on success or `Err`.
+pub fn create_dir(path: &String) -> Result<bool, String> {
+    if fs_create_dir_raw(path) {
+        return Result<bool, String>::Ok(true);
+    }
+    let prefix = string_from("failed to create directory: ");
+    return Result<bool, String>::Err(string_concat(&prefix, path));
+}
+
+/// Removes an empty directory at `path`, returning `Ok(true)` on success or `Err`.
+pub fn remove_dir(path: &String) -> Result<bool, String> {
+    if fs_remove_dir_raw(path) {
+        return Result<bool, String>::Ok(true);
+    }
+    let prefix = string_from("failed to remove directory: ");
+    return Result<bool, String>::Err(string_concat(&prefix, path));
+}
+
+/// Lists entry names directly inside directory `path` (excluding `.` and `..`).
+pub fn read_dir(path: &String) -> Result<Vec<String>, String> {
+    let entries = fs_read_dir_raw(path);
+    if io_last_ok() {
+        return Result<Vec<String>, String>::Ok(entries);
+    }
+    let prefix = string_from("failed to read directory: ");
+    return Result<Vec<String>, String>::Err(string_concat(&prefix, path));
+}
+
+/// Renames or moves `from` to `to` (replacing `to` if it already exists).
+pub fn rename_file(from: &String, to: &String) -> Result<bool, String> {
+    if fs_rename_raw(from, to) {
+        return Result<bool, String>::Ok(true);
+    }
+    let prefix = string_from("failed to rename file: ");
+    return Result<bool, String>::Err(string_concat(&prefix, from));
+}
+
+/// Returns `true` if `path` exists and is a directory.
+pub fn is_dir(path: &String) -> bool {
+    return fs_is_dir_raw(path);
+}
+
+/// Returns `true` if `path` exists and is a regular file.
+pub fn is_file(path: &String) -> bool {
+    return fs_is_file_raw(path);
+}
+
+/// Returns the size in bytes of the regular file at `path`, or `Err` on failure or directory.
+pub fn file_size(path: &String) -> Result<i64, String> {
+    let sz = fs_file_size_raw(path);
+    if sz >= 0 {
+        return Result<i64, String>::Ok(sz);
+    }
+    let prefix = string_from("failed to stat file: ");
+    return Result<i64, String>::Err(string_concat(&prefix, path));
+}
+
+fn fs_is_sep(b: i32) -> bool {
+    return b == 47 || b == 92;
+}
+
+fn fs_is_ascii_alpha(b: i32) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn fs_is_drive_prefix(p: &String) -> bool {
+    let n = string_len(p);
+    if n < 2 {
+        return false;
+    }
+    return fs_is_ascii_alpha(str_byte_at(p, 0)) && str_byte_at(p, 1) == 58;
+}
+
+fn fs_trim_trailing_seps(p: &String) -> i64 {
+    var end: i64 = string_len(p);
+    var min_len: i64 = 0;
+    if end > 0 && fs_is_sep(str_byte_at(p, 0)) {
+        min_len = 1;
+    } else if fs_is_drive_prefix(p) && end >= 3 && fs_is_sep(str_byte_at(p, 2)) {
+        min_len = 3;
+    }
+    while end > min_len && fs_is_sep(str_byte_at(p, end - 1)) {
+        end = end - 1;
+    }
+    return end;
+}
+
+/// Returns `true` if `p` is an absolute POSIX (`/`) or Windows (`\`, `X:/`, `X:\`) path.
+pub fn path_is_abs(p: &String) -> bool {
+    let n = string_len(p);
+    if n == 0 {
+        return false;
+    }
+    if fs_is_sep(str_byte_at(p, 0)) {
+        return true;
+    }
+    if fs_is_drive_prefix(p) && n >= 3 && fs_is_sep(str_byte_at(p, 2)) {
+        return true;
+    }
+    return false;
+}
+
+/// Joins path segments `a` and `b`. Returns `b` unchanged if `b` is absolute or `a` is empty.
+pub fn path_join(a: &String, b: &String) -> String {
+    let lb = string_len(b);
+    if lb == 0 {
+        return str_slice(a, 0, string_len(a));
+    }
+    if path_is_abs(b) {
+        return str_slice(b, 0, lb);
+    }
+    let la = string_len(a);
+    if la == 0 {
+        return str_slice(b, 0, lb);
+    }
+    if fs_is_sep(str_byte_at(a, la - 1)) {
+        return string_concat(a, b);
+    }
+    let sep = string_from("/");
+    let head = string_concat(a, &sep);
+    return string_concat(&head, b);
+}
+
+/// Returns the parent directory of `p`, or `""` if `p` has no parent component.
+pub fn path_parent(p: &String) -> String {
+    let end = fs_trim_trailing_seps(p);
+    if end == 0 {
+        return string_from("");
+    }
+    if end == 1 && fs_is_sep(str_byte_at(p, 0)) {
+        return str_slice(p, 0, 1);
+    }
+    if end == 3 && fs_is_drive_prefix(p) && fs_is_sep(str_byte_at(p, 2)) {
+        return str_slice(p, 0, 3);
+    }
+    var i: i64 = end - 1;
+    var sep_idx: i64 = -1;
+    while i >= 0 {
+        if fs_is_sep(str_byte_at(p, i)) {
+            sep_idx = i;
+            break;
+        }
+        i = i - 1;
+    }
+    if sep_idx < 0 {
+        return string_from("");
+    }
+    if sep_idx == 0 {
+        return str_slice(p, 0, 1);
+    }
+    if sep_idx == 2 && fs_is_drive_prefix(p) {
+        return str_slice(p, 0, 3);
+    }
+    return str_slice(p, 0, sep_idx);
+}
+
+/// Returns the final component (file or directory name) of `p`, or `""` for empty or root paths.
+pub fn path_file_name(p: &String) -> String {
+    let end = fs_trim_trailing_seps(p);
+    if end == 0 {
+        return string_from("");
+    }
+    if end == 1 && fs_is_sep(str_byte_at(p, 0)) {
+        return string_from("");
+    }
+    if end == 3 && fs_is_drive_prefix(p) && fs_is_sep(str_byte_at(p, 2)) {
+        return string_from("");
+    }
+    var i: i64 = end - 1;
+    var sep_idx: i64 = -1;
+    while i >= 0 {
+        if fs_is_sep(str_byte_at(p, i)) {
+            sep_idx = i;
+            break;
+        }
+        i = i - 1;
+    }
+    return str_slice(p, sep_idx + 1, end);
+}
+
+/// Returns the file extension (without leading `.`) of `p`, or `""` if none exists.
+pub fn path_extension(p: &String) -> String {
+    let name = path_file_name(p);
+    let n = string_len(&name);
+    if n == 0 {
+        return string_from("");
+    }
+    var i: i64 = n - 1;
+    var dot_idx: i64 = -1;
+    while i >= 0 {
+        if str_byte_at(&name, i) == 46 {
+            dot_idx = i;
+            break;
+        }
+        i = i - 1;
+    }
+    if dot_idx <= 0 || dot_idx == n - 1 {
+        return string_from("");
+    }
+    return str_slice(&name, dot_idx + 1, n);
+}

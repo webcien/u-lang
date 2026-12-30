@@ -27,6 +27,14 @@ impl TcpStream {
         return Result<String, String>::Err(string_from("tcp read failed"));
     }
 
+    /// Sets both read and write socket timeouts in milliseconds.
+    pub fn set_timeout_ms(&self, timeout_ms: i32) -> Result<bool, String> {
+        if net_tcp_set_timeout_ms(self.fd, timeout_ms) {
+            return Result<bool, String>::Ok(true);
+        }
+        return Result<bool, String>::Err(string_from("failed to set socket timeout"));
+    }
+
     /// Closes the underlying TCP socket descriptor.
     pub fn close(&self) {
         net_tcp_close(self.fd);
@@ -79,4 +87,69 @@ pub fn tcp_connect(host: &String, port: i32) -> Result<TcpStream, String> {
     }
     let prefix = string_from("failed to connect to ");
     return Result<TcpStream, String>::Err(string_concat(&prefix, host));
+}
+
+/// Resolves `host` to a deduplicated list of numeric IPv4/IPv6 address strings.
+pub fn dns_resolve(host: &String) -> Result<Vec<String>, String> {
+    let addrs = net_dns_resolve(host);
+    if io_last_ok() {
+        return Result<Vec<String>, String>::Ok(addrs);
+    }
+    let prefix = string_from("failed to resolve host: ");
+    return Result<Vec<String>, String>::Err(string_concat(&prefix, host));
+}
+
+/// Bound UDP socket handle wrapping an OS socket descriptor.
+pub type UdpSocket {
+    /// Underlying OS UDP socket descriptor.
+    fd: i64,
+}
+
+/// Operations on a bound UDP socket.
+impl UdpSocket {
+    /// Returns the local port number bound by this UDP socket.
+    pub fn local_port(&self) -> i32 {
+        return net_tcp_local_port(self.fd);
+    }
+
+    /// Sets both receive and send timeouts in milliseconds.
+    pub fn set_timeout_ms(&self, timeout_ms: i32) -> Result<bool, String> {
+        if net_tcp_set_timeout_ms(self.fd, timeout_ms) {
+            return Result<bool, String>::Ok(true);
+        }
+        return Result<bool, String>::Err(string_from("failed to set udp socket timeout"));
+    }
+
+    /// Sends `data` as a single UDP datagram to `host:port`, returning bytes sent or `Err`.
+    pub fn send_to(&self, host: &String, port: i32, data: &String) -> Result<i64, String> {
+        let sent = net_udp_send_to(self.fd, host, port, data);
+        if sent >= 0 {
+            return Result<i64, String>::Ok(sent);
+        }
+        return Result<i64, String>::Err(string_from("udp send_to failed"));
+    }
+
+    /// Receives up to `max_bytes` from a UDP datagram as a `String`, or `Err` on failure/timeout.
+    pub fn recv_from(&self, max_bytes: i64) -> Result<String, String> {
+        let chunk = net_udp_recv_from(self.fd, max_bytes);
+        if io_last_ok() {
+            return Result<String, String>::Ok(chunk);
+        }
+        return Result<String, String>::Err(string_from("udp recv_from failed"));
+    }
+
+    /// Closes the underlying UDP socket descriptor.
+    pub fn close(&self) {
+        net_tcp_close(self.fd);
+    }
+}
+
+/// Binds a UDP socket on `host:port`, returning `Err` naming `host` on failure.
+pub fn udp_bind(host: &String, port: i32) -> Result<UdpSocket, String> {
+    let sfd = net_udp_bind(host, port);
+    if sfd >= 0 {
+        return Result<UdpSocket, String>::Ok(UdpSocket { fd: sfd });
+    }
+    let prefix = string_from("failed to bind udp on ");
+    return Result<UdpSocket, String>::Err(string_concat(&prefix, host));
 }

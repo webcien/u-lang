@@ -1,0 +1,125 @@
+// U-Lang Standard Library: Persistent JSON key-value store
+
+import std.fs;
+import std.json;
+import std.option;
+import std.result;
+
+/// Persistent string-to-string key-value store backed by a JSON object file.
+pub type KvStore {
+    path: String,
+    entries: HashMap<String, String>,
+}
+
+/// Creates a new empty `KvStore` associated with `path` without touching disk.
+pub fn kv_new(path: &String) -> KvStore {
+    return KvStore {
+        path: path.clone(),
+        entries: hashmap_new<String, String>(),
+    };
+}
+
+/// Opens a `KvStore` from `path`.
+///
+/// Returns an empty store if `path` does not exist. If `path` exists, reads and parses it
+/// as a JSON object whose values must all be JSON strings.
+pub fn kv_open(path: &String) -> Result<KvStore, String> {
+    if !file_exists(path) {
+        return Result<KvStore, String>::Ok(kv_new(path));
+    }
+    let content = read_to_string(path)?;
+    let parsed = json_parse(&content)?;
+    var store = kv_new(path);
+    match parsed {
+        JsonValue::Object(fields) => {
+            for field in &fields {
+                match &*field.value {
+                    JsonValue::Str(val) => {
+                        store.entries.insert(field.key.clone(), val.clone());
+                    }
+                    _ => {
+                        let p1 = string_from("kv store value for key '");
+                        let p2 = string_from("' must be a JSON string");
+                        let h = string_concat(&p1, &field.key);
+                        return Result<KvStore, String>::Err(string_concat(&h, &p2));
+                    }
+                }
+            }
+            return Result<KvStore, String>::Ok(store);
+        }
+        _ => {
+            let msg = string_from("kv store file must contain a JSON object");
+            return Result<KvStore, String>::Err(msg);
+        }
+    }
+}
+
+/// Returns `Some(value)` if `key` exists in `store`, or `None` otherwise.
+pub fn kv_get(store: &KvStore, key: &String) -> Option<String> {
+    if store.entries.contains_key(key) {
+        let empty = string_from("");
+        return Option<String>::Some(store.entries.get_or(key, empty));
+    }
+    return Option<String>::None;
+}
+
+/// Returns the value associated with `key`, or a clone of `default_val` if absent.
+pub fn kv_get_or(store: &KvStore, key: &String, default_val: &String) -> String {
+    if store.entries.contains_key(key) {
+        let empty = string_from("");
+        return store.entries.get_or(key, empty);
+    }
+    return default_val.clone();
+}
+
+/// Inserts or updates `key` with `value` in `store`.
+pub fn kv_set(store: &mut KvStore, key: &String, value: &String) {
+    store.entries.insert(key.clone(), value.clone());
+}
+
+/// Removes `key` from `store`, returning `true` if it was present.
+pub fn kv_remove(store: &mut KvStore, key: &String) -> bool {
+    return store.entries.remove(key);
+}
+
+/// Returns `true` if `store` contains `key`.
+pub fn kv_contains(store: &KvStore, key: &String) -> bool {
+    return store.entries.contains_key(key);
+}
+
+/// Returns the number of entries currently in `store`.
+pub fn kv_len(store: &KvStore) -> i64 {
+    return store.entries.len();
+}
+
+/// Returns `true` if `store` contains no entries.
+pub fn kv_is_empty(store: &KvStore) -> bool {
+    return store.entries.len() == 0;
+}
+
+/// Returns all keys currently stored in `store` in unspecified order.
+pub fn kv_keys(store: &KvStore) -> Vec<String> {
+    return store.entries.keys();
+}
+
+/// Removes all entries from `store`.
+pub fn kv_clear(store: &mut KvStore) {
+    store.entries.clear();
+}
+
+/// Serializes `store` as a JSON object via `json_stringify` and writes it to `store.path`.
+pub fn kv_save(store: &KvStore) -> Result<bool, String> {
+    let keys = store.entries.keys();
+    var fields = vec_new<JsonField>();
+    for key in &keys {
+        let empty = string_from("");
+        let val = store.entries.get_or(key, empty);
+        fields.push(JsonField {
+            key: key.clone(),
+            value: box_new(JsonValue::Str(val)),
+        });
+    }
+    let doc = JsonValue::Object(fields);
+    let payload = json_stringify(&doc);
+    return write_string(&store.path, &payload);
+}

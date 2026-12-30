@@ -3,9 +3,12 @@
 // 100% pure U-Lang implementation with zero OS libc dependencies (portable
 // across C99 native targets and `wasm32-freestanding`).
 //
-// Scope note: OS CSPRNG (`crypto_random_bytes`) and native AEAD/asymmetric
-// suites (AES-GCM, ChaCha20-Poly1305, Ed25519/X25519) belong to the native
-// runtime extension phase (Fase 2B), not this portable pure-U module.
+// Scope note: OS CSPRNG (`random_bytes`, `random_hex`) is guarded with
+// `#[cfg(not(target_os = "wasm"))]` so this module remains 100% compatible
+// with `wasm32-freestanding`.
+
+#[cfg(not(target_os = "wasm"))]
+import std.result;
 
 /// Compares two byte slices in constant time with respect to their contents.
 pub fn ct_eq_bytes(a: &Vec<u8>, b: &Vec<u8>) -> bool {
@@ -633,4 +636,25 @@ pub fn pbkdf2_hmac_sha256(password: &Vec<u8>, salt: &Vec<u8>, iterations: u32, d
         block_idx = block_idx + 1;
     }
     return out;
+}
+
+/// Generates `n` cryptographically secure random bytes using the OS CSPRNG.
+/// Returns `Err` if `n < 0`, `n > 64 MiB`, or the platform RNG fails.
+#[cfg(not(target_os = "wasm"))]
+pub fn random_bytes(n: i64) -> Result<Vec<u8>, String> {
+    let bytes = crypto_random_bytes_raw(n);
+    if io_last_ok() {
+        return Result<Vec<u8>, String>::Ok(bytes);
+    }
+    return Result<Vec<u8>, String>::Err(string_from("failed to generate random bytes"));
+}
+
+/// Generates `n` cryptographically secure random bytes formatted as lowercase hexadecimal (`2 * n` chars).
+#[cfg(not(target_os = "wasm"))]
+pub fn random_hex(n: i64) -> Result<String, String> {
+    let bytes = crypto_random_bytes_raw(n);
+    if io_last_ok() {
+        return Result<String, String>::Ok(crypto_bytes_to_hex(&bytes));
+    }
+    return Result<String, String>::Err(string_from("failed to generate random bytes"));
 }

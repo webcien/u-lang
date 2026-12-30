@@ -1053,23 +1053,40 @@ impl Monomorphizer {
                 | "str_replace"
                 | "str_to_upper"
                 | "str_to_lower"
-                | "net_tcp_read" => Some(Type::OwnedStr),
+                | "net_tcp_read"
+                | "net_udp_recv_from" => Some(Type::OwnedStr),
                 "str_parse_f64" => Some(Type::F64),
-                "str_split" | "env_args" => Some(Type::Vec(Box::new(Type::OwnedStr))),
+                "str_split" | "env_args" | "fs_read_dir_raw" | "net_dns_resolve" => {
+                    Some(Type::Vec(Box::new(Type::OwnedStr)))
+                }
+                "fs_read_bytes_raw" | "crypto_random_bytes_raw" => {
+                    Some(Type::Vec(Box::new(Type::U8)))
+                }
                 "proc_exec" | "net_tcp_local_port" | "io_last_errno" => Some(Type::I32),
                 "string_len"
                 | "time_now_ms"
                 | "time_monotonic_ms"
                 | "str_parse_i64"
+                | "fs_file_size_raw"
                 | "net_tcp_listen"
                 | "net_tcp_accept"
                 | "net_tcp_connect"
                 | "net_tcp_write"
+                | "net_udp_bind"
+                | "net_udp_send_to"
                 | "str_find" => Some(Type::I64),
                 "string_eq"
                 | "fs_write_raw"
+                | "fs_write_bytes_raw"
+                | "fs_append_raw"
                 | "fs_exists"
                 | "fs_remove"
+                | "fs_create_dir_raw"
+                | "fs_remove_dir_raw"
+                | "fs_rename_raw"
+                | "fs_is_dir_raw"
+                | "fs_is_file_raw"
+                | "net_tcp_set_timeout_ms"
                 | "io_last_ok"
                 | "env_has"
                 | "str_contains"
