@@ -180,22 +180,80 @@ pub fn vec_flat_map<T: Copy, U: Copy>(v: &Vec<T>, f: fn(T) -> Vec<U>) -> Vec<U> 
     return out;
 }
 
-/// Sorts `v` in place using insertion sort ordered by the comparator `less(a, b)`.
+/// Returns a new vector with elements of `items` sorted ascending by `cmp(a, b)`.
+/// Uses a stable bottom-up iterative merge sort running in $O(n \log n)$ time.
+pub fn vec_merge_sort_by<T: Copy>(items: &Vec<T>, cmp: fn(T, T) -> bool) -> Vec<T> {
+    let n = items.len();
+    var src = vec_new<T>();
+    var i0: i64 = 0;
+    while i0 < n {
+        src.push(items[i0]);
+        i0 = i0 + 1;
+    }
+    if n <= 1 {
+        return src;
+    }
+    var dst = vec_new<T>();
+    var width: i64 = 1;
+    while width < n {
+        dst.clear();
+        var lo: i64 = 0;
+        while lo < n {
+            var mid: i64 = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            var hi: i64 = mid + width;
+            if hi > n {
+                hi = n;
+            }
+            var i: i64 = lo;
+            var j: i64 = mid;
+            while i < mid && j < hi {
+                if cmp(src[j], src[i]) {
+                    dst.push(src[j]);
+                    j = j + 1;
+                } else {
+                    dst.push(src[i]);
+                    i = i + 1;
+                }
+            }
+            while i < mid {
+                dst.push(src[i]);
+                i = i + 1;
+            }
+            while j < hi {
+                dst.push(src[j]);
+                j = j + 1;
+            }
+            lo = hi;
+        }
+        var k: i64 = 0;
+        while k < n {
+            src[k] = dst[k];
+            k = k + 1;
+        }
+        width = width * 2;
+    }
+    return src;
+}
+
+/// Sorts `v` in place using stable merge sort ordered by the comparator `less(a, b)`.
 pub fn vec_sort_by<T: Copy>(v: &mut Vec<T>, less: fn(T, T) -> bool) {
     let n = v.len();
-    var i: i64 = 1;
+    if n <= 1 {
+        return;
+    }
+    var src = vec_new<T>();
+    var i0: i64 = 0;
+    while i0 < n {
+        src.push(v[i0]);
+        i0 = i0 + 1;
+    }
+    let sorted = vec_merge_sort_by(&src, less);
+    var i: i64 = 0;
     while i < n {
-        let key = v[i];
-        var j: i64 = i;
-        while j > 0 {
-            if less(key, v[j - 1]) {
-                v[j] = v[j - 1];
-                j = j - 1;
-            } else {
-                break;
-            }
-        }
-        v[j] = key;
+        v[i] = sorted[i];
         i = i + 1;
     }
 }
@@ -339,4 +397,176 @@ pub fn hm_collect_values<K: Copy, V: Copy>(map: &HashMap<K, V>, keys: &Vec<K>, d
         i = i + 1;
     }
     return out;
+}
+
+/// Looks up `key` in `m`, returning `Some(value)` when present or `None` when absent.
+/// `dummy` is passed to `HashMap::get_or` internally and is never returned when `key` is missing.
+pub fn hashmap_get_opt<K: Copy, V: Copy>(m: &HashMap<K, V>, key: K, dummy: V) -> Option<V> {
+    if m.contains_key(&key) {
+        return Option<V>::Some(m.get_or(&key, dummy));
+    }
+    return Option<V>::None;
+}
+
+/// Returns all values currently stored in `m` in unspecified bucket order.
+pub fn hashmap_values<K: Copy, V: Copy>(m: &HashMap<K, V>) -> Vec<V> {
+    var out = vec_new<V>();
+    let pairs = m.entries();
+    let n = pairs.len();
+    var i: i64 = 0;
+    while i < n {
+        let pair = pairs[i];
+        out.push(pair.1);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Returns a new vector containing the unique elements of `v`, preserving first-occurrence order.
+pub fn vec_dedup_i32(v: &Vec<i32>) -> Vec<i32> {
+    var seen = hashmap_new<i32, bool>();
+    var out = vec_new<i32>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        let item = v[i];
+        if !seen.contains_key(&item) {
+            seen.insert(item, true);
+            out.push(item);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Searches a sorted `Vec<i32>` for `target` using binary search.
+/// Returns the matching 0-based index, or `-1` if `target` is not present.
+pub fn vec_binary_search_i32(v: &Vec<i32>, target: i32) -> i64 {
+    var lo: i64 = 0;
+    var hi: i64 = v.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let val = v[mid];
+        if val == target {
+            return mid;
+        }
+        if val < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return -1;
+}
+
+/// Rotates `v` left by `k` positions in place (`k >= len` and negative `k` use Euclidean modulo).
+pub fn vec_rotate_left_i32(v: &mut Vec<i32>, k: i64) {
+    let n = v.len();
+    if n <= 1 {
+        return;
+    }
+    var shift: i64 = k % n;
+    if shift < 0 {
+        shift = shift + n;
+    }
+    if shift == 0 {
+        return;
+    }
+    var lo: i64 = 0;
+    var hi: i64 = shift - 1;
+    while lo < hi {
+        let tmp = v[lo];
+        v[lo] = v[hi];
+        v[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    lo = shift;
+    hi = n - 1;
+    while lo < hi {
+        let tmp = v[lo];
+        v[lo] = v[hi];
+        v[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    lo = 0;
+    hi = n - 1;
+    while lo < hi {
+        let tmp = v[lo];
+        v[lo] = v[hi];
+        v[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+}
+
+/// A generic hash set backed by `HashMap<T, bool>`.
+/// `T` must be a type accepted as a `HashMap` key (primitive scalar, `str`, `String`, or `ptr`).
+pub type HashSet<T> {
+    inner: HashMap<T, bool>,
+}
+
+/// Creates a new empty `HashSet<T>`.
+pub fn hashset_new<T>() -> HashSet<T> {
+    return HashSet<T> { inner: hashmap_new<T, bool>() };
+}
+
+/// Inserts `value` into `s`. Duplicate insertions leave the set unchanged.
+pub fn hashset_insert<T>(s: &mut HashSet<T>, value: T) {
+    s.inner.insert(value, true);
+}
+
+/// Returns `true` if `s` contains `value`.
+pub fn hashset_contains<T>(s: &HashSet<T>, value: &T) -> bool {
+    return s.inner.contains_key(value);
+}
+
+/// Removes `value` from `s`, returning `true` if it was present.
+pub fn hashset_remove<T>(s: &mut HashSet<T>, value: &T) -> bool {
+    return s.inner.remove(value);
+}
+
+/// Returns the number of elements in `s`.
+pub fn hashset_len<T>(s: &HashSet<T>) -> i64 {
+    return s.inner.len();
+}
+
+/// Returns `true` if `s` contains no elements.
+pub fn hashset_is_empty<T>(s: &HashSet<T>) -> bool {
+    return s.inner.len() == 0;
+}
+
+/// Removes all elements from `s`.
+pub fn hashset_clear<T>(s: &mut HashSet<T>) {
+    s.inner.clear();
+}
+
+/// Returns all unique elements currently stored in `s` in unspecified bucket order.
+pub fn hashset_values<T>(s: &HashSet<T>) -> Vec<T> {
+    return s.inner.keys();
+}
+
+/// Builds a `HashSet<i32>` containing all unique elements of `v`.
+pub fn set_from_vec_i32(v: &Vec<i32>) -> HashSet<i32> {
+    var s = hashset_new<i32>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        hashset_insert(&mut s, v[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+/// Builds a `HashSet<String>` containing all unique elements of `v`.
+pub fn set_from_vec_str(v: &Vec<String>) -> HashSet<String> {
+    var s = hashset_new<String>();
+    let n = v.len();
+    var i: i64 = 0;
+    while i < n {
+        hashset_insert(&mut s, v[i].clone());
+        i = i + 1;
+    }
+    return s;
 }

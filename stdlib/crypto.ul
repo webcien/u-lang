@@ -1,0 +1,636 @@
+// U-Lang Standard Library: Portable Cryptography (pure U-Lang)
+//
+// 100% pure U-Lang implementation with zero OS libc dependencies (portable
+// across C99 native targets and `wasm32-freestanding`).
+//
+// Scope note: OS CSPRNG (`crypto_random_bytes`) and native AEAD/asymmetric
+// suites (AES-GCM, ChaCha20-Poly1305, Ed25519/X25519) belong to the native
+// runtime extension phase (Fase 2B), not this portable pure-U module.
+
+/// Compares two byte slices in constant time with respect to their contents.
+pub fn ct_eq_bytes(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    let la = a.len();
+    let lb = b.len();
+    var diff: i64 = la ^ lb;
+    var max_len: i64 = la;
+    if lb > max_len {
+        max_len = lb;
+    }
+    var i: i64 = 0;
+    while i < max_len {
+        var ba: i64 = 0;
+        var bb: i64 = 0;
+        if i < la {
+            ba = a[i] as i64;
+        }
+        if i < lb {
+            bb = b[i] as i64;
+        }
+        diff = diff | (ba ^ bb);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+/// Compares two strings byte-by-byte in constant time with respect to their contents.
+pub fn ct_eq_str(a: &String, b: &String) -> bool {
+    let la = string_len(a);
+    let lb = string_len(b);
+    var diff: i64 = la ^ lb;
+    var max_len: i64 = la;
+    if lb > max_len {
+        max_len = lb;
+    }
+    var i: i64 = 0;
+    while i < max_len {
+        var ba: i64 = 0;
+        var bb: i64 = 0;
+        if i < la {
+            ba = str_byte_at(a, i) as i64;
+        }
+        if i < lb {
+            bb = str_byte_at(b, i) as i64;
+        }
+        diff = diff | (ba ^ bb);
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+fn crypto_u64(hi: u32, lo: u32) -> u64 {
+    return ((hi as u64) << 32) | (lo as u64);
+}
+
+fn crypto_rotr32(x: u32, n: u32) -> u32 {
+    let s: u32 = n & 31;
+    if s == 0 {
+        return x;
+    }
+    return (x >> s) | (x << (32 - s));
+}
+
+fn crypto_rotr64(x: u64, n: u64) -> u64 {
+    let s: u64 = n & 63;
+    if s == 0 {
+        return x;
+    }
+    return (x >> s) | (x << (64 - s));
+}
+
+fn crypto_str_to_bytes(s: &String) -> Vec<u8> {
+    let n = string_len(s);
+    var out = vec_new<u8>();
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        out.push((b & 255) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn crypto_bytes_to_hex(data: &Vec<u8>) -> String {
+    let digits = string_from("0123456789abcdef");
+    var out = string_from("");
+    let n = data.len();
+    var i: i64 = 0;
+    while i < n {
+        let b = data[i] as i64;
+        let hi = (b >> 4) & 15;
+        let lo = b & 15;
+        let c1 = str_slice(&digits, hi, hi + 1);
+        let c2 = str_slice(&digits, lo, lo + 1);
+        out = string_concat(&out, &c1);
+        out = string_concat(&out, &c2);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn crypto_read_be32(buf: &Vec<u8>, off: i64) -> u32 {
+    let b0 = buf[off] as u32;
+    let b1 = buf[off + 1] as u32;
+    let b2 = buf[off + 2] as u32;
+    let b3 = buf[off + 3] as u32;
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+fn crypto_push_be32(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+fn crypto_read_be64(buf: &Vec<u8>, off: i64) -> u64 {
+    let hi = crypto_read_be32(buf, off);
+    let lo = crypto_read_be32(buf, off + 4);
+    return crypto_u64(hi, lo);
+}
+
+fn crypto_push_be64(out: &mut Vec<u8>, v: u64) {
+    let hi = ((v >> 32) & 0xffffffff) as u32;
+    let lo = (v & 0xffffffff) as u32;
+    out.push(((hi >> 24) & 0xff) as u8);
+    out.push(((hi >> 16) & 0xff) as u8);
+    out.push(((hi >> 8) & 0xff) as u8);
+    out.push((hi & 0xff) as u8);
+    out.push(((lo >> 24) & 0xff) as u8);
+    out.push(((lo >> 16) & 0xff) as u8);
+    out.push(((lo >> 8) & 0xff) as u8);
+    out.push((lo & 0xff) as u8);
+}
+
+fn crypto_sha256_k() -> Vec<u32> {
+    var k = vec_new<u32>();
+    k.push(0x428a2f98);
+    k.push(0x71374491);
+    k.push(0xb5c0fbcf);
+    k.push(0xe9b5dba5);
+    k.push(0x3956c25b);
+    k.push(0x59f111f1);
+    k.push(0x923f82a4);
+    k.push(0xab1c5ed5);
+    k.push(0xd807aa98);
+    k.push(0x12835b01);
+    k.push(0x243185be);
+    k.push(0x550c7dc3);
+    k.push(0x72be5d74);
+    k.push(0x80deb1fe);
+    k.push(0x9bdc06a7);
+    k.push(0xc19bf174);
+    k.push(0xe49b69c1);
+    k.push(0xefbe4786);
+    k.push(0x0fc19dc6);
+    k.push(0x240ca1cc);
+    k.push(0x2de92c6f);
+    k.push(0x4a7484aa);
+    k.push(0x5cb0a9dc);
+    k.push(0x76f988da);
+    k.push(0x983e5152);
+    k.push(0xa831c66d);
+    k.push(0xb00327c8);
+    k.push(0xbf597fc7);
+    k.push(0xc6e00bf3);
+    k.push(0xd5a79147);
+    k.push(0x06ca6351);
+    k.push(0x14292967);
+    k.push(0x27b70a85);
+    k.push(0x2e1b2138);
+    k.push(0x4d2c6dfc);
+    k.push(0x53380d13);
+    k.push(0x650a7354);
+    k.push(0x766a0abb);
+    k.push(0x81c2c92e);
+    k.push(0x92722c85);
+    k.push(0xa2bfe8a1);
+    k.push(0xa81a664b);
+    k.push(0xc24b8b70);
+    k.push(0xc76c51a3);
+    k.push(0xd192e819);
+    k.push(0xd6990624);
+    k.push(0xf40e3585);
+    k.push(0x106aa070);
+    k.push(0x19a4c116);
+    k.push(0x1e376c08);
+    k.push(0x2748774c);
+    k.push(0x34b0bcb5);
+    k.push(0x391c0cb3);
+    k.push(0x4ed8aa4a);
+    k.push(0x5b9cca4f);
+    k.push(0x682e6ff3);
+    k.push(0x748f82ee);
+    k.push(0x78a5636f);
+    k.push(0x84c87814);
+    k.push(0x8cc70208);
+    k.push(0x90befffa);
+    k.push(0xa4506ceb);
+    k.push(0xbef9a3f7);
+    k.push(0xc67178f2);
+    return k;
+}
+
+fn crypto_sha512_k() -> Vec<u64> {
+    var k = vec_new<u64>();
+    k.push(crypto_u64(0x428a2f98, 0xd728ae22));
+    k.push(crypto_u64(0x71374491, 0x23ef65cd));
+    k.push(crypto_u64(0xb5c0fbcf, 0xec4d3b2f));
+    k.push(crypto_u64(0xe9b5dba5, 0x8189dbbc));
+    k.push(crypto_u64(0x3956c25b, 0xf348b538));
+    k.push(crypto_u64(0x59f111f1, 0xb605d019));
+    k.push(crypto_u64(0x923f82a4, 0xaf194f9b));
+    k.push(crypto_u64(0xab1c5ed5, 0xda6d8118));
+    k.push(crypto_u64(0xd807aa98, 0xa3030242));
+    k.push(crypto_u64(0x12835b01, 0x45706fbe));
+    k.push(crypto_u64(0x243185be, 0x4ee4b28c));
+    k.push(crypto_u64(0x550c7dc3, 0xd5ffb4e2));
+    k.push(crypto_u64(0x72be5d74, 0xf27b896f));
+    k.push(crypto_u64(0x80deb1fe, 0x3b1696b1));
+    k.push(crypto_u64(0x9bdc06a7, 0x25c71235));
+    k.push(crypto_u64(0xc19bf174, 0xcf692694));
+    k.push(crypto_u64(0xe49b69c1, 0x9ef14ad2));
+    k.push(crypto_u64(0xefbe4786, 0x384f25e3));
+    k.push(crypto_u64(0x0fc19dc6, 0x8b8cd5b5));
+    k.push(crypto_u64(0x240ca1cc, 0x77ac9c65));
+    k.push(crypto_u64(0x2de92c6f, 0x592b0275));
+    k.push(crypto_u64(0x4a7484aa, 0x6ea6e483));
+    k.push(crypto_u64(0x5cb0a9dc, 0xbd41fbd4));
+    k.push(crypto_u64(0x76f988da, 0x831153b5));
+    k.push(crypto_u64(0x983e5152, 0xee66dfab));
+    k.push(crypto_u64(0xa831c66d, 0x2db43210));
+    k.push(crypto_u64(0xb00327c8, 0x98fb213f));
+    k.push(crypto_u64(0xbf597fc7, 0xbeef0ee4));
+    k.push(crypto_u64(0xc6e00bf3, 0x3da88fc2));
+    k.push(crypto_u64(0xd5a79147, 0x930aa725));
+    k.push(crypto_u64(0x06ca6351, 0xe003826f));
+    k.push(crypto_u64(0x14292967, 0x0a0e6e70));
+    k.push(crypto_u64(0x27b70a85, 0x46d22ffc));
+    k.push(crypto_u64(0x2e1b2138, 0x5c26c926));
+    k.push(crypto_u64(0x4d2c6dfc, 0x5ac42aed));
+    k.push(crypto_u64(0x53380d13, 0x9d95b3df));
+    k.push(crypto_u64(0x650a7354, 0x8baf63de));
+    k.push(crypto_u64(0x766a0abb, 0x3c77b2a8));
+    k.push(crypto_u64(0x81c2c92e, 0x47edaee6));
+    k.push(crypto_u64(0x92722c85, 0x1482353b));
+    k.push(crypto_u64(0xa2bfe8a1, 0x4cf10364));
+    k.push(crypto_u64(0xa81a664b, 0xbc423001));
+    k.push(crypto_u64(0xc24b8b70, 0xd0f89791));
+    k.push(crypto_u64(0xc76c51a3, 0x0654be30));
+    k.push(crypto_u64(0xd192e819, 0xd6ef5218));
+    k.push(crypto_u64(0xd6990624, 0x5565a910));
+    k.push(crypto_u64(0xf40e3585, 0x5771202a));
+    k.push(crypto_u64(0x106aa070, 0x32bbd1b8));
+    k.push(crypto_u64(0x19a4c116, 0xb8d2d0c8));
+    k.push(crypto_u64(0x1e376c08, 0x5141ab53));
+    k.push(crypto_u64(0x2748774c, 0xdf8eeb99));
+    k.push(crypto_u64(0x34b0bcb5, 0xe19b48a8));
+    k.push(crypto_u64(0x391c0cb3, 0xc5c95a63));
+    k.push(crypto_u64(0x4ed8aa4a, 0xe3418acb));
+    k.push(crypto_u64(0x5b9cca4f, 0x7763e373));
+    k.push(crypto_u64(0x682e6ff3, 0xd6b2b8a3));
+    k.push(crypto_u64(0x748f82ee, 0x5defb2fc));
+    k.push(crypto_u64(0x78a5636f, 0x43172f60));
+    k.push(crypto_u64(0x84c87814, 0xa1f0ab72));
+    k.push(crypto_u64(0x8cc70208, 0x1a6439ec));
+    k.push(crypto_u64(0x90befffa, 0x23631e28));
+    k.push(crypto_u64(0xa4506ceb, 0xde82bde9));
+    k.push(crypto_u64(0xbef9a3f7, 0xb2c67915));
+    k.push(crypto_u64(0xc67178f2, 0xe372532b));
+    k.push(crypto_u64(0xca273ece, 0xea26619c));
+    k.push(crypto_u64(0xd186b8c7, 0x21c0c207));
+    k.push(crypto_u64(0xeada7dd6, 0xcde0eb1e));
+    k.push(crypto_u64(0xf57d4f7f, 0xee6ed178));
+    k.push(crypto_u64(0x06f067aa, 0x72176fba));
+    k.push(crypto_u64(0x0a637dc5, 0xa2c898a6));
+    k.push(crypto_u64(0x113f9804, 0xbef90dae));
+    k.push(crypto_u64(0x1b710b35, 0x131c471b));
+    k.push(crypto_u64(0x28db77f5, 0x23047d84));
+    k.push(crypto_u64(0x32caab7b, 0x40c72493));
+    k.push(crypto_u64(0x3c9ebe0a, 0x15c9bebc));
+    k.push(crypto_u64(0x431d67c4, 0x9c100d4c));
+    k.push(crypto_u64(0x4cc5d4be, 0xcb3e42b6));
+    k.push(crypto_u64(0x597f299c, 0xfc657e2a));
+    k.push(crypto_u64(0x5fcb6fab, 0x3ad6faec));
+    k.push(crypto_u64(0x6c44198c, 0x4a475817));
+    return k;
+}
+
+/// Computes the 32-byte SHA-256 digest (FIPS 180-4) of `data`.
+pub fn sha256(data: &Vec<u8>) -> Vec<u8> {
+    let orig_len = data.len();
+    var msg = vec_new<u8>();
+    var i: i64 = 0;
+    while i < orig_len {
+        msg.push(data[i]);
+        i = i + 1;
+    }
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    let bit_len: u64 = (orig_len as u64) * 8;
+    crypto_push_be64(&mut msg, bit_len);
+
+    var h0: u32 = 0x6a09e667;
+    var h1: u32 = 0xbb67ae85;
+    var h2: u32 = 0x3c6ef372;
+    var h3: u32 = 0xa54ff53a;
+    var h4: u32 = 0x510e527f;
+    var h5: u32 = 0x9b05688c;
+    var h6: u32 = 0x1f83d9ab;
+    var h7: u32 = 0x5be0cd19;
+
+    let k = crypto_sha256_k();
+    var w = vec_new<u32>();
+    var wi: i64 = 0;
+    while wi < 64 {
+        w.push(0);
+        wi = wi + 1;
+    }
+
+    let msg_len = msg.len();
+    var off: i64 = 0;
+    while off < msg_len {
+        var j: i64 = 0;
+        while j < 16 {
+            w[j] = crypto_read_be32(&msg, off + j * 4);
+            j = j + 1;
+        }
+        while j < 64 {
+            let w15 = w[j - 15];
+            let w2 = w[j - 2];
+            let s0: u32 = crypto_rotr32(w15, 7) ^ crypto_rotr32(w15, 18) ^ (w15 >> 3);
+            let s1: u32 = crypto_rotr32(w2, 17) ^ crypto_rotr32(w2, 19) ^ (w2 >> 10);
+            w[j] = w[j - 16] + s0 + w[j - 7] + s1;
+            j = j + 1;
+        }
+
+        var a: u32 = h0;
+        var b: u32 = h1;
+        var c: u32 = h2;
+        var d: u32 = h3;
+        var e: u32 = h4;
+        var f: u32 = h5;
+        var g: u32 = h6;
+        var h: u32 = h7;
+
+        var r: i64 = 0;
+        while r < 64 {
+            let cap_s1: u32 = crypto_rotr32(e, 6) ^ crypto_rotr32(e, 11) ^ crypto_rotr32(e, 25);
+            let ch: u32 = (e & f) ^ ((~e) & g);
+            let temp1: u32 = h + cap_s1 + ch + k[r] + w[r];
+            let cap_s0: u32 = crypto_rotr32(a, 2) ^ crypto_rotr32(a, 13) ^ crypto_rotr32(a, 22);
+            let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+            let temp2: u32 = cap_s0 + maj;
+
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+            r = r + 1;
+        }
+
+        h0 = h0 + a;
+        h1 = h1 + b;
+        h2 = h2 + c;
+        h3 = h3 + d;
+        h4 = h4 + e;
+        h5 = h5 + f;
+        h6 = h6 + g;
+        h7 = h7 + h;
+        off = off + 64;
+    }
+
+    var out = vec_new<u8>();
+    crypto_push_be32(&mut out, h0);
+    crypto_push_be32(&mut out, h1);
+    crypto_push_be32(&mut out, h2);
+    crypto_push_be32(&mut out, h3);
+    crypto_push_be32(&mut out, h4);
+    crypto_push_be32(&mut out, h5);
+    crypto_push_be32(&mut out, h6);
+    crypto_push_be32(&mut out, h7);
+    return out;
+}
+
+/// Computes the 32-byte SHA-256 digest of UTF-8 string `s`.
+pub fn sha256_str(s: &String) -> Vec<u8> {
+    let bytes = crypto_str_to_bytes(s);
+    return sha256(&bytes);
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest of UTF-8 string `s`.
+pub fn sha256_hex(s: &String) -> String {
+    let digest = sha256_str(s);
+    return crypto_bytes_to_hex(&digest);
+}
+
+/// Computes the 64-byte SHA-512 digest (FIPS 180-4) of `data`.
+pub fn sha512(data: &Vec<u8>) -> Vec<u8> {
+    let orig_len = data.len();
+    var msg = vec_new<u8>();
+    var i: i64 = 0;
+    while i < orig_len {
+        msg.push(data[i]);
+        i = i + 1;
+    }
+    msg.push(0x80);
+    while (msg.len() % 128) != 112 {
+        msg.push(0);
+    }
+    let len_u64: u64 = orig_len as u64;
+    let bit_len_hi: u64 = len_u64 >> 61;
+    let bit_len_lo: u64 = len_u64 << 3;
+    crypto_push_be64(&mut msg, bit_len_hi);
+    crypto_push_be64(&mut msg, bit_len_lo);
+
+    var h0: u64 = crypto_u64(0x6a09e667, 0xf3bcc908);
+    var h1: u64 = crypto_u64(0xbb67ae85, 0x84caa73b);
+    var h2: u64 = crypto_u64(0x3c6ef372, 0xfe94f82b);
+    var h3: u64 = crypto_u64(0xa54ff53a, 0x5f1d36f1);
+    var h4: u64 = crypto_u64(0x510e527f, 0xade682d1);
+    var h5: u64 = crypto_u64(0x9b05688c, 0x2b3e6c1f);
+    var h6: u64 = crypto_u64(0x1f83d9ab, 0xfb41bd6b);
+    var h7: u64 = crypto_u64(0x5be0cd19, 0x137e2179);
+
+    let k = crypto_sha512_k();
+    var w = vec_new<u64>();
+    var wi: i64 = 0;
+    while wi < 80 {
+        w.push(0);
+        wi = wi + 1;
+    }
+
+    let msg_len = msg.len();
+    var off: i64 = 0;
+    while off < msg_len {
+        var j: i64 = 0;
+        while j < 16 {
+            w[j] = crypto_read_be64(&msg, off + j * 8);
+            j = j + 1;
+        }
+        while j < 80 {
+            let w15 = w[j - 15];
+            let w2 = w[j - 2];
+            let s0: u64 = crypto_rotr64(w15, 1) ^ crypto_rotr64(w15, 8) ^ (w15 >> 7);
+            let s1: u64 = crypto_rotr64(w2, 19) ^ crypto_rotr64(w2, 61) ^ (w2 >> 6);
+            w[j] = w[j - 16] + s0 + w[j - 7] + s1;
+            j = j + 1;
+        }
+
+        var a: u64 = h0;
+        var b: u64 = h1;
+        var c: u64 = h2;
+        var d: u64 = h3;
+        var e: u64 = h4;
+        var f: u64 = h5;
+        var g: u64 = h6;
+        var h: u64 = h7;
+
+        var r: i64 = 0;
+        while r < 80 {
+            let cap_s1: u64 = crypto_rotr64(e, 14) ^ crypto_rotr64(e, 18) ^ crypto_rotr64(e, 41);
+            let ch: u64 = (e & f) ^ ((~e) & g);
+            let temp1: u64 = h + cap_s1 + ch + k[r] + w[r];
+            let cap_s0: u64 = crypto_rotr64(a, 28) ^ crypto_rotr64(a, 34) ^ crypto_rotr64(a, 39);
+            let maj: u64 = (a & b) ^ (a & c) ^ (b & c);
+            let temp2: u64 = cap_s0 + maj;
+
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+            r = r + 1;
+        }
+
+        h0 = h0 + a;
+        h1 = h1 + b;
+        h2 = h2 + c;
+        h3 = h3 + d;
+        h4 = h4 + e;
+        h5 = h5 + f;
+        h6 = h6 + g;
+        h7 = h7 + h;
+        off = off + 128;
+    }
+
+    var out = vec_new<u8>();
+    crypto_push_be64(&mut out, h0);
+    crypto_push_be64(&mut out, h1);
+    crypto_push_be64(&mut out, h2);
+    crypto_push_be64(&mut out, h3);
+    crypto_push_be64(&mut out, h4);
+    crypto_push_be64(&mut out, h5);
+    crypto_push_be64(&mut out, h6);
+    crypto_push_be64(&mut out, h7);
+    return out;
+}
+
+/// Computes the 64-byte SHA-512 digest of UTF-8 string `s`.
+pub fn sha512_str(s: &String) -> Vec<u8> {
+    let bytes = crypto_str_to_bytes(s);
+    return sha512(&bytes);
+}
+
+/// Computes the lowercase 128-character hex SHA-512 digest of UTF-8 string `s`.
+pub fn sha512_hex(s: &String) -> String {
+    let digest = sha512_str(s);
+    return crypto_bytes_to_hex(&digest);
+}
+
+/// Computes the 32-byte HMAC-SHA256 tag (RFC 2104) for `key` and `data`.
+/// Keys longer than the 64-byte block size are hashed with SHA-256 first.
+pub fn hmac_sha256(key: &Vec<u8>, data: &Vec<u8>) -> Vec<u8> {
+    var key_block = vec_new<u8>();
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        var i: i64 = 0;
+        while i < 32 {
+            key_block.push(hashed[i]);
+            i = i + 1;
+        }
+    } else {
+        var i: i64 = 0;
+        let kn = key.len();
+        while i < kn {
+            key_block.push(key[i]);
+            i = i + 1;
+        }
+    }
+    while key_block.len() < 64 {
+        key_block.push(0);
+    }
+
+    var inner = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 64 {
+        inner.push(key_block[i] ^ 0x36);
+        i = i + 1;
+    }
+    let dn = data.len();
+    i = 0;
+    while i < dn {
+        inner.push(data[i]);
+        i = i + 1;
+    }
+    let inner_hash = sha256(&inner);
+
+    var outer = vec_new<u8>();
+    i = 0;
+    while i < 64 {
+        outer.push(key_block[i] ^ 0x5c);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        outer.push(inner_hash[i]);
+        i = i + 1;
+    }
+    return sha256(&outer);
+}
+
+/// Computes the lowercase 64-character hex HMAC-SHA256 tag of UTF-8 `key` and `data`.
+pub fn hmac_sha256_hex(key: &String, data: &String) -> String {
+    let kb = crypto_str_to_bytes(key);
+    let db = crypto_str_to_bytes(data);
+    let tag = hmac_sha256(&kb, &db);
+    return crypto_bytes_to_hex(&tag);
+}
+
+/// Derives `dk_len` bytes using PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 6070).
+/// Returns an empty vector if `dk_len == 0` or `iterations == 0`.
+pub fn pbkdf2_hmac_sha256(password: &Vec<u8>, salt: &Vec<u8>, iterations: u32, dk_len: usize) -> Vec<u8> {
+    var out = vec_new<u8>();
+    let target_len: i64 = dk_len as i64;
+    if target_len <= 0 || iterations == 0 {
+        return out;
+    }
+
+    let blocks: i64 = (target_len + 31) / 32;
+    let salt_len = salt.len();
+    var block_idx: i64 = 1;
+    while block_idx <= blocks {
+        var salt_block = vec_new<u8>();
+        var si: i64 = 0;
+        while si < salt_len {
+            salt_block.push(salt[si]);
+            si = si + 1;
+        }
+        crypto_push_be32(&mut salt_block, block_idx as u32);
+
+        var u = hmac_sha256(password, &salt_block);
+        var t = vec_new<u8>();
+        var m: i64 = 0;
+        while m < 32 {
+            t.push(u[m]);
+            m = m + 1;
+        }
+
+        var iter: u32 = 1;
+        while iter < iterations {
+            u = hmac_sha256(password, &u);
+            m = 0;
+            while m < 32 {
+                t[m] = t[m] ^ u[m];
+                m = m + 1;
+            }
+            iter = iter + 1;
+        }
+
+        m = 0;
+        while m < 32 && out.len() < target_len {
+            out.push(t[m]);
+            m = m + 1;
+        }
+        block_idx = block_idx + 1;
+    }
+    return out;
+}

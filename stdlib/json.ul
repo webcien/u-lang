@@ -1,13 +1,675 @@
-// U-Lang Standard Library: JSON serialization & field extraction helpers
+// U-Lang Standard Library: JSON AST, recursive-descent parser, serializer & helpers
 
 import std.option;
 import std.result;
 import std.str;
 
-/// Wraps `val` in double quotes without escaping inner characters.
+/// A parsed JSON value conforming to RFC 8259.
+pub enum JsonValue {
+    /// JSON `null`.
+    Null,
+    /// JSON boolean (`true` or `false`).
+    Bool(bool),
+    /// JSON integer fitting in signed 64-bit range.
+    Int(i64),
+    /// JSON floating-point number (or integer outside `i64` range).
+    Float(f64),
+    /// JSON UTF-8 string (unescaped).
+    Str(String),
+    /// JSON ordered array of values.
+    Array(Vec<JsonValue>),
+    /// JSON object represented as an ordered list of `JsonField` entries.
+    Object(Vec<JsonField>),
+}
+
+/// A single key/value entry inside a JSON object.
+///
+/// `value` is boxed to break the C99 type cycle between `JsonField` and `JsonValue`.
+pub type JsonField {
+    key: String,
+    value: Box<JsonValue>,
+}
+
+const JSON_MAX_DEPTH: i64 = 128;
+
+fn json_hex_digit(n: i32) -> String {
+    let digits = string_from("0123456789abcdef");
+    let idx = n as i64;
+    return str_slice(&digits, idx, idx + 1);
+}
+
+fn json_hex_value(b: i32) -> i32 {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    return -1;
+}
+
+fn json_parse_hex4(s: &String, start: i64, total_len: i64) -> i32 {
+    if start + 4 > total_len {
+        return -1;
+    }
+    let d0 = json_hex_value(str_byte_at(s, start));
+    let d1 = json_hex_value(str_byte_at(s, start + 1));
+    let d2 = json_hex_value(str_byte_at(s, start + 2));
+    let d3 = json_hex_value(str_byte_at(s, start + 3));
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+        return -1;
+    }
+    return d0 * 4096 + d1 * 256 + d2 * 16 + d3;
+}
+
+fn json_codepoint_to_string(cp: i64) -> String {
+    let ch = (cp as u32) as char;
+    return f"{ch}";
+}
+
+/// Escapes special and control characters in `s` for embedding inside a JSON string literal.
+///
+/// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all remaining ASCII control
+/// characters (`0x00`..`0x1F`) as lowercase `\u00XX`. Multi-byte UTF-8 bytes are preserved verbatim.
+pub fn json_escape_string(s: &String) -> String {
+    let n = string_len(s);
+    var out = string_from("");
+    var run_start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        var esc = string_from("");
+        var needs_escape = false;
+        if b == 34 {
+            esc = string_from("\\\"");
+            needs_escape = true;
+        } else if b == 92 {
+            esc = string_from("\\\\");
+            needs_escape = true;
+        } else if b == 8 {
+            esc = string_from("\\b");
+            needs_escape = true;
+        } else if b == 12 {
+            esc = string_from("\\f");
+            needs_escape = true;
+        } else if b == 10 {
+            esc = string_from("\\n");
+            needs_escape = true;
+        } else if b == 13 {
+            esc = string_from("\\r");
+            needs_escape = true;
+        } else if b == 9 {
+            esc = string_from("\\t");
+            needs_escape = true;
+        } else if b >= 0 && b < 32 {
+            let prefix = string_from("\\u00");
+            let hi = json_hex_digit(b / 16);
+            let lo = json_hex_digit(b % 16);
+            let head = string_concat(&prefix, &hi);
+            esc = string_concat(&head, &lo);
+            needs_escape = true;
+        }
+        if needs_escape {
+            if i > run_start {
+                let chunk = str_slice(s, run_start, i);
+                out = string_concat(&out, &chunk);
+            }
+            out = string_concat(&out, &esc);
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if run_start == 0 {
+        return str_slice(s, 0, n);
+    }
+    if n > run_start {
+        let tail = str_slice(s, run_start, n);
+        out = string_concat(&out, &tail);
+    }
+    return out;
+}
+
+/// Unescapes the inner contents of a JSON string literal (without surrounding double quotes).
+///
+/// Supports `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`, and UTF-16 surrogate
+/// pairs (`\uD800`..`\uDBFF` followed by `\uDC00`..`\uDFFF`) decoded into UTF-8.
+/// Rejects unescaped control characters (`< 0x20`), invalid escapes, and lone surrogates.
+pub fn json_unescape_string(s: &String) -> Result<String, String> {
+    let n = string_len(s);
+    var out = string_from("");
+    var run_start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b >= 0 && b < 32 {
+            return Result<String, String>::Err(string_from("unescaped control character in JSON string"));
+        }
+        if b == 92 {
+            if i > run_start {
+                let chunk = str_slice(s, run_start, i);
+                out = string_concat(&out, &chunk);
+            }
+            if i + 1 >= n {
+                return Result<String, String>::Err(string_from("trailing backslash in JSON string"));
+            }
+            let esc = str_byte_at(s, i + 1);
+            if esc == 34 {
+                let q = string_from("\"");
+                out = string_concat(&out, &q);
+                i = i + 2;
+            } else if esc == 92 {
+                let bs = string_from("\\");
+                out = string_concat(&out, &bs);
+                i = i + 2;
+            } else if esc == 47 {
+                let sl = string_from("/");
+                out = string_concat(&out, &sl);
+                i = i + 2;
+            } else if esc == 98 {
+                let ch = json_codepoint_to_string(8);
+                out = string_concat(&out, &ch);
+                i = i + 2;
+            } else if esc == 102 {
+                let ch = json_codepoint_to_string(12);
+                out = string_concat(&out, &ch);
+                i = i + 2;
+            } else if esc == 110 {
+                let nl = string_from("\n");
+                out = string_concat(&out, &nl);
+                i = i + 2;
+            } else if esc == 114 {
+                let cr = string_from("\r");
+                out = string_concat(&out, &cr);
+                i = i + 2;
+            } else if esc == 116 {
+                let tab = string_from("\t");
+                out = string_concat(&out, &tab);
+                i = i + 2;
+            } else if esc == 117 {
+                let cu = json_parse_hex4(s, i + 2, n);
+                if cu < 0 {
+                    return Result<String, String>::Err(string_from("invalid \\uXXXX escape in JSON string"));
+                }
+                if cu >= 55296 && cu <= 56319 {
+                    if i + 12 > n || str_byte_at(s, i + 6) != 92 || str_byte_at(s, i + 7) != 117 {
+                        return Result<String, String>::Err(string_from("missing low surrogate after high surrogate in JSON string"));
+                    }
+                    let lo = json_parse_hex4(s, i + 8, n);
+                    if lo < 56320 || lo > 57343 {
+                        return Result<String, String>::Err(string_from("invalid low surrogate in JSON string"));
+                    }
+                    let cp: i64 = 65536 + ((cu as i64) - 55296) * 1024 + ((lo as i64) - 56320);
+                    let ch = json_codepoint_to_string(cp);
+                    out = string_concat(&out, &ch);
+                    i = i + 12;
+                } else if cu >= 56320 && cu <= 57343 {
+                    return Result<String, String>::Err(string_from("unexpected lone low surrogate in JSON string"));
+                } else {
+                    let ch = json_codepoint_to_string(cu as i64);
+                    out = string_concat(&out, &ch);
+                    i = i + 6;
+                }
+            } else {
+                return Result<String, String>::Err(string_from("invalid escape sequence in JSON string"));
+            }
+            run_start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if run_start == 0 {
+        return Result<String, String>::Ok(str_slice(s, 0, n));
+    }
+    if n > run_start {
+        let tail = str_slice(s, run_start, n);
+        out = string_concat(&out, &tail);
+    }
+    return Result<String, String>::Ok(out);
+}
+
+fn jp_error_msg(pos: i64, msg: str) -> String {
+    let prefix = string_from("json parse error at byte ");
+    let pos_s = int_to_string(pos);
+    let sep = string_from(": ");
+    let detail = string_from(msg);
+    let p1 = string_concat(&prefix, &pos_s);
+    let p2 = string_concat(&p1, &sep);
+    return string_concat(&p2, &detail);
+}
+
+fn jp_err(pos: i64, msg: str) -> Result<(JsonValue, i64), String> {
+    return Result<(JsonValue, i64), String>::Err(jp_error_msg(pos, msg));
+}
+
+fn jp_peek(src: &String, len: i64, pos: i64) -> i32 {
+    if pos >= len {
+        return -1;
+    }
+    return str_byte_at(src, pos);
+}
+
+fn jp_is_ws(b: i32) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn jp_is_digit(b: i32) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn jp_skip_ws(src: &String, len: i64, start_pos: i64) -> i64 {
+    var pos = start_pos;
+    while pos < len && jp_is_ws(str_byte_at(src, pos)) {
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+fn jp_match_literal(src: &String, len: i64, pos: i64, lit: str) -> bool {
+    let ls = string_from(lit);
+    let l_len = string_len(&ls);
+    if pos + l_len > len {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < l_len {
+        if str_byte_at(src, pos + i) != str_byte_at(&ls, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn jp_parse_string(src: &String, len: i64, start_pos: i64) -> Result<(String, i64), String> {
+    if jp_peek(src, len, start_pos) != 34 {
+        return Result<(String, i64), String>::Err(jp_error_msg(start_pos, "expected '\"' to start string"));
+    }
+    var pos = start_pos + 1;
+    let body_start = pos;
+    var has_escape = false;
+    while pos < len {
+        let b = str_byte_at(src, pos);
+        if b >= 0 && b < 32 {
+            return Result<(String, i64), String>::Err(jp_error_msg(pos, "unescaped control character in string"));
+        }
+        if b == 92 {
+            has_escape = true;
+            if pos + 1 >= len {
+                return Result<(String, i64), String>::Err(jp_error_msg(pos, "unterminated escape sequence in string"));
+            }
+            pos = pos + 2;
+        } else if b == 34 {
+            let raw = str_slice(src, body_start, pos);
+            let next_pos = pos + 1;
+            if !has_escape {
+                return Result<(String, i64), String>::Ok((raw, next_pos));
+            }
+            match json_unescape_string(&raw) {
+                Result::Ok(s) => {
+                    return Result<(String, i64), String>::Ok((s, next_pos));
+                }
+                Result::Err(e) => {
+                    let prefix = jp_error_msg(start_pos, "invalid string escape: ");
+                    return Result<(String, i64), String>::Err(string_concat(&prefix, &e));
+                }
+            }
+        } else {
+            pos = pos + 1;
+        }
+    }
+    return Result<(String, i64), String>::Err(jp_error_msg(start_pos, "unterminated string"));
+}
+
+fn jp_parse_number(src: &String, len: i64, start_pos: i64) -> Result<(JsonValue, i64), String> {
+    var pos = start_pos;
+    if jp_peek(src, len, pos) == 45 {
+        pos = pos + 1;
+    }
+    let d0 = jp_peek(src, len, pos);
+    if !jp_is_digit(d0) {
+        return jp_err(start_pos, "invalid number");
+    }
+    if d0 == 48 {
+        pos = pos + 1;
+        if jp_is_digit(jp_peek(src, len, pos)) {
+            return jp_err(start_pos, "leading zeros are not allowed in JSON numbers");
+        }
+    } else {
+        while jp_is_digit(jp_peek(src, len, pos)) {
+            pos = pos + 1;
+        }
+    }
+    var is_float = false;
+    if jp_peek(src, len, pos) == 46 {
+        is_float = true;
+        pos = pos + 1;
+        if !jp_is_digit(jp_peek(src, len, pos)) {
+            return jp_err(pos, "expected digit after decimal point");
+        }
+        while jp_is_digit(jp_peek(src, len, pos)) {
+            pos = pos + 1;
+        }
+    }
+    let exp_ch = jp_peek(src, len, pos);
+    if exp_ch == 101 || exp_ch == 69 {
+        is_float = true;
+        pos = pos + 1;
+        let sign_ch = jp_peek(src, len, pos);
+        if sign_ch == 43 || sign_ch == 45 {
+            pos = pos + 1;
+        }
+        if !jp_is_digit(jp_peek(src, len, pos)) {
+            return jp_err(pos, "expected digit in number exponent");
+        }
+        while jp_is_digit(jp_peek(src, len, pos)) {
+            pos = pos + 1;
+        }
+    }
+    let token = str_slice(src, start_pos, pos);
+    if !is_float {
+        match str_parse_int(&token) {
+            Result::Ok(n) => {
+                return Result<(JsonValue, i64), String>::Ok((JsonValue::Int(n), pos));
+            }
+            Result::Err(_) => {}
+        }
+    }
+    match str_parse_float(&token) {
+        Result::Ok(f) => {
+            return Result<(JsonValue, i64), String>::Ok((JsonValue::Float(f), pos));
+        }
+        Result::Err(_) => {
+            return jp_err(start_pos, "number out of range or invalid");
+        }
+    }
+}
+
+fn jp_parse_array(src: &String, len: i64, start_pos: i64, depth: i64) -> Result<(JsonValue, i64), String> {
+    let next_depth = depth + 1;
+    if next_depth > JSON_MAX_DEPTH {
+        return jp_err(start_pos, "maximum nesting depth exceeded");
+    }
+    var pos = jp_skip_ws(src, len, start_pos + 1);
+    var items = vec_new<JsonValue>();
+    if jp_peek(src, len, pos) == 93 {
+        return Result<(JsonValue, i64), String>::Ok((JsonValue::Array(items), pos + 1));
+    }
+    var done = false;
+    while !done {
+        pos = jp_skip_ws(src, len, pos);
+        let elem_res = jp_parse_value(src, len, pos, next_depth)?;
+        let (elem, next_pos) = elem_res;
+        items.push(elem);
+        pos = jp_skip_ws(src, len, next_pos);
+        let sep = jp_peek(src, len, pos);
+        if sep == 44 {
+            pos = pos + 1;
+        } else if sep == 93 {
+            pos = pos + 1;
+            done = true;
+        } else {
+            return jp_err(pos, "expected ',' or ']' in array");
+        }
+    }
+    return Result<(JsonValue, i64), String>::Ok((JsonValue::Array(items), pos));
+}
+
+fn jp_parse_object(src: &String, len: i64, start_pos: i64, depth: i64) -> Result<(JsonValue, i64), String> {
+    let next_depth = depth + 1;
+    if next_depth > JSON_MAX_DEPTH {
+        return jp_err(start_pos, "maximum nesting depth exceeded");
+    }
+    var pos = jp_skip_ws(src, len, start_pos + 1);
+    var fields = vec_new<JsonField>();
+    if jp_peek(src, len, pos) == 125 {
+        return Result<(JsonValue, i64), String>::Ok((JsonValue::Object(fields), pos + 1));
+    }
+    var done = false;
+    while !done {
+        pos = jp_skip_ws(src, len, pos);
+        if jp_peek(src, len, pos) != 34 {
+            return jp_err(pos, "expected string key in object");
+        }
+        let key_res = jp_parse_string(src, len, pos)?;
+        let (key, after_key) = key_res;
+        pos = jp_skip_ws(src, len, after_key);
+        if jp_peek(src, len, pos) != 58 {
+            return jp_err(pos, "expected ':' after object key");
+        }
+        pos = jp_skip_ws(src, len, pos + 1);
+        let val_res = jp_parse_value(src, len, pos, next_depth)?;
+        let (val, after_val) = val_res;
+        fields.push(JsonField { key: key, value: box_new(val) });
+        pos = jp_skip_ws(src, len, after_val);
+        let sep = jp_peek(src, len, pos);
+        if sep == 44 {
+            pos = pos + 1;
+        } else if sep == 125 {
+            pos = pos + 1;
+            done = true;
+        } else {
+            return jp_err(pos, "expected ',' or '}' in object");
+        }
+    }
+    return Result<(JsonValue, i64), String>::Ok((JsonValue::Object(fields), pos));
+}
+
+fn jp_parse_value(src: &String, len: i64, start_pos: i64, depth: i64) -> Result<(JsonValue, i64), String> {
+    let pos = jp_skip_ws(src, len, start_pos);
+    let b = jp_peek(src, len, pos);
+    if b < 0 {
+        return jp_err(pos, "unexpected end of input");
+    }
+    if b == 123 {
+        return jp_parse_object(src, len, pos, depth);
+    }
+    if b == 91 {
+        return jp_parse_array(src, len, pos, depth);
+    }
+    if b == 34 {
+        let s_res = jp_parse_string(src, len, pos)?;
+        let (text, next_pos) = s_res;
+        return Result<(JsonValue, i64), String>::Ok((JsonValue::Str(text), next_pos));
+    }
+    if b == 116 {
+        if jp_match_literal(src, len, pos, "true") {
+            return Result<(JsonValue, i64), String>::Ok((JsonValue::Bool(true), pos + 4));
+        }
+        return jp_err(pos, "invalid literal (expected 'true')");
+    }
+    if b == 102 {
+        if jp_match_literal(src, len, pos, "false") {
+            return Result<(JsonValue, i64), String>::Ok((JsonValue::Bool(false), pos + 5));
+        }
+        return jp_err(pos, "invalid literal (expected 'false')");
+    }
+    if b == 110 {
+        if jp_match_literal(src, len, pos, "null") {
+            return Result<(JsonValue, i64), String>::Ok((JsonValue::Null, pos + 4));
+        }
+        return jp_err(pos, "invalid literal (expected 'null')");
+    }
+    if b == 45 || jp_is_digit(b) {
+        return jp_parse_number(src, len, pos);
+    }
+    return jp_err(pos, "unexpected character");
+}
+
+/// Parses an RFC 8259 JSON document into a `JsonValue` DOM tree.
+///
+/// Enforces a maximum nesting depth of 128, handles all JSON string escapes including
+/// UTF-16 surrogate pairs, parses integers and floats (including scientific notation),
+/// and rejects malformed syntax or trailing non-whitespace characters.
+pub fn json_parse(input: &String) -> Result<JsonValue, String> {
+    let n = string_len(input);
+    let parsed = jp_parse_value(input, n, 0, 0)?;
+    let (val, after_val) = parsed;
+    let end_pos = jp_skip_ws(input, n, after_val);
+    if end_pos < n {
+        return Result<JsonValue, String>::Err(jp_error_msg(end_pos, "unexpected trailing content after JSON value"));
+    }
+    return Result<JsonValue, String>::Ok(val);
+}
+
+fn json_format_float(v: f64) -> String {
+    if !(v - v == 0.0) {
+        return string_from("null");
+    }
+    let s = float_to_string(v);
+    let dot = string_from(".");
+    let e_lo = string_from("e");
+    let e_hi = string_from("E");
+    if str_contains(&s, &dot) || str_contains(&s, &e_lo) || str_contains(&s, &e_hi) {
+        return s;
+    }
+    let frac = string_from(".0");
+    return string_concat(&s, &frac);
+}
+
+/// Serializes a `JsonValue` to canonical compact JSON with proper string escaping.
+///
+/// Non-finite floating-point values (`NaN`, `Infinity`, `-Infinity`) are serialized as `null`.
+pub fn json_stringify(val: &JsonValue) -> String {
+    match val {
+        JsonValue::Null => {
+            return string_from("null");
+        }
+        JsonValue::Bool(b) => {
+            return json_bool(*b);
+        }
+        JsonValue::Int(n) => {
+            return int_to_string(*n);
+        }
+        JsonValue::Float(f) => {
+            return json_format_float(*f);
+        }
+        JsonValue::Str(s) => {
+            return json_string(s);
+        }
+        JsonValue::Array(items) => {
+            var out = string_from("[");
+            let comma = string_from(",");
+            let close = string_from("]");
+            var i: i64 = 0;
+            while i < items.len() {
+                if i > 0 {
+                    out = string_concat(&out, &comma);
+                }
+                let part = json_stringify(&items[i]);
+                out = string_concat(&out, &part);
+                i = i + 1;
+            }
+            return string_concat(&out, &close);
+        }
+        JsonValue::Object(fields) => {
+            var out = string_from("{");
+            let comma = string_from(",");
+            let colon = string_from(":");
+            let close = string_from("}");
+            var i: i64 = 0;
+            while i < fields.len() {
+                if i > 0 {
+                    out = string_concat(&out, &comma);
+                }
+                let k = json_string(&fields[i].key);
+                let v = json_stringify(&*fields[i].value);
+                let head = string_concat(&k, &colon);
+                let entry = string_concat(&head, &v);
+                out = string_concat(&out, &entry);
+                i = i + 1;
+            }
+            return string_concat(&out, &close);
+        }
+    }
+}
+
+/// Returns `true` if `val` is `JsonValue::Null`.
+pub fn json_is_null(val: &JsonValue) -> bool {
+    match val {
+        JsonValue::Null => { return true; }
+        _ => { return false; }
+    }
+}
+
+/// Returns the boolean value if `val` is `JsonValue::Bool`, or `None` otherwise.
+pub fn json_as_bool(val: &JsonValue) -> Option<bool> {
+    match val {
+        JsonValue::Bool(b) => { return Option<bool>::Some(*b); }
+        _ => { return Option<bool>::None; }
+    }
+}
+
+/// Returns the integer value if `val` is `JsonValue::Int`, or `None` otherwise.
+pub fn json_as_int(val: &JsonValue) -> Option<i64> {
+    match val {
+        JsonValue::Int(n) => { return Option<i64>::Some(*n); }
+        _ => { return Option<i64>::None; }
+    }
+}
+
+/// Returns the floating-point value for `JsonValue::Float` or `JsonValue::Int` (converted to `f64`), or `None` otherwise.
+pub fn json_as_float(val: &JsonValue) -> Option<f64> {
+    match val {
+        JsonValue::Float(f) => { return Option<f64>::Some(*f); }
+        JsonValue::Int(n) => { return Option<f64>::Some(*n as f64); }
+        _ => { return Option<f64>::None; }
+    }
+}
+
+/// Returns a cloned copy of the string if `val` is `JsonValue::Str`, or `None` otherwise.
+pub fn json_as_str(val: &JsonValue) -> Option<String> {
+    match val {
+        JsonValue::Str(s) => { return Option<String>::Some(str_slice(s, 0, string_len(s))); }
+        _ => { return Option<String>::None; }
+    }
+}
+
+/// Looks up `key` in `val` if it is `JsonValue::Object`, returning a borrowed reference to its value or `None`.
+pub fn json_obj_get(val: &JsonValue, key: &String) -> Option<&JsonValue> {
+    match val {
+        JsonValue::Object(fields) => {
+            var i: i64 = 0;
+            while i < fields.len() {
+                if string_eq(&fields[i].key, key) {
+                    return Option<&JsonValue>::Some(&*fields[i].value);
+                }
+                i = i + 1;
+            }
+            return Option<&JsonValue>::None;
+        }
+        _ => { return Option<&JsonValue>::None; }
+    }
+}
+
+/// Returns the number of elements if `val` is `JsonValue::Array`, or `None` otherwise.
+pub fn json_arr_len(val: &JsonValue) -> Option<i64> {
+    match val {
+        JsonValue::Array(items) => { return Option<i64>::Some(items.len()); }
+        _ => { return Option<i64>::None; }
+    }
+}
+
+/// Returns a borrowed reference to the element at `idx` if `val` is `JsonValue::Array` and `0 <= idx < len`, or `None` otherwise.
+pub fn json_arr_get(val: &JsonValue, idx: i64) -> Option<&JsonValue> {
+    match val {
+        JsonValue::Array(items) => {
+            if idx < 0 || idx >= items.len() {
+                return Option<&JsonValue>::None;
+            }
+            return Option<&JsonValue>::Some(&items[idx]);
+        }
+        _ => { return Option<&JsonValue>::None; }
+    }
+}
+
+/// Escapes and wraps `val` in double quotes as a valid JSON string literal.
 pub fn json_string(val: &String) -> String {
     let quote = string_from("\"");
-    let first = string_concat(&quote, val);
+    let escaped = json_escape_string(val);
+    let first = string_concat(&quote, &escaped);
     return string_concat(&first, &quote);
 }
 
@@ -26,7 +688,7 @@ pub fn json_null() -> String {
     return string_from("null");
 }
 
-/// Formats a `"key":<raw_json_val>` object member, quoting `key` and embedding `raw_json_val` verbatim.
+/// Formats a `"key":<raw_json_val>` object member, quoting and escaping `key` and embedding `raw_json_val` verbatim.
 pub fn json_field(key: &String, raw_json_val: &String) -> String {
     let quoted_key = json_string(key);
     let colon = string_from(":");
@@ -64,75 +726,35 @@ pub fn json_array(items: &Vec<String>) -> String {
     return out;
 }
 
-/// Locates `"key"` in `doc` and returns the trimmed substring after its first `:`, or `None` if absent.
-fn json_find_value_tail(doc: &String, key: &String) -> Option<String> {
-    let needle = json_string(key);
-    let key_pos = str_find(doc, &needle);
-    if key_pos < 0 {
-        return Option<String>::None;
-    }
-    let after_key = str_slice(doc, key_pos + string_len(&needle), string_len(doc));
-    let colon = string_from(":");
-    let colon_pos = str_find(&after_key, &colon);
-    if colon_pos < 0 {
-        return Option<String>::None;
-    }
-    let after_colon = str_slice(&after_key, colon_pos + 1, string_len(&after_key));
-    return Option<String>::Some(str_trim(&after_colon));
-}
-
-/// Extracts the unescaped quoted string value for `key` from `doc`, or `None` if missing, unquoted, or unterminated.
+/// Parses `doc` as JSON and extracts the string value for top-level `key`, or `None` if invalid, missing, or not a string.
 pub fn json_get_string(doc: &String, key: &String) -> Option<String> {
-    let raw = json_find_value_tail(doc, key)?;
-    let quote = string_from("\"");
-    if !str_starts_with(&raw, &quote) {
-        return Option<String>::None;
+    match json_parse(doc) {
+        Result::Ok(root) => {
+            let field = json_obj_get(&root, key)?;
+            return json_as_str(field);
+        }
+        Result::Err(_) => { return Option<String>::None; }
     }
-    let rest = str_slice(&raw, 1, string_len(&raw));
-    let end_q = str_find(&rest, &quote);
-    if end_q < 0 {
-        return Option<String>::None;
-    }
-    return Option<String>::Some(str_slice(&rest, 0, end_q));
 }
 
-/// Extracts and parses the integer value for `key` up to the next `,`, `}`, or `]`; returns `None` if missing or invalid.
+/// Parses `doc` as JSON and extracts the `i64` integer value for top-level `key`, or `None` if invalid, missing, or not an integer.
 pub fn json_get_int(doc: &String, key: &String) -> Option<i64> {
-    let raw = json_find_value_tail(doc, key)?;
-    var end_idx = string_len(&raw);
-    let comma = string_from(",");
-    let rbrace = string_from("}");
-    let rbracket = string_from("]");
-    let c_pos = str_find(&raw, &comma);
-    if c_pos >= 0 && c_pos < end_idx {
-        end_idx = c_pos;
+    match json_parse(doc) {
+        Result::Ok(root) => {
+            let field = json_obj_get(&root, key)?;
+            return json_as_int(field);
+        }
+        Result::Err(_) => { return Option<i64>::None; }
     }
-    let b_pos = str_find(&raw, &rbrace);
-    if b_pos >= 0 && b_pos < end_idx {
-        end_idx = b_pos;
-    }
-    let k_pos = str_find(&raw, &rbracket);
-    if k_pos >= 0 && k_pos < end_idx {
-        end_idx = k_pos;
-    }
-    let token_raw = str_slice(&raw, 0, end_idx);
-    let token = str_trim(&token_raw);
-    return match str_parse_int(&token) {
-        Result::Ok(n) => Option<i64>::Some(n),
-        Result::Err(_) => Option<i64>::None,
-    };
 }
 
-/// Extracts a boolean value for `key` matching a leading `"true"` or `"false"`; returns `None` otherwise.
+/// Parses `doc` as JSON and extracts the boolean value for top-level `key`, or `None` if invalid, missing, or not a boolean.
 pub fn json_get_bool(doc: &String, key: &String) -> Option<bool> {
-    let raw = json_find_value_tail(doc, key)?;
-    let t = string_from("true");
-    if str_starts_with(&raw, &t) {
-        return Option<bool>::Some(true);
+    match json_parse(doc) {
+        Result::Ok(root) => {
+            let field = json_obj_get(&root, key)?;
+            return json_as_bool(field);
+        }
+        Result::Err(_) => { return Option<bool>::None; }
     }
-    let f = string_from("false");
-    if str_starts_with(&raw, &f) {
-        return Option<bool>::Some(false);
-    }
-    return Option<bool>::None;
 }

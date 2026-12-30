@@ -1955,9 +1955,12 @@ const STDLIB_MODULES: &[(&str, &str)] = &[
     ("env", "Environment variable access (env_var, env_set)"),
     ("time", "Time and sleep utilities (now_ms, sleep_ms, elapsed_ms)"),
     ("process", "Process arguments, exit codes, and command execution"),
-    ("json", "JSON serialization and field extraction helpers"),
+    ("json", "JSON AST/DOM parser, escaping, and serialization helpers"),
     ("net", "Portable TCP networking (TcpListener, TcpStream)"),
     ("http", "Pure-U HTTP/1.1 client and server utilities built on std.net"),
+    ("bytes", "Binary buffer, endianness, Hex, Base64, and percent-encoding utilities"),
+    ("crypto", "Pure-U SHA-256, SHA-512, HMAC-SHA256, PBKDF2, and constant-time comparison"),
+    ("log", "Structured stderr logging with ISO-8601 UTC timestamps and levels"),
 ];
 
 fn line_prefix_at_utf16_position(text: &str, pos: Position) -> Option<&str> {
@@ -2464,6 +2467,9 @@ mod tests {
             "json",
             "net",
             "http",
+            "bytes",
+            "crypto",
+            "log",
         ];
         assert_eq!(items.len(), expected.len());
         for module in expected {
@@ -2479,7 +2485,7 @@ mod tests {
             );
         }
 
-        // Partial module prefix (`import std.ht`) also returns the 14 stdlib modules
+        // Partial module prefix (`import std.ht`) also returns the 17 stdlib modules
         let src_partial = "  import std.ht\nfn main() {}\n";
         server
             .documents
@@ -2493,7 +2499,7 @@ mod tests {
             partial_result_params: Default::default(),
             context: None,
         });
-        assert_eq!(partial_items.len(), 14);
+        assert_eq!(partial_items.len(), 17);
         assert!(partial_items.iter().any(|c| c.label == "http"));
         assert!(partial_items.iter().any(|c| c.label == "net"));
         assert!(partial_items.iter().any(|c| c.label == "json"));

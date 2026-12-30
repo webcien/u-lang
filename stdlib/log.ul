@@ -1,0 +1,93 @@
+// U-Lang Standard Library: Structured stderr logging
+
+import std.io;
+import std.time;
+
+/// Log level constant for verbose diagnostic messages.
+pub const LOG_DEBUG: i32 = 0;
+/// Log level constant for informational lifecycle messages.
+pub const LOG_INFO: i32 = 1;
+/// Log level constant for recoverable issues and warnings.
+pub const LOG_WARN: i32 = 2;
+/// Log level constant for errors requiring attention.
+pub const LOG_ERROR: i32 = 3;
+
+/// Returns the uppercase name for a log level (`DEBUG`, `INFO`, `WARN`, `ERROR`, or `UNKNOWN`).
+pub fn log_level_name(level: i32) -> String {
+    if level == LOG_DEBUG {
+        return string_from("DEBUG");
+    }
+    if level == LOG_INFO {
+        return string_from("INFO");
+    }
+    if level == LOG_WARN {
+        return string_from("WARN");
+    }
+    if level == LOG_ERROR {
+        return string_from("ERROR");
+    }
+    return string_from("UNKNOWN");
+}
+
+/// Builds `[<iso8601>] [<LEVEL>] [<target>] <msg>` without writing it.
+fn log_format_prefix(level: i32, target: &String, msg: &String) -> String {
+    let ts = now_iso8601_utc();
+    let lvl = log_level_name(level);
+    let open = string_from("[");
+    let sep = string_from("] [");
+    let close = string_from("] ");
+
+    var out = string_concat(&open, &ts);
+    out = string_concat(&out, &sep);
+    out = string_concat(&out, &lvl);
+    out = string_concat(&out, &sep);
+    out = string_concat(&out, target);
+    out = string_concat(&out, &close);
+    out = string_concat(&out, msg);
+    return out;
+}
+
+/// Writes a structured event `[<iso8601>] [<LEVEL>] [<target>] <msg>` to standard error.
+pub fn log_event(level: i32, target: &String, msg: &String) {
+    let line = log_format_prefix(level, target, msg);
+    eprintln(&line);
+}
+
+/// Writes a structured event to standard error only if `level >= min_level`.
+pub fn log_event_if(min_level: i32, level: i32, target: &String, msg: &String) {
+    if level >= min_level {
+        log_event(level, target, msg);
+    }
+}
+
+/// Writes a `DEBUG`-level event to standard error.
+pub fn log_debug(target: &String, msg: &String) {
+    log_event(LOG_DEBUG, target, msg);
+}
+
+/// Writes an `INFO`-level event to standard error.
+pub fn log_info(target: &String, msg: &String) {
+    log_event(LOG_INFO, target, msg);
+}
+
+/// Writes a `WARN`-level event to standard error.
+pub fn log_warn(target: &String, msg: &String) {
+    log_event(LOG_WARN, target, msg);
+}
+
+/// Writes an `ERROR`-level event to standard error.
+pub fn log_error(target: &String, msg: &String) {
+    log_event(LOG_ERROR, target, msg);
+}
+
+/// Writes a structured event with a trailing `key=value` field to standard error.
+pub fn log_kv(level: i32, target: &String, msg: &String, key: &String, value: &String) {
+    let head = log_format_prefix(level, target, msg);
+    let sp = string_from(" ");
+    let eq = string_from("=");
+    var out = string_concat(&head, &sp);
+    out = string_concat(&out, key);
+    out = string_concat(&out, &eq);
+    out = string_concat(&out, value);
+    eprintln(&out);
+}

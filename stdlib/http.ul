@@ -1,6 +1,7 @@
 // std.http — Pure-U HTTP/1.1 client & server utilities built on std.net
 
 import std.net;
+import std.option;
 import std.result;
 import std.str;
 
@@ -8,10 +9,60 @@ import std.str;
 pub const HTTP_OK: i32 = 200;
 /// HTTP 201 Created status code.
 pub const HTTP_CREATED: i32 = 201;
+/// HTTP 202 Accepted status code.
+pub const HTTP_ACCEPTED: i32 = 202;
+/// HTTP 204 No Content status code.
+pub const HTTP_NO_CONTENT: i32 = 204;
+/// HTTP 301 Moved Permanently status code.
+pub const HTTP_MOVED_PERMANENTLY: i32 = 301;
+/// HTTP 302 Found status code.
+pub const HTTP_FOUND: i32 = 302;
+/// HTTP 303 See Other status code.
+pub const HTTP_SEE_OTHER: i32 = 303;
+/// HTTP 304 Not Modified status code.
+pub const HTTP_NOT_MODIFIED: i32 = 304;
+/// HTTP 307 Temporary Redirect status code.
+pub const HTTP_TEMPORARY_REDIRECT: i32 = 307;
+/// HTTP 308 Permanent Redirect status code.
+pub const HTTP_PERMANENT_REDIRECT: i32 = 308;
 /// HTTP 400 Bad Request status code.
 pub const HTTP_BAD_REQUEST: i32 = 400;
+/// HTTP 401 Unauthorized status code.
+pub const HTTP_UNAUTHORIZED: i32 = 401;
+/// HTTP 403 Forbidden status code.
+pub const HTTP_FORBIDDEN: i32 = 403;
 /// HTTP 404 Not Found status code.
 pub const HTTP_NOT_FOUND: i32 = 404;
+/// HTTP 405 Method Not Allowed status code.
+pub const HTTP_METHOD_NOT_ALLOWED: i32 = 405;
+/// HTTP 408 Request Timeout status code.
+pub const HTTP_REQUEST_TIMEOUT: i32 = 408;
+/// HTTP 409 Conflict status code.
+pub const HTTP_CONFLICT: i32 = 409;
+/// HTTP 413 Payload Too Large status code.
+pub const HTTP_PAYLOAD_TOO_LARGE: i32 = 413;
+/// HTTP 415 Unsupported Media Type status code.
+pub const HTTP_UNSUPPORTED_MEDIA_TYPE: i32 = 415;
+/// HTTP 422 Unprocessable Entity status code.
+pub const HTTP_UNPROCESSABLE_ENTITY: i32 = 422;
+/// HTTP 429 Too Many Requests status code.
+pub const HTTP_TOO_MANY_REQUESTS: i32 = 429;
+/// HTTP 500 Internal Server Error status code.
+pub const HTTP_INTERNAL_SERVER_ERROR: i32 = 500;
+/// HTTP 502 Bad Gateway status code.
+pub const HTTP_BAD_GATEWAY: i32 = 502;
+/// HTTP 503 Service Unavailable status code.
+pub const HTTP_SERVICE_UNAVAILABLE: i32 = 503;
+/// HTTP 504 Gateway Timeout status code.
+pub const HTTP_GATEWAY_TIMEOUT: i32 = 504;
+
+/// A single HTTP header name/value pair.
+pub type HttpHeader {
+    /// Header field name (preserved in original case).
+    name: String,
+    /// Header field value (trimmed of surrounding ASCII whitespace).
+    value: String,
+}
 
 /// Parsed HTTP/1.1 request containing the request line fields and raw body.
 pub type HttpRequest {
@@ -27,55 +78,263 @@ pub type HttpRequest {
 pub type HttpResponse {
     /// Numeric HTTP status code.
     status: i32,
-    /// Reason phrase token from the status line, or empty if omitted.
+    /// Reason phrase from the status line, or empty if omitted.
     status_text: String,
     /// Body substring following `\r\n\r\n`, or empty if no header terminator is present.
     body: String,
 }
 
-/// Returns the reason phrase for `200`, `201`, `400`, and `404`; defaults to `"OK"` for other codes.
+/// Parsed URL components for `http://` and `https://` targets.
+pub type ParsedUrl {
+    /// Normalized lowercase URL scheme (`"http"` or `"https"`).
+    scheme: String,
+    /// Hostname or IP address (brackets stripped for IPv6 literals).
+    host: String,
+    /// Explicit or scheme-default TCP port (`80` for `http`, `443` for `https`).
+    port: i32,
+    /// Request path starting with `/`.
+    path: String,
+    /// Query string without leading `?`, or empty if absent.
+    query: String,
+}
+
+/// A single `multipart/form-data` part definition.
+pub type MultipartField {
+    /// Form field name.
+    name: String,
+    /// Optional filename for file uploads (omitted when empty).
+    filename: String,
+    /// Optional MIME content type header value (omitted when empty).
+    content_type: String,
+    /// Part payload content.
+    content: String,
+}
+
+/// Returns the standard HTTP/1.1 reason phrase for known status codes, or `"Unknown"` otherwise.
 pub fn http_status_reason(status: i32) -> String {
     return if status == HTTP_OK {
         string_from("OK")
     } else if status == HTTP_CREATED {
         string_from("Created")
+    } else if status == HTTP_ACCEPTED {
+        string_from("Accepted")
+    } else if status == HTTP_NO_CONTENT {
+        string_from("No Content")
+    } else if status == HTTP_MOVED_PERMANENTLY {
+        string_from("Moved Permanently")
+    } else if status == HTTP_FOUND {
+        string_from("Found")
+    } else if status == HTTP_SEE_OTHER {
+        string_from("See Other")
+    } else if status == HTTP_NOT_MODIFIED {
+        string_from("Not Modified")
+    } else if status == HTTP_TEMPORARY_REDIRECT {
+        string_from("Temporary Redirect")
+    } else if status == HTTP_PERMANENT_REDIRECT {
+        string_from("Permanent Redirect")
     } else if status == HTTP_BAD_REQUEST {
         string_from("Bad Request")
+    } else if status == HTTP_UNAUTHORIZED {
+        string_from("Unauthorized")
+    } else if status == HTTP_FORBIDDEN {
+        string_from("Forbidden")
     } else if status == HTTP_NOT_FOUND {
         string_from("Not Found")
+    } else if status == HTTP_METHOD_NOT_ALLOWED {
+        string_from("Method Not Allowed")
+    } else if status == HTTP_REQUEST_TIMEOUT {
+        string_from("Request Timeout")
+    } else if status == HTTP_CONFLICT {
+        string_from("Conflict")
+    } else if status == HTTP_PAYLOAD_TOO_LARGE {
+        string_from("Payload Too Large")
+    } else if status == HTTP_UNSUPPORTED_MEDIA_TYPE {
+        string_from("Unsupported Media Type")
+    } else if status == HTTP_UNPROCESSABLE_ENTITY {
+        string_from("Unprocessable Entity")
+    } else if status == HTTP_TOO_MANY_REQUESTS {
+        string_from("Too Many Requests")
+    } else if status == HTTP_INTERNAL_SERVER_ERROR {
+        string_from("Internal Server Error")
+    } else if status == HTTP_BAD_GATEWAY {
+        string_from("Bad Gateway")
+    } else if status == HTTP_SERVICE_UNAVAILABLE {
+        string_from("Service Unavailable")
+    } else if status == HTTP_GATEWAY_TIMEOUT {
+        string_from("Gateway Timeout")
     } else {
-        string_from("OK")
+        string_from("Unknown")
     };
 }
 
-/// Formats an HTTP/1.1 response with `Content-Type`, `Content-Length`, and `Connection: close` headers.
-pub fn http_format_response(status: i32, content_type: &String, body: &String) -> String {
+/// Returns `true` if `s` contains CR or LF characters.
+fn http_has_crlf(s: &String) -> bool {
+    let cr = string_from("\r");
+    let lf = string_from("\n");
+    return str_contains(s, &cr) || str_contains(s, &lf);
+}
+
+/// Returns `true` if `s` contains any ASCII whitespace or CR/LF characters.
+fn http_has_whitespace(s: &String) -> bool {
+    let sp = string_from(" ");
+    let tab = string_from("\t");
+    return http_has_crlf(s) || str_contains(s, &sp) || str_contains(s, &tab);
+}
+
+/// Extracts the header section before `\r\n\r\n` (or returns a clone of `raw` if absent).
+fn http_extract_head(raw: &String) -> String {
+    let sep = string_from("\r\n\r\n");
+    let sep_pos = str_find(raw, &sep);
+    return if sep_pos >= 0 {
+        str_slice(raw, 0, sep_pos)
+    } else {
+        raw.clone()
+    };
+}
+
+/// Returns `head` with its first line (request or status line) removed.
+fn http_skip_first_line(head: &String) -> String {
+    let crlf = string_from("\r\n");
+    let nl_pos = str_find(head, &crlf);
+    if nl_pos >= 0 {
+        return str_slice(head, nl_pos + 2, string_len(head));
+    }
+    let lf = string_from("\n");
+    let lf_pos = str_find(head, &lf);
+    if lf_pos >= 0 {
+        return str_slice(head, lf_pos + 1, string_len(head));
+    }
+    return string_from("");
+}
+
+/// Parses raw HTTP header lines (`Name: Value`) separated by `\r\n` or `\n`.
+pub fn http_parse_headers(raw_head: &String) -> Vec<HttpHeader> {
+    var headers = vec_new<HttpHeader>();
+    let colon = string_from(":");
+    let lines = str_split_lines(raw_head);
+    for line in &lines {
+        if str_is_blank(line) {
+            continue;
+        }
+        let colon_pos = str_find(line, &colon);
+        if colon_pos <= 0 {
+            continue;
+        }
+        let raw_name = str_slice(line, 0, colon_pos);
+        let name = str_trim(&raw_name);
+        if string_len(&name) == 0 {
+            continue;
+        }
+        let raw_val = str_slice(line, colon_pos + 1, string_len(line));
+        let value = str_trim(&raw_val);
+        headers.push(HttpHeader {
+            name: name,
+            value: value,
+        });
+    }
+    return headers;
+}
+
+/// Looks up the first header matching `name` case-insensitively.
+pub fn http_get_header(headers: &Vec<HttpHeader>, name: &String) -> Option<String> {
+    let target = str_to_lower(name);
+    for h in headers {
+        let hname = str_to_lower(&h.name);
+        if string_eq(&hname, &target) {
+            return Option<String>::Some(h.value.clone());
+        }
+    }
+    return Option<String>::None;
+}
+
+/// Formats a list of HTTP headers as `Name: Value\r\n` lines.
+pub fn http_format_headers(headers: &Vec<HttpHeader>) -> String {
+    var out = string_from("");
+    let sep = string_from(": ");
+    let crlf = string_from("\r\n");
+    for h in headers {
+        out = string_concat(&out, &h.name);
+        out = string_concat(&out, &sep);
+        out = string_concat(&out, &h.value);
+        out = string_concat(&out, &crlf);
+    }
+    return out;
+}
+
+/// Parses header fields from a full raw HTTP response (skipping the status line).
+pub fn http_parse_response_headers(raw: &String) -> Vec<HttpHeader> {
+    let head = http_extract_head(raw);
+    let hdr_block = http_skip_first_line(&head);
+    return http_parse_headers(&hdr_block);
+}
+
+/// Parses header fields from a full raw HTTP request (skipping the request line).
+pub fn http_parse_request_headers(raw: &String) -> Vec<HttpHeader> {
+    let head = http_extract_head(raw);
+    let hdr_block = http_skip_first_line(&head);
+    return http_parse_headers(&hdr_block);
+}
+
+/// Formats an HTTP/1.1 response with `Content-Type`, `Content-Length`, custom headers, and `Connection: close`.
+pub fn http_format_response_with_headers(status: i32, content_type: &String, headers: &Vec<HttpHeader>, body: &String) -> String {
     let reason = http_status_reason(status);
     let status_num = int_to_string(status as i64);
     let body_len = int_to_string(string_len(body));
     let crlf = string_from("\r\n");
+    let sp = string_from(" ");
+    let has_ct = string_len(content_type) > 0;
 
     var out = string_from("HTTP/1.1 ");
     out = string_concat(&out, &status_num);
-    let sp = string_from(" ");
     out = string_concat(&out, &sp);
     out = string_concat(&out, &reason);
     out = string_concat(&out, &crlf);
 
-    let ct_hdr = string_from("Content-Type: ");
-    out = string_concat(&out, &ct_hdr);
-    out = string_concat(&out, content_type);
-    out = string_concat(&out, &crlf);
+    if has_ct {
+        let ct_hdr = string_from("Content-Type: ");
+        out = string_concat(&out, &ct_hdr);
+        out = string_concat(&out, content_type);
+        out = string_concat(&out, &crlf);
+    }
 
     let cl_hdr = string_from("Content-Length: ");
     out = string_concat(&out, &cl_hdr);
     out = string_concat(&out, &body_len);
     out = string_concat(&out, &crlf);
 
-    let close_hdr = string_from("Connection: close\r\n\r\n");
-    out = string_concat(&out, &close_hdr);
+    let cl_lower = string_from("content-length");
+    let ct_lower = string_from("content-type");
+    let conn_name = string_from("Connection");
+    let sep = string_from(": ");
+    for h in headers {
+        let hlower = str_to_lower(&h.name);
+        if string_eq(&hlower, &cl_lower) {
+            continue;
+        }
+        if has_ct && string_eq(&hlower, &ct_lower) {
+            continue;
+        }
+        out = string_concat(&out, &h.name);
+        out = string_concat(&out, &sep);
+        out = string_concat(&out, &h.value);
+        out = string_concat(&out, &crlf);
+    }
+
+    let conn_opt = http_get_header(headers, &conn_name);
+    if conn_opt.is_none() {
+        let close_hdr = string_from("Connection: close\r\n");
+        out = string_concat(&out, &close_hdr);
+    }
+
+    out = string_concat(&out, &crlf);
     out = string_concat(&out, body);
     return out;
+}
+
+/// Formats an HTTP/1.1 response with `Content-Type`, `Content-Length`, and `Connection: close` headers.
+pub fn http_format_response(status: i32, content_type: &String, body: &String) -> String {
+    let empty_headers = vec_new<HttpHeader>();
+    return http_format_response_with_headers(status, content_type, &empty_headers, body);
 }
 
 /// Parses an HTTP/1.1 request line and body from `raw`; returns `Err` if fewer than two tokens appear on the first line.
@@ -115,8 +374,8 @@ pub fn http_parse_request(raw: &String) -> Result<HttpRequest, String> {
     });
 }
 
-/// Parses an HTTP/1.1 status line and body from `raw`; returns `Err` on a malformed line or non-integer status code.
-/// Captures only the first reason-phrase token after the status code.
+/// Parses an HTTP/1.1 status line and body from `raw`, capturing the full reason phrase after `<version> <code> `.
+/// Returns `Err` on a malformed line or non-integer status code.
 pub fn http_parse_response(raw: &String) -> Result<HttpResponse, String> {
     let sep = string_from("\r\n\r\n");
     let sep_pos = str_find(raw, &sep);
@@ -140,13 +399,20 @@ pub fn http_parse_response(raw: &String) -> Result<HttpResponse, String> {
     };
 
     let sp = string_from(" ");
-    let parts = str_split(&status_line, &sp);
-    if parts.len() < 2 {
+    let sp1 = str_find(&status_line, &sp);
+    if sp1 < 0 {
         return Result<HttpResponse, String>::Err(string_from("malformed HTTP status line"));
     }
-    let code_i64 = str_parse_int(&parts[1])?;
-    let status_text = if parts.len() >= 3 {
-        parts[2].clone()
+    let after_ver = str_slice(&status_line, sp1 + 1, string_len(&status_line));
+    let sp2 = str_find(&after_ver, &sp);
+    let code_str = if sp2 >= 0 {
+        str_slice(&after_ver, 0, sp2)
+    } else {
+        after_ver.clone()
+    };
+    let code_i64 = str_parse_int(&code_str)?;
+    let status_text = if sp2 >= 0 {
+        str_slice(&after_ver, sp2 + 1, string_len(&after_ver))
     } else {
         string_from("")
     };
@@ -157,19 +423,701 @@ pub fn http_parse_response(raw: &String) -> Result<HttpResponse, String> {
     });
 }
 
-/// Reads from `stream` in 4096-byte chunks until EOF or 256 reads, returning `Err` on read failure.
+/// Parses a non-empty hexadecimal chunk size (no `0x` prefix), capped at 256 MiB.
+fn http_parse_hex_i64(s: &String) -> Result<i64, String> {
+    let n = string_len(s);
+    if n == 0 {
+        return Result<i64, String>::Err(string_from("empty chunk size"));
+    }
+    let hex_digits = string_from("0123456789abcdef");
+    let lower = str_to_lower(s);
+    var val: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let ch = str_slice(&lower, i, i + 1);
+        let d = str_find(&hex_digits, &ch);
+        if d < 0 {
+            return Result<i64, String>::Err(string_from("invalid hex digit in chunk size"));
+        }
+        if val > 16777216 {
+            return Result<i64, String>::Err(string_from("chunk size exceeds maximum limit"));
+        }
+        val = val * 16 + d;
+        i = i + 1;
+    }
+    return Result<i64, String>::Ok(val);
+}
+
+/// Finds the first `\r\n` starting at byte offset `start`, or returns `-1` if absent.
+fn http_find_crlf_from(s: &String, start: i64) -> i64 {
+    let total = string_len(s);
+    let crlf = string_from("\r\n");
+    var i: i64 = start;
+    while i + 1 < total {
+        let pair = str_slice(s, i, i + 2);
+        if string_eq(&pair, &crlf) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` message body per RFC 9112.
+/// Supports hex chunk sizes, optional `;ext` chunk extensions, and trailing headers.
+pub fn http_decode_chunked(body: &String) -> Result<String, String> {
+    let total = string_len(body);
+    let crlf = string_from("\r\n");
+    let semi = string_from(";");
+    var pos: i64 = 0;
+    var out = string_from("");
+
+    while true {
+        if pos >= total {
+            return Result<String, String>::Err(string_from("truncated chunked body: missing terminating 0 chunk"));
+        }
+        let line_end = http_find_crlf_from(body, pos);
+        if line_end < 0 {
+            return Result<String, String>::Err(string_from("missing CRLF after chunk size"));
+        }
+        let size_line = str_slice(body, pos, line_end);
+        let semi_pos = str_find(&size_line, &semi);
+        let raw_size = if semi_pos >= 0 {
+            str_slice(&size_line, 0, semi_pos)
+        } else {
+            size_line.clone()
+        };
+        let size_str = str_trim(&raw_size);
+        let chunk_size = http_parse_hex_i64(&size_str)?;
+        pos = line_end + 2;
+
+        if chunk_size == 0 {
+            if pos == total {
+                return Result<String, String>::Ok(out);
+            }
+            if pos + 2 <= total {
+                let tail = str_slice(body, pos, pos + 2);
+                if string_eq(&tail, &crlf) {
+                    return Result<String, String>::Ok(out);
+                }
+            }
+            let trailer_end_sep = string_from("\r\n\r\n");
+            let rest = str_slice(body, pos, total);
+            if str_contains(&rest, &trailer_end_sep) {
+                return Result<String, String>::Ok(out);
+            }
+            return Result<String, String>::Err(string_from("invalid chunked terminator"));
+        }
+
+        if pos + chunk_size + 2 > total {
+            return Result<String, String>::Err(string_from("truncated chunk data"));
+        }
+        let after_chunk = str_slice(body, pos + chunk_size, pos + chunk_size + 2);
+        if !string_eq(&after_chunk, &crlf) {
+            return Result<String, String>::Err(string_from("missing CRLF after chunk data"));
+        }
+        let data = str_slice(body, pos, pos + chunk_size);
+        out = string_concat(&out, &data);
+        pos = pos + chunk_size + 2;
+    }
+
+    return Result<String, String>::Ok(out);
+}
+
+/// Parses an `http://` or `https://` URL into scheme, host, port, path, and query.
+/// Strips `#fragment` and rejects whitespace or CR/LF injection.
+pub fn http_parse_url(url: &String) -> Result<ParsedUrl, String> {
+    if string_len(url) == 0 {
+        return Result<ParsedUrl, String>::Err(string_from("empty URL"));
+    }
+    if http_has_whitespace(url) {
+        return Result<ParsedUrl, String>::Err(string_from("URL must not contain whitespace or CRLF"));
+    }
+
+    let scheme_sep = string_from("://");
+    let scheme_pos = str_find(url, &scheme_sep);
+    if scheme_pos < 0 {
+        return Result<ParsedUrl, String>::Err(string_from("missing URL scheme"));
+    }
+    let raw_scheme = str_slice(url, 0, scheme_pos);
+    let scheme = str_to_lower(&raw_scheme);
+    let http_s = string_from("http");
+    let https_s = string_from("https");
+    var default_port: i32 = 80;
+    if string_eq(&scheme, &http_s) {
+        default_port = 80;
+    } else if string_eq(&scheme, &https_s) {
+        default_port = 443;
+    } else {
+        return Result<ParsedUrl, String>::Err(string_from("unsupported URL scheme"));
+    }
+
+    var after_scheme = str_slice(url, scheme_pos + 3, string_len(url));
+    let hash = string_from("#");
+    let hash_pos = str_find(&after_scheme, &hash);
+    if hash_pos >= 0 {
+        after_scheme = str_slice(&after_scheme, 0, hash_pos);
+    }
+
+    let slash = string_from("/");
+    let qmark = string_from("?");
+    let slash_pos = str_find(&after_scheme, &slash);
+    let qmark_pos = str_find(&after_scheme, &qmark);
+
+    var authority = string_from("");
+    var path = string_from("/");
+    var query = string_from("");
+
+    if slash_pos >= 0 && (qmark_pos < 0 || slash_pos < qmark_pos) {
+        authority = str_slice(&after_scheme, 0, slash_pos);
+        let rest = str_slice(&after_scheme, slash_pos, string_len(&after_scheme));
+        let rq = str_find(&rest, &qmark);
+        if rq >= 0 {
+            path = str_slice(&rest, 0, rq);
+            query = str_slice(&rest, rq + 1, string_len(&rest));
+        } else {
+            path = rest;
+        }
+    } else if qmark_pos >= 0 {
+        authority = str_slice(&after_scheme, 0, qmark_pos);
+        path = string_from("/");
+        query = str_slice(&after_scheme, qmark_pos + 1, string_len(&after_scheme));
+    } else {
+        authority = after_scheme;
+    }
+
+    if string_len(&authority) == 0 {
+        return Result<ParsedUrl, String>::Err(string_from("missing host in URL"));
+    }
+
+    var host = string_from("");
+    var port: i32 = default_port;
+    let lbracket = string_from("[");
+    let rbracket = string_from("]");
+    let colon = string_from(":");
+
+    if str_starts_with(&authority, &lbracket) {
+        let rb = str_find(&authority, &rbracket);
+        if rb < 0 {
+            return Result<ParsedUrl, String>::Err(string_from("unclosed IPv6 literal in URL"));
+        }
+        host = str_slice(&authority, 1, rb);
+        if string_len(&host) == 0 {
+            return Result<ParsedUrl, String>::Err(string_from("empty IPv6 host in URL"));
+        }
+        let after_rb = str_slice(&authority, rb + 1, string_len(&authority));
+        if string_len(&after_rb) > 0 {
+            if !str_starts_with(&after_rb, &colon) {
+                return Result<ParsedUrl, String>::Err(string_from("invalid port delimiter in URL"));
+            }
+            let port_str = str_slice(&after_rb, 1, string_len(&after_rb));
+            if string_len(&port_str) == 0 {
+                return Result<ParsedUrl, String>::Err(string_from("empty port in URL"));
+            }
+            let p_i64 = str_parse_int(&port_str)?;
+            if p_i64 < 1 || p_i64 > 65535 {
+                return Result<ParsedUrl, String>::Err(string_from("URL port out of range"));
+            }
+            port = p_i64 as i32;
+        }
+    } else {
+        let colon_pos = str_find(&authority, &colon);
+        if colon_pos >= 0 {
+            host = str_slice(&authority, 0, colon_pos);
+            let port_str = str_slice(&authority, colon_pos + 1, string_len(&authority));
+            if string_len(&port_str) == 0 {
+                return Result<ParsedUrl, String>::Err(string_from("empty port in URL"));
+            }
+            if str_contains(&port_str, &colon) {
+                return Result<ParsedUrl, String>::Err(string_from("invalid host or port in URL"));
+            }
+            let p_i64 = str_parse_int(&port_str)?;
+            if p_i64 < 1 || p_i64 > 65535 {
+                return Result<ParsedUrl, String>::Err(string_from("URL port out of range"));
+            }
+            port = p_i64 as i32;
+        } else {
+            host = authority;
+        }
+    }
+
+    if string_len(&host) == 0 {
+        return Result<ParsedUrl, String>::Err(string_from("missing host in URL"));
+    }
+
+    return Result<ParsedUrl, String>::Ok(ParsedUrl {
+        scheme: scheme,
+        host: host,
+        port: port,
+        path: path,
+        query: query,
+    });
+}
+
+/// Decodes `+` as space and valid printable ASCII `%XX` sequences in a query component.
+fn http_percent_decode(s: &String) -> String {
+    let pct = string_from("%");
+    let plus = string_from("+");
+    if !str_contains(s, &pct) && !str_contains(s, &plus) {
+        return s.clone();
+    }
+    let hex_digits = string_from("0123456789abcdef");
+    let ascii = string_from(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+    let sp = string_from(" ");
+    let n = string_len(s);
+    var out = string_from("");
+    var i: i64 = 0;
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if string_eq(&ch, &plus) {
+            out = string_concat(&out, &sp);
+            i = i + 1;
+        } else if string_eq(&ch, &pct) && i + 2 < n {
+            let h1_raw = str_slice(s, i + 1, i + 2);
+            let h2_raw = str_slice(s, i + 2, i + 3);
+            let h1s = str_to_lower(&h1_raw);
+            let h2s = str_to_lower(&h2_raw);
+            let d1 = str_find(&hex_digits, &h1s);
+            let d2 = str_find(&hex_digits, &h2s);
+            if d1 >= 0 && d2 >= 0 {
+                let code = d1 * 16 + d2;
+                if code >= 32 && code <= 126 {
+                    let idx = code - 32;
+                    let dec = str_slice(&ascii, idx, idx + 1);
+                    out = string_concat(&out, &dec);
+                    i = i + 3;
+                } else {
+                    let raw3 = str_slice(s, i, i + 3);
+                    out = string_concat(&out, &raw3);
+                    i = i + 3;
+                }
+            } else {
+                out = string_concat(&out, &ch);
+                i = i + 1;
+            }
+        } else {
+            out = string_concat(&out, &ch);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+/// Parses a URL query string (with or without leading `?`) into `(key, value)` pairs.
+pub fn http_parse_query(query: &String) -> Vec<(String, String)> {
+    var pairs = vec_new<(String, String)>();
+    let qmark = string_from("?");
+    let q = if str_starts_with(query, &qmark) {
+        str_slice(query, 1, string_len(query))
+    } else {
+        query.clone()
+    };
+    if string_len(&q) == 0 {
+        return pairs;
+    }
+
+    let amp = string_from("&");
+    let eq = string_from("=");
+    let parts = str_split(&q, &amp);
+    for part in &parts {
+        if string_len(part) == 0 {
+            continue;
+        }
+        let eq_pos = str_find(part, &eq);
+        if eq_pos < 0 {
+            pairs.push((http_percent_decode(part), string_from("")));
+        } else {
+            let k = str_slice(part, 0, eq_pos);
+            let v = str_slice(part, eq_pos + 1, string_len(part));
+            pairs.push((http_percent_decode(&k), http_percent_decode(&v)));
+        }
+    }
+    return pairs;
+}
+
+/// Reads an HTTP response from `stream`, honoring `Content-Length` and `Transfer-Encoding: chunked`.
+/// Uses a 16 MiB / 4096-read fallback cap when no framing header is present.
 fn http_read_all(stream: &TcpStream) -> Result<String, String> {
+    let sep = string_from("\r\n\r\n");
+    let cl_name = string_from("Content-Length");
+    let te_name = string_from("Transfer-Encoding");
+    let chunked_tok = string_from("chunked");
+    let empty_term = string_from("0\r\n\r\n");
+    let end_term = string_from("\r\n0\r\n\r\n");
+
     var acc = string_from("");
-    var reads = 0;
-    while reads < 256 {
-        let chunk = stream.read_str(4096)?;
+    var reads: i64 = 0;
+    var max_reads: i64 = 4096;
+    var max_bytes: i64 = 16777216;
+    var headers_done = false;
+    var head_end: i64 = -1;
+    var expected_body_len: i64 = -1;
+    var is_chunked = false;
+
+    while reads < max_reads {
+        var to_read: i64 = 4096;
+        if expected_body_len >= 0 && head_end >= 0 {
+            let have = string_len(&acc) - head_end;
+            let remaining = expected_body_len - have;
+            if remaining <= 0 {
+                break;
+            }
+            if remaining < to_read {
+                to_read = remaining;
+            } else if remaining > 16384 {
+                to_read = 16384;
+            }
+        }
+        let chunk = stream.read_str(to_read)?;
         if string_len(&chunk) == 0 {
             break;
         }
         acc = string_concat(&acc, &chunk);
-        reads += 1;
+        reads = reads + 1;
+
+        if !headers_done {
+            let sep_pos = str_find(&acc, &sep);
+            if sep_pos >= 0 {
+                headers_done = true;
+                head_end = sep_pos + 4;
+                let head = str_slice(&acc, 0, sep_pos);
+                let hdr_block = http_skip_first_line(&head);
+                let hdrs = http_parse_headers(&hdr_block);
+
+                let te_opt = http_get_header(&hdrs, &te_name);
+                match te_opt {
+                    Option::Some(te_val) => {
+                        let te_lower = str_to_lower(&te_val);
+                        if str_contains(&te_lower, &chunked_tok) {
+                            is_chunked = true;
+                        }
+                    }
+                    Option::None => {}
+                }
+
+                if !is_chunked {
+                    let cl_opt = http_get_header(&hdrs, &cl_name);
+                    match cl_opt {
+                        Option::Some(cl_val) => {
+                            let parsed_len = str_parse_int(&cl_val);
+                            match parsed_len {
+                                Result::Ok(n) => {
+                                    if n >= 0 {
+                                        expected_body_len = n;
+                                        let needed_reads = (n / 16384) + 16;
+                                        if needed_reads > max_reads {
+                                            max_reads = needed_reads;
+                                        }
+                                        let needed_bytes = head_end + n;
+                                        if needed_bytes > max_bytes {
+                                            max_bytes = needed_bytes;
+                                        }
+                                    }
+                                }
+                                Result::Err(_) => {}
+                            }
+                        }
+                        Option::None => {}
+                    }
+                }
+            }
+        }
+
+        if headers_done {
+            if is_chunked {
+                let total_len = string_len(&acc);
+                let body_len = total_len - head_end;
+                if body_len == 5 {
+                    let body_view = str_slice(&acc, head_end, total_len);
+                    if string_eq(&body_view, &empty_term) {
+                        break;
+                    }
+                } else if body_len >= 7 {
+                    let tail = str_slice(&acc, total_len - 7, total_len);
+                    if string_eq(&tail, &end_term) {
+                        break;
+                    }
+                }
+            } else if expected_body_len >= 0 {
+                let have = string_len(&acc) - head_end;
+                if have >= expected_body_len {
+                    break;
+                }
+            }
+        }
+
+        if string_len(&acc) >= max_bytes {
+            break;
+        }
     }
+
+    if headers_done && head_end >= 0 {
+        let head = str_slice(&acc, 0, head_end - 4);
+        let raw_body = str_slice(&acc, head_end, string_len(&acc));
+        if is_chunked {
+            let decoded = http_decode_chunked(&raw_body)?;
+            var rebuilt = string_concat(&head, &sep);
+            rebuilt = string_concat(&rebuilt, &decoded);
+            return Result<String, String>::Ok(rebuilt);
+        }
+        if expected_body_len >= 0 && string_len(&raw_body) > expected_body_len {
+            let exact_body = str_slice(&raw_body, 0, expected_body_len);
+            var rebuilt = string_concat(&head, &sep);
+            rebuilt = string_concat(&rebuilt, &exact_body);
+            return Result<String, String>::Ok(rebuilt);
+        }
+    }
+
     return Result<String, String>::Ok(acc);
+}
+
+/// Sends an HTTP/1.1 request and returns the raw response string (headers and decoded body).
+fn http_request_raw(method: &String, host: &String, port: i32, path: &String, headers: &Vec<HttpHeader>, body: &String) -> Result<String, String> {
+    if http_has_whitespace(method) {
+        return Result<String, String>::Err(string_from("HTTP method must not contain whitespace or CRLF"));
+    }
+    if http_has_whitespace(host) {
+        return Result<String, String>::Err(string_from("HTTP host must not contain whitespace or CRLF"));
+    }
+    if http_has_whitespace(path) {
+        return Result<String, String>::Err(string_from("HTTP path must not contain whitespace or CRLF"));
+    }
+    for h in headers {
+        if http_has_crlf(&h.name) || http_has_crlf(&h.value) {
+            return Result<String, String>::Err(string_from("HTTP header must not contain CRLF"));
+        }
+    }
+
+    let sp = string_from(" ");
+    let crlf = string_from("\r\n");
+    let ver = string_from(" HTTP/1.1\r\n");
+    var req = method.clone();
+    req = string_concat(&req, &sp);
+    req = string_concat(&req, path);
+    req = string_concat(&req, &ver);
+
+    let host_name = string_from("Host");
+    let host_opt = http_get_header(headers, &host_name);
+    if host_opt.is_none() {
+        let host_hdr = string_from("Host: ");
+        req = string_concat(&req, &host_hdr);
+        let colon = string_from(":");
+        if str_contains(host, &colon) {
+            let lb = string_from("[");
+            let rb = string_from("]");
+            req = string_concat(&req, &lb);
+            req = string_concat(&req, host);
+            req = string_concat(&req, &rb);
+        } else {
+            req = string_concat(&req, host);
+        }
+        if port != 80 {
+            let port_str = int_to_string(port as i64);
+            req = string_concat(&req, &colon);
+            req = string_concat(&req, &port_str);
+        }
+        req = string_concat(&req, &crlf);
+    }
+
+    let cl_name = string_from("Content-Length");
+    let cl_opt = http_get_header(headers, &cl_name);
+    if string_len(body) > 0 && cl_opt.is_none() {
+        let cl_hdr = string_from("Content-Length: ");
+        let blen = int_to_string(string_len(body));
+        req = string_concat(&req, &cl_hdr);
+        req = string_concat(&req, &blen);
+        req = string_concat(&req, &crlf);
+    }
+
+    let conn_name = string_from("Connection");
+    let conn_opt = http_get_header(headers, &conn_name);
+    if conn_opt.is_none() {
+        let conn_hdr = string_from("Connection: close\r\n");
+        req = string_concat(&req, &conn_hdr);
+    }
+
+    let custom = http_format_headers(headers);
+    req = string_concat(&req, &custom);
+    req = string_concat(&req, &crlf);
+    req = string_concat(&req, body);
+
+    let stream = tcp_connect(host, port)?;
+    let write_res = stream.write_str(&req);
+    match write_res {
+        Result::Err(e) => {
+            stream.close();
+            return Result<String, String>::Err(e);
+        }
+        Result::Ok(_) => {}
+    }
+    let read_res = http_read_all(&stream);
+    stream.close();
+    return read_res;
+}
+
+/// Sends an arbitrary HTTP/1.1 request with custom headers and body to `host:port` and returns the parsed response.
+pub fn http_request(method: &String, host: &String, port: i32, path: &String, headers: &Vec<HttpHeader>, body: &String) -> Result<HttpResponse, String> {
+    let raw = http_request_raw(method, host, port, path, headers, body)?;
+    return http_parse_response(&raw);
+}
+
+/// Resolves a redirect `Location` target against the previous parsed URL.
+fn http_resolve_redirect(base: &ParsedUrl, location: &String) -> String {
+    let lower = str_to_lower(location);
+    let http_prefix = string_from("http://");
+    let https_prefix = string_from("https://");
+    if str_starts_with(&lower, &http_prefix) || str_starts_with(&lower, &https_prefix) {
+        return location.clone();
+    }
+    let proto_rel = string_from("//");
+    let colon = string_from(":");
+    if str_starts_with(location, &proto_rel) {
+        var out = base.scheme.clone();
+        out = string_concat(&out, &colon);
+        out = string_concat(&out, location);
+        return out;
+    }
+
+    let scheme_sep = string_from("://");
+    var origin = base.scheme.clone();
+    origin = string_concat(&origin, &scheme_sep);
+    if str_contains(&base.host, &colon) {
+        let lb = string_from("[");
+        let rb = string_from("]");
+        origin = string_concat(&origin, &lb);
+        origin = string_concat(&origin, &base.host);
+        origin = string_concat(&origin, &rb);
+    } else {
+        origin = string_concat(&origin, &base.host);
+    }
+    let http_s = string_from("http");
+    let https_s = string_from("https");
+    let is_default = (string_eq(&base.scheme, &http_s) && base.port == 80) || (string_eq(&base.scheme, &https_s) && base.port == 443);
+    if !is_default {
+        let pstr = int_to_string(base.port as i64);
+        origin = string_concat(&origin, &colon);
+        origin = string_concat(&origin, &pstr);
+    }
+
+    let slash = string_from("/");
+    if str_starts_with(location, &slash) {
+        return string_concat(&origin, location);
+    }
+
+    var last_slash: i64 = 0;
+    let plen = string_len(&base.path);
+    var i: i64 = 0;
+    while i < plen {
+        let ch = str_slice(&base.path, i, i + 1);
+        if string_eq(&ch, &slash) {
+            last_slash = i;
+        }
+        i = i + 1;
+    }
+    let dir = str_slice(&base.path, 0, last_slash + 1);
+    var full = string_concat(&origin, &dir);
+    full = string_concat(&full, location);
+    return full;
+}
+
+/// Returns `true` if `status` is an HTTP redirect code followed by `http_get_url`.
+fn http_is_redirect(status: i32) -> bool {
+    return status == HTTP_MOVED_PERMANENTLY || status == HTTP_FOUND || status == HTTP_SEE_OTHER || status == HTTP_TEMPORARY_REDIRECT || status == HTTP_PERMANENT_REDIRECT;
+}
+
+/// Sends an HTTP `GET` request to `url`, following up to `max_redirects` redirects (301/302/303/307/308).
+/// Returns an explicit error for `https://` URLs until native TLS support is available.
+pub fn http_get_url(url: &String, max_redirects: i32) -> Result<HttpResponse, String> {
+    var current_url = url.clone();
+    var remaining = if max_redirects > 0 { max_redirects } else { 0 };
+    let https_s = string_from("https");
+    let get_method = string_from("GET");
+    let empty_headers = vec_new<HttpHeader>();
+    let empty_body = string_from("");
+    let qmark = string_from("?");
+    let loc_name = string_from("Location");
+
+    while true {
+        let parsed = http_parse_url(&current_url)?;
+        if string_eq(&parsed.scheme, &https_s) {
+            return Result<HttpResponse, String>::Err(string_from("HTTPS/TLS requires native TLS support (Fase 2B)"));
+        }
+
+        let target = if string_len(&parsed.query) > 0 {
+            var p = parsed.path.clone();
+            p = string_concat(&p, &qmark);
+            string_concat(&p, &parsed.query)
+        } else {
+            parsed.path.clone()
+        };
+
+        let raw = http_request_raw(&get_method, &parsed.host, parsed.port, &target, &empty_headers, &empty_body)?;
+        let resp = http_parse_response(&raw)?;
+
+        if !http_is_redirect(resp.status) {
+            return Result<HttpResponse, String>::Ok(resp);
+        }
+
+        let hdrs = http_parse_response_headers(&raw);
+        let loc_opt = http_get_header(&hdrs, &loc_name);
+        match loc_opt {
+            Option::None => {
+                return Result<HttpResponse, String>::Ok(resp);
+            }
+            Option::Some(loc) => {
+                if remaining <= 0 {
+                    return Result<HttpResponse, String>::Err(string_from("too many HTTP redirects"));
+                }
+                current_url = http_resolve_redirect(&parsed, &loc);
+                remaining = remaining - 1;
+            }
+        }
+    }
+
+    return Result<HttpResponse, String>::Err(string_from("too many HTTP redirects"));
+}
+
+/// Builds a `multipart/form-data` payload using the given boundary string and field list.
+pub fn http_build_multipart(boundary: &String, fields: &Vec<MultipartField>) -> String {
+    let dashes = string_from("--");
+    let crlf = string_from("\r\n");
+    let disp_prefix = string_from("Content-Disposition: form-data; name=\"");
+    let quote = string_from("\"");
+    let fname_prefix = string_from("; filename=\"");
+    let ct_prefix = string_from("Content-Type: ");
+
+    var out = string_from("");
+    for field in fields {
+        out = string_concat(&out, &dashes);
+        out = string_concat(&out, boundary);
+        out = string_concat(&out, &crlf);
+
+        out = string_concat(&out, &disp_prefix);
+        out = string_concat(&out, &field.name);
+        out = string_concat(&out, &quote);
+        if string_len(&field.filename) > 0 {
+            out = string_concat(&out, &fname_prefix);
+            out = string_concat(&out, &field.filename);
+            out = string_concat(&out, &quote);
+        }
+        out = string_concat(&out, &crlf);
+
+        if string_len(&field.content_type) > 0 {
+            out = string_concat(&out, &ct_prefix);
+            out = string_concat(&out, &field.content_type);
+            out = string_concat(&out, &crlf);
+        }
+
+        out = string_concat(&out, &crlf);
+        out = string_concat(&out, &field.content);
+        out = string_concat(&out, &crlf);
+    }
+
+    out = string_concat(&out, &dashes);
+    out = string_concat(&out, boundary);
+    out = string_concat(&out, &dashes);
+    out = string_concat(&out, &crlf);
+    return out;
 }
 
 /// Sends an HTTP/1.1 `GET` request with `Connection: close` to `host:port` and returns the parsed response or an `Err`.
@@ -183,21 +1131,23 @@ pub fn http_get(host: &String, port: i32, path: &String) -> Result<HttpResponse,
     let hdr2 = string_from("\r\nConnection: close\r\n\r\n");
     req = string_concat(&req, &hdr2);
 
-    let _w = stream.write_str(&req)?;
-    let raw = http_read_all(&stream)?;
+    let write_res = stream.write_str(&req);
+    match write_res {
+        Result::Err(e) => {
+            stream.close();
+            return Result<HttpResponse, String>::Err(e);
+        }
+        Result::Ok(_) => {}
+    }
+    let read_res = http_read_all(&stream);
     stream.close();
+    let raw = read_res?;
     return http_parse_response(&raw);
 }
 
 /// Sends an HTTP/1.1 `POST` request with `Content-Type`, `Content-Length`, and `Connection: close` to `host:port`.
 /// Returns the parsed response, or an `Err` on connection, write, read, or parse failure.
-pub fn http_post(
-    host: &String,
-    port: i32,
-    path: &String,
-    content_type: &String,
-    body: &String,
-) -> Result<HttpResponse, String> {
+pub fn http_post(host: &String, port: i32, path: &String, content_type: &String, body: &String) -> Result<HttpResponse, String> {
     let stream = tcp_connect(host, port)?;
     let blen = int_to_string(string_len(body));
     var req = string_from("POST ");
@@ -215,8 +1165,16 @@ pub fn http_post(
     req = string_concat(&req, &hdr4);
     req = string_concat(&req, body);
 
-    let _w = stream.write_str(&req)?;
-    let raw = http_read_all(&stream)?;
+    let write_res = stream.write_str(&req);
+    match write_res {
+        Result::Err(e) => {
+            stream.close();
+            return Result<HttpResponse, String>::Err(e);
+        }
+        Result::Ok(_) => {}
+    }
+    let read_res = http_read_all(&stream);
     stream.close();
+    let raw = read_res?;
     return http_parse_response(&raw);
 }

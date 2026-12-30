@@ -1,5 +1,7 @@
 // U-Lang Standard Library: Time utilities
 
+import std.result;
+
 /// Returns the current wall-clock timestamp in milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
     return time_now_ms();
@@ -51,4 +53,265 @@ pub fn deadline_ms(timeout_ms: i64) -> i64 {
 /// Prefer comparing against `monotonic_ms()` for intervals unaffected by wall-clock adjustments.
 pub fn has_elapsed_ms(start_ms: i64, duration_ms: i64) -> bool {
     return elapsed_ms(start_ms) >= duration_ms;
+}
+
+/// A UTC calendar date and time with millisecond precision.
+pub type DateTime {
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    millis: i32,
+}
+
+/// Returns `true` if `year` is a leap year in the proleptic Gregorian calendar.
+pub fn is_leap_year(year: i32) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+/// Returns the number of days in `month` (1..=12) for `year`, or `0` if `month` is out of range.
+fn time_days_in_month(year: i32, month: i32) -> i32 {
+    if month == 1 || month == 3 || month == 5 || month == 7 {
+        return 31;
+    }
+    if month == 8 || month == 10 || month == 12 {
+        return 31;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29;
+        }
+        return 28;
+    }
+    return 0;
+}
+
+/// Computes floor division `floor(a / b)` for positive `b`, handling negative `a` accurately.
+fn time_floor_div_i64(a: i64, b: i64) -> i64 {
+    var q: i64 = a / b;
+    let r: i64 = a % b;
+    if r < 0 {
+        q = q - 1;
+    }
+    return q;
+}
+
+/// Converts a proleptic Gregorian date to days since 1970-01-01 (`days_from_civil`).
+fn time_days_from_civil(year: i32, month: i32, day: i32) -> i64 {
+    var y: i64 = year as i64;
+    let m: i64 = month as i64;
+    let d: i64 = day as i64;
+    if m <= 2 {
+        y = y - 1;
+    }
+    let era: i64 = time_floor_div_i64(y, 400);
+    let yoe: i64 = y - era * 400;
+    let m_adj: i64 = if m > 2 { m - 3 } else { m + 9 };
+    let doy: i64 = (153 * m_adj + 2) / 5 + d - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/// Converts a Unix timestamp in milliseconds since 1970-01-01T00:00:00.000Z into a UTC `DateTime`.
+/// Uses Howard Hinnant's `civil_from_days` algorithm and handles negative pre-epoch timestamps.
+pub fn datetime_from_epoch_ms(epoch_ms: i64) -> DateTime {
+    let ms_per_day: i64 = 86400000;
+    let days: i64 = time_floor_div_i64(epoch_ms, ms_per_day);
+    let ms_of_day: i64 = epoch_ms - days * ms_per_day;
+
+    let z: i64 = days + 719468;
+    let era: i64 = time_floor_div_i64(z, 146097);
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y = y + 1;
+    }
+
+    let hour: i64 = ms_of_day / 3600000;
+    let rem_h: i64 = ms_of_day - hour * 3600000;
+    let minute: i64 = rem_h / 60000;
+    let rem_m: i64 = rem_h - minute * 60000;
+    let second: i64 = rem_m / 1000;
+    let millis: i64 = rem_m - second * 1000;
+
+    return DateTime {
+        year: y as i32,
+        month: m as i32,
+        day: d as i32,
+        hour: hour as i32,
+        minute: minute as i32,
+        second: second as i32,
+        millis: millis as i32,
+    };
+}
+
+/// Validates `dt` and converts it to milliseconds since the Unix epoch in UTC.
+/// Rejects invalid months, days (including leap days), hours, minutes, seconds, and millis.
+pub fn datetime_to_epoch_ms(dt: &DateTime) -> Result<i64, String> {
+    if dt.month < 1 || dt.month > 12 {
+        return Result<i64, String>::Err(string_from("invalid month: expected 1..=12"));
+    }
+    let max_day = time_days_in_month(dt.year, dt.month);
+    if dt.day < 1 || dt.day > max_day {
+        return Result<i64, String>::Err(string_from("invalid day for month/year"));
+    }
+    if dt.hour < 0 || dt.hour > 23 {
+        return Result<i64, String>::Err(string_from("invalid hour: expected 0..=23"));
+    }
+    if dt.minute < 0 || dt.minute > 59 {
+        return Result<i64, String>::Err(string_from("invalid minute: expected 0..=59"));
+    }
+    if dt.second < 0 || dt.second > 59 {
+        return Result<i64, String>::Err(string_from("invalid second: expected 0..=59"));
+    }
+    if dt.millis < 0 || dt.millis > 999 {
+        return Result<i64, String>::Err(string_from("invalid millis: expected 0..=999"));
+    }
+    let days: i64 = time_days_from_civil(dt.year, dt.month, dt.day);
+    let h_ms: i64 = (dt.hour as i64) * 3600000;
+    let m_ms: i64 = (dt.minute as i64) * 60000;
+    let s_ms: i64 = (dt.second as i64) * 1000;
+    let ms_of_day: i64 = h_ms + m_ms + s_ms + (dt.millis as i64);
+    return Result<i64, String>::Ok(days * 86400000 + ms_of_day);
+}
+
+/// Formats a non-negative integer left-padded with `'0'` to at least `width` digits.
+fn time_pad_zero(val: i32, width: i64) -> String {
+    var out = int_to_string(val as i64);
+    let zero = string_from("0");
+    while string_len(&out) < width {
+        out = string_concat(&zero, &out);
+    }
+    return out;
+}
+
+/// Formats a year as at least 4 zero-padded digits (preserving a leading `-` for negative years).
+fn time_format_year(year: i32) -> String {
+    if year < 0 {
+        let neg = string_from("-");
+        let abs_y: i64 = 0 - (year as i64);
+        var digits = int_to_string(abs_y);
+        let zero = string_from("0");
+        while string_len(&digits) < 4 {
+            digits = string_concat(&zero, &digits);
+        }
+        return string_concat(&neg, &digits);
+    }
+    return time_pad_zero(year, 4);
+}
+
+/// Formats `epoch_ms` as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_iso8601_utc(epoch_ms: i64) -> String {
+    let dt = datetime_from_epoch_ms(epoch_ms);
+    let dash = string_from("-");
+    let t_sep = string_from("T");
+    let colon = string_from(":");
+    let dot = string_from(".");
+    let z_end = string_from("Z");
+
+    let ys = time_format_year(dt.year);
+    let ms = time_pad_zero(dt.month, 2);
+    let ds = time_pad_zero(dt.day, 2);
+    let hs = time_pad_zero(dt.hour, 2);
+    let mins = time_pad_zero(dt.minute, 2);
+    let ss = time_pad_zero(dt.second, 2);
+    let mss = time_pad_zero(dt.millis, 3);
+
+    var out = string_concat(&ys, &dash);
+    out = string_concat(&out, &ms);
+    out = string_concat(&out, &dash);
+    out = string_concat(&out, &ds);
+    out = string_concat(&out, &t_sep);
+    out = string_concat(&out, &hs);
+    out = string_concat(&out, &colon);
+    out = string_concat(&out, &mins);
+    out = string_concat(&out, &colon);
+    out = string_concat(&out, &ss);
+    out = string_concat(&out, &dot);
+    out = string_concat(&out, &mss);
+    out = string_concat(&out, &z_end);
+    return out;
+}
+
+/// Parses `[start, start + len)` consisting strictly of ASCII digits `'0'..'9'`.
+fn time_parse_digits(s: &String, start: i64, len: i64) -> Result<i32, String> {
+    let digits = string_from("0123456789");
+    var acc: i32 = 0;
+    var i: i64 = 0;
+    while i < len {
+        let ch = str_slice(s, start + i, start + i + 1);
+        let idx = str_find(&digits, &ch);
+        if idx < 0 {
+            return Result<i32, String>::Err(string_from("invalid ISO-8601 digit"));
+        }
+        acc = acc * 10 + (idx as i32);
+        i = i + 1;
+    }
+    return Result<i32, String>::Ok(acc);
+}
+
+/// Returns `true` if the single byte/character at index `pos` in `s` equals `expected`.
+fn time_char_eq(s: &String, pos: i64, expected: str) -> bool {
+    let ch = str_slice(s, pos, pos + 1);
+    let exp = string_from(expected);
+    return string_eq(&ch, &exp);
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.mmmZ`)
+/// into milliseconds since the Unix epoch.
+pub fn parse_iso8601_utc(s: &String) -> Result<i64, String> {
+    let n = string_len(s);
+    if n != 20 && n != 24 {
+        return Result<i64, String>::Err(string_from("invalid ISO-8601 UTC length"));
+    }
+    let ok_date = time_char_eq(s, 4, "-") && time_char_eq(s, 7, "-");
+    let ok_time = time_char_eq(s, 10, "T") && time_char_eq(s, 13, ":") && time_char_eq(s, 16, ":");
+    if !ok_date || !ok_time {
+        return Result<i64, String>::Err(string_from("invalid ISO-8601 UTC separator"));
+    }
+    var millis: i32 = 0;
+    if n == 20 {
+        if !time_char_eq(s, 19, "Z") {
+            let msg = string_from("expected trailing 'Z' in ISO-8601 UTC timestamp");
+            return Result<i64, String>::Err(msg);
+        }
+    } else {
+        if !time_char_eq(s, 19, ".") || !time_char_eq(s, 23, "Z") {
+            let msg = string_from("expected '.mmmZ' suffix in ISO-8601 UTC timestamp");
+            return Result<i64, String>::Err(msg);
+        }
+        millis = time_parse_digits(s, 20, 3)?;
+    }
+    let year = time_parse_digits(s, 0, 4)?;
+    let month = time_parse_digits(s, 5, 2)?;
+    let day = time_parse_digits(s, 8, 2)?;
+    let hour = time_parse_digits(s, 11, 2)?;
+    let minute = time_parse_digits(s, 14, 2)?;
+    let second = time_parse_digits(s, 17, 2)?;
+
+    let dt = DateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        millis: millis,
+    };
+    return datetime_to_epoch_ms(&dt);
+}
+
+/// Returns the current wall-clock time as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn now_iso8601_utc() -> String {
+    return format_iso8601_utc(now_ms());
 }

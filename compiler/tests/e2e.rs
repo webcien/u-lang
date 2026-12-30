@@ -2036,14 +2036,13 @@ fn e2e_cross_module_pub_visibility_enforcement() {
         );
     }
 
-    // 3. Stdlib internal helpers (json_find_value_tail, http_read_all) must be private (E0325)!
+    // 3. Stdlib internal helpers (json_parse_hex4, http_read_all) must be private (E0325)!
     expect_error_code(
         r#"
             import std.json;
             fn main() {
-                let d = string_from("{}");
-                let k = string_from("a");
-                let _r = json_find_value_tail(&d, &k);
+                let d = string_from("0041");
+                let _r = json_parse_hex4(&d, 0, 4);
             }
         "#,
         "E0325",
