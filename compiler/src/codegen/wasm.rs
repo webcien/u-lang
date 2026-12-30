@@ -76,6 +76,7 @@ pub struct WasmCGenerator<'a> {
     current_actor_state: HashSet<String>,
     current_fn_return: Type,
     current_is_main: bool,
+    exported_fn_names: HashMap<String, String>,
 }
 
 impl<'a> WasmCGenerator<'a> {
@@ -109,10 +110,19 @@ impl<'a> WasmCGenerator<'a> {
             current_actor_state: HashSet::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
+            exported_fn_names: HashMap::new(),
         }
     }
 
     pub fn generate(mut self, program: &Program) -> String {
+        for decl in &program.declarations {
+            if let Declaration::Function(f) = decl {
+                if f.name != "main" && (f.is_export || f.is_no_mangle) {
+                    let sym = f.export_name.as_deref().unwrap_or(&f.name).to_string();
+                    self.exported_fn_names.insert(f.name.clone(), sym);
+                }
+            }
+        }
         self.collect_generic_types();
         self.emit_preamble();
         self.emit_extern_decls(program);
@@ -1498,6 +1508,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
             if let Some(item) = type_decls.get(&key) {
                 match item {
                     BodyItem::Struct(s) => {
+                        if s.is_repr_c {
+                            self.emit_line("/* #[repr(C)] */");
+                        }
                         self.emit_line(&format!("struct u_type_{} {{", s.name));
                         self.indent += 1;
                         if s.fields.is_empty() {
@@ -1515,6 +1528,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         self.out.push('\n');
                     }
                     BodyItem::Enum(e) => {
+                        if e.is_repr_c {
+                            self.emit_line("/* #[repr(C)] */");
+                        }
                         self.emit_line(&format!("struct u_type_{} {{", e.name));
                         self.indent += 1;
                         self.emit_line("int32_t tag;");
@@ -2634,12 +2650,17 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 ));
                 self.indent += 1;
                 self.emit_line("(void)__env;");
+                let target_c_name = self
+                    .exported_fn_names
+                    .get(fn_name)
+                    .cloned()
+                    .unwrap_or_else(|| format!("u_fn_{}", fn_name));
                 if sig.return_type == Type::Void {
-                    self.emit_line(&format!("u_fn_{}({});", fn_name, call_args.join(", ")));
+                    self.emit_line(&format!("{}({});", target_c_name, call_args.join(", ")));
                 } else {
                     self.emit_line(&format!(
-                        "return u_fn_{}({});",
-                        fn_name,
+                        "return {}({});",
+                        target_c_name,
                         call_args.join(", ")
                     ));
                 }
@@ -2802,6 +2823,20 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
         } else {
             params.join(", ")
         };
+        if owner.is_none() && (f.is_export || f.is_no_mangle) {
+            let sym = self
+                .exported_fn_names
+                .get(&f.name)
+                .map(String::as_str)
+                .unwrap_or_else(|| f.export_name.as_deref().unwrap_or(&f.name));
+            return match self.config.target {
+                FreestandingTarget::Wasm32 => format!(
+                    "__attribute__((export_name(\"{}\"))) {} {}({})",
+                    sym, ret, sym, pstr
+                ),
+                FreestandingTarget::BareMetal => format!("{} {}({})", ret, sym, pstr),
+            };
+        }
         format!("U_UNUSED static inline {} {}({})", ret, c_name, pstr)
     }
 
@@ -5101,6 +5136,8 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     .unwrap_or(false);
                 let c_name = if is_extern {
                     callee.to_string()
+                } else if let Some(exported) = self.exported_fn_names.get(callee) {
+                    exported.clone()
                 } else {
                     format!("u_fn_{}", callee)
                 };
@@ -6481,5 +6518,160 @@ mod tests {
         assert!(!main_body.contains("u_fn_compute("));
         assert!(!main_body.contains("u_fn_label("));
         assert!(!main_body.contains("u_fn_noop("));
+    }
+
+    #[test]
+    fn test_wasm_export_and_no_mangle_abi() {
+        let c = compile_wasm_c(
+            r#"
+            fn helper(x: i32) -> i32 {
+                return x + 1;
+            }
+
+            #[export]
+            pub fn add(a: i32, b: i32) -> i32 {
+                return helper(a) + b;
+            }
+
+            #[export("custom_mul")]
+            pub fn mul(a: i32, b: i32) -> i32 {
+                return a * b;
+            }
+
+            #[no_mangle]
+            pub fn ping() -> i32 {
+                return 42;
+            }
+
+            fn apply(f: fn(i32, i32) -> i32, x: i32, y: i32) -> i32 {
+                return f(x, y);
+            }
+
+            fn main() {
+                let s = add(1, 2);
+                let p = mul(3, 4);
+                let q = apply(mul, 5, 6);
+                let r = ping();
+                print(s + p + q + r);
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(c.contains("__attribute__((export_name(\"add\"))) int32_t add(int32_t a, int32_t b);"));
+        assert!(c.contains("__attribute__((export_name(\"add\"))) int32_t add(int32_t a, int32_t b) {"));
+        assert!(!c.contains("static inline int32_t add("));
+        assert!(!c.contains("u_fn_add"));
+
+        assert!(c.contains("__attribute__((export_name(\"custom_mul\"))) int32_t custom_mul(int32_t a, int32_t b);"));
+        assert!(c.contains("__attribute__((export_name(\"custom_mul\"))) int32_t custom_mul(int32_t a, int32_t b) {"));
+        assert!(!c.contains("static inline int32_t custom_mul("));
+        assert!(!c.contains("u_fn_mul"));
+
+        assert!(c.contains("__attribute__((export_name(\"ping\"))) int32_t ping(void);"));
+        assert!(c.contains("__attribute__((export_name(\"ping\"))) int32_t ping(void) {"));
+        assert!(!c.contains("static inline int32_t ping("));
+        assert!(!c.contains("u_fn_ping"));
+
+        assert!(c.contains("U_UNUSED static inline int32_t u_fn_helper(int32_t x)"));
+        assert!(c.contains("return custom_mul(__a0, __a1);"));
+        assert!(c.contains("__attribute__((export_name(\"u_main\"))) int32_t u_main(void) {"));
+
+        let main_pos = c.find("int32_t u_main(void) {").expect("missing u_main");
+        let main_body = &c[main_pos..];
+        assert!(main_body.contains("add(1, 2)"));
+        assert!(main_body.contains("custom_mul(3, 4)"));
+        assert!(main_body.contains("ping()"));
+    }
+
+    #[test]
+    fn test_bare_metal_export_and_no_mangle_omit_export_name() {
+        let c = compile_with_config(
+            r#"
+            #[export]
+            pub fn add(a: i32, b: i32) -> i32 {
+                return a + b;
+            }
+
+            #[export("custom_mul")]
+            pub fn mul(a: i32, b: i32) -> i32 {
+                return a * b;
+            }
+
+            #[no_mangle]
+            pub fn ping() -> i32 {
+                return 7;
+            }
+
+            fn main() {
+                print(add(1, 2) + mul(3, 4) + ping());
+            }
+            "#,
+            FreestandingConfig::bare_metal(0),
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(!c.contains("export_name("));
+        assert!(c.contains("int32_t add(int32_t a, int32_t b);"));
+        assert!(c.contains("int32_t add(int32_t a, int32_t b) {"));
+        assert!(!c.contains("static inline int32_t add("));
+        assert!(c.contains("int32_t custom_mul(int32_t a, int32_t b);"));
+        assert!(c.contains("int32_t custom_mul(int32_t a, int32_t b) {"));
+        assert!(!c.contains("static inline int32_t custom_mul("));
+        assert!(c.contains("int32_t ping(void);"));
+        assert!(c.contains("int32_t ping(void) {"));
+        assert!(!c.contains("static inline int32_t ping("));
+        assert!(c.contains("int32_t main(void) {"));
+        let main_pos = c.find("int32_t main(void) {").expect("missing main");
+        let main_body = &c[main_pos..];
+        assert!(main_body.contains("add(1, 2)"));
+        assert!(main_body.contains("custom_mul(3, 4)"));
+        assert!(main_body.contains("ping()"));
+    }
+
+    #[test]
+    fn test_wasm_repr_c_markers() {
+        let c = compile_wasm_c(
+            r#"
+            #[repr(C)]
+            struct PacketHeader {
+                magic: u32,
+                version: u16,
+                flags: u16,
+            }
+
+            #[repr(C)]
+            enum Status {
+                Ok,
+                Err(i32),
+            }
+
+            struct Regular {
+                x: i32,
+            }
+
+            fn main() {
+                let h = PacketHeader { magic: 1 as u32, version: 2 as u16, flags: 3 as u16 };
+                let s = Status::Err(5);
+                let r = Regular { x: 9 };
+                print(h.magic);
+                match s {
+                    Status::Ok => { print(0); }
+                    Status::Err(code) => { print(code); }
+                }
+                print(r.x);
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+        assert!(c.contains("/* #[repr(C)] */\nstruct u_type_PacketHeader {"));
+        assert!(c.contains("/* #[repr(C)] */\nstruct u_type_Status {"));
+        assert!(!c.contains("/* #[repr(C)] */\nstruct u_type_Regular {"));
+
+        let hdr_pos = c.find("struct u_type_PacketHeader {").expect("missing PacketHeader");
+        let hdr_end = hdr_pos + c[hdr_pos..].find('}').expect("unclosed PacketHeader");
+        let hdr_body = &c[hdr_pos..hdr_end];
+        let p_magic = hdr_body.find("uint32_t magic;").expect("missing magic");
+        let p_version = hdr_body.find("uint16_t version;").expect("missing version");
+        let p_flags = hdr_body.find("uint16_t flags;").expect("missing flags");
+        assert!(p_magic < p_version && p_version < p_flags);
     }
 }

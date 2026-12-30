@@ -1694,15 +1694,23 @@ fn cmd_build(
             (true, None) => {
                 u_compiler::compile_to_wasm_c_with_options(&source, file.parent(), &options)
             }
-            (false, roots) => u_compiler::compile_to_c_with_target_meta(
-                &source,
-                file.parent(),
-                &options,
-                roots,
-                target_arch,
-                target_ptr_width,
-                target_env,
-            ),
+            (false, roots) => {
+                let debug_source = if debug_info {
+                    Some(display.as_str())
+                } else {
+                    None
+                };
+                u_compiler::compile_to_c_with_target_meta_and_source(
+                    &source,
+                    file.parent(),
+                    &options,
+                    roots,
+                    target_arch,
+                    target_ptr_width,
+                    target_env,
+                    debug_source,
+                )
+            }
         }
     };
     let compiled = match compiled {
@@ -1823,7 +1831,7 @@ fn cmd_run(
 const TEST_SKIP_DIRS: &[&str] = &["target", ".git", "build", "node_modules"];
 
 fn source_has_test_functions(source: &str) -> bool {
-    if !source.contains("test_") {
+    if !source.contains("test_") && !source.contains("test") {
         return false;
     }
     let Ok(tokens) = u_compiler::lexer::Lexer::new(source).tokenize() else {
@@ -1836,7 +1844,8 @@ fn source_has_test_functions(source: &str) -> bool {
         matches!(
             decl,
             u_compiler::ast::Declaration::Function(f)
-                if f.name.starts_with("test_")
+                if (f.is_test || f.name.starts_with("test_"))
+                    && !f.is_ignore
                     && f.params.is_empty()
                     && f.type_params.is_empty()
                     && !f.is_async

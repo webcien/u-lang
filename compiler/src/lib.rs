@@ -136,6 +136,7 @@ fn compile_loaded_to_c(
     program: ast::Program,
     next_node_id: ast::NodeId,
     optimize: bool,
+    source_file: Option<&str>,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
     let program = monomorphize::Monomorphizer::new(next_node_id).monomorphize(program)?;
     let type_info = type_checker::TypeChecker::new().check(&program)?;
@@ -159,7 +160,11 @@ fn compile_loaded_to_c(
         .iter()
         .any(|d| matches!(d, ast::Declaration::Actor(_)));
     let uses_net = codegen::c::program_uses_net(&program);
-    let c_code = codegen::c::CGenerator::new(&type_info, &drop_plan).generate(&program);
+    let mut gen = codegen::c::CGenerator::new(&type_info, &drop_plan);
+    if let Some(src_path) = source_file {
+        gen = gen.with_source_file(src_path);
+    }
+    let c_code = gen.generate(&program);
     Ok(CompileOutput {
         c_code,
         has_gui,
@@ -167,6 +172,28 @@ fn compile_loaded_to_c(
         uses_actors,
         uses_net,
     })
+}
+
+/// Compile an in-memory U source string to ISO C99 with explicit options, optional package roots,
+/// target `#[cfg]` metadata, and optional source file path for `#line` debug directives.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_to_c_with_target_meta_and_source(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    package_roots: Option<HashMap<String, PathBuf>>,
+    target_arch: &str,
+    target_pointer_width: &str,
+    target_env: &str,
+    source_file: Option<&str>,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, package_roots).with_target_meta(
+        target_arch.to_string(),
+        target_pointer_width.to_string(),
+        target_env.to_string(),
+    );
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_c(program, loader.next_node_id(), options.optimize, source_file)
 }
 
 /// Compile an in-memory U source string to ISO C99 with explicit options, optional package roots,
@@ -181,13 +208,16 @@ pub fn compile_to_c_with_target_meta(
     target_pointer_width: &str,
     target_env: &str,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
-    let mut loader = make_loader(options, None, package_roots).with_target_meta(
-        target_arch.to_string(),
-        target_pointer_width.to_string(),
-        target_env.to_string(),
-    );
-    let program = loader.load_source(source, base_dir)?;
-    compile_loaded_to_c(program, loader.next_node_id(), options.optimize)
+    compile_to_c_with_target_meta_and_source(
+        source,
+        base_dir,
+        options,
+        package_roots,
+        target_arch,
+        target_pointer_width,
+        target_env,
+        None,
+    )
 }
 
 /// Compile an in-memory U source string to ISO C99 with explicit options and package roots.
@@ -199,7 +229,20 @@ pub fn compile_to_c_with_package_roots(
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
     let mut loader = make_loader(options, None, Some(package_roots));
     let program = loader.load_source(source, base_dir)?;
-    compile_loaded_to_c(program, loader.next_node_id(), options.optimize)
+    compile_loaded_to_c(program, loader.next_node_id(), options.optimize, None)
+}
+
+/// Compile an in-memory U source string to ISO C99 with an explicit source file path for `#line`
+/// debug mapping directives.
+pub fn compile_to_c_with_source(
+    source: &str,
+    base_dir: Option<&Path>,
+    options: &CompileOptions,
+    source_file: Option<&str>,
+) -> Result<CompileOutput, Vec<Diagnostic>> {
+    let mut loader = make_loader(options, None, None);
+    let program = loader.load_source(source, base_dir)?;
+    compile_loaded_to_c(program, loader.next_node_id(), options.optimize, source_file)
 }
 
 /// Compile an in-memory U source string (with optional `base_dir`) to ISO C99 using `CompileOptions`.
@@ -208,9 +251,7 @@ pub fn compile_to_c_with_options(
     base_dir: Option<&Path>,
     options: &CompileOptions,
 ) -> Result<CompileOutput, Vec<Diagnostic>> {
-    let mut loader = make_loader(options, None, None);
-    let program = loader.load_source(source, base_dir)?;
-    compile_loaded_to_c(program, loader.next_node_id(), options.optimize)
+    compile_to_c_with_source(source, base_dir, options, None)
 }
 
 /// Compile an in-memory U source string (with optional `base_dir`) to ISO C99.
@@ -434,7 +475,8 @@ fn compile_loaded_tests_to_c(
     let mut test_names: Vec<String> = Vec::new();
     for decl in &program.declarations {
         if let ast::Declaration::Function(f) = decl {
-            if f.name.starts_with("test_")
+            if (f.is_test || f.name.starts_with("test_"))
+                && !f.is_ignore
                 && f.params.is_empty()
                 && f.type_params.is_empty()
                 && !f.is_async
@@ -516,6 +558,11 @@ fn compile_loaded_tests_to_c(
         name: "main".to_string(),
         is_async: false,
         is_pub: false,
+        is_export: false,
+        export_name: None,
+        is_no_mangle: false,
+        is_test: false,
+        is_ignore: false,
         module_id: 0,
         type_params: Vec::new(),
         params: Vec::new(),
@@ -524,7 +571,7 @@ fn compile_loaded_tests_to_c(
         span,
     }));
 
-    let output = compile_loaded_to_c(program, next_id, optimize)?;
+    let output = compile_loaded_to_c(program, next_id, optimize, None)?;
     Ok((output, test_names))
 }
 

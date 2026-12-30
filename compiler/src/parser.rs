@@ -5,6 +5,40 @@ use crate::diagnostics::{Diagnostic, Span};
 use crate::lexer::{Token, TokenKind};
 use std::collections::HashSet;
 
+struct ParsedAttrs {
+    cfgs: Vec<CfgExpr>,
+    is_export: bool,
+    export_name: Option<String>,
+    is_no_mangle: bool,
+    is_repr_c: bool,
+    is_test: bool,
+    is_ignore: bool,
+    allows: Vec<String>,
+    fn_attr_span: Option<Span>,
+    repr_attr_span: Option<Span>,
+}
+
+impl ParsedAttrs {
+    fn none() -> Self {
+        Self {
+            cfgs: Vec::new(),
+            is_export: false,
+            export_name: None,
+            is_no_mangle: false,
+            is_repr_c: false,
+            is_test: false,
+            is_ignore: false,
+            allows: Vec::new(),
+            fn_attr_span: None,
+            repr_attr_span: None,
+        }
+    }
+
+    fn has_fn_attr(&self) -> bool {
+        self.is_export || self.is_no_mangle || self.is_test || self.is_ignore
+    }
+}
+
 enum GenericFollow {
     Call,
     EnumInit,
@@ -78,9 +112,9 @@ impl Parser {
     pub fn parse(&mut self) -> Result<Program, Diagnostic> {
         let mut declarations = Vec::new();
         while !self.is_at_end() {
-            let cfgs = self.parse_cfg_attributes()?;
-            let decl = self.parse_declaration()?;
-            let active = cfgs.iter().all(|cfg| {
+            let attrs = self.parse_attributes()?;
+            let decl = self.parse_declaration(&attrs)?;
+            let active = attrs.cfgs.iter().all(|cfg| {
                 cfg.eval_with_target(
                     &self.enabled_features,
                     &self.target_os,
@@ -239,31 +273,119 @@ impl Parser {
         }
     }
 
-    // ==================== Attributes (`#[cfg(...)]`) ====================
+    // ==================== Attributes (`#[cfg(...)]`, `#[export]`, `#[repr(C)]`, etc.) ====================
 
-    fn parse_cfg_attributes(&mut self) -> Result<Vec<CfgExpr>, Diagnostic> {
-        let mut cfgs = Vec::new();
+    fn parse_attributes(&mut self) -> Result<ParsedAttrs, Diagnostic> {
+        let mut attrs = ParsedAttrs::none();
         while self.match_kind(&TokenKind::Hash) {
             self.expect(&TokenKind::LBracket, "expected '[' after '#' in attribute")?;
             let (attr_name, attr_span) =
                 self.expect_ident("expected attribute name after '#['")?;
-            if attr_name != "cfg" {
-                return Err(Diagnostic::error(
-                    "E0101",
-                    format!(
-                        "unsupported attribute '{}'; only 'cfg' is supported",
-                        attr_name
-                    ),
-                    Some(attr_span),
-                ));
+            match attr_name.as_str() {
+                "cfg" => {
+                    self.expect(&TokenKind::LParen, "expected '(' after 'cfg'")?;
+                    let expr = self.parse_cfg_expr()?;
+                    self.expect(&TokenKind::RParen, "expected ')' after cfg expression")?;
+                    attrs.cfgs.push(expr);
+                }
+                "export" => {
+                    if attrs.is_export {
+                        return Err(Diagnostic::error(
+                            "E0101",
+                            "duplicate '#[export]' attribute",
+                            Some(attr_span),
+                        ));
+                    }
+                    attrs.is_export = true;
+                    attrs.fn_attr_span.get_or_insert(attr_span);
+                    if self.match_kind(&TokenKind::LParen) {
+                        let name =
+                            self.expect_string("expected symbol name string inside 'export(...)'")?;
+                        self.expect(&TokenKind::RParen, "expected ')' after export symbol name")?;
+                        attrs.export_name = Some(name);
+                    }
+                }
+                "no_mangle" => {
+                    attrs.is_no_mangle = true;
+                    attrs.fn_attr_span.get_or_insert(attr_span);
+                }
+                "repr" => {
+                    self.expect(&TokenKind::LParen, "expected '(' after 'repr'")?;
+                    let (arg, arg_span) =
+                        self.expect_ident("expected repr layout identifier (e.g. 'C')")?;
+                    if arg != "C" {
+                        return Err(Diagnostic::error(
+                            "E0101",
+                            format!("unsupported repr '{}'; only 'C' is supported", arg),
+                            Some(arg_span),
+                        ));
+                    }
+                    self.expect(&TokenKind::RParen, "expected ')' after repr argument")?;
+                    attrs.is_repr_c = true;
+                    attrs.repr_attr_span.get_or_insert(attr_span);
+                }
+                "test" => {
+                    attrs.is_test = true;
+                    attrs.fn_attr_span.get_or_insert(attr_span);
+                }
+                "ignore" => {
+                    attrs.is_ignore = true;
+                    attrs.fn_attr_span.get_or_insert(attr_span);
+                }
+                "allow" => {
+                    self.expect(&TokenKind::LParen, "expected '(' after 'allow'")?;
+                    if self.check(&TokenKind::RParen) {
+                        return Err(Diagnostic::error(
+                            "E0101",
+                            "expected at least one lint code or name inside 'allow(...)'",
+                            Some(self.peek().span),
+                        ));
+                    }
+                    loop {
+                        let item = match self.peek().kind.clone() {
+                            TokenKind::Ident(s) => {
+                                self.advance();
+                                s
+                            }
+                            TokenKind::Str(s) => {
+                                self.advance();
+                                s
+                            }
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    "E0101",
+                                    format!(
+                                        "expected lint code or name inside 'allow(...)', got {:?}",
+                                        self.peek().kind
+                                    ),
+                                    Some(self.peek().span),
+                                ));
+                            }
+                        };
+                        attrs.allows.push(item);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.check(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "expected ')' after 'allow(...)'")?;
+                }
+                other => {
+                    return Err(Diagnostic::error(
+                        "E0101",
+                        format!(
+                            "unsupported attribute '{}'; expected 'cfg', 'export', 'no_mangle', 'repr', 'test', 'ignore', or 'allow'",
+                            other
+                        ),
+                        Some(attr_span),
+                    ));
+                }
             }
-            self.expect(&TokenKind::LParen, "expected '(' after 'cfg'")?;
-            let expr = self.parse_cfg_expr()?;
-            self.expect(&TokenKind::RParen, "expected ')' after cfg expression")?;
-            self.expect(&TokenKind::RBracket, "expected ']' to close '#[cfg(...)]'")?;
-            cfgs.push(expr);
+            self.expect(&TokenKind::RBracket, "expected ']' to close attribute")?;
         }
-        Ok(cfgs)
+        Ok(attrs)
     }
 
     fn parse_cfg_expr(&mut self) -> Result<CfgExpr, Diagnostic> {
@@ -347,16 +469,37 @@ impl Parser {
 
     // ==================== Declarations ====================
 
-    fn parse_declaration(&mut self) -> Result<Declaration, Diagnostic> {
+    fn parse_declaration(&mut self, attrs: &ParsedAttrs) -> Result<Declaration, Diagnostic> {
         let is_pub = self.match_kind(&TokenKind::Pub);
+        let is_fn = matches!(self.peek().kind, TokenKind::Async | TokenKind::Fn);
+        let is_struct_or_enum = matches!(
+            self.peek().kind,
+            TokenKind::Type | TokenKind::Struct | TokenKind::Enum
+        );
+        if attrs.has_fn_attr() && !is_fn {
+            return Err(Diagnostic::error(
+                "E0101",
+                "attributes '#[export]', '#[no_mangle]', '#[test]', and '#[ignore]' are only allowed on functions",
+                attrs.fn_attr_span.or_else(|| Some(self.peek().span)),
+            ));
+        }
+        if attrs.is_repr_c && !is_struct_or_enum {
+            return Err(Diagnostic::error(
+                "E0101",
+                "attribute '#[repr(C)]' is only allowed on structs/types and enums",
+                attrs.repr_attr_span.or_else(|| Some(self.peek().span)),
+            ));
+        }
         match &self.peek().kind {
             TokenKind::Import => Ok(Declaration::Import(self.parse_import()?)),
             TokenKind::Const => Ok(Declaration::Const(self.parse_const(is_pub)?)),
             TokenKind::Async | TokenKind::Fn => {
-                Ok(Declaration::Function(self.parse_function(None, is_pub)?))
+                Ok(Declaration::Function(self.parse_function(None, is_pub, attrs)?))
             }
-            TokenKind::Type | TokenKind::Struct => Ok(Declaration::Struct(self.parse_struct(is_pub)?)),
-            TokenKind::Enum => Ok(Declaration::Enum(self.parse_enum(is_pub)?)),
+            TokenKind::Type | TokenKind::Struct => {
+                Ok(Declaration::Struct(self.parse_struct(is_pub, attrs.is_repr_c)?))
+            }
+            TokenKind::Enum => Ok(Declaration::Enum(self.parse_enum(is_pub, attrs.is_repr_c)?)),
             TokenKind::Trait => Ok(Declaration::Trait(self.parse_trait(is_pub)?)),
             TokenKind::Impl => Ok(Declaration::Impl(self.parse_impl()?)),
             TokenKind::Actor => Ok(Declaration::Actor(self.parse_actor(is_pub)?)),
@@ -462,7 +605,7 @@ impl Parser {
         Ok(params)
     }
 
-    fn parse_struct(&mut self, is_pub: bool) -> Result<StructDecl, Diagnostic> {
+    fn parse_struct(&mut self, is_pub: bool, is_repr_c: bool) -> Result<StructDecl, Diagnostic> {
         let start = self.advance().span; // consume `type` or `struct`
         let (name, _) = self.expect_ident("expected struct/type name")?;
         let type_params = self.parse_type_param_list()?;
@@ -488,6 +631,7 @@ impl Parser {
         Ok(StructDecl {
             name,
             is_pub,
+            is_repr_c,
             module_id: 0,
             type_params,
             fields,
@@ -495,7 +639,7 @@ impl Parser {
         })
     }
 
-    fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, Diagnostic> {
+    fn parse_enum(&mut self, is_pub: bool, is_repr_c: bool) -> Result<EnumDecl, Diagnostic> {
         let start = self.expect(&TokenKind::Enum, "expected 'enum'")?.span;
         let (name, _) = self.expect_ident("expected enum name")?;
         let type_params = self.parse_type_param_list()?;
@@ -526,6 +670,7 @@ impl Parser {
         Ok(EnumDecl {
             name,
             is_pub,
+            is_repr_c,
             module_id: 0,
             type_params,
             variants,
@@ -628,7 +773,7 @@ impl Parser {
                 continue;
             }
             let _method_pub = self.match_kind(&TokenKind::Pub);
-            methods.push(self.parse_function(Some(&target_type), true)?);
+            methods.push(self.parse_function(Some(&target_type), true, &ParsedAttrs::none())?);
         }
         let end = self
             .expect(&TokenKind::RBrace, "expected '}' after impl block")?
@@ -696,7 +841,7 @@ impl Parser {
                 }
                 TokenKind::Pub | TokenKind::Fn => {
                     let _method_pub = self.match_kind(&TokenKind::Pub);
-                    methods.push(self.parse_function(Some(&name), true)?);
+                    methods.push(self.parse_function(Some(&name), true, &ParsedAttrs::none())?);
                 }
                 other => {
                     return Err(Diagnostic::error(
@@ -793,6 +938,7 @@ impl Parser {
         &mut self,
         self_type: Option<&str>,
         is_pub: bool,
+        attrs: &ParsedAttrs,
     ) -> Result<FunctionDecl, Diagnostic> {
         let mut is_async = false;
         let start = if self.match_kind(&TokenKind::Async) {
@@ -826,6 +972,11 @@ impl Parser {
             name,
             is_async,
             is_pub,
+            is_export: attrs.is_export,
+            export_name: attrs.export_name.clone(),
+            is_no_mangle: attrs.is_no_mangle,
+            is_test: attrs.is_test,
+            is_ignore: attrs.is_ignore,
             module_id: 0,
             type_params,
             params,
@@ -3063,5 +3214,135 @@ mod tests {
             })
             .collect();
         assert_eq!(names2, vec!["rv64_only"]);
+    }
+
+    #[test]
+    fn test_parse_abi_test_and_allow_attributes() {
+        let src = r#"
+            #[export]
+            pub fn exported_plain() -> i32 { return 1; }
+
+            #[export("c_add")]
+            pub fn add(a: i32, b: i32) -> i32 { return a + b; }
+
+            #[no_mangle]
+            fn raw_sym() {}
+
+            #[repr(C)]
+            struct CPoint { x: i32, y: i32 }
+
+            #[repr(C)]
+            enum CState { Idle, Busy }
+
+            #[test]
+            #[allow(W0101)]
+            fn checks_math() {}
+
+            #[test]
+            #[ignore]
+            fn slow_case() {}
+
+            #[allow(dead_code, W0102)]
+            #[cfg(target_os = "linux")]
+            #[export]
+            fn linux_export() {}
+        "#;
+
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens)
+            .with_cfg(HashSet::new(), "linux")
+            .parse()
+            .unwrap();
+
+        let mut found_exported_plain = false;
+        let mut found_c_add = false;
+        let mut found_raw_sym = false;
+        let mut found_cpoint = false;
+        let mut found_cstate = false;
+        let mut found_checks_math = false;
+        let mut found_slow_case = false;
+        let mut found_linux_export = false;
+
+        for decl in &prog.declarations {
+            match decl {
+                Declaration::Function(f) => match f.name.as_str() {
+                    "exported_plain" => {
+                        assert!(f.is_export && f.export_name.is_none() && !f.is_no_mangle);
+                        found_exported_plain = true;
+                    }
+                    "add" => {
+                        assert!(f.is_export && f.export_name.as_deref() == Some("c_add"));
+                        found_c_add = true;
+                    }
+                    "raw_sym" => {
+                        assert!(f.is_no_mangle && !f.is_export);
+                        found_raw_sym = true;
+                    }
+                    "checks_math" => {
+                        assert!(f.is_test && !f.is_ignore);
+                        found_checks_math = true;
+                    }
+                    "slow_case" => {
+                        assert!(f.is_test && f.is_ignore);
+                        found_slow_case = true;
+                    }
+                    "linux_export" => {
+                        assert!(f.is_export);
+                        found_linux_export = true;
+                    }
+                    _ => {}
+                },
+                Declaration::Struct(s) if s.name == "CPoint" => {
+                    assert!(s.is_repr_c);
+                    found_cpoint = true;
+                }
+                Declaration::Enum(e) if e.name == "CState" => {
+                    assert!(e.is_repr_c);
+                    found_cstate = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(found_exported_plain);
+        assert!(found_c_add);
+        assert!(found_raw_sym);
+        assert!(found_cpoint);
+        assert!(found_cstate);
+        assert!(found_checks_math);
+        assert!(found_slow_case);
+        assert!(found_linux_export);
+
+        // Inactive #[cfg] + #[export] must be filtered out.
+        let tokens_win = Lexer::new(src).tokenize().unwrap();
+        let prog_win = Parser::new(tokens_win)
+            .with_cfg(HashSet::new(), "windows")
+            .parse()
+            .unwrap();
+        assert!(!prog_win
+            .declarations
+            .iter()
+            .any(|d| matches!(d, Declaration::Function(f) if f.name == "linux_export")));
+    }
+
+    #[test]
+    fn test_parse_attribute_validation_errors() {
+        let cases = [
+            "#[export] struct Bad { x: i32 }",
+            "#[no_mangle] enum Bad { A }",
+            "#[test] struct Bad { x: i32 }",
+            "#[ignore] const X: i32 = 1;",
+            "#[repr(C)] fn bad() {}",
+            "#[repr(packed)] struct Bad { x: i32 }",
+            "#[export] #[export(\"dup\")] fn bad() {}",
+            "#[allow()] fn bad() {}",
+            "#[no_mangle(foo)] fn bad() {}",
+            "#[unknown_attr] fn bad() {}",
+        ];
+        for src in cases {
+            let tokens = Lexer::new(src).tokenize().unwrap();
+            let err = Parser::new(tokens).parse().unwrap_err();
+            assert_eq!(err.code, "E0101", "expected E0101 for `{src}`, got {err:?}");
+        }
     }
 }

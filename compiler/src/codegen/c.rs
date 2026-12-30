@@ -37,6 +37,8 @@ pub struct CGenerator<'a> {
     current_sm_await_results: HashMap<NodeId, String>,
     current_fn_return: Type,
     current_is_main: bool,
+    uses_exports: bool,
+    exported_fn_names: HashMap<String, String>,
     source_file: Option<String>,
     last_emitted_line: usize,
 }
@@ -75,6 +77,8 @@ impl<'a> CGenerator<'a> {
             current_sm_await_results: HashMap::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
+            uses_exports: false,
+            exported_fn_names: HashMap::new(),
             source_file: None,
             last_emitted_line: 0,
         }
@@ -104,6 +108,18 @@ impl<'a> CGenerator<'a> {
             .iter()
             .any(|d| matches!(d, Declaration::UiBlock(_)));
         self.uses_gui_state = program_uses_gui_state(program);
+        self.uses_exports = program
+            .declarations
+            .iter()
+            .any(|d| matches!(d, Declaration::Function(f) if f.is_export && f.name != "main"));
+        for decl in &program.declarations {
+            if let Declaration::Function(f) = decl {
+                if (f.is_export || f.is_no_mangle) && f.name != "main" {
+                    self.exported_fn_names
+                        .insert(f.name.clone(), c_fn_symbol_name(f));
+                }
+            }
+        }
         self.emit_preamble();
         self.emit_extern_decls(program);
         self.emit_const_decls(program);
@@ -285,7 +301,22 @@ impl<'a> CGenerator<'a> {
 #else
 #define U_THREAD_LOCAL
 #endif
-#ifndef U_CLOSURE_ENV_BYTES
+"#,
+        );
+        if self.uses_exports {
+            self.out.push_str(
+                r#"#if defined(_WIN32)
+#define U_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define U_EXPORT __attribute__((visibility("default")))
+#else
+#define U_EXPORT
+#endif
+"#,
+            );
+        }
+        self.out.push_str(
+            r#"#ifndef U_CLOSURE_ENV_BYTES
 #define U_CLOSURE_ENV_BYTES 64u
 #endif
 #include <stdint.h>
@@ -2225,6 +2256,9 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             if let Some(item) = type_decls.get(&key) {
                 match item {
                     BodyItem::Struct(s) => {
+                        if s.is_repr_c {
+                            self.emit_line("/* #[repr(C)] */");
+                        }
                         self.emit_line(&format!("struct u_type_{} {{", s.name));
                         self.indent += 1;
                         if s.fields.is_empty() {
@@ -2242,6 +2276,16 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
                         self.out.push('\n');
                     }
                     BodyItem::Enum(e) => {
+                        if e.is_repr_c {
+                            self.emit_line("/* #[repr(C)] */");
+                            if e.variants.iter().any(|v| v.payload.is_some()) {
+                                self.emit_line(
+                                    "/* C99 layout: int32_t tag followed by payload union */",
+                                );
+                            } else {
+                                self.emit_line("/* C99 layout: int32_t tag */");
+                            }
+                        }
                         self.emit_line(&format!("struct u_type_{} {{", e.name));
                         self.indent += 1;
                         self.emit_line("int32_t tag;");
@@ -3448,12 +3492,13 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 ));
                 self.indent += 1;
                 self.emit_line("(void)__env;");
+                let target_sym = self.fn_c_name(fn_name);
                 if sig.return_type == Type::Void {
-                    self.emit_line(&format!("u_fn_{}({});", fn_name, call_args.join(", ")));
+                    self.emit_line(&format!("{}({});", target_sym, call_args.join(", ")));
                 } else {
                     self.emit_line(&format!(
-                        "return u_fn_{}({});",
-                        fn_name,
+                        "return {}({});",
+                        target_sym,
                         call_args.join(", ")
                     ));
                 }
@@ -3705,6 +3750,14 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         self.emit_line("}\n");
     }
 
+    fn fn_c_name(&self, name: &str) -> String {
+        if let Some(sym) = self.exported_fn_names.get(name) {
+            sym.clone()
+        } else {
+            format!("u_fn_{}", name)
+        }
+    }
+
     fn fn_signature(&self, f: &FunctionDecl, owner: Option<&str>, is_actor: bool) -> String {
         if owner.is_none() && f.name == "main" {
             return "int main(int argc, char** argv)".to_string();
@@ -3714,11 +3767,11 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         } else {
             self.type_to_c(&f.return_type)
         };
-        // Keep `u_fn_*` unmangled for WASM/C export compatibility (e.g. `wasm_exports.c`).
+        // Keep non-exported `u_fn_*` unmangled for WASM/C export compatibility (e.g. `wasm_exports.c`).
         let c_name = match owner {
             Some(o) if is_actor => format!("u_actor_{}__{}", o, f.name),
             Some(o) => format!("u_method_{}__{}", o, f.name),
-            None => format!("u_fn_{}", f.name),
+            None => c_fn_symbol_name(f),
         };
         let mut params = Vec::new();
         if is_actor {
@@ -3746,7 +3799,13 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
         } else {
             params.join(", ")
         };
-        format!("static inline U_MAYBE_UNUSED {} {}({})", ret, c_name, pstr)
+        if owner.is_none() && f.is_export {
+            format!("U_EXPORT {} {}({})", ret, c_name, pstr)
+        } else if owner.is_none() && f.is_no_mangle {
+            format!("{} {}({})", ret, c_name, pstr)
+        } else {
+            format!("static inline U_MAYBE_UNUSED {} {}({})", ret, c_name, pstr)
+        }
     }
 
     fn emit_function(&mut self, f: &FunctionDecl, owner: Option<&str>, is_actor: bool) {
@@ -6577,7 +6636,10 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                         .unwrap_or(name.as_str());
                     if let Some(sig) = self.type_info.functions.get(fn_name) {
                         if sig.params.is_empty() && sig.return_type == Type::Void {
-                            return format!("u_gui_active_set_on_change(u_fn_{})", fn_name);
+                            return format!(
+                                "u_gui_active_set_on_change({})",
+                                self.fn_c_name(fn_name)
+                            );
                         }
                     }
                 }
@@ -6671,7 +6733,7 @@ static inline U_MAYBE_UNUSED u_vec_String u_env_args(void) {
                 let c_name = if is_extern {
                     callee.to_string()
                 } else {
-                    format!("u_fn_{}", callee)
+                    self.fn_c_name(callee)
                 };
                 let emitted_args = self.emit_args_ordered(args);
                 format!("{}({})", c_name, emitted_args.join(", "))
@@ -7640,6 +7702,15 @@ fn program_uses_gui_state(program: &Program) -> bool {
         }
     }
     false
+}
+
+/// Compute the C99 symbol name for a top-level U function declaration.
+fn c_fn_symbol_name(f: &FunctionDecl) -> String {
+    if (f.is_export || f.is_no_mangle) && f.name != "main" {
+        f.export_name.as_deref().unwrap_or(&f.name).to_string()
+    } else {
+        format!("u_fn_{}", f.name)
+    }
 }
 
 /// Escape C99 reserved keywords so valid U identifiers like `default` or `union` compile cleanly.
@@ -9185,5 +9256,133 @@ mod tests {
         assert!(c_code.contains("[U_CHECK_LEAKS] U_LEAK_DETECTED:"));
         assert!(c_code.contains("total allocs=%lld, frees=%lld, peak_allocs=%lld, peak_bytes=%lld"));
         assert!(c_code.contains("_Exit(99);"));
+    }
+
+    #[test]
+    fn test_codegen_export_and_no_mangle_abi_emission() {
+        let src = r#"
+            #[export]
+            fn add(a: i32, b: i32) -> i32 { return a + b; }
+
+            #[export("custom_mul")]
+            fn mul(a: i32, b: i32) -> i32 { return a * b; }
+
+            #[no_mangle]
+            fn helper(x: i32) -> i32 { return add(x, mul(x, 2)); }
+
+            fn internal(x: i32) -> i32 { return helper(x); }
+
+            fn main() {
+                let f: fn(i32, i32) -> i32 = mul;
+                print(f(1, 2) + internal(3));
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("#define U_EXPORT __declspec(dllexport)"));
+        assert!(c_code.contains("#define U_EXPORT __attribute__((visibility(\"default\")))"));
+
+        assert!(c_code.contains("U_EXPORT int32_t add(int32_t a, int32_t b);"));
+        assert!(c_code.contains("U_EXPORT int32_t add(int32_t a, int32_t b) {"));
+        assert!(!c_code.contains("static inline U_MAYBE_UNUSED int32_t add("));
+        assert!(!c_code.contains("u_fn_add("));
+
+        assert!(c_code.contains("U_EXPORT int32_t custom_mul(int32_t a, int32_t b);"));
+        assert!(c_code.contains("U_EXPORT int32_t custom_mul(int32_t a, int32_t b) {"));
+        assert!(!c_code.contains("u_fn_mul("));
+
+        assert!(c_code.contains("\nint32_t helper(int32_t x);"));
+        assert!(c_code.contains("\nint32_t helper(int32_t x) {"));
+        assert!(!c_code.contains("U_EXPORT int32_t helper("));
+        assert!(!c_code.contains("static inline U_MAYBE_UNUSED int32_t helper("));
+        assert!(!c_code.contains("u_fn_helper("));
+
+        // Internal calls and closure trampolines resolve to exported/no_mangle symbol names
+        // (left-to-right hoisting may place `custom_mul(x, 2)` in a temporary before `add(...)`).
+        assert!(c_code.contains("custom_mul(x, 2)"));
+        assert!(c_code.contains("add(x, ") || c_code.contains("add("));
+        assert!(c_code.contains("return helper(x);"));
+        assert!(c_code.contains("return custom_mul(__a0, __a1);"));
+
+        // Non-attributed functions remain static inline with u_fn_ prefix.
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED int32_t u_fn_internal(int32_t x);"));
+        assert!(c_code.contains("u_fn_internal(3)"));
+    }
+
+    #[test]
+    fn test_codegen_repr_c_markers_and_no_export_macro_when_unused() {
+        let src = r#"
+            #[repr(C)]
+            struct Point {
+                x: i32,
+                y: i32,
+            }
+
+            #[repr(C)]
+            enum Msg {
+                Ping,
+                Value(i32),
+            }
+
+            #[repr(C)]
+            enum Status {
+                Ok,
+                Err,
+            }
+
+            #[no_mangle]
+            fn make_point(x: i32, y: i32) -> Point {
+                return Point { x: x, y: y };
+            }
+
+            fn main() {
+                let p = make_point(1, 2);
+                let _m = Msg::Value(p.x);
+                let _s = Status::Ok;
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(
+            !c_code.contains("U_EXPORT"),
+            "programs with only #[no_mangle] must not emit U_EXPORT macro or qualifier"
+        );
+        assert!(c_code.contains("/* #[repr(C)] */\nstruct u_type_Point {"));
+        assert!(c_code.contains(
+            "/* #[repr(C)] */\n/* C99 layout: int32_t tag followed by payload union */\nstruct u_type_Msg {"
+        ));
+        assert!(c_code.contains(
+            "/* #[repr(C)] */\n/* C99 layout: int32_t tag */\nstruct u_type_Status {"
+        ));
+    }
+
+    #[test]
+    fn test_codegen_no_abi_attrs_keeps_default_output() {
+        let src = r#"
+            struct Plain { a: i32 }
+            fn plain_add(a: i32, b: i32) -> i32 { return a + b; }
+            fn main() {
+                let p = Plain { a: plain_add(1, 2) };
+                print(p.a);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(!c_code.contains("U_EXPORT"));
+        assert!(!c_code.contains("#[repr(C)]"));
+        assert!(c_code.contains("static inline U_MAYBE_UNUSED int32_t u_fn_plain_add(int32_t a, int32_t b);"));
+        assert!(c_code.contains("u_fn_plain_add(1, 2)"));
     }
 }

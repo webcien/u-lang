@@ -351,6 +351,11 @@ pub struct FunctionDecl {
     pub name: String,
     pub is_async: bool,
     pub is_pub: bool,
+    pub is_export: bool,
+    pub export_name: Option<String>,
+    pub is_no_mangle: bool,
+    pub is_test: bool,
+    pub is_ignore: bool,
     pub module_id: usize,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
@@ -370,6 +375,7 @@ pub struct StructField {
 pub struct StructDecl {
     pub name: String,
     pub is_pub: bool,
+    pub is_repr_c: bool,
     pub module_id: usize,
     pub type_params: Vec<TypeParam>,
     pub fields: Vec<StructField>,
@@ -387,6 +393,7 @@ pub struct EnumVariant {
 pub struct EnumDecl {
     pub name: String,
     pub is_pub: bool,
+    pub is_repr_c: bool,
     pub module_id: usize,
     pub type_params: Vec<TypeParam>,
     pub variants: Vec<EnumVariant>,

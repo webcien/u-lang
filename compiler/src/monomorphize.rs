@@ -132,6 +132,23 @@ impl Monomorphizer {
                     self.generic_enums.insert(e.name.clone(), e);
                 }
                 Declaration::Function(f) if !f.type_params.is_empty() => {
+                    if f.is_export || f.is_no_mangle {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0301",
+                            format!(
+                                "generic function '{}' cannot be marked #[export] or #[no_mangle]",
+                                f.name
+                            ),
+                            Some(f.span),
+                        ));
+                    }
+                    if f.is_test {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0301",
+                            format!("#[test] function '{}' cannot be generic", f.name),
+                            Some(f.span),
+                        ));
+                    }
                     self.generic_fns.insert(f.name.clone(), f);
                 }
                 Declaration::Impl(imp) if !imp.type_params.is_empty() => {
@@ -405,6 +422,7 @@ impl Monomorphizer {
             let decl = Declaration::Struct(StructDecl {
                 name: mangled.clone(),
                 is_pub: tpl.is_pub,
+                is_repr_c: tpl.is_repr_c,
                 module_id: tpl.module_id,
                 type_params: Vec::new(),
                 fields,
@@ -443,6 +461,7 @@ impl Monomorphizer {
             let decl = Declaration::Enum(EnumDecl {
                 name: mangled.clone(),
                 is_pub: tpl.is_pub,
+                is_repr_c: tpl.is_repr_c,
                 module_id: tpl.module_id,
                 type_params: Vec::new(),
                 variants,
@@ -558,6 +577,11 @@ impl Monomorphizer {
                 name: sig.name,
                 is_async: false,
                 is_pub: true,
+                is_export: false,
+                export_name: None,
+                is_no_mangle: false,
+                is_test: false,
+                is_ignore: false,
                 module_id: imp.module_id,
                 type_params: Vec::new(),
                 params: sig.params,

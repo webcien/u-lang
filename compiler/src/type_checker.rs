@@ -421,6 +421,77 @@ impl TypeChecker {
                             f.span,
                         );
                     }
+                    if let Some(ref ename) = f.export_name {
+                        if !is_valid_c_ident(ename) {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "invalid #[export] symbol name '{}': must be a valid C identifier ([A-Za-z_][A-Za-z0-9_]*)",
+                                    ename
+                                ),
+                                f.span,
+                            );
+                        }
+                    }
+                    if f.is_export || f.is_no_mangle {
+                        if !f.type_params.is_empty() {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "generic function '{}' cannot be marked #[export] or #[no_mangle]",
+                                    f.name
+                                ),
+                                f.span,
+                            );
+                        }
+                        if f.is_async {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "async function '{}' cannot be marked #[export] or #[no_mangle]",
+                                    f.name
+                                ),
+                                f.span,
+                            );
+                        }
+                    }
+                    if f.is_test {
+                        if !f.params.is_empty() {
+                            self.error(
+                                "E0315",
+                                format!(
+                                    "#[test] function '{}' must take no parameters, found {}",
+                                    f.name,
+                                    f.params.len()
+                                ),
+                                f.span,
+                            );
+                        }
+                        if !f.type_params.is_empty() {
+                            self.error(
+                                "E0301",
+                                format!("#[test] function '{}' cannot be generic", f.name),
+                                f.span,
+                            );
+                        }
+                        if f.is_async {
+                            self.error(
+                                "E0301",
+                                format!("#[test] function '{}' cannot be declared 'async'", f.name),
+                                f.span,
+                            );
+                        }
+                        if f.return_type != Type::Void {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "#[test] function '{}' must return void, found '{}'",
+                                    f.name, f.return_type
+                                ),
+                                f.span,
+                            );
+                        }
+                    }
                     let ext_ret = if f.is_async {
                         Type::Future(Box::new(f.return_type.clone()))
                     } else {
@@ -5135,6 +5206,15 @@ fn is_irrefutable_pattern(pat: &MatchPattern) -> bool {
     }
 }
 
+fn is_valid_c_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5255,6 +5335,56 @@ mod tests {
             assert!(
                 err.iter().any(|d| d.code == "E0315"),
                 "expected E0315 for `{bad}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_abi_and_test_attribute_validation() {
+        let ok_src = r#"
+            #[repr(C)]
+            struct PointC { x: i32, y: i32 }
+
+            #[repr(C)]
+            enum StatusC { Ok, Err }
+
+            #[export]
+            pub fn add(a: i32, b: i32) -> i32 { return a + b; }
+
+            #[export("custom_mul_2")]
+            pub fn mul(a: i32, b: i32) -> i32 { return a * b; }
+
+            #[no_mangle]
+            fn helper_c() {}
+
+            #[test]
+            fn checks_add() {}
+
+            #[test]
+            #[ignore]
+            fn skipped_case() {}
+
+            fn main() {}
+        "#;
+        assert!(check_src(ok_src).is_ok(), "{:?}", check_src(ok_src).err());
+
+        for (bad, code) in [
+            ("#[export(\"\")] fn f() {} fn main() {}", "E0301"),
+            ("#[export(\"1bad\")] fn f() {} fn main() {}", "E0301"),
+            ("#[export(\"bad-name\")] fn f() {} fn main() {}", "E0301"),
+            ("#[export] fn id<T>(x: T) -> T { return x; } fn main() {}", "E0301"),
+            ("#[no_mangle] fn id<T>(x: T) -> T { return x; } fn main() {}", "E0301"),
+            ("#[export] async fn f() -> i32 { return 1; } fn main() {}", "E0301"),
+            ("#[no_mangle] async fn f() -> i32 { return 1; } fn main() {}", "E0301"),
+            ("#[test] fn t(x: i32) {} fn main() {}", "E0315"),
+            ("#[test] fn t<T>() {} fn main() {}", "E0301"),
+            ("#[test] async fn t() {} fn main() {}", "E0301"),
+            ("#[test] fn t() -> i32 { return 0; } fn main() {}", "E0301"),
+        ] {
+            let err = check_src(bad).unwrap_err();
+            assert!(
+                err.iter().any(|d| d.code == code),
+                "expected {code} for `{bad}`, got {err:?}"
             );
         }
     }
