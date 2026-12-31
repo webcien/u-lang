@@ -13,6 +13,9 @@
 // - Thread-safe runtime telemetry via u_runtime_get_stats()
 
 #ifndef _WIN32
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -285,10 +288,12 @@ static size_t u_default_worker_count(void) {
         count = (size_t)si.dwNumberOfProcessors;
     }
 #else
+#ifdef _SC_NPROCESSORS_ONLN
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n > 0) {
         count = (size_t)n;
     }
+#endif
 #endif
     if (count < 1) {
         count = 1;

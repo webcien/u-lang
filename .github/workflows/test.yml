@@ -331,8 +331,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -sSf https://wasmtime.dev/install.sh | bash
-          echo "${HOME}/.wasmtime/bin" >> "$GITHUB_PATH"
+          WASMTIME_DIR="${HOME}/.wasmtime"
+          curl -sSf https://wasmtime.dev/install.sh | WASMTIME_HOME="${WASMTIME_DIR}" bash || true
+          if [ ! -x "${WASMTIME_DIR}/bin/wasmtime" ]; then
+            echo "wasmtime not found at ${WASMTIME_DIR}/bin/wasmtime; installing from GitHub releases"
+            WT_TAG="$(curl -sSf https://api.github.com/repos/bytecodealliance/wasmtime/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+            curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/${WT_TAG}/wasmtime-${WT_TAG}-x86_64-linux.tar.xz" -o /tmp/wasmtime.tar.xz
+            mkdir -p "${WASMTIME_DIR}/bin"
+            tar -xJf /tmp/wasmtime.tar.xz -C /tmp
+            cp "/tmp/wasmtime-${WT_TAG}-x86_64-linux/wasmtime" "${WASMTIME_DIR}/bin/wasmtime"
+            chmod +x "${WASMTIME_DIR}/bin/wasmtime"
+            rm -rf /tmp/wasmtime.tar.xz "/tmp/wasmtime-${WT_TAG}-x86_64-linux"
+          fi
+          "${WASMTIME_DIR}/bin/wasmtime" --version
+          echo "${WASMTIME_DIR}/bin" >> "$GITHUB_PATH"
 
       - name: Build ul compiler
         run: cargo build -p u --bin ul
