@@ -331,18 +331,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          WASMTIME_VERSION="v29.0.1"
           WASMTIME_DIR="${HOME}/.wasmtime"
-          curl -sSf https://wasmtime.dev/install.sh | WASMTIME_HOME="${WASMTIME_DIR}" bash || true
-          if [ ! -x "${WASMTIME_DIR}/bin/wasmtime" ]; then
-            echo "wasmtime not found at ${WASMTIME_DIR}/bin/wasmtime; installing from GitHub releases"
-            WT_TAG="$(curl -sSf https://api.github.com/repos/bytecodealliance/wasmtime/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
-            curl -sSfL "https://github.com/bytecodealliance/wasmtime/releases/download/${WT_TAG}/wasmtime-${WT_TAG}-x86_64-linux.tar.xz" -o /tmp/wasmtime.tar.xz
-            mkdir -p "${WASMTIME_DIR}/bin"
-            tar -xJf /tmp/wasmtime.tar.xz -C /tmp
-            cp "/tmp/wasmtime-${WT_TAG}-x86_64-linux/wasmtime" "${WASMTIME_DIR}/bin/wasmtime"
-            chmod +x "${WASMTIME_DIR}/bin/wasmtime"
-            rm -rf /tmp/wasmtime.tar.xz "/tmp/wasmtime-${WT_TAG}-x86_64-linux"
-          fi
+          ARCHIVE="wasmtime-${WASMTIME_VERSION}-x86_64-linux.tar.xz"
+          curl -sSfL --retry 3 --retry-delay 2 \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VERSION}/${ARCHIVE}" \
+            -o /tmp/wasmtime.tar.xz
+          mkdir -p "${WASMTIME_DIR}/bin"
+          tar -xJf /tmp/wasmtime.tar.xz -C /tmp
+          cp "/tmp/wasmtime-${WASMTIME_VERSION}-x86_64-linux/wasmtime" "${WASMTIME_DIR}/bin/wasmtime"
+          chmod +x "${WASMTIME_DIR}/bin/wasmtime"
+          rm -rf /tmp/wasmtime.tar.xz "/tmp/wasmtime-${WASMTIME_VERSION}-x86_64-linux"
           "${WASMTIME_DIR}/bin/wasmtime" --version
           echo "${WASMTIME_DIR}/bin" >> "$GITHUB_PATH"
 
