@@ -1746,6 +1746,10 @@ pub fn safe_join_relative(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err(format!("Rejected unsafe package file path '{}'", rel));
     }
     let normalized = rel.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("Rejected drive-prefixed package file path '{}'", rel));
+    }
     let rel_path = Path::new(&normalized);
     if rel_path.is_absolute() {
         return Err(format!("Rejected absolute package file path '{}'", rel));
