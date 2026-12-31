@@ -138,6 +138,7 @@ pub fn bytes_push_slice(dst: &mut Vec<u8>, src: &Vec<u8>) {
     }
 }
 
+/// Verifies that `width` bytes starting at `offset` fit within a buffer of length `len`, returning `Err` otherwise.
 fn bytes_check_bounds(len: usize, offset: usize, width: usize) -> Result<bool, String> {
     if offset > len || len - offset < width {
         return Result<bool, String>::Err(f"buffer too short: need {width} bytes at offset {offset}, len is {len}");
@@ -299,6 +300,7 @@ pub fn bytes_write_i64_le(dst: &mut Vec<u8>, val: i64) {
     bytes_write_u64_le(dst, val as u64);
 }
 
+/// Converts the lower 4 bits of `nibble` to its ASCII hex digit character (uppercase if `upper` is `true`).
 fn hex_digit_char(nibble: u8, upper: bool) -> char {
     let v = nibble & 0x0F;
     if v < 10 {
@@ -310,6 +312,7 @@ fn hex_digit_char(nibble: u8, upper: bool) -> char {
     return (v + 87) as char;
 }
 
+/// Returns the numeric value (`0`..`15`) of an ASCII hex digit byte, or `-1` if invalid.
 fn hex_digit_value(b: u8) -> i32 {
     if b >= 48 && b <= 57 {
         return (b - 48) as i32;
@@ -323,6 +326,7 @@ fn hex_digit_value(b: u8) -> i32 {
     return -1;
 }
 
+/// Encodes `b` as a hexadecimal `String` using uppercase digits if `upper` is `true`, otherwise lowercase.
 fn hex_encode_impl(b: &Vec<u8>, upper: bool) -> String {
     var out = string_from("");
     let n = b.len();
@@ -375,6 +379,7 @@ pub fn hex_decode(s: &String) -> Result<Vec<u8>, String> {
     return Result<Vec<u8>, String>::Ok(out);
 }
 
+/// Maps the lower 6 bits of `val` to a Base64 alphabet character (standard `+/`, or URL-safe `-_` when `url_safe` is `true`).
 fn base64_encode_char(val: u8, url_safe: bool) -> char {
     let v = val & 0x3F;
     if v < 26 {
@@ -398,6 +403,7 @@ fn base64_encode_char(val: u8, url_safe: bool) -> char {
     return '/';
 }
 
+/// Returns the 6-bit value (`0`..`63`) for an ASCII Base64 byte in the selected alphabet, or `-1` if invalid.
 fn base64_decode_value(b: u8, url_safe: bool) -> i32 {
     if b >= 65 && b <= 90 {
         return (b - 65) as i32;
@@ -426,6 +432,7 @@ fn base64_decode_value(b: u8, url_safe: bool) -> i32 {
     return -1;
 }
 
+/// Encodes `b` as Base64 using the standard or URL-safe alphabet, emitting `=` padding when `pad` is `true`.
 fn base64_encode_impl(b: &Vec<u8>, url_safe: bool, pad: bool) -> String {
     var out = string_from("");
     let n = b.len();
@@ -472,6 +479,7 @@ fn base64_encode_impl(b: &Vec<u8>, url_safe: bool, pad: bool) -> String {
     return out;
 }
 
+/// Decodes a Base64 `String` in the standard or URL-safe alphabet, enforcing `=` padding when `require_pad` is `true` and rejecting invalid characters or non-zero padding bits.
 fn base64_decode_impl(s: &String, url_safe: bool, require_pad: bool) -> Result<Vec<u8>, String> {
     let n = string_len(s);
     if n == 0 {
@@ -587,6 +595,7 @@ pub fn base64url_decode(s: &String) -> Result<Vec<u8>, String> {
     return base64_decode_impl(s, true, false);
 }
 
+/// Returns `true` if `b` is an RFC 3986 unreserved ASCII byte (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, or `~`).
 fn is_unreserved_byte(b: u8) -> bool {
     let is_upper = b >= 65 && b <= 90;
     let is_lower = b >= 97 && b <= 122;

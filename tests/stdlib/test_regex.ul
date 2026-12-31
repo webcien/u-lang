@@ -1,0 +1,167 @@
+// Standalone stdlib tests for std.regex
+
+import std.core;
+import std.option;
+import std.regex;
+import std.result;
+
+fn test_regex_is_match_classes_and_shorthands() {
+    let p_digit = string_from("\\d+");
+    let p_word = string_from("\\w+");
+    let p_space = string_from("\\s+");
+    let p_cls = string_from("[a-z0-9_]+");
+    let p_neg = string_from("[^0-9]+");
+
+    let digits = string_from("abc123def");
+    let letters = string_from("abcdef");
+    let spaced = string_from("foo\tbar");
+
+    match regex_is_match(&p_digit, &digits) {
+        Result::Ok(m) => { assert_true(m, "\\d+ matches digits"); }
+        Result::Err(_) => { assert_true(false, "\\d+ error"); }
+    }
+    match regex_is_match(&p_digit, &letters) {
+        Result::Ok(m) => { assert_false(m, "\\d+ does not match letters"); }
+        Result::Err(_) => { assert_true(false, "\\d+ error"); }
+    }
+    match regex_is_match(&p_word, &digits) {
+        Result::Ok(m) => { assert_true(m, "\\w+ matches word"); }
+        Result::Err(_) => { assert_true(false, "\\w+ error"); }
+    }
+    match regex_is_match(&p_space, &spaced) {
+        Result::Ok(m) => { assert_true(m, "\\s+ matches tab"); }
+        Result::Err(_) => { assert_true(false, "\\s+ error"); }
+    }
+    let cls_input = string_from("u_lang_1");
+    match regex_is_match(&p_cls, &cls_input) {
+        Result::Ok(m) => { assert_true(m, "char class matches"); }
+        Result::Err(_) => { assert_true(false, "char class error"); }
+    }
+    let neg_input = string_from("12345");
+    match regex_is_match(&p_neg, &neg_input) {
+        Result::Ok(m) => { assert_false(m, "negated class rejects all digits"); }
+        Result::Err(_) => { assert_true(false, "negated class error"); }
+    }
+}
+
+fn test_regex_anchors_quantifiers_alternation() {
+    let p_anchored = string_from("^[a-z]+$");
+    let ok_s = string_from("hello");
+    let bad_s = string_from("hello1");
+    match regex_is_match(&p_anchored, &ok_s) {
+        Result::Ok(m) => { assert_true(m, "anchored match"); }
+        Result::Err(_) => { assert_true(false, "anchored error"); }
+    }
+    match regex_is_match(&p_anchored, &bad_s) {
+        Result::Ok(m) => { assert_false(m, "anchored reject trailing digit"); }
+        Result::Err(_) => { assert_true(false, "anchored error"); }
+    }
+
+    let p_alt = string_from("(cat|dog)s?");
+    let t1 = string_from("I have two dogs");
+    let t2 = string_from("one cat here");
+    let t3 = string_from("only birds");
+    match regex_find(&p_alt, &t1) {
+        Result::Ok(opt) => {
+            match opt {
+                Option::Some(r) => {
+                    assert_eq_i64(r.0, 11, "alt match start");
+                    assert_eq_i64(r.1, 15, "alt match end");
+                }
+                Option::None => { assert_true(false, "expected dogs match"); }
+            }
+        }
+        Result::Err(_) => { assert_true(false, "alt error"); }
+    }
+    match regex_is_match(&p_alt, &t2) {
+        Result::Ok(m) => { assert_true(m, "alt matches cat without optional s"); }
+        Result::Err(_) => { assert_true(false, "alt error"); }
+    }
+    match regex_is_match(&p_alt, &t3) {
+        Result::Ok(m) => { assert_false(m, "alt rejects birds"); }
+        Result::Err(_) => { assert_true(false, "alt error"); }
+    }
+
+    let p_star = string_from("ab*c");
+    let s_ac = string_from("ac");
+    let s_abbbc = string_from("abbbc");
+    match regex_is_match(&p_star, &s_ac) {
+        Result::Ok(m) => { assert_true(m, "star matches zero"); }
+        Result::Err(_) => { assert_true(false, "star error"); }
+    }
+    match regex_is_match(&p_star, &s_abbbc) {
+        Result::Ok(m) => { assert_true(m, "star matches many"); }
+        Result::Err(_) => { assert_true(false, "star error"); }
+    }
+}
+
+fn test_regex_find_all_replace_and_split() {
+    let p_num = string_from("\\d+");
+    let text = string_from("a1 b22 c333");
+
+    match regex_find_all(&p_num, &text) {
+        Result::Ok(ranges) => {
+            assert_eq_i64(ranges.len(), 3, "find_all count");
+            let r0 = ranges[0];
+            let r1 = ranges[1];
+            let r2 = ranges[2];
+            assert_true(r0.0 == 1 && r0.1 == 2, "first match range");
+            assert_true(r1.0 == 4 && r1.1 == 6, "second match range");
+            assert_true(r2.0 == 8 && r2.1 == 11, "third match range");
+        }
+        Result::Err(_) => { assert_true(false, "find_all error"); }
+    }
+
+    let rep = string_from("#");
+    match regex_replace(&p_num, &text, &rep) {
+        Result::Ok(out) => {
+            let exp = string_from("a# b22 c333");
+            assert_eq_str(&out, &exp, "regex_replace first only");
+        }
+        Result::Err(_) => { assert_true(false, "regex_replace error"); }
+    }
+
+    match regex_replace_all(&p_num, &text, &rep) {
+        Result::Ok(out) => {
+            let exp = string_from("a# b# c#");
+            assert_eq_str(&out, &exp, "regex_replace_all");
+        }
+        Result::Err(_) => { assert_true(false, "regex_replace_all error"); }
+    }
+
+    let p_sep = string_from(",\\s*");
+    let csv = string_from("one, two,three,  four");
+    match regex_split(&p_sep, &csv) {
+        Result::Ok(parts) => {
+            assert_eq_i64(parts.len(), 4, "regex_split count");
+            let e0 = string_from("one");
+            let e1 = string_from("two");
+            let e2 = string_from("three");
+            let e3 = string_from("four");
+            assert_eq_str(&parts[0], &e0, "split[0]");
+            assert_eq_str(&parts[1], &e1, "split[1]");
+            assert_eq_str(&parts[2], &e2, "split[2]");
+            assert_eq_str(&parts[3], &e3, "split[3]");
+        }
+        Result::Err(_) => { assert_true(false, "regex_split error"); }
+    }
+}
+
+fn test_regex_invalid_patterns() {
+    let text = string_from("abc");
+    let p1 = string_from("[abc");
+    let p2 = string_from("(abc");
+    let p3 = string_from("*abc");
+    let p4 = string_from("a\\");
+    let p5 = string_from("abc)");
+    let r1 = regex_is_match(&p1, &text);
+    let r2 = regex_is_match(&p2, &text);
+    let r3 = regex_is_match(&p3, &text);
+    let r4 = regex_is_match(&p4, &text);
+    let r5 = regex_is_match(&p5, &text);
+    assert_true(r1.is_err(), "unclosed class");
+    assert_true(r2.is_err(), "unclosed group");
+    assert_true(r3.is_err(), "leading quantifier");
+    assert_true(r4.is_err(), "trailing backslash");
+    assert_true(r5.is_err(), "unmatched paren");
+}

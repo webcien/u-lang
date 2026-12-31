@@ -556,8 +556,8 @@ jobs:
             ./target/debug/ul check "${mod}"
           done
           echo "Verified all ${mod_count} stdlib modules (including bytes, crypto, log, regex, kv)."
-          # Note: no standalone fn test_*() stdlib test files exist yet;
-          # run ul test on stdlib_usage.ul plus runtime --check-leaks smoke examples.
+          # Run standalone fn test_*() stdlib test suite plus runtime --check-leaks smoke examples.
+          ./target/debug/ul test tests/stdlib
           ./target/debug/ul test examples/stdlib_usage.ul
           for ex in examples/stdlib_usage.ul examples/generics_adt.ul examples/functional_closures.ul; do
             echo "=== Running ${ex} (--check-leaks) ==="
@@ -658,8 +658,8 @@ jobs:
                   if not isinstance(doc, str) or not doc.strip():
                       missing.append(str(mod.get("name")) + "::" + str(item.get("name")))
           if missing:
-              print(f"::warning::{len(missing)} stdlib item(s) lack doc comments (e.g. {missing[:5]})")
-          print(f"Verified ul doc stdlib --format json ({len(modules)} modules, {total_items} items, {len(missing)} missing docs)")
+              raise SystemExit(f"ERROR: {len(missing)} stdlib item(s) lack doc comments (e.g. {missing[:5]})")
+          print(f"Verified ul doc stdlib --format json ({len(modules)} modules, {total_items} items, 0 missing docs)")
           '
 
       - name: Verify ul mcp stdio server

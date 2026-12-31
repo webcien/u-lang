@@ -125,14 +125,17 @@ pub fn file_size(path: &String) -> Result<i64, String> {
     return Result<i64, String>::Err(string_concat(&prefix, path));
 }
 
+/// Returns `true` if `b` is a POSIX (`/`) or Windows (`\`) path separator byte.
 fn fs_is_sep(b: i32) -> bool {
     return b == 47 || b == 92;
 }
 
+/// Returns `true` if `b` is an ASCII letter (`A-Z` or `a-z`).
 fn fs_is_ascii_alpha(b: i32) -> bool {
     return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
 }
 
+/// Returns `true` if `p` starts with a Windows drive prefix (`X:`).
 fn fs_is_drive_prefix(p: &String) -> bool {
     let n = string_len(p);
     if n < 2 {
@@ -141,6 +144,7 @@ fn fs_is_drive_prefix(p: &String) -> bool {
     return fs_is_ascii_alpha(str_byte_at(p, 0)) && str_byte_at(p, 1) == 58;
 }
 
+/// Returns the length of `p` excluding trailing path separators while preserving root prefixes (`/`, `\`, `X:/`, `X:\`).
 fn fs_trim_trailing_seps(p: &String) -> i64 {
     var end: i64 = string_len(p);
     var min_len: i64 = 0;

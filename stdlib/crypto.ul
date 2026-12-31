@@ -60,10 +60,12 @@ pub fn ct_eq_str(a: &String, b: &String) -> bool {
     return diff == 0;
 }
 
+/// Combines high and low 32-bit words into a single 64-bit unsigned integer.
 fn crypto_u64(hi: u32, lo: u32) -> u64 {
     return ((hi as u64) << 32) | (lo as u64);
 }
 
+/// Rotates the 32-bit word `x` right by `n & 31` bits.
 fn crypto_rotr32(x: u32, n: u32) -> u32 {
     let s: u32 = n & 31;
     if s == 0 {
@@ -72,6 +74,7 @@ fn crypto_rotr32(x: u32, n: u32) -> u32 {
     return (x >> s) | (x << (32 - s));
 }
 
+/// Rotates the 64-bit word `x` right by `n & 63` bits.
 fn crypto_rotr64(x: u64, n: u64) -> u64 {
     let s: u64 = n & 63;
     if s == 0 {
@@ -80,6 +83,7 @@ fn crypto_rotr64(x: u64, n: u64) -> u64 {
     return (x >> s) | (x << (64 - s));
 }
 
+/// Copies the raw UTF-8 bytes of `s` into a new `Vec<u8>`.
 fn crypto_str_to_bytes(s: &String) -> Vec<u8> {
     let n = string_len(s);
     var out = vec_new<u8>();
@@ -92,6 +96,7 @@ fn crypto_str_to_bytes(s: &String) -> Vec<u8> {
     return out;
 }
 
+/// Encodes `data` as a lowercase hexadecimal `String`.
 fn crypto_bytes_to_hex(data: &Vec<u8>) -> String {
     let digits = string_from("0123456789abcdef");
     var out = string_from("");
@@ -110,6 +115,7 @@ fn crypto_bytes_to_hex(data: &Vec<u8>) -> String {
     return out;
 }
 
+/// Reads a big-endian `u32` from `buf` at byte offset `off` (caller must ensure 4 bytes are available).
 fn crypto_read_be32(buf: &Vec<u8>, off: i64) -> u32 {
     let b0 = buf[off] as u32;
     let b1 = buf[off + 1] as u32;
@@ -118,6 +124,7 @@ fn crypto_read_be32(buf: &Vec<u8>, off: i64) -> u32 {
     return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
 }
 
+/// Appends `v` as 4 big-endian bytes to `out`.
 fn crypto_push_be32(out: &mut Vec<u8>, v: u32) {
     out.push(((v >> 24) & 0xff) as u8);
     out.push(((v >> 16) & 0xff) as u8);
@@ -125,12 +132,14 @@ fn crypto_push_be32(out: &mut Vec<u8>, v: u32) {
     out.push((v & 0xff) as u8);
 }
 
+/// Reads a big-endian `u64` from `buf` at byte offset `off` (caller must ensure 8 bytes are available).
 fn crypto_read_be64(buf: &Vec<u8>, off: i64) -> u64 {
     let hi = crypto_read_be32(buf, off);
     let lo = crypto_read_be32(buf, off + 4);
     return crypto_u64(hi, lo);
 }
 
+/// Appends `v` as 8 big-endian bytes to `out`.
 fn crypto_push_be64(out: &mut Vec<u8>, v: u64) {
     let hi = ((v >> 32) & 0xffffffff) as u32;
     let lo = (v & 0xffffffff) as u32;
@@ -144,6 +153,7 @@ fn crypto_push_be64(out: &mut Vec<u8>, v: u64) {
     out.push((lo & 0xff) as u8);
 }
 
+/// Returns the 64 SHA-256 round constants specified by FIPS 180-4.
 fn crypto_sha256_k() -> Vec<u32> {
     var k = vec_new<u32>();
     k.push(0x428a2f98);
@@ -213,6 +223,7 @@ fn crypto_sha256_k() -> Vec<u32> {
     return k;
 }
 
+/// Returns the 80 SHA-512 round constants specified by FIPS 180-4.
 fn crypto_sha512_k() -> Vec<u64> {
     var k = vec_new<u64>();
     k.push(crypto_u64(0x428a2f98, 0xd728ae22));

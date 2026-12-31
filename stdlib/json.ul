@@ -30,14 +30,17 @@ pub type JsonField {
     value: Box<JsonValue>,
 }
 
+/// Maximum allowed nesting depth for JSON arrays and objects during parsing.
 const JSON_MAX_DEPTH: i64 = 128;
 
+/// Returns the lowercase hexadecimal digit string for `n` (`0`..`15`).
 fn json_hex_digit(n: i32) -> String {
     let digits = string_from("0123456789abcdef");
     let idx = n as i64;
     return str_slice(&digits, idx, idx + 1);
 }
 
+/// Returns the numeric value (`0`..`15`) of an ASCII hex digit byte, or `-1` if invalid.
 fn json_hex_value(b: i32) -> i32 {
     if b >= 48 && b <= 57 {
         return b - 48;
@@ -51,6 +54,7 @@ fn json_hex_value(b: i32) -> i32 {
     return -1;
 }
 
+/// Parses 4 ASCII hex digits from `s` starting at `start` (bounded by `total_len`), or returns `-1` if truncated or invalid.
 fn json_parse_hex4(s: &String, start: i64, total_len: i64) -> i32 {
     if start + 4 > total_len {
         return -1;
@@ -65,6 +69,7 @@ fn json_parse_hex4(s: &String, start: i64, total_len: i64) -> i32 {
     return d0 * 4096 + d1 * 256 + d2 * 16 + d3;
 }
 
+/// Encodes a Unicode code point `cp` as a single-character UTF-8 `String`.
 fn json_codepoint_to_string(cp: i64) -> String {
     let ch = (cp as u32) as char;
     return f"{ch}";
@@ -230,6 +235,7 @@ pub fn json_unescape_string(s: &String) -> Result<String, String> {
     return Result<String, String>::Ok(out);
 }
 
+/// Formats a JSON parse error message prefixed with byte offset `pos`.
 fn jp_error_msg(pos: i64, msg: str) -> String {
     let prefix = string_from("json parse error at byte ");
     let pos_s = int_to_string(pos);
@@ -240,10 +246,12 @@ fn jp_error_msg(pos: i64, msg: str) -> String {
     return string_concat(&p2, &detail);
 }
 
+/// Returns a parser `Err` result formatted with byte offset `pos` and `msg`.
 fn jp_err(pos: i64, msg: str) -> Result<(JsonValue, i64), String> {
     return Result<(JsonValue, i64), String>::Err(jp_error_msg(pos, msg));
 }
 
+/// Returns the byte at `pos` in `src`, or `-1` if `pos >= len`.
 fn jp_peek(src: &String, len: i64, pos: i64) -> i32 {
     if pos >= len {
         return -1;
@@ -251,14 +259,17 @@ fn jp_peek(src: &String, len: i64, pos: i64) -> i32 {
     return str_byte_at(src, pos);
 }
 
+/// Returns `true` if `b` is an RFC 8259 whitespace byte (space, tab, LF, or CR).
 fn jp_is_ws(b: i32) -> bool {
     return b == 32 || b == 9 || b == 10 || b == 13;
 }
 
+/// Returns `true` if `b` is an ASCII decimal digit (`0`..`9`).
 fn jp_is_digit(b: i32) -> bool {
     return b >= 48 && b <= 57;
 }
 
+/// Advances past RFC 8259 whitespace bytes in `src` starting at `start_pos` and returns the new offset.
 fn jp_skip_ws(src: &String, len: i64, start_pos: i64) -> i64 {
     var pos = start_pos;
     while pos < len && jp_is_ws(str_byte_at(src, pos)) {
@@ -267,6 +278,7 @@ fn jp_skip_ws(src: &String, len: i64, start_pos: i64) -> i64 {
     return pos;
 }
 
+/// Returns `true` if `src` matches the exact byte sequence `lit` starting at `pos`.
 fn jp_match_literal(src: &String, len: i64, pos: i64, lit: str) -> bool {
     let ls = string_from(lit);
     let l_len = string_len(&ls);
@@ -283,6 +295,7 @@ fn jp_match_literal(src: &String, len: i64, pos: i64, lit: str) -> bool {
     return true;
 }
 
+/// Parses a quoted JSON string at `start_pos`, unescaping only when needed, and returns `(value, next_pos)`.
 fn jp_parse_string(src: &String, len: i64, start_pos: i64) -> Result<(String, i64), String> {
     if jp_peek(src, len, start_pos) != 34 {
         return Result<(String, i64), String>::Err(jp_error_msg(start_pos, "expected '\"' to start string"));
@@ -323,6 +336,7 @@ fn jp_parse_string(src: &String, len: i64, start_pos: i64) -> Result<(String, i6
     return Result<(String, i64), String>::Err(jp_error_msg(start_pos, "unterminated string"));
 }
 
+/// Parses an RFC 8259 number at `start_pos` into `JsonValue::Int` or `JsonValue::Float`, returning `(value, next_pos)`.
 fn jp_parse_number(src: &String, len: i64, start_pos: i64) -> Result<(JsonValue, i64), String> {
     var pos = start_pos;
     if jp_peek(src, len, pos) == 45 {
@@ -387,6 +401,7 @@ fn jp_parse_number(src: &String, len: i64, start_pos: i64) -> Result<(JsonValue,
     }
 }
 
+/// Parses a JSON array at `start_pos` while enforcing `JSON_MAX_DEPTH`, returning `(JsonValue::Array, next_pos)`.
 fn jp_parse_array(src: &String, len: i64, start_pos: i64, depth: i64) -> Result<(JsonValue, i64), String> {
     let next_depth = depth + 1;
     if next_depth > JSON_MAX_DEPTH {
@@ -417,6 +432,7 @@ fn jp_parse_array(src: &String, len: i64, start_pos: i64, depth: i64) -> Result<
     return Result<(JsonValue, i64), String>::Ok((JsonValue::Array(items), pos));
 }
 
+/// Parses a JSON object at `start_pos` while enforcing `JSON_MAX_DEPTH`, returning `(JsonValue::Object, next_pos)`.
 fn jp_parse_object(src: &String, len: i64, start_pos: i64, depth: i64) -> Result<(JsonValue, i64), String> {
     let next_depth = depth + 1;
     if next_depth > JSON_MAX_DEPTH {
@@ -457,6 +473,7 @@ fn jp_parse_object(src: &String, len: i64, start_pos: i64, depth: i64) -> Result
     return Result<(JsonValue, i64), String>::Ok((JsonValue::Object(fields), pos));
 }
 
+/// Skips leading whitespace and parses any JSON value at `start_pos`, returning `(value, next_pos)`.
 fn jp_parse_value(src: &String, len: i64, start_pos: i64, depth: i64) -> Result<(JsonValue, i64), String> {
     let pos = jp_skip_ws(src, len, start_pos);
     let b = jp_peek(src, len, pos);
@@ -514,6 +531,7 @@ pub fn json_parse(input: &String) -> Result<JsonValue, String> {
     return Result<JsonValue, String>::Ok(val);
 }
 
+/// Formats `v` as a JSON number (appending `.0` if neither a decimal point nor exponent is present), or `"null"` if `v` is non-finite.
 fn json_format_float(v: f64) -> String {
     if !(v - v == 0.0) {
         return string_from("null");

@@ -1,0 +1,213 @@
+// Standalone stdlib tests for std.option, std.result, std.collections, std.time, and std.log
+
+import std.collections;
+import std.core;
+import std.log;
+import std.option;
+import std.result;
+import std.time;
+
+fn double_i32(x: i32) -> i32 {
+    return x * 2;
+}
+
+fn checked_halve(x: i32) -> Option<i32> {
+    if x % 2 == 0 {
+        return Option<i32>::Some(x / 2);
+    }
+    return Option<i32>::None;
+}
+
+fn is_positive(x: i32) -> bool {
+    return x > 0;
+}
+
+fn fallback_opt() -> Option<i32> {
+    return Option<i32>::Some(99);
+}
+
+fn checked_pos_res(x: i32) -> Result<i32, i32> {
+    if x > 0 {
+        return Result<i32, i32>::Ok(x * 10);
+    }
+    return Result<i32, i32>::Err(-1);
+}
+
+fn add_err_code(e: i32) -> i32 {
+    return e + 100;
+}
+
+fn less_i32(a: i32, b: i32) -> bool {
+    return a < b;
+}
+
+fn test_option_combinators() {
+    let some_v = Option<i32>::Some(21);
+    let none_v = Option<i32>::None;
+
+    assert_true(some_v.is_some(), "Some.is_some");
+    assert_true(none_v.is_none(), "None.is_none");
+
+    assert_eq_i32(option_unwrap_or(some_v, 0), 21, "unwrap_or Some");
+    assert_eq_i32(option_unwrap_or(none_v, 7), 7, "unwrap_or None");
+
+    let mapped = option_map(Option<i32>::Some(6), double_i32);
+    assert_eq_i32(option_unwrap_or(mapped, 0), 12, "option_map Some");
+    let mapped_none = option_map(Option<i32>::None, double_i32);
+    assert_true(mapped_none.is_none(), "option_map None");
+
+    let half_ok = option_and_then(Option<i32>::Some(10), checked_halve);
+    let half_no = option_and_then(Option<i32>::Some(9), checked_halve);
+    assert_eq_i32(option_unwrap_or(half_ok, -1), 5, "and_then Some->Some");
+    assert_true(half_no.is_none(), "and_then Some->None");
+
+    assert_eq_i32(option_unwrap_or(option_or(Option<i32>::None, Option<i32>::Some(42)), 0), 42, "option_or fallback");
+    assert_eq_i32(option_unwrap_or(option_or_else(Option<i32>::None, fallback_opt), 0), 99, "option_or_else");
+
+    let filt_yes = option_filter(Option<i32>::Some(5), is_positive);
+    let filt_no = option_filter(Option<i32>::Some(-3), is_positive);
+    assert_true(filt_yes.is_some(), "filter keeps matching");
+    assert_true(filt_no.is_none(), "filter drops non-matching");
+}
+
+fn test_result_combinators() {
+    let ok_v = Result<i32, i32>::Ok(5);
+    let err_v = Result<i32, i32>::Err(3);
+
+    assert_true(ok_v.is_ok(), "Ok.is_ok");
+    assert_true(err_v.is_err(), "Err.is_err");
+
+    assert_eq_i32(result_unwrap_or(ok_v, 0), 5, "result_unwrap_or Ok");
+    assert_eq_i32(result_unwrap_or(err_v, 99), 99, "result_unwrap_or Err");
+
+    let mapped = result_map(Result<i32, i32>::Ok(4), double_i32);
+    assert_eq_i32(result_unwrap_or(mapped, 0), 8, "result_map Ok");
+
+    let mapped_err = result_map_err(Result<i32, i32>::Err(5), add_err_code);
+    match result_err(mapped_err) {
+        Option::Some(code) => { assert_eq_i32(code, 105, "result_map_err"); }
+        Option::None => { assert_true(false, "expected Err"); }
+    }
+
+    let chained = result_and_then(Result<i32, i32>::Ok(3), checked_pos_res);
+    assert_eq_i32(result_unwrap_or(chained, 0), 30, "result_and_then Ok");
+
+    let fallback = result_or(Result<i32, i32>::Err(1), Result<i32, i32>::Ok(77));
+    assert_eq_i32(result_unwrap_or(fallback, 0), 77, "result_or");
+
+    assert_eq_i32(option_unwrap_or(result_ok(Result<i32, i32>::Ok(11)), 0), 11, "result_ok");
+    let err_ok = result_ok(Result<i32, i32>::Err(1));
+    assert_true(err_ok.is_none(), "result_ok on Err is None");
+}
+
+fn test_collections_sorting_and_hashset() {
+    var nums = vec_new<i32>();
+    nums.push(5);
+    nums.push(1);
+    nums.push(4);
+    nums.push(2);
+    nums.push(3);
+    nums.push(2);
+
+    let sorted_copy = vec_merge_sort_by(&nums, less_i32);
+    assert_eq_i32(sorted_copy[0], 1, "merge sort [0]");
+    assert_eq_i32(sorted_copy[1], 2, "merge sort [1]");
+    assert_eq_i32(sorted_copy[2], 2, "merge sort [2]");
+    assert_eq_i32(sorted_copy[5], 5, "merge sort [5]");
+
+    vec_sort_by(&mut nums, less_i32);
+    assert_eq_i32(nums[0], 1, "in-place sort [0]");
+    assert_eq_i32(nums[5], 5, "in-place sort [5]");
+
+    let idx = vec_binary_search_i32(&nums, 4);
+    assert_eq_i64(idx, 4, "binary search finds 4");
+    assert_eq_i64(vec_binary_search_i32(&nums, 99), -1, "binary search missing");
+
+    let deduped = vec_dedup_i32(&nums);
+    assert_eq_i64(deduped.len(), 5, "dedup len");
+
+    var set = hashset_new<i32>();
+    assert_true(hashset_is_empty(&set), "new hashset empty");
+    hashset_insert(&mut set, 10);
+    hashset_insert(&mut set, 20);
+    hashset_insert(&mut set, 10);
+    assert_eq_i64(hashset_len(&set), 2, "hashset ignores duplicate");
+    let k10: i32 = 10;
+    let k20: i32 = 20;
+    let k30: i32 = 30;
+    assert_true(hashset_contains(&set, &k10), "hashset contains 10");
+    assert_false(hashset_contains(&set, &k30), "hashset does not contain 30");
+    assert_true(hashset_remove(&mut set, &k10), "hashset remove 10");
+    assert_false(hashset_contains(&set, &k10), "hashset 10 removed");
+    let vals = hashset_values(&set);
+    assert_eq_i64(vals.len(), 1, "hashset values len");
+    assert_true(hashset_contains(&set, &k20), "hashset still has 20");
+    hashset_clear(&mut set);
+    assert_true(hashset_is_empty(&set), "hashset cleared");
+
+    let sset = set_from_vec_i32(&nums);
+    assert_eq_i64(hashset_len(&sset), 5, "set_from_vec_i32 unique count");
+}
+
+fn test_time_utc_iso8601_conversions() {
+    assert_true(is_leap_year(2000), "2000 is leap");
+    assert_false(is_leap_year(1900), "1900 is not leap");
+    assert_true(is_leap_year(2024), "2024 is leap");
+
+    let epoch_str = format_iso8601_utc(0);
+    let exp_epoch = string_from("1970-01-01T00:00:00.000Z");
+    assert_eq_str(&epoch_str, &exp_epoch, "unix epoch iso8601");
+
+    let sample_ts = string_from("2024-02-29T12:34:56.789Z");
+    match parse_iso8601_utc(&sample_ts) {
+        Result::Ok(ms) => {
+            let formatted = format_iso8601_utc(ms);
+            assert_eq_str(&formatted, &sample_ts, "leap day iso8601 round-trip");
+            let dt = datetime_from_epoch_ms(ms);
+            assert_eq_i32(dt.year, 2024, "dt.year");
+            assert_eq_i32(dt.month, 2, "dt.month");
+            assert_eq_i32(dt.day, 29, "dt.day");
+            assert_eq_i32(dt.hour, 12, "dt.hour");
+            assert_eq_i32(dt.minute, 34, "dt.minute");
+            assert_eq_i32(dt.second, 56, "dt.second");
+            assert_eq_i32(dt.millis, 789, "dt.millis");
+        }
+        Result::Err(_) => { assert_true(false, "parse_iso8601_utc leap day failed"); }
+    }
+
+    let bad_leap = string_from("2023-02-29T00:00:00Z");
+    let bad_ts = string_from("not-a-timestamp");
+    let r_leap = parse_iso8601_utc(&bad_leap);
+    let r_ts = parse_iso8601_utc(&bad_ts);
+    assert_true(r_leap.is_err(), "non-leap feb 29 rejected");
+    assert_true(r_ts.is_err(), "invalid iso8601 rejected");
+
+    let m0 = monotonic_ms();
+    assert_true(m0 >= 0, "monotonic_ms non-negative");
+    assert_true(now_ms() > 0, "now_ms positive");
+    assert_eq_i64(seconds_to_ms(2), 2000, "seconds_to_ms");
+    assert_eq_i64(minutes_to_ms(1), 60000, "minutes_to_ms");
+    assert_eq_i64(hours_to_ms(1), 3600000, "hours_to_ms");
+    assert_eq_i64(ms_to_seconds(2500), 2, "ms_to_seconds");
+}
+
+fn test_log_smoke() {
+    let exp_info = string_from("INFO");
+    let exp_err = string_from("ERROR");
+    let exp_unk = string_from("UNKNOWN");
+    let nm_info = log_level_name(LOG_INFO);
+    let nm_err = log_level_name(LOG_ERROR);
+    let nm_unk = log_level_name(99);
+    assert_eq_str(&nm_info, &exp_info, "LOG_INFO name");
+    assert_eq_str(&nm_err, &exp_err, "LOG_ERROR name");
+    assert_eq_str(&nm_unk, &exp_unk, "unknown level name");
+
+    let target = string_from("test_log");
+    let msg = string_from("smoke");
+    let key = string_from("k");
+    let val = string_from("v");
+    // Only emit when above threshold to keep test output clean.
+    log_event_if(LOG_ERROR, LOG_DEBUG, &target, &msg);
+    log_info(&target, &msg);
+    log_kv(LOG_WARN, &target, &msg, &key, &val);
+}

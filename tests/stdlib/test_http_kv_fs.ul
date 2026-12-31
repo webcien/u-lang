@@ -1,0 +1,305 @@
+// Standalone stdlib tests for std.http (pure parsing/formatting), std.kv, and std.fs
+
+import std.bytes;
+import std.core;
+import std.env;
+import std.fs;
+import std.http;
+import std.kv;
+import std.option;
+import std.result;
+
+fn get_temp_dir() -> String {
+    let k_tmpdir = string_from("TMPDIR");
+    let k_temp = string_from("TEMP");
+    let k_tmp = string_from("TMP");
+    if has_env_var(&k_tmpdir) {
+        return env_var_or(&k_tmpdir, string_from("."));
+    }
+    if has_env_var(&k_temp) {
+        return env_var_or(&k_temp, string_from("."));
+    }
+    if has_env_var(&k_tmp) {
+        return env_var_or(&k_tmp, string_from("."));
+    }
+    return string_from(".");
+}
+
+fn test_http_parse_request_and_response() {
+    let raw_req = string_from("POST /api/items HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\n\r\n{\"x\":1}");
+    match http_parse_request(&raw_req) {
+        Result::Ok(req) => {
+            let exp_method = string_from("POST");
+            let exp_path = string_from("/api/items");
+            let exp_body = string_from("{\"x\":1}");
+            assert_eq_str(&req.method, &exp_method, "req method");
+            assert_eq_str(&req.path, &exp_path, "req path");
+            assert_eq_str(&req.body, &exp_body, "req body");
+        }
+        Result::Err(_) => { assert_true(false, "http_parse_request failed"); }
+    }
+
+    let req_hdrs = http_parse_request_headers(&raw_req);
+    let ct_key = string_from("content-type");
+    let exp_ct = string_from("application/json");
+    let got_ct = option_unwrap_or(http_get_header(&req_hdrs, &ct_key), string_from(""));
+    assert_eq_str(&got_ct, &exp_ct, "case-insensitive header lookup");
+
+    let raw_resp = string_from("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    match http_parse_response(&raw_resp) {
+        Result::Ok(resp) => {
+            let exp_text = string_from("OK");
+            let exp_body = string_from("hello");
+            assert_eq_i32(resp.status, HTTP_OK, "resp status");
+            assert_eq_str(&resp.status_text, &exp_text, "resp status_text");
+            assert_eq_str(&resp.body, &exp_body, "resp body");
+        }
+        Result::Err(_) => { assert_true(false, "http_parse_response failed"); }
+    }
+
+    let bad_req = string_from("INVALID");
+    let bad_resp = string_from("HTTP/1.1 abc OK\r\n\r\n");
+    let r_bad_req = http_parse_request(&bad_req);
+    let r_bad_resp = http_parse_response(&bad_resp);
+    assert_true(r_bad_req.is_err(), "bad request line rejected");
+    assert_true(r_bad_resp.is_err(), "non-int status rejected");
+}
+
+fn test_http_url_and_query_parsing() {
+    let url = string_from("https://example.com:8443/v1/search?q=u+lang&tag=fast%21#top");
+    match http_parse_url(&url) {
+        Result::Ok(u) => {
+            let exp_scheme = string_from("https");
+            let exp_host = string_from("example.com");
+            let exp_path = string_from("/v1/search");
+            let exp_query = string_from("q=u+lang&tag=fast%21");
+            assert_eq_str(&u.scheme, &exp_scheme, "url scheme");
+            assert_eq_str(&u.host, &exp_host, "url host");
+            assert_eq_i32(u.port, 8443, "url port");
+            assert_eq_str(&u.path, &exp_path, "url path");
+            assert_eq_str(&u.query, &exp_query, "url query");
+
+            let pairs = http_parse_query(&u.query);
+            assert_eq_i64(pairs.len(), 2, "query pair count");
+            let p0_k = string_from("q");
+            let p0_v = string_from("u lang");
+            let p1_k = string_from("tag");
+            let p1_v = string_from("fast!");
+            assert_eq_str(&pairs[0].0, &p0_k, "query key 0");
+            assert_eq_str(&pairs[0].1, &p0_v, "query val 0");
+            assert_eq_str(&pairs[1].0, &p1_k, "query key 1");
+            assert_eq_str(&pairs[1].1, &p1_v, "query val 1");
+        }
+        Result::Err(_) => { assert_true(false, "http_parse_url failed"); }
+    }
+
+    let ipv6_url = string_from("http://[::1]:8080/health");
+    match http_parse_url(&ipv6_url) {
+        Result::Ok(u) => {
+            let exp_host = string_from("::1");
+            assert_eq_str(&u.host, &exp_host, "ipv6 host");
+            assert_eq_i32(u.port, 8080, "ipv6 port");
+        }
+        Result::Err(_) => { assert_true(false, "ipv6 url parse failed"); }
+    }
+
+    let ftp_url = string_from("ftp://example.com/a");
+    let ws_url = string_from("http://example.com/a b");
+    let r_ftp = http_parse_url(&ftp_url);
+    let r_ws = http_parse_url(&ws_url);
+    assert_true(r_ftp.is_err(), "unsupported scheme rejected");
+    assert_true(r_ws.is_err(), "whitespace in url rejected");
+}
+
+fn test_http_chunked_and_multipart() {
+    let chunked = string_from("5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n");
+    match http_decode_chunked(&chunked) {
+        Result::Ok(body) => {
+            let exp = string_from("hello world");
+            assert_eq_str(&body, &exp, "decoded chunked body");
+        }
+        Result::Err(_) => { assert_true(false, "http_decode_chunked failed"); }
+    }
+
+    let trunc_chunk = string_from("5\r\nhel");
+    let r_trunc = http_decode_chunked(&trunc_chunk);
+    assert_true(r_trunc.is_err(), "truncated chunk rejected");
+
+    let boundary = string_from("BOUND123");
+    var fields = vec_new<MultipartField>();
+    fields.push(MultipartField {
+        name: string_from("title"),
+        filename: string_from(""),
+        content_type: string_from(""),
+        content: string_from("report"),
+    });
+    fields.push(MultipartField {
+        name: string_from("file"),
+        filename: string_from("a.txt"),
+        content_type: string_from("text/plain"),
+        content: string_from("payload"),
+    });
+    let mp = http_build_multipart(&boundary, &fields);
+    let tok_open = string_from("--BOUND123\r\n");
+    let tok_file = string_from("filename=\"a.txt\"");
+    let tok_ct = string_from("Content-Type: text/plain");
+    let tok_close = string_from("--BOUND123--\r\n");
+    assert_true(str_contains(&mp, &tok_open), "multipart opening boundary");
+    assert_true(str_contains(&mp, &tok_file), "multipart filename");
+    assert_true(str_contains(&mp, &tok_ct), "multipart content type");
+    assert_true(str_contains(&mp, &tok_close), "multipart closing boundary");
+}
+
+fn test_kv_persistence_roundtrip() {
+    let base = get_temp_dir();
+    let file_name = string_from("ul_stdlib_test_kv_store.json");
+    let path = path_join(&base, &file_name);
+
+    // Ensure clean start even if a previous run crashed.
+    if file_exists(&path) {
+        let _rm0 = remove_file(&path);
+    }
+
+    match kv_open(&path) {
+        Result::Ok(store_init) => {
+            var store = store_init;
+            assert_true(kv_is_empty(&store), "new kv store is empty");
+            let k1 = string_from("user");
+            let v1 = string_from("alice");
+            let k2 = string_from("role");
+            let v2 = string_from("admin");
+            let k3 = string_from("temp");
+            let v3 = string_from("drop-me");
+            kv_set(&mut store, &k1, &v1);
+            kv_set(&mut store, &k2, &v2);
+            kv_set(&mut store, &k3, &v3);
+
+            assert_eq_i64(kv_len(&store), 3, "kv len after 3 inserts");
+            assert_true(kv_contains(&store, &k1), "kv contains user");
+            assert_true(kv_remove(&mut store, &k3), "kv remove temp");
+            assert_false(kv_contains(&store, &k3), "kv temp removed");
+
+            let keys = kv_keys(&store);
+            assert_eq_i64(keys.len(), 2, "kv keys count");
+
+            let fallback = string_from("guest");
+            let got_fb = kv_get_or(&store, &k3, &fallback);
+            assert_eq_str(&got_fb, &fallback, "kv_get_or fallback");
+
+            let r_save = kv_save(&store);
+            assert_true(r_save.is_ok(), "kv_save ok");
+        }
+        Result::Err(_) => { assert_true(false, "initial kv_open failed"); }
+    }
+
+    match kv_open(&path) {
+        Result::Ok(reopened) => {
+            let k1 = string_from("user");
+            let v1 = string_from("alice");
+            let k2 = string_from("role");
+            let v2 = string_from("admin");
+            assert_eq_i64(kv_len(&reopened), 2, "reopened kv len");
+            let got1 = option_unwrap_or(kv_get(&reopened, &k1), string_from(""));
+            let got2 = option_unwrap_or(kv_get(&reopened, &k2), string_from(""));
+            assert_eq_str(&got1, &v1, "reopened user");
+            assert_eq_str(&got2, &v2, "reopened role");
+        }
+        Result::Err(_) => { assert_true(false, "reopen kv_open failed"); }
+    }
+
+    let r_rm_kv = remove_file(&path);
+    assert_true(r_rm_kv.is_ok(), "cleanup kv store file");
+}
+
+fn test_fs_path_helpers() {
+    let seg_a = string_from("dir/sub");
+    let seg_b = string_from("file.tar.gz");
+    let joined = path_join(&seg_a, &seg_b);
+    let exp_joined = string_from("dir/sub/file.tar.gz");
+    assert_eq_str(&joined, &exp_joined, "path_join");
+
+    let abs_posix = string_from("/usr/local/bin/ul");
+    let rel_path = string_from("rel/path.txt");
+    let dotfile = string_from(".gitignore");
+    let base_ab = string_from("a/b");
+    let exp_parent = string_from("/usr/local/bin");
+    let exp_fname = string_from("ul");
+    let exp_ext = string_from("gz");
+    let exp_empty = string_from("");
+    let parent = path_parent(&abs_posix);
+    let fname = path_file_name(&abs_posix);
+    let ext = path_extension(&joined);
+    let dot_ext = path_extension(&dotfile);
+    let joined_abs = path_join(&base_ab, &abs_posix);
+    assert_true(path_is_abs(&abs_posix), "posix abs path");
+    assert_false(path_is_abs(&rel_path), "relative path");
+    assert_eq_str(&parent, &exp_parent, "path_parent");
+    assert_eq_str(&fname, &exp_fname, "path_file_name");
+    assert_eq_str(&ext, &exp_ext, "path_extension");
+    assert_eq_str(&dot_ext, &exp_empty, "dotfile has no extension");
+    assert_eq_str(&joined_abs, &abs_posix, "path_join absolute rhs");
+}
+
+fn test_fs_binary_and_dir_ops() {
+    let base = get_temp_dir();
+    let dir_name = string_from("ul_stdlib_test_fs_dir");
+    let dir_path = path_join(&base, &dir_name);
+    let name1 = string_from("data.bin");
+    let name2 = string_from("renamed.bin");
+    let f1 = path_join(&dir_path, &name1);
+    let f2 = path_join(&dir_path, &name2);
+
+    // Clean leftover artifacts if any.
+    if file_exists(&f1) {
+        let _rm1 = remove_file(&f1);
+    }
+    if file_exists(&f2) {
+        let _rm2 = remove_file(&f2);
+    }
+    if is_dir(&dir_path) {
+        let _rd0 = remove_dir(&dir_path);
+    }
+
+    let r_mkdir = create_dir(&dir_path);
+    assert_true(r_mkdir.is_ok(), "create_dir");
+    assert_true(is_dir(&dir_path), "is_dir true");
+
+    // Binary write/read preserving embedded NUL byte.
+    var payload = bytes_new();
+    payload.push(0x41);
+    payload.push(0x00);
+    payload.push(0xFF);
+    payload.push(0x7A);
+    let r_wb = write_bytes(&f1, &payload);
+    assert_true(r_wb.is_ok(), "write_bytes");
+    assert_true(is_file(&f1), "is_file true");
+
+    match file_size(&f1) {
+        Result::Ok(sz) => { assert_eq_i64(sz, 4, "file_size is 4"); }
+        Result::Err(_) => { assert_true(false, "file_size failed"); }
+    }
+    match read_bytes(&f1) {
+        Result::Ok(got) => { assert_true(bytes_eq(&got, &payload), "read_bytes round-trip with NUL"); }
+        Result::Err(_) => { assert_true(false, "read_bytes failed"); }
+    }
+
+    let r_ren = rename_file(&f1, &f2);
+    assert_true(r_ren.is_ok(), "rename_file");
+    assert_false(file_exists(&f1), "old file gone after rename");
+    assert_true(file_exists(&f2), "new file exists after rename");
+
+    match read_dir(&dir_path) {
+        Result::Ok(entries) => {
+            assert_eq_i64(entries.len(), 1, "read_dir has 1 entry");
+            let exp_name = string_from("renamed.bin");
+            assert_eq_str(&entries[0], &exp_name, "read_dir entry name");
+        }
+        Result::Err(_) => { assert_true(false, "read_dir failed"); }
+    }
+
+    let r_rm_f2 = remove_file(&f2);
+    let r_rm_dir = remove_dir(&dir_path);
+    assert_true(r_rm_f2.is_ok(), "remove renamed file");
+    assert_true(r_rm_dir.is_ok(), "remove temp dir");
+    assert_false(is_dir(&dir_path), "temp dir removed");
+}

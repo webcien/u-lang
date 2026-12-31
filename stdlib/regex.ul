@@ -5,38 +5,58 @@ import std.result;
 
 // Bytecode opcodes for the flat NFA backtracking VM.
 const RX_OP_MATCH: i32 = 0;
+/// Opcode matching a single literal byte stored in `a`.
 const RX_OP_CHAR: i32 = 1;
+/// Opcode matching any single byte except newline (`\n`, byte `10`).
 const RX_OP_DOT: i32 = 2;
+/// Opcode matching a byte against character class items `[a..a+b)`, negated when `c != 0`.
 const RX_OP_CLASS: i32 = 3;
+/// Opcode matching a byte against the shorthand class ID stored in `a`.
 const RX_OP_SHORT: i32 = 4;
+/// Zero-width opcode matching at the start of the input (`pos == 0`).
 const RX_OP_ANCHOR_START: i32 = 5;
+/// Zero-width opcode matching at the end of the input (`pos == text_len`).
 const RX_OP_ANCHOR_END: i32 = 6;
+/// Unconditional jump opcode setting the program counter to `a`.
 const RX_OP_JUMP: i32 = 7;
+/// Branch opcode trying `a` first and pushing backtrack alternative `b` at the current position.
 const RX_OP_SPLIT: i32 = 8;
+/// Loop-guard opcode recording the current position in `saved[a]` with an undo frame.
 const RX_OP_GUARD_SET: i32 = 9;
+/// Loop-guard opcode jumping to `b` only if the current position advanced past `saved[a]`.
 const RX_OP_GUARD_CHECK: i32 = 10;
 
 // Shorthand character class identifiers.
 const RX_SH_DIGIT: i32 = 0;
+/// Shorthand class identifier for `\w` (ASCII letters, digits, and `_`).
 const RX_SH_WORD: i32 = 1;
+/// Shorthand class identifier for `\s` (ASCII space, tab, LF, CR, VT, and FF).
 const RX_SH_SPACE: i32 = 2;
+/// Shorthand class identifier for `\D` (any byte not matching `\d`).
 const RX_SH_NDIGIT: i32 = 3;
+/// Shorthand class identifier for `\W` (any byte not matching `\w`).
 const RX_SH_NWORD: i32 = 4;
+/// Shorthand class identifier for `\S` (any byte not matching `\s`).
 const RX_SH_NSPACE: i32 = 5;
 
 // Character class item kinds stored in `cls_kind`.
 const RX_CLS_CHAR: i32 = 0;
+/// Character class item kind matching an inclusive byte range `[cls_lo, cls_hi]`.
 const RX_CLS_RANGE: i32 = 1;
+/// Character class item kind referencing a shorthand class ID stored in `cls_lo`.
 const RX_CLS_SHORT: i32 = 2;
 
 // Backtrack stack frame kinds.
 const RX_FRAME_TRY: i32 = 0;
+/// Backtrack frame kind restoring a saved loop-guard slot `bt_a` to value `bt_b`.
 const RX_FRAME_UNDO: i32 = 1;
 
 // Resource limits guarding against ReDoS and pathological patterns.
 const RX_MAX_STEPS: i64 = 200000;
+/// Maximum allowed parenthesis nesting depth during pattern compilation.
 const RX_MAX_DEPTH: i64 = 64;
 
+/// Compiled bytecode program and character-class tables for the regex VM.
 type RxProgram {
     ops: Vec<i32>,
     a: Vec<i64>,
@@ -48,11 +68,13 @@ type RxProgram {
     loop_count: i64,
 }
 
+/// Byte cursor tracking the current position and total length while parsing a pattern.
 type RxCursor {
     pos: i64,
     len: i64,
 }
 
+/// Allocates an empty `RxProgram` with initialized instruction and class vectors.
 fn rx_program_new() -> RxProgram {
     return RxProgram {
         ops: vec_new<i32>(),
@@ -66,10 +88,12 @@ fn rx_program_new() -> RxProgram {
     };
 }
 
+/// Returns the unsigned byte value (`0..=255`) at index `i` in `s`.
 fn rx_byte(s: &String, i: i64) -> i32 {
     return str_byte_at(s, i) & 0xFF;
 }
 
+/// Appends an instruction `(op, a, b, c)` to `prog` and returns its instruction index.
 fn rx_emit(prog: &mut RxProgram, op: i32, a: i64, b: i64, c: i32) -> i64 {
     let idx = prog.ops.len();
     prog.ops.push(op);
@@ -79,6 +103,7 @@ fn rx_emit(prog: &mut RxProgram, op: i32, a: i64, b: i64, c: i32) -> i64 {
     return idx;
 }
 
+/// Inserts `count` instruction slots at `insert_at`, relocating jump, split, and guard targets.
 fn rx_shift_right(prog: &mut RxProgram, insert_at: i64, count: i64) {
     let old_len = prog.ops.len();
     var k: i64 = 0;
@@ -112,6 +137,7 @@ fn rx_shift_right(prog: &mut RxProgram, insert_at: i64, count: i64) {
     }
 }
 
+/// Overwrites the instruction at index `idx` in `prog` with `(op, a, b, c)`.
 fn rx_write_inst(prog: &mut RxProgram, idx: i64, op: i32, a: i64, b: i64, c: i32) {
     prog.ops[idx] = op;
     prog.a[idx] = a;
@@ -119,22 +145,27 @@ fn rx_write_inst(prog: &mut RxProgram, idx: i64, op: i32, a: i64, b: i64, c: i32
     prog.c[idx] = c;
 }
 
+/// Returns `true` if byte `b` is a regex quantifier (`*`, `+`, or `?`).
 fn rx_is_quantifier(b: i32) -> bool {
     return b == 42 || b == 43 || b == 63;
 }
 
+/// Returns `true` if byte `b` is an ASCII decimal digit (`0`-`9`).
 fn rx_is_digit(b: i32) -> bool {
     return b >= 48 && b <= 57;
 }
 
+/// Returns `true` if byte `b` is an ASCII word character (`0`-`9`, `A`-`Z`, `a`-`z`, or `_`).
 fn rx_is_word(b: i32) -> bool {
     return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
 }
 
+/// Returns `true` if byte `b` is ASCII whitespace (space, `\t`, `\n`, `\r`, `\v`, or `\f`).
 fn rx_is_space(b: i32) -> bool {
     return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
 }
 
+/// Tests whether byte `b` matches the shorthand character class identified by `kind`.
 fn rx_match_shorthand(kind: i32, b: i32) -> bool {
     if kind == RX_SH_DIGIT {
         return rx_is_digit(b);
@@ -157,6 +188,7 @@ fn rx_match_shorthand(kind: i32, b: i32) -> bool {
     return false;
 }
 
+/// Maps a shorthand escape byte (`d`, `w`, `s`, `D`, `W`, `S`) to its class ID, or `-1`.
 fn rx_decode_shorthand(esc: i32) -> i32 {
     if esc == 100 {
         return RX_SH_DIGIT;
@@ -179,6 +211,7 @@ fn rx_decode_shorthand(esc: i32) -> i32 {
     return -1;
 }
 
+/// Maps an escaped metacharacter or `\n`, `\r`, `\t` to its literal byte value, or `-1`.
 fn rx_decode_literal_escape(esc: i32) -> i32 {
     if esc == 46 || esc == 42 || esc == 43 || esc == 63 || esc == 40 || esc == 41 || esc == 91 || esc == 93 || esc == 124 || esc == 94 || esc == 36 || esc == 92 || esc == 45 {
         return esc;
@@ -195,6 +228,7 @@ fn rx_decode_literal_escape(esc: i32) -> i32 {
     return -1;
 }
 
+/// Parses a backslash escape, emitting VM bytecode outside classes and returning `(is_shorthand, value)`.
 fn rx_parse_escape(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, in_class: bool) -> Result<(i32, i32), String> {
     // Returns (is_shorthand, value).
     if cur.pos + 1 >= cur.len {
@@ -223,6 +257,7 @@ fn rx_parse_escape(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, in_cl
     return Result<(i32, i32), String>::Err(string_from("unsupported escape sequence in regex pattern"));
 }
 
+/// Parses a `[...]` character class (supporting negation, ranges, and escapes) and emits `RX_OP_CLASS`.
 fn rx_parse_class(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram) -> Result<bool, String> {
     // Consume '['.
     cur.pos = cur.pos + 1;
@@ -295,6 +330,7 @@ fn rx_parse_class(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram) -> Res
     return Result<bool, String>::Ok(true);
 }
 
+/// Parses a single regex atom (group, class, escape, dot, anchor, or literal), returning `(is_simple_single_byte, is_anchor)`.
 fn rx_parse_atom(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: i64) -> Result<(bool, bool), String> {
     // Returns (is_simple_single_byte, is_anchor).
     let b = rx_byte(pat, cur.pos);
@@ -341,6 +377,7 @@ fn rx_parse_atom(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: 
     return Result<(bool, bool), String>::Ok((true, false));
 }
 
+/// Parses a concatenation of quantified atoms until `|`, `)`, or end of pattern, adding loop guards as needed.
 fn rx_parse_concat(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: i64) -> Result<bool, String> {
     var done = false;
     while cur.pos < cur.len && !done {
@@ -400,6 +437,7 @@ fn rx_parse_concat(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth
     return Result<bool, String>::Ok(true);
 }
 
+/// Parses `|`-separated alternation branches and patches branch-end jumps to the continuation.
 fn rx_parse_alt(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: i64) -> Result<bool, String> {
     var end_jmps = vec_new<i64>();
     var done = false;
@@ -427,6 +465,7 @@ fn rx_parse_alt(pat: &String, cur: &mut RxCursor, prog: &mut RxProgram, depth: i
     return Result<bool, String>::Ok(true);
 }
 
+/// Compiles `pattern` into `prog`, rejecting trailing syntax errors and appending `RX_OP_MATCH`.
 fn rx_compile(pattern: &String, prog: &mut RxProgram) -> Result<bool, String> {
     var cur = RxCursor { pos: 0, len: string_len(pattern) };
     let _ = rx_parse_alt(pattern, &mut cur, &mut *prog, 0)?;
@@ -440,6 +479,7 @@ fn rx_compile(pattern: &String, prog: &mut RxProgram) -> Result<bool, String> {
     return Result<bool, String>::Ok(true);
 }
 
+/// Tests whether byte `b` matches the character class slice `[start..start+count)`, applying `negated`.
 fn rx_match_class(prog: &RxProgram, start: i64, count: i64, negated: i32, b: i32) -> bool {
     var matched = false;
     var i: i64 = 0;
@@ -469,6 +509,7 @@ fn rx_match_class(prog: &RxProgram, start: i64, count: i64, negated: i32, b: i32
     return matched;
 }
 
+/// Pushes a backtrack frame `(kind, a, b)` onto the reusable parallel stack vectors at `*sp`.
 fn rx_push_frame(bt_kind: &mut Vec<i32>, bt_a: &mut Vec<i64>, bt_b: &mut Vec<i64>, sp: &mut i64, kind: i32, a: i64, b: i64) {
     let idx = *sp;
     if idx < bt_kind.len() {
@@ -483,6 +524,7 @@ fn rx_push_frame(bt_kind: &mut Vec<i32>, bt_a: &mut Vec<i64>, bt_b: &mut Vec<i64
     *sp = idx + 1;
 }
 
+/// Executes `prog` anchored at `start_pos`, returning the match end index, `-1` on mismatch, or `Err` if `RX_MAX_STEPS` is exceeded.
 fn rx_match_at(
 prog: &RxProgram,
 text: &String,
@@ -594,6 +636,7 @@ saved: &mut Vec<i64>,
     return Result<i64, String>::Ok(-1);
 }
 
+/// Searches `text` starting at `search_from` for the leftmost match, returning its byte range `(start, end)` or `None`.
 fn rx_find_from(
 prog: &RxProgram,
 text: &String,
@@ -623,6 +666,7 @@ saved: &mut Vec<i64>,
     return Result<Option<(i64, i64)>, String>::Ok(Option<(i64, i64)>::None);
 }
 
+/// Allocates the loop-guard position table of length `loop_count`, initialized to `-1`.
 fn rx_make_saved(loop_count: i64) -> Vec<i64> {
     var saved = vec_new<i64>();
     var i: i64 = 0;
@@ -633,6 +677,7 @@ fn rx_make_saved(loop_count: i64) -> Vec<i64> {
     return saved;
 }
 
+/// Finds all non-overlapping match byte ranges `(start, end)` in `text` for a compiled `prog`.
 fn rx_find_all_compiled(prog: &RxProgram, text: &String) -> Result<Vec<(i64, i64)>, String> {
     let text_len = string_len(text);
     var out = vec_new<(i64, i64)>();

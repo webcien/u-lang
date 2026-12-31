@@ -4919,13 +4919,15 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 awaits.push((aw.id, inner_ty));
             }
             if let StmtKind::Let { name, .. } = &stmt.kind {
-                let ty = self
-                    .type_info
-                    .var_types
-                    .get(&stmt.id)
-                    .cloned()
-                    .unwrap_or(Type::I32);
-                top_locals.push((name.clone(), ty));
+                if name != "_" {
+                    let ty = self
+                        .type_info
+                        .var_types
+                        .get(&stmt.id)
+                        .cloned()
+                        .unwrap_or(Type::I32);
+                    top_locals.push((name.clone(), ty));
+                }
             } else if let StmtKind::LetTuple {
                 bindings,
                 ty,
@@ -5144,19 +5146,29 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     .get(&stmt.id)
                     .cloned()
                     .unwrap_or(Type::I32);
-                let cname = c_ident(name);
                 let rhs = self.emit_expr(value);
                 self.flush_pre_stmts();
-                if self.current_sm_frame_vars.contains(name) {
-                    self.emit_line(&format!("__sm->{} = {};", cname, rhs));
+                if name == "_" {
+                    let tmp = self.next_tmp("discard");
+                    self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &ty), rhs));
+                    self.emit_line(&format!("(void){};", tmp));
                     if self.type_info.type_needs_drop(&ty) {
-                        self.emit_sm_drop_flag_resets(name, &cname);
+                        let dcall = self.emit_drop_call(&format!("&{}", tmp), &ty);
+                        self.emit_line(&dcall);
                     }
                 } else {
-                    self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
-                    self.emit_line(&format!("(void){};", cname));
-                    if self.type_info.type_needs_drop(&ty) {
-                        self.emit_drop_flag_decls(name, &cname, &ty);
+                    let cname = c_ident(name);
+                    if self.current_sm_frame_vars.contains(name) {
+                        self.emit_line(&format!("__sm->{} = {};", cname, rhs));
+                        if self.type_info.type_needs_drop(&ty) {
+                            self.emit_sm_drop_flag_resets(name, &cname);
+                        }
+                    } else {
+                        self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
+                        self.emit_line(&format!("(void){};", cname));
+                        if self.type_info.type_needs_drop(&ty) {
+                            self.emit_drop_flag_decls(name, &cname, &ty);
+                        }
                     }
                 }
             }
@@ -6515,6 +6527,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         ty: &Type,
         reset_flag: bool,
     ) -> Vec<String> {
+        // Wildcard bindings (`let _ = ...;`) are dropped immediately at the statement site
+        // rather than bound to a named C variable or drop flag.
+        if var_name == "_" {
+            return Vec::new();
+        }
         let is_sm = self.current_sm_frame_vars.contains(var_name);
         let var_access = if is_sm {
             format!("__sm->{}", cname)
@@ -10359,7 +10376,7 @@ fn collect_unique_var_names_stmts(stmts: &[Statement], seen: &mut HashSet<String
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Let { name, value, .. } => {
-                if !seen.insert(name.clone()) {
+                if name != "_" && !seen.insert(name.clone()) {
                     return false;
                 }
                 if !collect_unique_var_names_expr(value, seen) {
@@ -11630,5 +11647,193 @@ mod tests {
 
         assert!(c_code.contains("switch ("));
         assert!(!c_code.contains("bool __u_matched_"));
+    }
+
+    #[test]
+    fn test_codegen_repeated_wildcard_let_and_async_sm() {
+        let src = r#"
+            async fn leaf(x: i32) -> i32 {
+                return x + 1;
+            }
+
+            async fn discard_async(n: i32) -> i32 {
+                let _ = n;
+                let _ = string_from("before_await");
+                let a = await leaf(n);
+                let _ = true;
+                let _ = string_from("after_await");
+                let mut v = vec_new<i32>();
+                v.push(a);
+                let _ = v;
+                let _ = 42;
+                return a;
+            }
+
+            fn main() {
+                let _ = 1;
+                let _ = 2;
+                let _ = string_from("s1");
+                let _ = true;
+                let _ = string_from("s2");
+                let mut v = vec_new<i32>();
+                v.push(10);
+                let _ = v;
+                let _ = 99;
+                let (_, _) = (string_from("ta"), string_from("tb"));
+                let (_, _) = (1, 2);
+                let f = discard_async(4);
+                print(await f);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("__u_discard_"));
+        assert!(!c_code.contains("int32_t _ ="));
+        assert!(!c_code.contains("u_string _ ="));
+        assert!(!c_code.contains("bool _ ="));
+        assert!(!c_code.contains("u_vec_i32 _ ="));
+        assert!(!c_code.contains("__drop__"));
+        assert!(!c_code.contains("u_string_drop(&_)"));
+        assert!(c_code.contains("u_string_drop(&__u_discard_"));
+        assert!(c_code.contains("u_vec_drop_i32(&__u_discard_"));
+        assert!(c_code.contains("/* stackless async state machine: 2 states */"));
+        assert!(c_code.contains("u_sm_poll_discard_async"));
+    }
+
+    #[test]
+    fn test_codegen_repeated_wildcard_let_c99_no_leaks() {
+        let src = r#"
+            async fn leaf(x: i32) -> i32 {
+                return x * 2;
+            }
+
+            async fn discard_async(n: i32) -> i32 {
+                let _ = n;
+                let _ = string_from("sm1");
+                let a = await leaf(n);
+                let _ = string_from("sm2");
+                let _ = false;
+                return a;
+            }
+
+            fn main() {
+                let _ = 1;
+                let _ = 2;
+                let _ = string_from("a");
+                let _ = true;
+                let s1 = string_from("b");
+                let _ = s1;
+                let _ = 42;
+                let s2 = string_from("c");
+                let _ = s2;
+                var v1 = vec_new<i32>();
+                v1.push(1);
+                v1.push(2);
+                let _ = v1;
+                var v2 = vec_new<i32>();
+                v2.push(3);
+                let _ = v2;
+                let _ = 99;
+                let keep = string_from("keep");
+                let _ = &keep;
+                if true {
+                    let _ = 10;
+                    let _ = string_from("if1");
+                    let _ = string_from("if2");
+                    let _ = false;
+                }
+                for i in 0..3 {
+                    let _ = i;
+                    let _ = string_from("for1");
+                    let _ = i + 1;
+                    let _ = string_from("for2");
+                }
+                var w: i32 = 0;
+                while w < 2 {
+                    let _ = w;
+                    let _ = string_from("while1");
+                    let _ = w * 2;
+                    let _ = string_from("while2");
+                    w = w + 1;
+                }
+                let (_, _) = (string_from("t1"), string_from("t2"));
+                let (_, _) = (10, 20);
+                let f = discard_async(5);
+                print(await f);
+                print(keep);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        let cc = ["gcc", "clang", "cc"]
+            .into_iter()
+            .find(|cand| {
+                std::process::Command::new(cand)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            })
+            .expect("no host C compiler found");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "u-wildcard-let-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let c_path = tmp_dir.join("prog.c");
+        let bin_path = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+        std::fs::write(&c_path, &c_code).unwrap();
+
+        let mut cmd = std::process::Command::new(cc);
+        cmd.args([
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DU_CHECK_LEAKS",
+        ])
+        .arg(&c_path);
+        if !cfg!(windows) {
+            cmd.arg("-pthread");
+        }
+        cmd.arg("-o").arg(&bin_path);
+        let cc_out = cmd.output().expect("failed to invoke C compiler");
+        if !cc_out.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            panic!(
+                "C compiler failed under -std=c99 -Wall -Wextra -Werror!\n--- STDERR ---\n{}\n--- C ---\n{}",
+                String::from_utf8_lossy(&cc_out.stderr),
+                c_code
+            );
+        }
+
+        let run_out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("failed to run test binary");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "binary exited with {:?}\nstderr: {}",
+            run_out.status.code(),
+            stderr
+        );
+        assert!(
+            !stderr.contains("U_LEAK_DETECTED"),
+            "heap leak detected:\n{}",
+            stderr
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout, "10\nkeep\n");
     }
 }

@@ -1,0 +1,171 @@
+// Standalone stdlib tests for std.json
+
+import std.core;
+import std.json;
+import std.option;
+import std.result;
+
+fn test_json_escape_and_unescape() {
+    let raw = string_from("line1\nline2\t\"quoted\"\\slash\r\n");
+    let escaped = json_escape_string(&raw);
+    let exp = string_from("line1\\nline2\\t\\\"quoted\\\"\\\\slash\\r\\n");
+    assert_eq_str(&escaped, &exp, "json_escape_string");
+
+    match json_unescape_string(&escaped) {
+        Result::Ok(back) => { assert_eq_str(&back, &raw, "json_unescape_string round-trip"); }
+        Result::Err(_) => { assert_true(false, "json_unescape_string failed"); }
+    }
+
+    // Unicode surrogate pair (U+1F600 grinning face)
+    let sur = string_from("\\uD83D\\uDE00");
+    let exp_emoji = string_from("😀");
+    match json_unescape_string(&sur) {
+        Result::Ok(ch) => { assert_eq_str(&ch, &exp_emoji, "surrogate pair decode"); }
+        Result::Err(_) => { assert_true(false, "surrogate pair failed"); }
+    }
+
+    let bad_esc = string_from("\\q");
+    let lone_low = string_from("\\uDC00");
+    let trailing_bs = string_from("abc\\");
+    let r_bad_esc = json_unescape_string(&bad_esc);
+    let r_lone = json_unescape_string(&lone_low);
+    let r_trail = json_unescape_string(&trailing_bs);
+    assert_true(r_bad_esc.is_err(), "invalid escape rejected");
+    assert_true(r_lone.is_err(), "lone low surrogate rejected");
+    assert_true(r_trail.is_err(), "trailing backslash rejected");
+}
+
+fn test_json_parse_nested_and_stringify() {
+    let doc = string_from("{\"name\":\"U-Lang\",\"ver\":1,\"active\":true,\"ratio\":2.5,\"empty\":null,\"tags\":[\"fast\",\"safe\"]}");
+    match json_parse(&doc) {
+        Result::Ok(root) => {
+            let k_name = string_from("name");
+            let k_ver = string_from("ver");
+            let k_active = string_from("active");
+            let k_ratio = string_from("ratio");
+            let k_empty = string_from("empty");
+            let k_tags = string_from("tags");
+
+            match json_obj_get(&root, &k_name) {
+                Option::Some(v) => {
+                    let exp_name = string_from("U-Lang");
+                    let got = option_unwrap_or(json_as_str(v), string_from(""));
+                    assert_eq_str(&got, &exp_name, "object string field");
+                }
+                Option::None => { assert_true(false, "missing name"); }
+            }
+            match json_obj_get(&root, &k_ver) {
+                Option::Some(v) => {
+                    assert_eq_i64(option_unwrap_or(json_as_int(v), -1 as i64), 1, "object int field");
+                }
+                Option::None => { assert_true(false, "missing ver"); }
+            }
+            match json_obj_get(&root, &k_active) {
+                Option::Some(v) => {
+                    assert_eq_bool(option_unwrap_or(json_as_bool(v), false), true, "object bool field");
+                }
+                Option::None => { assert_true(false, "missing active"); }
+            }
+            match json_obj_get(&root, &k_ratio) {
+                Option::Some(v) => {
+                    assert_approx_f64(option_unwrap_or(json_as_float(v), 0.0), 2.5, 0.0001, "object float field");
+                }
+                Option::None => { assert_true(false, "missing ratio"); }
+            }
+            match json_obj_get(&root, &k_empty) {
+                Option::Some(v) => {
+                    assert_true(json_is_null(v), "object null field");
+                }
+                Option::None => { assert_true(false, "missing empty"); }
+            }
+            match json_obj_get(&root, &k_tags) {
+                Option::Some(v) => {
+                    assert_eq_i64(option_unwrap_or(json_arr_len(v), -1 as i64), 2, "array len");
+                    match json_arr_get(v, 1) {
+                        Option::Some(elem) => {
+                            let exp_safe = string_from("safe");
+                            let got_elem = option_unwrap_or(json_as_str(elem), string_from(""));
+                            assert_eq_str(&got_elem, &exp_safe, "array element 1");
+                        }
+                        Option::None => { assert_true(false, "missing tags[1]"); }
+                    }
+                    let oob_elem = json_arr_get(v, 5);
+                    assert_true(oob_elem.is_none(), "oob array access returns None");
+                }
+                Option::None => { assert_true(false, "missing tags"); }
+            }
+
+            let serialized = json_stringify(&root);
+            assert_eq_str(&serialized, &doc, "json_stringify round-trip matches canonical input");
+        }
+        Result::Err(_) => {
+            assert_true(false, "json_parse valid doc failed");
+        }
+    }
+}
+
+fn test_json_builders_and_extractors() {
+    let k_s = string_from("lang");
+    let v_s = string_from("u-lang");
+    let k_n = string_from("count");
+    let k_b = string_from("ok");
+    let k_a = string_from("nums");
+
+    var arr_items = vec_new<String>();
+    arr_items.push(json_int(1));
+    arr_items.push(json_int(2));
+    arr_items.push(json_null());
+
+    let v_s_json = json_string(&v_s);
+    let n_json = json_int(42);
+    let b_json = json_bool(true);
+    let a_json = json_array(&arr_items);
+
+    var fields = vec_new<String>();
+    fields.push(json_field(&k_s, &v_s_json));
+    fields.push(json_field(&k_n, &n_json));
+    fields.push(json_field(&k_b, &b_json));
+    fields.push(json_field(&k_a, &a_json));
+
+    let doc = json_object(&fields);
+    let exp = string_from("{\"lang\":\"u-lang\",\"count\":42,\"ok\":true,\"nums\":[1,2,null]}");
+    assert_eq_str(&doc, &exp, "json builders output");
+
+    let got_s = option_unwrap_or(json_get_string(&doc, &k_s), string_from(""));
+    assert_eq_str(&got_s, &v_s, "json_get_string");
+    assert_eq_i64(option_unwrap_or(json_get_int(&doc, &k_n), 0 as i64), 42, "json_get_int");
+    assert_eq_bool(option_unwrap_or(json_get_bool(&doc, &k_b), false), true, "json_get_bool");
+
+    let missing = string_from("missing");
+    let opt_missing = json_get_string(&doc, &missing);
+    let opt_bad_int = json_get_int(&doc, &k_s);
+    let opt_bad_bool = json_get_bool(&doc, &k_n);
+    assert_true(opt_missing.is_none(), "missing string returns None");
+    assert_true(opt_bad_int.is_none(), "type mismatch int returns None");
+    assert_true(opt_bad_bool.is_none(), "type mismatch bool returns None");
+}
+
+fn test_json_malformed_errors() {
+    let trailing = string_from("{\"a\":1} garbage");
+    let bad_num = string_from("01");
+    let unclosed = string_from("[1, 2");
+    let bad_key = string_from("{1: \"a\"}");
+    let bad_lit = string_from("tru");
+    let trailing_comma = string_from("[1,2,]");
+    let empty = string_from("   ");
+
+    let r1 = json_parse(&trailing);
+    let r2 = json_parse(&bad_num);
+    let r3 = json_parse(&unclosed);
+    let r4 = json_parse(&bad_key);
+    let r5 = json_parse(&bad_lit);
+    let r6 = json_parse(&trailing_comma);
+    let r7 = json_parse(&empty);
+    assert_true(r1.is_err(), "trailing content rejected");
+    assert_true(r2.is_err(), "leading zero rejected");
+    assert_true(r3.is_err(), "unclosed array rejected");
+    assert_true(r4.is_err(), "non-string key rejected");
+    assert_true(r5.is_err(), "invalid literal rejected");
+    assert_true(r6.is_err(), "trailing comma rejected");
+    assert_true(r7.is_err(), "whitespace-only rejected");
+}
