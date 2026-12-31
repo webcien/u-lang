@@ -1386,6 +1386,7 @@ fn run_build_script(
         compiled.uses_async,
         compiled.uses_actors,
         compiled.uses_net,
+        compiled.uses_sync,
         false,
         cfg!(windows),
         false,
@@ -1803,6 +1804,7 @@ fn cmd_build(
         compiled.uses_async,
         compiled.uses_actors,
         compiled.uses_net,
+        compiled.uses_sync,
         is_wasm_target,
         is_windows_target,
         is_wasi,
@@ -2071,6 +2073,7 @@ fn run_single_test_file(
         compiled.uses_async,
         compiled.uses_actors,
         compiled.uses_net,
+        compiled.uses_sync,
         false,
         cfg!(windows),
         false,
@@ -2975,6 +2978,7 @@ fn run_repl_source(source: &str) -> Result<(), String> {
         compiled.uses_async,
         compiled.uses_actors,
         compiled.uses_net,
+        compiled.uses_sync,
         false,
         cfg!(windows),
         false,
@@ -3156,6 +3160,7 @@ fn cmd_profile(input: &Path, runs: usize, no_opt: bool) -> Result<ExitCode, Stri
         compiled.uses_async,
         compiled.uses_actors,
         compiled.uses_net,
+        compiled.uses_sync,
         false,
         cfg!(windows),
         false,
@@ -4288,6 +4293,7 @@ fn invoke_c_compiler(
     uses_async: bool,
     uses_actors: bool,
     uses_net: bool,
+    uses_sync: bool,
     is_wasm_target: bool,
     is_windows_target: bool,
     is_wasi_target: bool,
@@ -4357,7 +4363,7 @@ fn invoke_c_compiler(
                 flags.push("-ldl".to_string());
             }
         }
-        if (uses_async || uses_actors) && !is_windows_target {
+        if (uses_async || uses_actors || uses_sync) && !is_windows_target {
             flags.push("-pthread".to_string());
         }
         if uses_net && is_windows_target {

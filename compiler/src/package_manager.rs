@@ -7,7 +7,10 @@
 // - ul publish: Publish to registry
 // - ul update: Update dependencies
 
-use crate::lockfile::{validate_signature_format, LockedPackage, Lockfile, LOCKFILE_NAME};
+use crate::lockfile::{
+    validate_public_key_format, validate_signature_format, verify_package_ed25519, LockedPackage,
+    Lockfile, LOCKFILE_NAME,
+};
 use crate::semver::{DependencySolver, Version, VersionReq};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -901,6 +904,7 @@ path = "src/main.ul"
                 .map(|p| p.sha256.clone())
                 .filter(|s| !s.is_empty());
             let signature = existing_entry.and_then(|p| p.signature.clone());
+            let public_key = existing_entry.and_then(|p| p.public_key.clone());
             let yanked = existing_entry.and_then(|p| p.yanked);
             let published_at = existing_entry.and_then(|p| p.published_at.clone());
             let sha256 = existing_sha.unwrap_or_else(|| {
@@ -915,6 +919,7 @@ path = "src/main.ul"
                 sha256,
                 dependencies: Vec::new(),
                 signature,
+                public_key,
                 yanked,
                 published_at,
             };
@@ -985,6 +990,7 @@ path = "src/main.ul"
             sha256: actual_hash,
             dependencies: Vec::new(),
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         };
@@ -1423,6 +1429,15 @@ path = "src/main.ul"
     // ========================================================================
 
     pub fn verify_lockfile(&self, manifest_path: &Path) -> Result<(), String> {
+        self.verify_lockfile_with_keys(manifest_path, &[], false)
+    }
+
+    pub fn verify_lockfile_with_keys(
+        &self,
+        manifest_path: &Path,
+        trusted_keys: &[[u8; 32]],
+        require_signatures: bool,
+    ) -> Result<(), String> {
         let package = self.read_manifest(manifest_path)?;
 
         let mut registry_deps: Vec<(&str, &str)> = Vec::new();
@@ -1523,6 +1538,47 @@ path = "src/main.ul"
                             pkg.name, pkg.version, e
                         )
                     })?;
+                    if sig.starts_with("ed25519:") {
+                        if pkg.public_key.is_some()
+                            || !trusted_keys.is_empty()
+                            || require_signatures
+                        {
+                            let verified = verify_package_ed25519(pkg, trusted_keys)?;
+                            if require_signatures && !verified {
+                                return Err(format!(
+                                    "Locked package '{} {}' is missing a verified Ed25519 signature",
+                                    pkg.name, pkg.version
+                                ));
+                            }
+                        }
+                    } else if require_signatures {
+                        return Err(format!(
+                            "Locked package '{} {}' uses a non-Ed25519 signature scheme, but Ed25519 signatures are required",
+                            pkg.name, pkg.version
+                        ));
+                    } else if let Some(pk) = pkg.public_key.as_deref() {
+                        validate_public_key_format(pk).map_err(|e| {
+                            format!(
+                                "Locked package '{} {}' has invalid public_key in ul.lock: {}",
+                                pkg.name, pkg.version, e
+                            )
+                        })?;
+                    }
+                } else {
+                    if require_signatures {
+                        return Err(format!(
+                            "Locked package '{} {}' is unsigned, but Ed25519 signatures are required",
+                            pkg.name, pkg.version
+                        ));
+                    }
+                    if let Some(pk) = pkg.public_key.as_deref() {
+                        validate_public_key_format(pk).map_err(|e| {
+                            format!(
+                                "Locked package '{} {}' has invalid public_key in ul.lock: {}",
+                                pkg.name, pkg.version, e
+                            )
+                        })?;
+                    }
                 }
 
                 if pkg.is_yanked() {
@@ -2262,6 +2318,7 @@ local-lib = { path = "../local-lib" }
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2272,6 +2329,7 @@ local-lib = { path = "../local-lib" }
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2287,6 +2345,7 @@ local-lib = { path = "../local-lib" }
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2297,6 +2356,7 @@ local-lib = { path = "../local-lib" }
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2319,6 +2379,7 @@ local-lib = { path = "../local-lib" }
             sha256: String::new(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2341,6 +2402,7 @@ local-lib = { path = "../local-lib" }
             sha256: "z".repeat(64),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2801,6 +2863,7 @@ file-pkg = "1.0.0"
             sha256: expected_sha.clone(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2811,6 +2874,7 @@ file-pkg = "1.0.0"
             sha256: expected_file_sha.clone(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2833,6 +2897,7 @@ file-pkg = "1.0.0"
             sha256: "0".repeat(64),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2916,6 +2981,7 @@ u-json = "^0.5.0"
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: Some(format!("ed25519:{}", "ab".repeat(64))),
+            public_key: None,
             yanked: Some(true),
             published_at: Some("2026-04-01T00:00:00Z".to_string()),
         });
@@ -2926,6 +2992,7 @@ u-json = "^0.5.0"
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: Some("sigstore:https://rekor.sigstore.dev/api/v1/log/entries/xyz".to_string()),
+            public_key: None,
             yanked: Some(false),
             published_at: None,
         });
@@ -2941,6 +3008,7 @@ u-json = "^0.5.0"
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: Some("ed25519:short".to_string()),
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2963,6 +3031,7 @@ u-json = "^0.5.0"
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: Some("unknown:abc".to_string()),
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2985,6 +3054,7 @@ u-json = "^0.5.0"
             sha256: valid_sha.to_string(),
             dependencies: vec![],
             signature: Some(format!("ed25519:{}\r\n", "ab".repeat(64))),
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -2997,6 +3067,148 @@ u-json = "^0.5.0"
             "unexpected error: {}",
             err_crlf
         );
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_verify_lockfile_ed25519_cryptographic() {
+        use crate::ed25519;
+        use crate::lockfile::signature_payload;
+
+        fn to_hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{:02x}", b)).collect()
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "u_lang_pm_ed25519_lock_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&tmp_root).unwrap();
+
+        let manifest_path = tmp_root.join("ul.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[package]
+name = "ed25519-app"
+version = "0.1.0"
+
+[dependencies]
+u-http = "^1.0.0"
+"#,
+        )
+        .unwrap();
+
+        let lock_path = tmp_root.join(LOCKFILE_NAME);
+        let pm = PackageManager {
+            registry_url: "http://127.0.0.1:1".to_string(),
+            cache_dir: tmp_root.join("cache"),
+        };
+
+        let seed =
+            ed25519::decode_hex_fixed::<32>(
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            )
+            .unwrap();
+        let other_seed =
+            ed25519::decode_hex_fixed::<32>(
+                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            )
+            .unwrap();
+        let pk = ed25519::public_key_from_seed(&seed);
+        let other_pk = ed25519::public_key_from_seed(&other_seed);
+
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let base_pkg = LockedPackage {
+            name: "u-http".to_string(),
+            version: "1.2.3".to_string(),
+            source: "registry+https://packages.u-lang.dev/api/v1".to_string(),
+            sha256: sha.to_string(),
+            dependencies: vec![],
+            signature: None,
+            public_key: None,
+            yanked: None,
+            published_at: None,
+        };
+        let payload = signature_payload(&base_pkg);
+        let sig = ed25519::sign(&seed, &payload);
+        let sig_str = format!("ed25519:{}", to_hex(&sig));
+        let pk_str = format!("ed25519:{}", to_hex(&pk));
+
+        // 1. Valid Ed25519 signature with embedded public_key passes verify_lockfile.
+        let mut embedded = Lockfile::new();
+        let mut p_embedded = base_pkg.clone();
+        p_embedded.signature = Some(sig_str.clone());
+        p_embedded.public_key = Some(pk_str.clone());
+        embedded.upsert_package(p_embedded);
+        embedded.write_to(&lock_path).unwrap();
+        assert!(pm.verify_lockfile(&manifest_path).is_ok());
+
+        // 2. Valid signature with trusted keyring (without embedded public_key) passes.
+        let mut keyring_lock = Lockfile::new();
+        let mut p_keyring = base_pkg.clone();
+        p_keyring.signature = Some(sig_str.clone());
+        keyring_lock.upsert_package(p_keyring);
+        keyring_lock.write_to(&lock_path).unwrap();
+        assert!(pm
+            .verify_lockfile_with_keys(&manifest_path, &[pk], true)
+            .is_ok());
+
+        // 3. Tampered sha256 fails.
+        let mut tampered_sha = Lockfile::new();
+        let mut p_bad_sha = base_pkg.clone();
+        p_bad_sha.sha256 = "0".repeat(64);
+        p_bad_sha.signature = Some(sig_str.clone());
+        p_bad_sha.public_key = Some(pk_str.clone());
+        tampered_sha.upsert_package(p_bad_sha);
+        tampered_sha.write_to(&lock_path).unwrap();
+        assert!(pm.verify_lockfile(&manifest_path).is_err());
+
+        // 4. Tampered signature fails.
+        let mut bad_sig_bytes = sig;
+        bad_sig_bytes[0] ^= 0x01;
+        let mut tampered_sig = Lockfile::new();
+        let mut p_bad_sig = base_pkg.clone();
+        p_bad_sig.signature = Some(format!("ed25519:{}", to_hex(&bad_sig_bytes)));
+        p_bad_sig.public_key = Some(pk_str.clone());
+        tampered_sig.upsert_package(p_bad_sig);
+        tampered_sig.write_to(&lock_path).unwrap();
+        assert!(pm.verify_lockfile(&manifest_path).is_err());
+
+        // 5. Untrusted embedded public_key fails when keyring is provided.
+        embedded.write_to(&lock_path).unwrap();
+        let err_untrusted = pm
+            .verify_lockfile_with_keys(&manifest_path, &[other_pk], false)
+            .expect_err("untrusted public key must fail");
+        assert!(
+            err_untrusted.contains("untrusted"),
+            "unexpected error: {}",
+            err_untrusted
+        );
+
+        // 6. require_signatures = true rejects unsigned package and non-Ed25519 scheme.
+        let mut unsigned = Lockfile::new();
+        unsigned.upsert_package(base_pkg.clone());
+        unsigned.write_to(&lock_path).unwrap();
+        assert!(pm
+            .verify_lockfile_with_keys(&manifest_path, &[pk], true)
+            .is_err());
+
+        let mut sigstore_lock = Lockfile::new();
+        let mut p_sigstore = base_pkg;
+        p_sigstore.signature =
+            Some("sigstore:https://rekor.sigstore.dev/api/v1/log/entries/xyz".to_string());
+        sigstore_lock.upsert_package(p_sigstore);
+        sigstore_lock.write_to(&lock_path).unwrap();
+        assert!(pm
+            .verify_lockfile_with_keys(&manifest_path, &[pk], true)
+            .is_err());
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

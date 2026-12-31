@@ -1,0 +1,281 @@
+// std.sync — Portable user-facing concurrency primitives (Mutex, RwLock, Channels, AtomicI64)
+// Backed by SRWLOCK/CONDITION_VARIABLE/Interlocked64 on Windows and pthreads/atomics on POSIX.
+
+import std.option;
+import std.result;
+
+/// Non-recursive mutual exclusion lock handle wrapping an OS synchronization primitive.
+pub type Mutex {
+    /// Opaque OS mutex handle (0 denotes an invalid or destroyed handle).
+    handle: i64,
+}
+
+/// Creates a new unlocked `Mutex`.
+pub fn mutex_new() -> Mutex {
+    return Mutex {
+        handle: sync_mutex_new(),
+    };
+}
+
+/// Acquires `m`, blocking until the lock is available.
+pub fn mutex_lock(m: &Mutex) {
+    sync_mutex_lock(m.handle);
+}
+
+/// Attempts to acquire `m` without blocking, returning `true` if acquired.
+pub fn mutex_try_lock(m: &Mutex) -> bool {
+    return sync_mutex_try_lock(m.handle);
+}
+
+/// Releases `m`. Must be called by the thread that currently holds the lock.
+pub fn mutex_unlock(m: &Mutex) {
+    sync_mutex_unlock(m.handle);
+}
+
+/// Destroys the underlying OS mutex and resets `m.handle` to `0`.
+pub fn mutex_destroy(m: &mut Mutex) {
+    sync_mutex_destroy(m.handle);
+    m.handle = 0;
+}
+
+/// Reader-writer lock handle allowing concurrent readers or a single exclusive writer.
+pub type RwLock {
+    /// Opaque OS reader-writer lock handle (0 denotes an invalid or destroyed handle).
+    handle: i64,
+}
+
+/// Creates a new unlocked `RwLock`.
+pub fn rwlock_new() -> RwLock {
+    return RwLock {
+        handle: sync_rwlock_new(),
+    };
+}
+
+/// Acquires a shared read lock on `rw`, blocking until no writer holds it.
+pub fn rwlock_read_lock(rw: &RwLock) {
+    sync_rwlock_read_lock(rw.handle);
+}
+
+/// Attempts to acquire a shared read lock on `rw` without blocking.
+pub fn rwlock_try_read_lock(rw: &RwLock) -> bool {
+    return sync_rwlock_try_read_lock(rw.handle);
+}
+
+/// Releases a previously acquired shared read lock on `rw`.
+pub fn rwlock_read_unlock(rw: &RwLock) {
+    sync_rwlock_read_unlock(rw.handle);
+}
+
+/// Acquires an exclusive write lock on `rw`, blocking until no readers or writers hold it.
+pub fn rwlock_write_lock(rw: &RwLock) {
+    sync_rwlock_write_lock(rw.handle);
+}
+
+/// Attempts to acquire an exclusive write lock on `rw` without blocking.
+pub fn rwlock_try_write_lock(rw: &RwLock) -> bool {
+    return sync_rwlock_try_write_lock(rw.handle);
+}
+
+/// Releases a previously acquired exclusive write lock on `rw`.
+pub fn rwlock_write_unlock(rw: &RwLock) {
+    sync_rwlock_write_unlock(rw.handle);
+}
+
+/// Destroys the underlying OS reader-writer lock and resets `rw.handle` to `0`.
+pub fn rwlock_destroy(rw: &mut RwLock) {
+    sync_rwlock_destroy(rw.handle);
+    rw.handle = 0;
+}
+
+/// Bounded FIFO multi-producer, multi-consumer channel carrying `i64` values.
+pub type ChannelI64 {
+    /// Opaque OS channel handle (0 denotes an invalid or destroyed handle).
+    handle: i64,
+}
+
+/// Creates a new bounded `ChannelI64` with the given positive `capacity`.
+///
+/// Passing `capacity <= 0` returns a closed/invalid handle with `handle == 0`.
+pub fn chan_i64_new(capacity: i64) -> ChannelI64 {
+    return ChannelI64 {
+        handle: sync_chan_i64_new(capacity),
+    };
+}
+
+/// Sends `value` into `ch`, blocking if the channel is full.
+///
+/// Returns `Ok(true)` on success, or `Err` if the channel is closed or invalid.
+pub fn chan_i64_send(ch: &ChannelI64, value: i64) -> Result<bool, String> {
+    if sync_chan_i64_send(ch.handle, value) {
+        return Result<bool, String>::Ok(true);
+    }
+    return Result<bool, String>::Err(string_from("channel closed"));
+}
+
+/// Attempts to send `value` into `ch` without blocking.
+///
+/// Returns `false` if the channel is full, closed, or invalid.
+pub fn chan_i64_try_send(ch: &ChannelI64, value: i64) -> bool {
+    return sync_chan_i64_try_send(ch.handle, value);
+}
+
+/// Receives the next value from `ch`, blocking while empty and open.
+///
+/// Returns `None` once the channel is closed and all buffered items are drained.
+pub fn chan_i64_recv(ch: &ChannelI64) -> Option<i64> {
+    let val = sync_chan_i64_recv(ch.handle);
+    if io_last_ok() {
+        return Option<i64>::Some(val);
+    }
+    return Option<i64>::None;
+}
+
+/// Attempts to receive a value from `ch` without blocking.
+///
+/// Returns `None` if the channel is currently empty or invalid.
+pub fn chan_i64_try_recv(ch: &ChannelI64) -> Option<i64> {
+    let val = sync_chan_i64_try_recv(ch.handle);
+    if io_last_ok() {
+        return Option<i64>::Some(val);
+    }
+    return Option<i64>::None;
+}
+
+/// Closes `ch`, waking all blocked senders and receivers.
+///
+/// Buffered values remain readable until drained, after which receives return `None`.
+pub fn chan_i64_close(ch: &ChannelI64) {
+    sync_chan_i64_close(ch.handle);
+}
+
+/// Returns `true` if `ch` has been closed or is invalid.
+pub fn chan_i64_is_closed(ch: &ChannelI64) -> bool {
+    return sync_chan_i64_is_closed(ch.handle);
+}
+
+/// Returns the number of buffered values currently queued in `ch`.
+pub fn chan_i64_len(ch: &ChannelI64) -> i64 {
+    return sync_chan_i64_len(ch.handle);
+}
+
+/// Destroys `ch`, releasing its buffer and OS synchronization primitives, and resets `ch.handle` to `0`.
+pub fn chan_i64_destroy(ch: &mut ChannelI64) {
+    sync_chan_i64_destroy(ch.handle);
+    ch.handle = 0;
+}
+
+/// Bounded FIFO multi-producer, multi-consumer channel carrying owned `String` values.
+pub type ChannelString {
+    /// Opaque OS channel handle (0 denotes an invalid or destroyed handle).
+    handle: i64,
+}
+
+/// Creates a new bounded `ChannelString` with the given positive `capacity`.
+///
+/// Passing `capacity <= 0` returns a closed/invalid handle with `handle == 0`.
+pub fn chan_str_new(capacity: i64) -> ChannelString {
+    return ChannelString {
+        handle: sync_chan_str_new(capacity),
+    };
+}
+
+/// Clones `value` and sends it into `ch`, blocking if the channel is full.
+///
+/// Returns `Ok(true)` on success, or `Err` if the channel is closed or invalid.
+pub fn chan_str_send(ch: &ChannelString, value: &String) -> Result<bool, String> {
+    if sync_chan_str_send(ch.handle, value) {
+        return Result<bool, String>::Ok(true);
+    }
+    return Result<bool, String>::Err(string_from("channel closed"));
+}
+
+/// Attempts to clone and send `value` into `ch` without blocking.
+///
+/// Returns `false` if the channel is full, closed, or invalid.
+pub fn chan_str_try_send(ch: &ChannelString, value: &String) -> bool {
+    return sync_chan_str_try_send(ch.handle, value);
+}
+
+/// Receives the next owned `String` from `ch`, blocking while empty and open.
+///
+/// Returns `None` once the channel is closed and all buffered items are drained.
+pub fn chan_str_recv(ch: &ChannelString) -> Option<String> {
+    let val = sync_chan_str_recv(ch.handle);
+    if io_last_ok() {
+        return Option<String>::Some(val);
+    }
+    return Option<String>::None;
+}
+
+/// Attempts to receive an owned `String` from `ch` without blocking.
+///
+/// Returns `None` if the channel is currently empty or invalid.
+pub fn chan_str_try_recv(ch: &ChannelString) -> Option<String> {
+    let val = sync_chan_str_try_recv(ch.handle);
+    if io_last_ok() {
+        return Option<String>::Some(val);
+    }
+    return Option<String>::None;
+}
+
+/// Closes `ch`, waking all blocked senders and receivers.
+///
+/// Buffered strings remain readable until drained, after which receives return `None`.
+pub fn chan_str_close(ch: &ChannelString) {
+    sync_chan_str_close(ch.handle);
+}
+
+/// Returns `true` if `ch` has been closed or is invalid.
+pub fn chan_str_is_closed(ch: &ChannelString) -> bool {
+    return sync_chan_str_is_closed(ch.handle);
+}
+
+/// Returns the number of buffered strings currently queued in `ch`.
+pub fn chan_str_len(ch: &ChannelString) -> i64 {
+    return sync_chan_str_len(ch.handle);
+}
+
+/// Destroys `ch`, dropping any remaining queued strings, and resets `ch.handle` to `0`.
+pub fn chan_str_destroy(ch: &mut ChannelString) {
+    sync_chan_str_destroy(ch.handle);
+    ch.handle = 0;
+}
+
+/// Heap-allocated sequentially consistent atomic `i64` handle shared across threads.
+pub type AtomicI64 {
+    /// Opaque handle pointing to the atomic `i64` slot (0 denotes an invalid or destroyed handle).
+    handle: i64,
+}
+
+/// Creates a new `AtomicI64` initialized to `initial`.
+pub fn atomic_i64_new(initial: i64) -> AtomicI64 {
+    return AtomicI64 {
+        handle: sync_atomic_i64_new(initial),
+    };
+}
+
+/// Atomically loads and returns the current value of `a`.
+pub fn atomic_i64_load(a: &AtomicI64) -> i64 {
+    return sync_atomic_i64_load(a.handle);
+}
+
+/// Atomically stores `value` into `a`.
+pub fn atomic_i64_store(a: &AtomicI64, value: i64) {
+    sync_atomic_i64_store(a.handle, value);
+}
+
+/// Atomically adds `delta` to `a` (two's-complement wrapping) and returns the previous value.
+pub fn atomic_i64_fetch_add(a: &AtomicI64, delta: i64) -> i64 {
+    return sync_atomic_i64_fetch_add(a.handle, delta);
+}
+
+/// Atomically sets `a` to `desired` if its current value equals `expected`, returning `true` on success.
+pub fn atomic_i64_compare_exchange(a: &AtomicI64, expected: i64, desired: i64) -> bool {
+    return sync_atomic_i64_compare_exchange(a.handle, expected, desired);
+}
+
+/// Destroys the underlying atomic storage and resets `a.handle` to `0`.
+pub fn atomic_i64_destroy(a: &mut AtomicI64) {
+    sync_atomic_i64_destroy(a.handle);
+    a.handle = 0;
+}

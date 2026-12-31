@@ -9,6 +9,7 @@ pub mod ast;
 pub mod codegen;
 pub mod concurrency_checker;
 pub mod diagnostics;
+pub mod ed25519;
 pub mod embedded;
 pub mod error_codes;
 pub mod formatter;
@@ -57,6 +58,7 @@ pub struct CompileOutput {
     pub uses_async: bool,
     pub uses_actors: bool,
     pub uses_net: bool,
+    pub uses_sync: bool,
 }
 
 fn make_loader(
@@ -160,6 +162,7 @@ fn compile_loaded_to_c(
         .iter()
         .any(|d| matches!(d, ast::Declaration::Actor(_)));
     let uses_net = codegen::c::program_uses_net(&program);
+    let uses_sync = codegen::c::program_uses_sync(&program);
     let mut gen = codegen::c::CGenerator::new(&type_info, &drop_plan);
     if let Some(src_path) = source_file {
         gen = gen.with_source_file(src_path);
@@ -171,6 +174,7 @@ fn compile_loaded_to_c(
         uses_async,
         uses_actors,
         uses_net,
+        uses_sync,
     })
 }
 
@@ -293,6 +297,7 @@ fn compile_loaded_to_wasm_c(
         uses_async: false,
         uses_actors: false,
         uses_net: false,
+        uses_sync: false,
     })
 }
 
@@ -380,6 +385,7 @@ pub fn compile_to_freestanding_c_with_options(
         uses_async: false,
         uses_actors: false,
         uses_net: false,
+        uses_sync: false,
     })
 }
 

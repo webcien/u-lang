@@ -4672,6 +4672,250 @@ impl TypeChecker {
                 }
                 return Type::OwnedStr;
             }
+            "sync_mutex_new" | "sync_rwlock_new" => {
+                if !args.is_empty() {
+                    self.error("E0315", format!("{}() expects 0 arguments", callee), span);
+                }
+                return Type::I64;
+            }
+            "sync_chan_i64_new" | "sync_chan_str_new" | "sync_atomic_i64_new"
+            | "sync_chan_i64_recv" | "sync_chan_i64_try_recv"
+            | "sync_chan_i64_len" | "sync_chan_str_len" | "sync_atomic_i64_load" => {
+                if args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 1 'i64' argument", callee),
+                        span,
+                    );
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() expects i64, found '{}'", callee, t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::I64;
+            }
+            "sync_mutex_lock"
+            | "sync_mutex_unlock"
+            | "sync_mutex_destroy"
+            | "sync_rwlock_read_lock"
+            | "sync_rwlock_read_unlock"
+            | "sync_rwlock_write_lock"
+            | "sync_rwlock_write_unlock"
+            | "sync_rwlock_destroy"
+            | "sync_chan_i64_close"
+            | "sync_chan_i64_destroy"
+            | "sync_chan_str_close"
+            | "sync_chan_str_destroy"
+            | "sync_atomic_i64_destroy" => {
+                if args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 1 'i64' argument", callee),
+                        span,
+                    );
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() expects i64, found '{}'", callee, t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "sync_mutex_try_lock"
+            | "sync_rwlock_try_read_lock"
+            | "sync_rwlock_try_write_lock"
+            | "sync_chan_i64_is_closed"
+            | "sync_chan_str_is_closed" => {
+                if args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 1 'i64' argument", callee),
+                        span,
+                    );
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() expects i64, found '{}'", callee, t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
+            "sync_chan_str_recv" | "sync_chan_str_try_recv" => {
+                if args.len() != 1 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 1 'i64' argument", callee),
+                        span,
+                    );
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() expects i64, found '{}'", callee, t),
+                            args[0].span,
+                        );
+                    }
+                }
+                return Type::OwnedStr;
+            }
+            "sync_chan_i64_send" | "sync_chan_i64_try_send" => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 2 arguments (i64, i64)", callee),
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() arg 1 expects i64, found '{}'", callee, t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !t1.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() arg 2 expects i64, found '{}'", callee, t1),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
+            "sync_atomic_i64_store" => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        "sync_atomic_i64_store() expects 2 arguments (i64, i64)",
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("sync_atomic_i64_store() arg 1 expects i64, found '{}'", t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !t1.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("sync_atomic_i64_store() arg 2 expects i64, found '{}'", t1),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::Void;
+            }
+            "sync_atomic_i64_fetch_add" => {
+                if args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        "sync_atomic_i64_fetch_add() expects 2 arguments (i64, i64)",
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "sync_atomic_i64_fetch_add() arg 1 expects i64, found '{}'",
+                                t0
+                            ),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&Type::I64), ctx);
+                    if !t1.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!(
+                                "sync_atomic_i64_fetch_add() arg 2 expects i64, found '{}'",
+                                t1
+                            ),
+                            args[1].span,
+                        );
+                    }
+                }
+                return Type::I64;
+            }
+            "sync_atomic_i64_compare_exchange" => {
+                if args.len() != 3 {
+                    self.error(
+                        "E0315",
+                        "sync_atomic_i64_compare_exchange() expects 3 arguments (i64, i64, i64)",
+                        span,
+                    );
+                } else {
+                    for (idx, arg) in args.iter().enumerate() {
+                        let t = self.check_expr(arg, Some(&Type::I64), ctx);
+                        if !t.is_integer() {
+                            self.error(
+                                "E0301",
+                                format!(
+                                    "sync_atomic_i64_compare_exchange() arg {} expects i64, found '{}'",
+                                    idx + 1,
+                                    t
+                                ),
+                                arg.span,
+                            );
+                        }
+                    }
+                }
+                return Type::Bool;
+            }
+            "sync_chan_str_send" | "sync_chan_str_try_send" => {
+                let ref_str = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::OwnedStr),
+                };
+                if args.len() != 2 {
+                    self.error(
+                        "E0315",
+                        format!("{}() expects 2 arguments (i64, &String)", callee),
+                        span,
+                    );
+                } else {
+                    let t0 = self.check_expr(&args[0], Some(&Type::I64), ctx);
+                    if !t0.is_integer() {
+                        self.error(
+                            "E0301",
+                            format!("{}() arg 1 expects i64, found '{}'", callee, t0),
+                            args[0].span,
+                        );
+                    }
+                    let t1 = self.check_expr(&args[1], Some(&ref_str), ctx);
+                    if !self.types_compatible(&ref_str, &t1) {
+                        self.report_arg_type_mismatch(
+                            format!("{}() arg 2 expects '&String', found '{}'", callee, t1),
+                            &args[1],
+                            &ref_str,
+                            &t1,
+                        );
+                    }
+                }
+                return Type::Bool;
+            }
             _ => {}
         }
 

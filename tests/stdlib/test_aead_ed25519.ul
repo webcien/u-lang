@@ -1,0 +1,287 @@
+// Standalone stdlib tests for std.aead and std.ed25519
+
+import std.aead;
+import std.bytes;
+import std.core;
+import std.ed25519;
+import std.result;
+
+fn must_hex(hex_str: str) -> Vec<u8> {
+    let s = string_from(hex_str);
+    match hex_decode(&s) {
+        Result::Ok(b) => {
+            return b;
+        }
+        Result::Err(_) => {
+            assert_true(false, "hex_decode failed");
+            return bytes_new();
+        }
+    }
+}
+
+fn test_chacha20_poly1305_rfc8439_vector() {
+    // RFC 8439 §2.8.2 AEAD test vector
+    let key = must_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    let nonce = must_hex("070000004041424344454647");
+    let aad = must_hex("50515253c0c1c2c3c4c5c6c7");
+    let pt = must_hex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e");
+    let exp_ct_tag = string_from("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691");
+
+    var ct_tag = bytes_new();
+    match chacha20_poly1305_encrypt(&key, &nonce, &aad, &pt) {
+        Result::Ok(v) => {
+            ct_tag = v;
+        }
+        Result::Err(_) => {
+            assert_true(false, "chacha20_poly1305_encrypt failed");
+        }
+    }
+    let got_hex = hex_encode(&ct_tag);
+    assert_eq_str(&got_hex, &exp_ct_tag, "chacha20-poly1305 rfc8439 ciphertext+tag");
+
+    // Round-trip decrypt
+    match chacha20_poly1305_decrypt(&key, &nonce, &aad, &ct_tag) {
+        Result::Ok(dec) => {
+            assert_true(bytes_eq(&dec, &pt), "chacha20-poly1305 decrypt matches plaintext");
+        }
+        Result::Err(_) => {
+            assert_true(false, "chacha20_poly1305_decrypt failed");
+        }
+    }
+
+    // Tamper ciphertext
+    var bad_ct = bytes_slice(&ct_tag, 0, ct_tag.len() as usize);
+    bad_ct[0] = bad_ct[0] ^ 0x01;
+    match chacha20_poly1305_decrypt(&key, &nonce, &aad, &bad_ct) {
+        Result::Ok(_) => {
+            assert_true(false, "tampered ciphertext must fail");
+        }
+        Result::Err(_) => {
+            assert_true(true, "tampered ciphertext rejected");
+        }
+    }
+
+    // Tamper AAD
+    var bad_aad = bytes_slice(&aad, 0, aad.len() as usize);
+    bad_aad[0] = bad_aad[0] ^ 0x01;
+    match chacha20_poly1305_decrypt(&key, &nonce, &bad_aad, &ct_tag) {
+        Result::Ok(_) => {
+            assert_true(false, "tampered aad must fail");
+        }
+        Result::Err(_) => {
+            assert_true(true, "tampered aad rejected");
+        }
+    }
+
+    // Tamper tag
+    var bad_tag = bytes_slice(&ct_tag, 0, ct_tag.len() as usize);
+    let last = bad_tag.len() - 1;
+    bad_tag[last] = bad_tag[last] ^ 0x80;
+    match chacha20_poly1305_decrypt(&key, &nonce, &aad, &bad_tag) {
+        Result::Ok(_) => {
+            assert_true(false, "tampered tag must fail");
+        }
+        Result::Err(_) => {
+            assert_true(true, "tampered tag rejected");
+        }
+    }
+}
+
+fn test_aes256_gcm_nist_vector() {
+    // NIST SP 800-38D Test Case 13 (all-zero key/IV, empty PT and AAD)
+    let key13 = must_hex("0000000000000000000000000000000000000000000000000000000000000000");
+    let iv13 = must_hex("000000000000000000000000");
+    let empty = bytes_new();
+    let exp13 = string_from("530f8afbc74536b9a963b4f1c4cb738b");
+
+    var ct13 = bytes_new();
+    match aes256_gcm_encrypt(&key13, &iv13, &empty, &empty) {
+        Result::Ok(v) => {
+            ct13 = v;
+        }
+        Result::Err(_) => {
+            assert_true(false, "aes256_gcm_encrypt tc13 failed");
+        }
+    }
+    let hex13 = hex_encode(&ct13);
+    assert_eq_str(&hex13, &exp13, "aes-256-gcm nist tc13 tag");
+
+    match aes256_gcm_decrypt(&key13, &iv13, &empty, &ct13) {
+        Result::Ok(dec) => {
+            assert_eq_i64(dec.len(), 0, "aes-256-gcm tc13 decrypt empty");
+        }
+        Result::Err(_) => {
+            assert_true(false, "aes256_gcm_decrypt tc13 failed");
+        }
+    }
+
+    // NIST SP 800-38D Test Case 15 (non-empty PT, empty AAD)
+    let key15 = must_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+    let iv15 = must_hex("cafebabefacedbaddecaf888");
+    let pt15 = must_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255");
+    let exp15 = string_from("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c");
+
+    var ct15 = bytes_new();
+    match aes256_gcm_encrypt(&key15, &iv15, &empty, &pt15) {
+        Result::Ok(v) => {
+            ct15 = v;
+        }
+        Result::Err(_) => {
+            assert_true(false, "aes256_gcm_encrypt tc15 failed");
+        }
+    }
+    let hex15 = hex_encode(&ct15);
+    assert_eq_str(&hex15, &exp15, "aes-256-gcm nist tc15 ct+tag");
+
+    match aes256_gcm_decrypt(&key15, &iv15, &empty, &ct15) {
+        Result::Ok(dec) => {
+            assert_true(bytes_eq(&dec, &pt15), "aes-256-gcm tc15 decrypt matches pt");
+        }
+        Result::Err(_) => {
+            assert_true(false, "aes256_gcm_decrypt tc15 failed");
+        }
+    }
+
+    // NIST SP 800-38D Test Case 16 (non-empty PT and non-empty AAD)
+    let aad16 = must_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    let pt16 = must_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+    let exp16 = string_from("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b");
+
+    var ct16 = bytes_new();
+    match aes256_gcm_encrypt(&key15, &iv15, &aad16, &pt16) {
+        Result::Ok(v) => {
+            ct16 = v;
+        }
+        Result::Err(_) => {
+            assert_true(false, "aes256_gcm_encrypt tc16 failed");
+        }
+    }
+    let hex16 = hex_encode(&ct16);
+    assert_eq_str(&hex16, &exp16, "aes-256-gcm nist tc16 ct+tag");
+
+    match aes256_gcm_decrypt(&key15, &iv15, &aad16, &ct16) {
+        Result::Ok(dec) => {
+            assert_true(bytes_eq(&dec, &pt16), "aes-256-gcm tc16 decrypt matches pt");
+        }
+        Result::Err(_) => {
+            assert_true(false, "aes256_gcm_decrypt tc16 failed");
+        }
+    }
+
+    // Tamper ciphertext, AAD, and tag
+    var bad_ct = bytes_slice(&ct16, 0, ct16.len() as usize);
+    bad_ct[5] = bad_ct[5] ^ 0x40;
+    match aes256_gcm_decrypt(&key15, &iv15, &aad16, &bad_ct) {
+        Result::Ok(_) => {
+            assert_true(false, "gcm tampered ct must fail");
+        }
+        Result::Err(_) => {
+            assert_true(true, "gcm tampered ct rejected");
+        }
+    }
+
+    var bad_aad = bytes_slice(&aad16, 0, aad16.len() as usize);
+    bad_aad[3] = bad_aad[3] ^ 0x01;
+    match aes256_gcm_decrypt(&key15, &iv15, &bad_aad, &ct16) {
+        Result::Ok(_) => {
+            assert_true(false, "gcm tampered aad must fail");
+        }
+        Result::Err(_) => {
+            assert_true(true, "gcm tampered aad rejected");
+        }
+    }
+
+    var bad_tag = bytes_slice(&ct16, 0, ct16.len() as usize);
+    let last = bad_tag.len() - 1;
+    bad_tag[last] = bad_tag[last] ^ 0x01;
+    match aes256_gcm_decrypt(&key15, &iv15, &aad16, &bad_tag) {
+        Result::Ok(_) => {
+            assert_true(false, "gcm tampered tag must fail");
+        }
+        Result::Err(_) => {
+            assert_true(true, "gcm tampered tag rejected");
+        }
+    }
+}
+
+fn check_ed25519_vector(seed_hex: str, pub_hex: str, msg_hex: str, sig_hex: str) {
+    let seed = must_hex(seed_hex);
+    let exp_pub = string_from(pub_hex);
+    let msg = must_hex(msg_hex);
+    let exp_sig = string_from(sig_hex);
+
+    var pub_key = bytes_new();
+    match ed25519_public_key(&seed) {
+        Result::Ok(pk) => {
+            pub_key = pk;
+        }
+        Result::Err(_) => {
+            assert_true(false, "ed25519_public_key failed");
+        }
+    }
+    let got_pub = hex_encode(&pub_key);
+    assert_eq_str(&got_pub, &exp_pub, "ed25519 public key matches vector");
+
+    var sig = bytes_new();
+    match ed25519_sign(&seed, &msg) {
+        Result::Ok(s) => {
+            sig = s;
+        }
+        Result::Err(_) => {
+            assert_true(false, "ed25519_sign failed");
+        }
+    }
+    let got_sig = hex_encode(&sig);
+    assert_eq_str(&got_sig, &exp_sig, "ed25519 signature matches vector");
+
+    assert_true(ed25519_verify(&pub_key, &msg, &sig), "ed25519_verify accepts valid signature");
+}
+
+fn test_ed25519_rfc8032_vectors() {
+    // RFC 8032 §7.1 TEST 1 (empty message)
+    check_ed25519_vector(
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "",
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    );
+
+    // RFC 8032 §7.1 TEST 2 (0x72)
+    check_ed25519_vector(
+    "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    "72",
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    );
+
+    // RFC 8032 §7.1 TEST 3 (0xaf82)
+    check_ed25519_vector(
+    "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    "af82",
+    "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+    );
+
+    // Tamper rejections on TEST 3
+    let pub3 = must_hex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+    let msg3 = must_hex("af82");
+    let sig3 = must_hex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a");
+
+    var bad_msg = bytes_slice(&msg3, 0, msg3.len() as usize);
+    bad_msg[0] = bad_msg[0] ^ 0x01;
+    assert_false(ed25519_verify(&pub3, &bad_msg, &sig3), "tampered message rejected");
+
+    var bad_sig = bytes_slice(&sig3, 0, sig3.len() as usize);
+    bad_sig[0] = bad_sig[0] ^ 0x01;
+    assert_false(ed25519_verify(&pub3, &msg3, &bad_sig), "tampered R rejected");
+
+    var bad_pub = bytes_slice(&pub3, 0, pub3.len() as usize);
+    bad_pub[0] = bad_pub[0] ^ 0x01;
+    assert_false(ed25519_verify(&bad_pub, &msg3, &sig3), "tampered pubkey rejected");
+
+    // Non-canonical S >= L (set S = L)
+    let order_l = must_hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    var sig_s_eq_l = bytes_slice(&sig3, 0, 32);
+    bytes_push_slice(&mut sig_s_eq_l, &order_l);
+    assert_false(ed25519_verify(&pub3, &msg3, &sig_s_eq_l), "S == L rejected");
+}

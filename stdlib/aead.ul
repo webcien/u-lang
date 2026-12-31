@@ -1,0 +1,810 @@
+// U-Lang Standard Library: Authenticated Encryption with Associated Data (AEAD)
+//
+// 100% pure U-Lang implementation of ChaCha20-Poly1305 (RFC 8439) and
+// AES-256-GCM (NIST SP 800-38D) with zero OS libc dependencies.
+
+import std.crypto;
+import std.result;
+
+/// Rotates the 32-bit unsigned word `x` left by `n & 31` bits.
+fn aead_rotl32(x: u32, n: u32) -> u32 {
+    let s: u32 = n & 31;
+    if s == 0 {
+        return x;
+    }
+    return (x << s) | (x >> (32 - s));
+}
+
+/// Reads a little-endian `u32` from `buf` at byte offset `off`.
+fn aead_read_le32(buf: &Vec<u8>, off: i64) -> u32 {
+    let b0 = buf[off] as u32;
+    let b1 = buf[off + 1] as u32;
+    let b2 = buf[off + 2] as u32;
+    let b3 = buf[off + 3] as u32;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+/// Appends `v` as 4 little-endian bytes to `out`.
+fn aead_push_le32(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+/// Appends `v` as 8 little-endian bytes to `out`.
+fn aead_push_le64(out: &mut Vec<u8>, v: u64) {
+    var i: i64 = 0;
+    while i < 8 {
+        let shift = (i * 8) as u64;
+        out.push(((v >> shift) & 0xff) as u8);
+        i = i + 1;
+    }
+}
+
+/// Appends `v` as 8 big-endian bytes to `out`.
+fn aead_push_be64(out: &mut Vec<u8>, v: u64) {
+    var i: i64 = 7;
+    while i >= 0 {
+        let shift = (i * 8) as u64;
+        out.push(((v >> shift) & 0xff) as u8);
+        i = i - 1;
+    }
+}
+
+/// Reads a big-endian `u64` from `buf` at byte offset `off`.
+fn aead_read_be64(buf: &Vec<u8>, off: i64) -> u64 {
+    var out: u64 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        out = (out << 8) | (buf[off + i] as u64);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Copies a slice `buf[start..end]` into a new `Vec<u8>`.
+fn aead_slice_bytes(buf: &Vec<u8>, start: i64, end: i64) -> Vec<u8> {
+    var out = vec_new<u8>();
+    var i = start;
+    while i < end {
+        out.push(buf[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Appends all bytes of `src` to `dst`.
+fn aead_append_bytes(dst: &mut Vec<u8>, src: &Vec<u8>) {
+    let n = src.len();
+    var i: i64 = 0;
+    while i < n {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+/// Appends zero bytes until `dst.len()` is a multiple of 16.
+fn aead_pad16(dst: &mut Vec<u8>) {
+    let rem = dst.len() % 16;
+    if rem != 0 {
+        let sixteen: i64 = 16;
+        let pad: i64 = sixteen - rem;
+        var i: i64 = 0;
+        while i < pad {
+            dst.push(0);
+            i = i + 1;
+        }
+    }
+}
+
+/// Performs a single ChaCha20 quarter round on state words `(a, b, c, d)`.
+fn chacha20_quarter_round(s: &mut Vec<u32>, a: i64, b: i64, c: i64, d: i64) {
+    s[a] = s[a] + s[b];
+    s[d] = aead_rotl32(s[d] ^ s[a], 16);
+    s[c] = s[c] + s[d];
+    s[b] = aead_rotl32(s[b] ^ s[c], 12);
+    s[a] = s[a] + s[b];
+    s[d] = aead_rotl32(s[d] ^ s[a], 8);
+    s[c] = s[c] + s[d];
+    s[b] = aead_rotl32(s[b] ^ s[c], 7);
+}
+
+/// Computes a single 64-byte ChaCha20 keystream block for `key`, `counter`, and `nonce`.
+fn chacha20_block(key: &Vec<u8>, counter: u32, nonce: &Vec<u8>) -> Vec<u8> {
+    var init = vec_new<u32>();
+    init.push(0x61707865);
+    init.push(0x3320646e);
+    init.push(0x79622d32);
+    init.push(0x6b206574);
+    var i: i64 = 0;
+    while i < 8 {
+        init.push(aead_read_le32(key, i * 4));
+        i = i + 1;
+    }
+    init.push(counter);
+    init.push(aead_read_le32(nonce, 0));
+    init.push(aead_read_le32(nonce, 4));
+    init.push(aead_read_le32(nonce, 8));
+
+    var work = vec_new<u32>();
+    i = 0;
+    while i < 16 {
+        work.push(init[i]);
+        i = i + 1;
+    }
+
+    var r: i64 = 0;
+    while r < 10 {
+        chacha20_quarter_round(&mut work, 0, 4, 8, 12);
+        chacha20_quarter_round(&mut work, 1, 5, 9, 13);
+        chacha20_quarter_round(&mut work, 2, 6, 10, 14);
+        chacha20_quarter_round(&mut work, 3, 7, 11, 15);
+        chacha20_quarter_round(&mut work, 0, 5, 10, 15);
+        chacha20_quarter_round(&mut work, 1, 6, 11, 12);
+        chacha20_quarter_round(&mut work, 2, 7, 8, 13);
+        chacha20_quarter_round(&mut work, 3, 4, 9, 14);
+        r = r + 1;
+    }
+
+    var out = vec_new<u8>();
+    i = 0;
+    while i < 16 {
+        aead_push_le32(&mut out, work[i] + init[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Applies the ChaCha20 stream cipher (RFC 8439 §2.4) to `input` using a 32-byte `key`,
+/// initial 32-bit `counter`, and 12-byte `nonce`.
+pub fn chacha20_xor(key: &Vec<u8>, counter: i64, nonce: &Vec<u8>, input: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20 key must be 32 bytes"));
+    }
+    if nonce.len() != 12 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20 nonce must be 12 bytes"));
+    }
+    if counter < 0 || counter > 4294967295 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20 counter out of u32 range"));
+    }
+    let n = input.len();
+    if n > 0 {
+        let blocks = (n + 63) / 64;
+        if counter + blocks > 4294967296 {
+            return Result<Vec<u8>, String>::Err(string_from("chacha20 counter overflow"));
+        }
+    }
+
+    var out = vec_new<u8>();
+    var off: i64 = 0;
+    var ctr = counter as u32;
+    while off < n {
+        let block = chacha20_block(key, ctr, nonce);
+        var j: i64 = 0;
+        while j < 64 && off + j < n {
+            out.push(input[off + j] ^ block[j]);
+            j = j + 1;
+        }
+        off = off + 64;
+        ctr = ctr + 1;
+    }
+    return Result<Vec<u8>, String>::Ok(out);
+}
+
+/// Computes the 16-byte Poly1305 authentication tag (RFC 8439 §2.5) for `msg`
+/// using a one-time 32-byte `key` and 5-limb 26-bit `u64` arithmetic.
+pub fn poly1305_mac(key: &Vec<u8>, msg: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("poly1305 key must be 32 bytes"));
+    }
+
+    let r0: u64 = (aead_read_le32(key, 0) as u64) & 0x3ffffff;
+    let r1: u64 = ((aead_read_le32(key, 3) >> 2) as u64) & 0x3ffff03;
+    let r2: u64 = ((aead_read_le32(key, 6) >> 4) as u64) & 0x3ffc0ff;
+    let r3: u64 = ((aead_read_le32(key, 9) >> 6) as u64) & 0x3f03fff;
+    let r4: u64 = ((aead_read_le32(key, 12) >> 8) as u64) & 0x00fffff;
+
+    let s1: u64 = r1 * 5;
+    let s2: u64 = r2 * 5;
+    let s3: u64 = r3 * 5;
+    let s4: u64 = r4 * 5;
+
+    var h0: u64 = 0;
+    var h1: u64 = 0;
+    var h2: u64 = 0;
+    var h3: u64 = 0;
+    var h4: u64 = 0;
+
+    let msg_len = msg.len();
+    var off: i64 = 0;
+    while off < msg_len {
+        let rem = msg_len - off;
+        var blk = vec_new<u8>();
+        var hibit: u64 = 16777216;
+        if rem >= 16 {
+            var k: i64 = 0;
+            while k < 16 {
+                blk.push(msg[off + k]);
+                k = k + 1;
+            }
+            off = off + 16;
+        } else {
+            var k: i64 = 0;
+            while k < rem {
+                blk.push(msg[off + k]);
+                k = k + 1;
+            }
+            blk.push(1);
+            while blk.len() < 16 {
+                blk.push(0);
+            }
+            hibit = 0;
+            off = msg_len;
+        }
+
+        h0 = h0 + ((aead_read_le32(&blk, 0) as u64) & 0x3ffffff);
+        h1 = h1 + (((aead_read_le32(&blk, 3) >> 2) as u64) & 0x3ffffff);
+        h2 = h2 + (((aead_read_le32(&blk, 6) >> 4) as u64) & 0x3ffffff);
+        h3 = h3 + (((aead_read_le32(&blk, 9) >> 6) as u64) & 0x3ffffff);
+        h4 = h4 + (((aead_read_le32(&blk, 12) >> 8) as u64) | hibit);
+
+        let d0: u64 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        var d1: u64 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        var d2: u64 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        var d3: u64 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        var d4: u64 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+        var c: u64 = d0 >> 26;
+        h0 = d0 & 0x3ffffff;
+        d1 = d1 + c;
+        c = d1 >> 26;
+        h1 = d1 & 0x3ffffff;
+        d2 = d2 + c;
+        c = d2 >> 26;
+        h2 = d2 & 0x3ffffff;
+        d3 = d3 + c;
+        c = d3 >> 26;
+        h3 = d3 & 0x3ffffff;
+        d4 = d4 + c;
+        c = d4 >> 26;
+        h4 = d4 & 0x3ffffff;
+        h0 = h0 + c * 5;
+        c = h0 >> 26;
+        h0 = h0 & 0x3ffffff;
+        h1 = h1 + c;
+    }
+
+    var c: u64 = h1 >> 26;
+    h1 = h1 & 0x3ffffff;
+    h2 = h2 + c;
+    c = h2 >> 26;
+    h2 = h2 & 0x3ffffff;
+    h3 = h3 + c;
+    c = h3 >> 26;
+    h3 = h3 & 0x3ffffff;
+    h4 = h4 + c;
+    c = h4 >> 26;
+    h4 = h4 & 0x3ffffff;
+    h0 = h0 + c * 5;
+    c = h0 >> 26;
+    h0 = h0 & 0x3ffffff;
+    h1 = h1 + c;
+
+    var g0: u64 = h0 + 5;
+    c = g0 >> 26;
+    g0 = g0 & 0x3ffffff;
+    var g1: u64 = h1 + c;
+    c = g1 >> 26;
+    g1 = g1 & 0x3ffffff;
+    var g2: u64 = h2 + c;
+    c = g2 >> 26;
+    g2 = g2 & 0x3ffffff;
+    var g3: u64 = h3 + c;
+    c = g3 >> 26;
+    g3 = g3 & 0x3ffffff;
+    let g4: u64 = (h4 + c) - 0x4000000;
+
+    let mask: u64 = (g4 >> 63) - 1;
+    let nmask: u64 = ~mask;
+    h0 = (h0 & nmask) | (g0 & mask);
+    h1 = (h1 & nmask) | (g1 & mask);
+    h2 = (h2 & nmask) | (g2 & mask);
+    h3 = (h3 & nmask) | (g3 & mask);
+    h4 = (h4 & nmask) | (g4 & mask);
+
+    var w0: u64 = (h0 | (h1 << 26)) & 0xffffffff;
+    var w1: u64 = ((h1 >> 6) | (h2 << 20)) & 0xffffffff;
+    var w2: u64 = ((h2 >> 12) | (h3 << 14)) & 0xffffffff;
+    var w3: u64 = ((h3 >> 18) | (h4 << 8)) & 0xffffffff;
+
+    var t: u64 = w0 + (aead_read_le32(key, 16) as u64);
+    w0 = t & 0xffffffff;
+    c = t >> 32;
+    t = w1 + (aead_read_le32(key, 20) as u64) + c;
+    w1 = t & 0xffffffff;
+    c = t >> 32;
+    t = w2 + (aead_read_le32(key, 24) as u64) + c;
+    w2 = t & 0xffffffff;
+    c = t >> 32;
+    t = w3 + (aead_read_le32(key, 28) as u64) + c;
+    w3 = t & 0xffffffff;
+
+    var out = vec_new<u8>();
+    aead_push_le32(&mut out, w0 as u32);
+    aead_push_le32(&mut out, w1 as u32);
+    aead_push_le32(&mut out, w2 as u32);
+    aead_push_le32(&mut out, w3 as u32);
+    return Result<Vec<u8>, String>::Ok(out);
+}
+
+/// Builds the padded Poly1305 input buffer defined by RFC 8439 §2.8.
+fn chacha20_poly1305_mac_data(aad: &Vec<u8>, ciphertext: &Vec<u8>) -> Vec<u8> {
+    var mac_data = vec_new<u8>();
+    aead_append_bytes(&mut mac_data, aad);
+    aead_pad16(&mut mac_data);
+    aead_append_bytes(&mut mac_data, ciphertext);
+    aead_pad16(&mut mac_data);
+    aead_push_le64(&mut mac_data, aad.len() as u64);
+    aead_push_le64(&mut mac_data, ciphertext.len() as u64);
+    return mac_data;
+}
+
+/// Encrypts `plaintext` with ChaCha20-Poly1305 (RFC 8439 §2.8), returning `ciphertext || tag`.
+pub fn chacha20_poly1305_encrypt(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, plaintext: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20-poly1305 key must be 32 bytes"));
+    }
+    if nonce.len() != 12 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20-poly1305 nonce must be 12 bytes"));
+    }
+
+    let otk_block = chacha20_block(key, 0, nonce);
+    let otk = aead_slice_bytes(&otk_block, 0, 32);
+    let ciphertext = chacha20_xor(key, 1, nonce, plaintext)?;
+    let mac_data = chacha20_poly1305_mac_data(aad, &ciphertext);
+    let tag = poly1305_mac(&otk, &mac_data)?;
+
+    var out = vec_new<u8>();
+    aead_append_bytes(&mut out, &ciphertext);
+    aead_append_bytes(&mut out, &tag);
+    return Result<Vec<u8>, String>::Ok(out);
+}
+
+/// Verifies the Poly1305 tag in constant time and decrypts `ciphertext_and_tag`
+/// using ChaCha20-Poly1305 (RFC 8439 §2.8).
+pub fn chacha20_poly1305_decrypt(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, ciphertext_and_tag: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20-poly1305 key must be 32 bytes"));
+    }
+    if nonce.len() != 12 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20-poly1305 nonce must be 12 bytes"));
+    }
+    let total = ciphertext_and_tag.len();
+    if total < 16 {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20-poly1305 ciphertext too short"));
+    }
+
+    let ct_len = total - 16;
+    let ciphertext = aead_slice_bytes(ciphertext_and_tag, 0, ct_len);
+    let tag = aead_slice_bytes(ciphertext_and_tag, ct_len, total);
+
+    let otk_block = chacha20_block(key, 0, nonce);
+    let otk = aead_slice_bytes(&otk_block, 0, 32);
+    let mac_data = chacha20_poly1305_mac_data(aad, &ciphertext);
+    let expected_tag = poly1305_mac(&otk, &mac_data)?;
+    if !ct_eq_bytes(&expected_tag, &tag) {
+        return Result<Vec<u8>, String>::Err(string_from("chacha20-poly1305 authentication failed"));
+    }
+
+    return chacha20_xor(key, 1, nonce, &ciphertext);
+}
+
+/// Multiplies two elements in GF(2^8) modulo `x^8 + x^4 + x^3 + x + 1` (`0x11b`).
+fn aes_gf_mul(a_in: u32, b_in: u32) -> u32 {
+    var a: u32 = a_in & 0xff;
+    var b: u32 = b_in & 0xff;
+    var p: u32 = 0;
+    var i: i64 = 0;
+    while i < 8 {
+        if (b & 1) != 0 {
+            p = p ^ a;
+        }
+        let hi = a & 0x80;
+        a = (a << 1) & 0xff;
+        if hi != 0 {
+            a = a ^ 0x1b;
+        }
+        b = b >> 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+/// Computes the multiplicative inverse of `a` in GF(2^8) (mapping `0` to `0`).
+fn aes_gf_inv(a: u32) -> u32 {
+    if (a & 0xff) == 0 {
+        return 0;
+    }
+    var base: u32 = a & 0xff;
+    var res: u32 = 1;
+    var exp: u32 = 254;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            res = aes_gf_mul(res, base);
+        }
+        base = aes_gf_mul(base, base);
+        exp = exp >> 1;
+    }
+    return res;
+}
+
+/// Rotates an 8-bit value left by `n` bits.
+fn aes_rotl8(x: u32, n: u32) -> u32 {
+    let v = x & 0xff;
+    return ((v << n) | (v >> (8 - n))) & 0xff;
+}
+
+/// Builds the 256-byte FIPS 197 AES forward S-box.
+fn aes_build_sbox() -> Vec<u8> {
+    var sbox = vec_new<u8>();
+    var x: u32 = 0;
+    while x < 256 {
+        let s = aes_gf_inv(x);
+        let y = s ^ aes_rotl8(s, 1) ^ aes_rotl8(s, 2) ^ aes_rotl8(s, 3) ^ aes_rotl8(s, 4) ^ 0x63;
+        sbox.push((y & 0xff) as u8);
+        x = x + 1;
+    }
+    return sbox;
+}
+
+/// Doubles a byte in GF(2^8) modulo `0x11b`.
+fn aes_xtime(a: u32) -> u32 {
+    let v = a & 0xff;
+    let carry = (v >> 7) & 1;
+    return ((v << 1) ^ (carry * 0x1b)) & 0xff;
+}
+
+/// Expands a 32-byte AES-256 key into 240 bytes of round keys (15 rounds of 16 bytes).
+fn aes256_expand_key(key: &Vec<u8>, sbox: &Vec<u8>) -> Vec<u8> {
+    var rk = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 32 {
+        rk.push(key[i]);
+        i = i + 1;
+    }
+
+    var rcon = vec_new<u8>();
+    rcon.push(0x01);
+    rcon.push(0x02);
+    rcon.push(0x04);
+    rcon.push(0x08);
+    rcon.push(0x10);
+    rcon.push(0x20);
+    rcon.push(0x40);
+
+    var w: i64 = 8;
+    while w < 60 {
+        var t0 = rk[(w - 1) * 4];
+        var t1 = rk[(w - 1) * 4 + 1];
+        var t2 = rk[(w - 1) * 4 + 2];
+        var t3 = rk[(w - 1) * 4 + 3];
+
+        let rem = w % 8;
+        if rem == 0 {
+            let tmp = t0;
+            t0 = sbox[t1 as i64] ^ rcon[(w / 8) - 1];
+            t1 = sbox[t2 as i64];
+            t2 = sbox[t3 as i64];
+            t3 = sbox[tmp as i64];
+        } else if rem == 4 {
+            t0 = sbox[t0 as i64];
+            t1 = sbox[t1 as i64];
+            t2 = sbox[t2 as i64];
+            t3 = sbox[t3 as i64];
+        }
+
+        let base = (w - 8) * 4;
+        let n0 = rk[base] ^ t0;
+        let n1 = rk[base + 1] ^ t1;
+        let n2 = rk[base + 2] ^ t2;
+        let n3 = rk[base + 3] ^ t3;
+        rk.push(n0);
+        rk.push(n1);
+        rk.push(n2);
+        rk.push(n3);
+        w = w + 1;
+    }
+    return rk;
+}
+
+/// Encrypts one 16-byte block using pre-expanded AES-256 round keys and forward S-box.
+fn aes256_encrypt_block_raw(rk: &Vec<u8>, sbox: &Vec<u8>, block: &Vec<u8>) -> Vec<u8> {
+    var s = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 16 {
+        s.push(block[i] ^ rk[i]);
+        i = i + 1;
+    }
+
+    var round: i64 = 1;
+    while round <= 14 {
+        // SubBytes
+        i = 0;
+        while i < 16 {
+            s[i] = sbox[s[i] as i64];
+            i = i + 1;
+        }
+
+        // ShiftRows (column-major layout: row + 4 * col)
+        let tmp1 = s[1];
+        s[1] = s[5];
+        s[5] = s[9];
+        s[9] = s[13];
+        s[13] = tmp1;
+
+        let tmp2 = s[2];
+        let tmp6 = s[6];
+        s[2] = s[10];
+        s[6] = s[14];
+        s[10] = tmp2;
+        s[14] = tmp6;
+
+        let tmp15 = s[15];
+        s[15] = s[11];
+        s[11] = s[7];
+        s[7] = s[3];
+        s[3] = tmp15;
+
+        // MixColumns (omitted on final round)
+        if round < 14 {
+            var col: i64 = 0;
+            while col < 4 {
+                let c = col * 4;
+                let a0 = s[c] as u32;
+                let a1 = s[c + 1] as u32;
+                let a2 = s[c + 2] as u32;
+                let a3 = s[c + 3] as u32;
+                let t = a0 ^ a1 ^ a2 ^ a3;
+                s[c] = (a0 ^ t ^ aes_xtime(a0 ^ a1)) as u8;
+                s[c + 1] = (a1 ^ t ^ aes_xtime(a1 ^ a2)) as u8;
+                s[c + 2] = (a2 ^ t ^ aes_xtime(a2 ^ a3)) as u8;
+                s[c + 3] = (a3 ^ t ^ aes_xtime(a3 ^ a0)) as u8;
+                col = col + 1;
+            }
+        }
+
+        // AddRoundKey
+        let rk_off = round * 16;
+        i = 0;
+        while i < 16 {
+            s[i] = s[i] ^ rk[rk_off + i];
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+
+    return s;
+}
+
+/// Encrypts a single 16-byte `block` with AES-256 (FIPS 197) using a 32-byte `key`.
+pub fn aes256_encrypt_block(key: &Vec<u8>, block: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256 key must be 32 bytes"));
+    }
+    if block.len() != 16 {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256 block must be 16 bytes"));
+    }
+    let sbox = aes_build_sbox();
+    let rk = aes256_expand_key(key, &sbox);
+    return Result<Vec<u8>, String>::Ok(aes256_encrypt_block_raw(&rk, &sbox, block));
+}
+
+/// Multiplies two 16-byte blocks in GF(2^128) using the NIST SP 800-38D polynomial.
+fn ghash_mul(x: &Vec<u8>, y: &Vec<u8>) -> Vec<u8> {
+    var z_hi: u64 = 0;
+    var z_lo: u64 = 0;
+    var v_hi: u64 = aead_read_be64(y, 0);
+    var v_lo: u64 = aead_read_be64(y, 8);
+    let red_hi: u64 = (0xe1 as u64) << 56;
+
+    var i: i64 = 0;
+    while i < 128 {
+        let byte_idx = i / 8;
+        let seven: i64 = 7;
+        let bit_shift = (seven - (i % 8)) as u64;
+        let bit: u64 = ((x[byte_idx] as u64) >> bit_shift) & 1;
+        let mask: u64 = 0 - bit;
+        z_hi = z_hi ^ (v_hi & mask);
+        z_lo = z_lo ^ (v_lo & mask);
+
+        let lsb: u64 = v_lo & 1;
+        v_lo = (v_lo >> 1) | ((v_hi & 1) << 63);
+        v_hi = v_hi >> 1;
+        let rmask: u64 = 0 - lsb;
+        v_hi = v_hi ^ (red_hi & rmask);
+        i = i + 1;
+    }
+
+    var out = vec_new<u8>();
+    aead_push_be64(&mut out, z_hi);
+    aead_push_be64(&mut out, z_lo);
+    return out;
+}
+
+/// Feeds `data` in 16-byte blocks (zero-padding the final block) into GHASH state `y`.
+fn ghash_update(y: &mut Vec<u8>, h: &Vec<u8>, data: &Vec<u8>) {
+    let n = data.len();
+    var off: i64 = 0;
+    while off < n {
+        var j: i64 = 0;
+        while j < 16 && off + j < n {
+            y[j] = y[j] ^ data[off + j];
+            j = j + 1;
+        }
+        var y_cur = vec_new<u8>();
+        j = 0;
+        while j < 16 {
+            y_cur.push(y[j]);
+            j = j + 1;
+        }
+        let next = ghash_mul(&y_cur, h);
+        j = 0;
+        while j < 16 {
+            y[j] = next[j];
+            j = j + 1;
+        }
+        off = off + 16;
+    }
+}
+
+/// Computes GHASH(H, AAD, ciphertext) as specified in NIST SP 800-38D §6.4.
+fn ghash_compute(h: &Vec<u8>, aad: &Vec<u8>, ciphertext: &Vec<u8>) -> Vec<u8> {
+    var y = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 16 {
+        y.push(0);
+        i = i + 1;
+    }
+    ghash_update(&mut y, h, aad);
+    ghash_update(&mut y, h, ciphertext);
+
+    var len_block = vec_new<u8>();
+    aead_push_be64(&mut len_block, (aad.len() as u64) * 8);
+    aead_push_be64(&mut len_block, (ciphertext.len() as u64) * 8);
+    i = 0;
+    while i < 16 {
+        y[i] = y[i] ^ len_block[i];
+        i = i + 1;
+    }
+    return ghash_mul(&y, h);
+}
+
+/// Increments the rightmost 32 bits of a 16-byte counter block in big-endian order.
+fn gcm_inc32(ctr: &mut Vec<u8>) {
+    var i: i64 = 15;
+    var carry: u32 = 1;
+    while i >= 12 && carry != 0 {
+        let sum = (ctr[i] as u32) + carry;
+        ctr[i] = (sum & 0xff) as u8;
+        carry = sum >> 8;
+        i = i - 1;
+    }
+}
+
+/// Applies AES-256-GCTR to `input` starting from counter block `icb`.
+fn aes256_gctr(rk: &Vec<u8>, sbox: &Vec<u8>, icb: &Vec<u8>, input: &Vec<u8>) -> Vec<u8> {
+    var ctr = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 16 {
+        ctr.push(icb[i]);
+        i = i + 1;
+    }
+
+    var out = vec_new<u8>();
+    let n = input.len();
+    var off: i64 = 0;
+    while off < n {
+        let ks = aes256_encrypt_block_raw(rk, sbox, &ctr);
+        var j: i64 = 0;
+        while j < 16 && off + j < n {
+            out.push(input[off + j] ^ ks[j]);
+            j = j + 1;
+        }
+        gcm_inc32(&mut ctr);
+        off = off + 16;
+    }
+    return out;
+}
+
+/// Builds the 16-byte initial counter block `J0` from a 12-byte GCM nonce.
+fn gcm_make_j0(nonce: &Vec<u8>) -> Vec<u8> {
+    var j0 = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 12 {
+        j0.push(nonce[i]);
+        i = i + 1;
+    }
+    j0.push(0);
+    j0.push(0);
+    j0.push(0);
+    j0.push(1);
+    return j0;
+}
+
+/// Computes a 16-byte AES-256-GCM authentication tag for `aad` and `ciphertext`.
+fn gcm_compute_tag(rk: &Vec<u8>, sbox: &Vec<u8>, j0: &Vec<u8>, aad: &Vec<u8>, ciphertext: &Vec<u8>) -> Vec<u8> {
+    var zero = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 16 {
+        zero.push(0);
+        i = i + 1;
+    }
+    let h = aes256_encrypt_block_raw(rk, sbox, &zero);
+    let s = ghash_compute(&h, aad, ciphertext);
+    let mask = aes256_encrypt_block_raw(rk, sbox, j0);
+    var tag = vec_new<u8>();
+    i = 0;
+    while i < 16 {
+        tag.push(s[i] ^ mask[i]);
+        i = i + 1;
+    }
+    return tag;
+}
+
+/// Encrypts `plaintext` with AES-256-GCM (NIST SP 800-38D) using a 32-byte `key`
+/// and 12-byte `nonce`, returning `ciphertext || tag`.
+pub fn aes256_gcm_encrypt(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, plaintext: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256-gcm key must be 32 bytes"));
+    }
+    if nonce.len() != 12 {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256-gcm nonce must be 12 bytes"));
+    }
+
+    let sbox = aes_build_sbox();
+    let rk = aes256_expand_key(key, &sbox);
+    let j0 = gcm_make_j0(nonce);
+    var icb = aead_slice_bytes(&j0, 0, 16);
+    gcm_inc32(&mut icb);
+
+    let ciphertext = aes256_gctr(&rk, &sbox, &icb, plaintext);
+    let tag = gcm_compute_tag(&rk, &sbox, &j0, aad, &ciphertext);
+
+    var out = vec_new<u8>();
+    aead_append_bytes(&mut out, &ciphertext);
+    aead_append_bytes(&mut out, &tag);
+    return Result<Vec<u8>, String>::Ok(out);
+}
+
+/// Verifies the GCM tag in constant time and decrypts `ciphertext_and_tag`
+/// using AES-256-GCM (NIST SP 800-38D).
+pub fn aes256_gcm_decrypt(key: &Vec<u8>, nonce: &Vec<u8>, aad: &Vec<u8>, ciphertext_and_tag: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if key.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256-gcm key must be 32 bytes"));
+    }
+    if nonce.len() != 12 {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256-gcm nonce must be 12 bytes"));
+    }
+    let total = ciphertext_and_tag.len();
+    if total < 16 {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256-gcm ciphertext too short"));
+    }
+
+    let ct_len = total - 16;
+    let ciphertext = aead_slice_bytes(ciphertext_and_tag, 0, ct_len);
+    let tag = aead_slice_bytes(ciphertext_and_tag, ct_len, total);
+
+    let sbox = aes_build_sbox();
+    let rk = aes256_expand_key(key, &sbox);
+    let j0 = gcm_make_j0(nonce);
+    let expected_tag = gcm_compute_tag(&rk, &sbox, &j0, aad, &ciphertext);
+    if !ct_eq_bytes(&expected_tag, &tag) {
+        return Result<Vec<u8>, String>::Err(string_from("aes-256-gcm authentication failed"));
+    }
+
+    var icb = aead_slice_bytes(&j0, 0, 16);
+    gcm_inc32(&mut icb);
+    let plaintext = aes256_gctr(&rk, &sbox, &icb, &ciphertext);
+    return Result<Vec<u8>, String>::Ok(plaintext);
+}

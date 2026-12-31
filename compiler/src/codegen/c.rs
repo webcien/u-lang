@@ -29,6 +29,7 @@ pub struct CGenerator<'a> {
     uses_net: bool,
     uses_fs_os: bool,
     uses_crypto_rand: bool,
+    uses_sync: bool,
     uses_gui: bool,
     uses_gui_state: bool,
     pre_stmts: Vec<String>,
@@ -71,6 +72,7 @@ impl<'a> CGenerator<'a> {
             uses_net: false,
             uses_fs_os: false,
             uses_crypto_rand: false,
+            uses_sync: false,
             uses_gui: false,
             uses_gui_state: false,
             pre_stmts: Vec::new(),
@@ -109,6 +111,7 @@ impl<'a> CGenerator<'a> {
         self.uses_net = program_uses_net(program);
         self.uses_fs_os = program_uses_fs_os(program);
         self.uses_crypto_rand = program_uses_crypto_rand(program);
+        self.uses_sync = program_uses_sync(program);
         self.uses_gui = program
             .declarations
             .iter()
@@ -1864,6 +1867,709 @@ static inline U_MAYBE_UNUSED void u_time_sleep_ms(int64_t ms) {
     nanosleep(&ts, NULL);
 }
 #endif
+
+"#,
+            );
+        }
+        if self.uses_sync {
+            self.out.push_str(
+                r#"/* Portable user-facing concurrency primitives: Mutex, RwLock, ChannelI64, ChannelString, AtomicI64 */
+static inline U_MAYBE_UNUSED int64_t u_sync_ptr_to_handle(void* p) {
+    return (int64_t)(intptr_t)p;
+}
+static inline U_MAYBE_UNUSED void* u_sync_handle_to_ptr(int64_t h) {
+    if (h == 0) return NULL;
+    return (void*)(intptr_t)h;
+}
+
+#if defined(__wasi__)
+/* Single-threaded WASI stubs (no OS threads or blocking waits) */
+typedef struct { bool locked; } u_sync_mutex_t;
+typedef struct { int32_t state; } u_sync_rwlock_t;
+typedef struct { int dummy; } u_sync_lock_t;
+typedef struct { int dummy; } u_sync_cond_t;
+typedef struct { int64_t value; } u_sync_atomic_i64_t;
+
+static inline U_MAYBE_UNUSED void u_sync_lock_init(u_sync_lock_t* l) { (void)l; }
+static inline U_MAYBE_UNUSED void u_sync_lock_destroy(u_sync_lock_t* l) { (void)l; }
+static inline U_MAYBE_UNUSED void u_sync_lock_acquire(u_sync_lock_t* l) { (void)l; }
+static inline U_MAYBE_UNUSED void u_sync_lock_release(u_sync_lock_t* l) { (void)l; }
+static inline U_MAYBE_UNUSED void u_sync_cond_init(u_sync_cond_t* c) { (void)c; }
+static inline U_MAYBE_UNUSED void u_sync_cond_destroy(u_sync_cond_t* c) { (void)c; }
+static inline U_MAYBE_UNUSED void u_sync_cond_wait(u_sync_cond_t* c, u_sync_lock_t* l) { (void)c; (void)l; }
+static inline U_MAYBE_UNUSED void u_sync_cond_signal(u_sync_cond_t* c) { (void)c; }
+static inline U_MAYBE_UNUSED void u_sync_cond_broadcast(u_sync_cond_t* c) { (void)c; }
+
+static inline U_MAYBE_UNUSED int64_t u_sync_mutex_new(void) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_alloc(sizeof(u_sync_mutex_t));
+    m->locked = false;
+    return u_sync_ptr_to_handle(m);
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_lock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) m->locked = true;
+}
+static inline U_MAYBE_UNUSED bool u_sync_mutex_try_lock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (!m || m->locked) return false;
+    m->locked = true;
+    return true;
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_unlock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) m->locked = false;
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_destroy(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) u_dealloc(m);
+}
+
+static inline U_MAYBE_UNUSED int64_t u_sync_rwlock_new(void) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_alloc(sizeof(u_sync_rwlock_t));
+    rw->state = 0;
+    return u_sync_ptr_to_handle(rw);
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_read_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw && rw->state >= 0) rw->state++;
+}
+static inline U_MAYBE_UNUSED bool u_sync_rwlock_try_read_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (!rw || rw->state < 0) return false;
+    rw->state++;
+    return true;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_read_unlock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw && rw->state > 0) rw->state--;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_write_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw && rw->state == 0) rw->state = -1;
+}
+static inline U_MAYBE_UNUSED bool u_sync_rwlock_try_write_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (!rw || rw->state != 0) return false;
+    rw->state = -1;
+    return true;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_write_unlock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw && rw->state < 0) rw->state = 0;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_destroy(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) u_dealloc(rw);
+}
+
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_new(int64_t initial) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_alloc(sizeof(u_sync_atomic_i64_t));
+    a->value = initial;
+    return u_sync_ptr_to_handle(a);
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_load(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    return a ? a->value : 0;
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_store(int64_t h, int64_t val) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (a) a->value = val;
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_fetch_add(int64_t h, int64_t delta) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return 0;
+    int64_t prev = a->value;
+    a->value = u_wrap_add_i64(prev, delta);
+    return prev;
+}
+static inline U_MAYBE_UNUSED bool u_sync_atomic_i64_compare_exchange(int64_t h, int64_t expected, int64_t desired) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a || a->value != expected) return false;
+    a->value = desired;
+    return true;
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_destroy(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (a) u_dealloc(a);
+}
+
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+typedef struct { SRWLOCK lock; } u_sync_mutex_t;
+typedef struct { SRWLOCK lock; } u_sync_rwlock_t;
+typedef struct { SRWLOCK lock; } u_sync_lock_t;
+typedef struct { CONDITION_VARIABLE cv; } u_sync_cond_t;
+typedef struct { volatile LONG64 value; } u_sync_atomic_i64_t;
+
+static inline U_MAYBE_UNUSED void u_sync_lock_init(u_sync_lock_t* l) { InitializeSRWLock(&l->lock); }
+static inline U_MAYBE_UNUSED void u_sync_lock_destroy(u_sync_lock_t* l) { (void)l; }
+static inline U_MAYBE_UNUSED void u_sync_lock_acquire(u_sync_lock_t* l) { AcquireSRWLockExclusive(&l->lock); }
+static inline U_MAYBE_UNUSED void u_sync_lock_release(u_sync_lock_t* l) { ReleaseSRWLockExclusive(&l->lock); }
+static inline U_MAYBE_UNUSED void u_sync_cond_init(u_sync_cond_t* c) { InitializeConditionVariable(&c->cv); }
+static inline U_MAYBE_UNUSED void u_sync_cond_destroy(u_sync_cond_t* c) { (void)c; }
+static inline U_MAYBE_UNUSED void u_sync_cond_wait(u_sync_cond_t* c, u_sync_lock_t* l) {
+    (void)SleepConditionVariableSRW(&c->cv, &l->lock, INFINITE, 0);
+}
+static inline U_MAYBE_UNUSED void u_sync_cond_signal(u_sync_cond_t* c) { WakeConditionVariable(&c->cv); }
+static inline U_MAYBE_UNUSED void u_sync_cond_broadcast(u_sync_cond_t* c) { WakeAllConditionVariable(&c->cv); }
+
+static inline U_MAYBE_UNUSED int64_t u_sync_mutex_new(void) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_alloc(sizeof(u_sync_mutex_t));
+    InitializeSRWLock(&m->lock);
+    return u_sync_ptr_to_handle(m);
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_lock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) AcquireSRWLockExclusive(&m->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_mutex_try_lock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    return m ? (TryAcquireSRWLockExclusive(&m->lock) != 0) : false;
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_unlock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) ReleaseSRWLockExclusive(&m->lock);
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_destroy(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) u_dealloc(m);
+}
+
+static inline U_MAYBE_UNUSED int64_t u_sync_rwlock_new(void) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_alloc(sizeof(u_sync_rwlock_t));
+    InitializeSRWLock(&rw->lock);
+    return u_sync_ptr_to_handle(rw);
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_read_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) AcquireSRWLockShared(&rw->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_rwlock_try_read_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    return rw ? (TryAcquireSRWLockShared(&rw->lock) != 0) : false;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_read_unlock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) ReleaseSRWLockShared(&rw->lock);
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_write_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) AcquireSRWLockExclusive(&rw->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_rwlock_try_write_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    return rw ? (TryAcquireSRWLockExclusive(&rw->lock) != 0) : false;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_write_unlock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) ReleaseSRWLockExclusive(&rw->lock);
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_destroy(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) u_dealloc(rw);
+}
+
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_new(int64_t initial) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_alloc(sizeof(u_sync_atomic_i64_t));
+    a->value = (LONG64)initial;
+    return u_sync_ptr_to_handle(a);
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_load(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    return a ? (int64_t)InterlockedCompareExchange64(&a->value, 0, 0) : 0;
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_store(int64_t h, int64_t val) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (a) (void)InterlockedExchange64(&a->value, (LONG64)val);
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_fetch_add(int64_t h, int64_t delta) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    return a ? (int64_t)InterlockedExchangeAdd64(&a->value, (LONG64)delta) : 0;
+}
+static inline U_MAYBE_UNUSED bool u_sync_atomic_i64_compare_exchange(int64_t h, int64_t expected, int64_t desired) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return false;
+    return InterlockedCompareExchange64(&a->value, (LONG64)desired, (LONG64)expected) == (LONG64)expected;
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_destroy(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (a) u_dealloc(a);
+}
+
+#else
+#include <pthread.h>
+
+typedef struct { pthread_mutex_t lock; } u_sync_mutex_t;
+typedef struct { pthread_rwlock_t lock; } u_sync_rwlock_t;
+typedef struct { pthread_mutex_t lock; } u_sync_lock_t;
+typedef struct { pthread_cond_t cv; } u_sync_cond_t;
+#if defined(__GNUC__) || defined(__clang__)
+typedef struct { int64_t value; } u_sync_atomic_i64_t;
+#else
+typedef struct { pthread_mutex_t lock; int64_t value; } u_sync_atomic_i64_t;
+#endif
+
+static inline U_MAYBE_UNUSED void u_sync_lock_init(u_sync_lock_t* l) { pthread_mutex_init(&l->lock, NULL); }
+static inline U_MAYBE_UNUSED void u_sync_lock_destroy(u_sync_lock_t* l) { pthread_mutex_destroy(&l->lock); }
+static inline U_MAYBE_UNUSED void u_sync_lock_acquire(u_sync_lock_t* l) { pthread_mutex_lock(&l->lock); }
+static inline U_MAYBE_UNUSED void u_sync_lock_release(u_sync_lock_t* l) { pthread_mutex_unlock(&l->lock); }
+static inline U_MAYBE_UNUSED void u_sync_cond_init(u_sync_cond_t* c) { pthread_cond_init(&c->cv, NULL); }
+static inline U_MAYBE_UNUSED void u_sync_cond_destroy(u_sync_cond_t* c) { pthread_cond_destroy(&c->cv); }
+static inline U_MAYBE_UNUSED void u_sync_cond_wait(u_sync_cond_t* c, u_sync_lock_t* l) {
+    pthread_cond_wait(&c->cv, &l->lock);
+}
+static inline U_MAYBE_UNUSED void u_sync_cond_signal(u_sync_cond_t* c) { pthread_cond_signal(&c->cv); }
+static inline U_MAYBE_UNUSED void u_sync_cond_broadcast(u_sync_cond_t* c) { pthread_cond_broadcast(&c->cv); }
+
+static inline U_MAYBE_UNUSED int64_t u_sync_mutex_new(void) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_alloc(sizeof(u_sync_mutex_t));
+    if (pthread_mutex_init(&m->lock, NULL) != 0) {
+        u_dealloc(m);
+        return 0;
+    }
+    return u_sync_ptr_to_handle(m);
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_lock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) pthread_mutex_lock(&m->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_mutex_try_lock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    return m ? (pthread_mutex_trylock(&m->lock) == 0) : false;
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_unlock(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (m) pthread_mutex_unlock(&m->lock);
+}
+static inline U_MAYBE_UNUSED void u_sync_mutex_destroy(int64_t h) {
+    u_sync_mutex_t* m = (u_sync_mutex_t*)u_sync_handle_to_ptr(h);
+    if (!m) return;
+    pthread_mutex_destroy(&m->lock);
+    u_dealloc(m);
+}
+
+static inline U_MAYBE_UNUSED int64_t u_sync_rwlock_new(void) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_alloc(sizeof(u_sync_rwlock_t));
+    if (pthread_rwlock_init(&rw->lock, NULL) != 0) {
+        u_dealloc(rw);
+        return 0;
+    }
+    return u_sync_ptr_to_handle(rw);
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_read_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) pthread_rwlock_rdlock(&rw->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_rwlock_try_read_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    return rw ? (pthread_rwlock_tryrdlock(&rw->lock) == 0) : false;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_read_unlock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) pthread_rwlock_unlock(&rw->lock);
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_write_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) pthread_rwlock_wrlock(&rw->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_rwlock_try_write_lock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    return rw ? (pthread_rwlock_trywrlock(&rw->lock) == 0) : false;
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_write_unlock(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (rw) pthread_rwlock_unlock(&rw->lock);
+}
+static inline U_MAYBE_UNUSED void u_sync_rwlock_destroy(int64_t h) {
+    u_sync_rwlock_t* rw = (u_sync_rwlock_t*)u_sync_handle_to_ptr(h);
+    if (!rw) return;
+    pthread_rwlock_destroy(&rw->lock);
+    u_dealloc(rw);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_new(int64_t initial) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_alloc(sizeof(u_sync_atomic_i64_t));
+    a->value = initial;
+    return u_sync_ptr_to_handle(a);
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_load(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    return a ? __atomic_load_n(&a->value, __ATOMIC_SEQ_CST) : 0;
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_store(int64_t h, int64_t val) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (a) __atomic_store_n(&a->value, val, __ATOMIC_SEQ_CST);
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_fetch_add(int64_t h, int64_t delta) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    return a ? __atomic_fetch_add(&a->value, delta, __ATOMIC_SEQ_CST) : 0;
+}
+static inline U_MAYBE_UNUSED bool u_sync_atomic_i64_compare_exchange(int64_t h, int64_t expected, int64_t desired) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return false;
+    int64_t exp = expected;
+    return __atomic_compare_exchange_n(&a->value, &exp, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_destroy(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (a) u_dealloc(a);
+}
+#else
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_new(int64_t initial) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_alloc(sizeof(u_sync_atomic_i64_t));
+    if (pthread_mutex_init(&a->lock, NULL) != 0) {
+        u_dealloc(a);
+        return 0;
+    }
+    a->value = initial;
+    return u_sync_ptr_to_handle(a);
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_load(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return 0;
+    pthread_mutex_lock(&a->lock);
+    int64_t v = a->value;
+    pthread_mutex_unlock(&a->lock);
+    return v;
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_store(int64_t h, int64_t val) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return;
+    pthread_mutex_lock(&a->lock);
+    a->value = val;
+    pthread_mutex_unlock(&a->lock);
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_atomic_i64_fetch_add(int64_t h, int64_t delta) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return 0;
+    pthread_mutex_lock(&a->lock);
+    int64_t prev = a->value;
+    a->value = u_wrap_add_i64(prev, delta);
+    pthread_mutex_unlock(&a->lock);
+    return prev;
+}
+static inline U_MAYBE_UNUSED bool u_sync_atomic_i64_compare_exchange(int64_t h, int64_t expected, int64_t desired) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return false;
+    pthread_mutex_lock(&a->lock);
+    bool ok = (a->value == expected);
+    if (ok) a->value = desired;
+    pthread_mutex_unlock(&a->lock);
+    return ok;
+}
+static inline U_MAYBE_UNUSED void u_sync_atomic_i64_destroy(int64_t h) {
+    u_sync_atomic_i64_t* a = (u_sync_atomic_i64_t*)u_sync_handle_to_ptr(h);
+    if (!a) return;
+    pthread_mutex_destroy(&a->lock);
+    u_dealloc(a);
+}
+#endif
+#endif
+
+/* Bounded FIFO MPMC channel for i64 */
+typedef struct {
+    u_sync_lock_t lock;
+    u_sync_cond_t not_empty;
+    u_sync_cond_t not_full;
+    int64_t* buf;
+    size_t cap;
+    size_t head;
+    size_t tail;
+    size_t count;
+    bool closed;
+} u_sync_chan_i64_t;
+
+static inline U_MAYBE_UNUSED int64_t u_sync_chan_i64_new(int64_t capacity) {
+    if (capacity <= 0) return 0;
+    size_t cap = (size_t)capacity;
+    if (cap > (size_t)-1 / sizeof(int64_t)) return 0;
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_alloc(sizeof(u_sync_chan_i64_t));
+    ch->buf = (int64_t*)u_alloc(cap * sizeof(int64_t));
+    ch->cap = cap;
+    ch->head = 0;
+    ch->tail = 0;
+    ch->count = 0;
+    ch->closed = false;
+    u_sync_lock_init(&ch->lock);
+    u_sync_cond_init(&ch->not_empty);
+    u_sync_cond_init(&ch->not_full);
+    return u_sync_ptr_to_handle(ch);
+}
+static inline U_MAYBE_UNUSED bool u_sync_chan_i64_send(int64_t h, int64_t value) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return false;
+    u_sync_lock_acquire(&ch->lock);
+#if defined(__wasi__)
+    if (ch->closed || ch->count == ch->cap) {
+        u_sync_lock_release(&ch->lock);
+        return false;
+    }
+#else
+    while (!ch->closed && ch->count == ch->cap) {
+        u_sync_cond_wait(&ch->not_full, &ch->lock);
+    }
+    if (ch->closed) {
+        u_sync_lock_release(&ch->lock);
+        return false;
+    }
+#endif
+    ch->buf[ch->tail] = value;
+    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->count++;
+    u_sync_cond_signal(&ch->not_empty);
+    u_sync_lock_release(&ch->lock);
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_sync_chan_i64_try_send(int64_t h, int64_t value) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return false;
+    u_sync_lock_acquire(&ch->lock);
+    if (ch->closed || ch->count == ch->cap) {
+        u_sync_lock_release(&ch->lock);
+        return false;
+    }
+    ch->buf[ch->tail] = value;
+    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->count++;
+    u_sync_cond_signal(&ch->not_empty);
+    u_sync_lock_release(&ch->lock);
+    return true;
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_chan_i64_recv(int64_t h) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) { u__io_last_ok = false; return 0; }
+    u_sync_lock_acquire(&ch->lock);
+#if !defined(__wasi__)
+    while (ch->count == 0 && !ch->closed) {
+        u_sync_cond_wait(&ch->not_empty, &ch->lock);
+    }
+#endif
+    if (ch->count == 0) {
+        u_sync_lock_release(&ch->lock);
+        u__io_last_ok = false;
+        return 0;
+    }
+    int64_t val = ch->buf[ch->head];
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->count--;
+    u_sync_cond_signal(&ch->not_full);
+    u_sync_lock_release(&ch->lock);
+    u__io_last_ok = true;
+    return val;
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_chan_i64_try_recv(int64_t h) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) { u__io_last_ok = false; return 0; }
+    u_sync_lock_acquire(&ch->lock);
+    if (ch->count == 0) {
+        u_sync_lock_release(&ch->lock);
+        u__io_last_ok = false;
+        return 0;
+    }
+    int64_t val = ch->buf[ch->head];
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->count--;
+    u_sync_cond_signal(&ch->not_full);
+    u_sync_lock_release(&ch->lock);
+    u__io_last_ok = true;
+    return val;
+}
+static inline U_MAYBE_UNUSED void u_sync_chan_i64_close(int64_t h) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return;
+    u_sync_lock_acquire(&ch->lock);
+    ch->closed = true;
+    u_sync_cond_broadcast(&ch->not_empty);
+    u_sync_cond_broadcast(&ch->not_full);
+    u_sync_lock_release(&ch->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_chan_i64_is_closed(int64_t h) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return true;
+    u_sync_lock_acquire(&ch->lock);
+    bool closed = ch->closed;
+    u_sync_lock_release(&ch->lock);
+    return closed;
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_chan_i64_len(int64_t h) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return 0;
+    u_sync_lock_acquire(&ch->lock);
+    int64_t n = (int64_t)ch->count;
+    u_sync_lock_release(&ch->lock);
+    return n;
+}
+static inline U_MAYBE_UNUSED void u_sync_chan_i64_destroy(int64_t h) {
+    u_sync_chan_i64_t* ch = (u_sync_chan_i64_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return;
+    u_sync_cond_destroy(&ch->not_empty);
+    u_sync_cond_destroy(&ch->not_full);
+    u_sync_lock_destroy(&ch->lock);
+    u_dealloc(ch->buf);
+    u_dealloc(ch);
+}
+
+/* Bounded FIFO MPMC channel for owned Strings */
+typedef struct {
+    u_sync_lock_t lock;
+    u_sync_cond_t not_empty;
+    u_sync_cond_t not_full;
+    u_string_t* buf;
+    size_t cap;
+    size_t head;
+    size_t tail;
+    size_t count;
+    bool closed;
+} u_sync_chan_str_t;
+
+static inline U_MAYBE_UNUSED int64_t u_sync_chan_str_new(int64_t capacity) {
+    if (capacity <= 0) return 0;
+    size_t cap = (size_t)capacity;
+    if (cap > (size_t)-1 / sizeof(u_string_t)) return 0;
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_alloc(sizeof(u_sync_chan_str_t));
+    ch->buf = (u_string_t*)u_alloc(cap * sizeof(u_string_t));
+    memset(ch->buf, 0, cap * sizeof(u_string_t));
+    ch->cap = cap;
+    ch->head = 0;
+    ch->tail = 0;
+    ch->count = 0;
+    ch->closed = false;
+    u_sync_lock_init(&ch->lock);
+    u_sync_cond_init(&ch->not_empty);
+    u_sync_cond_init(&ch->not_full);
+    return u_sync_ptr_to_handle(ch);
+}
+static inline U_MAYBE_UNUSED bool u_sync_chan_str_send(int64_t h, const u_string_t* value) {
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return false;
+    u_string_t copy = u_string_clone(value);
+    u_sync_lock_acquire(&ch->lock);
+#if defined(__wasi__)
+    if (ch->closed || ch->count == ch->cap) {
+        u_sync_lock_release(&ch->lock);
+        u_string_drop(&copy);
+        return false;
+    }
+#else
+    while (!ch->closed && ch->count == ch->cap) {
+        u_sync_cond_wait(&ch->not_full, &ch->lock);
+    }
+    if (ch->closed) {
+        u_sync_lock_release(&ch->lock);
+        u_string_drop(&copy);
+        return false;
+    }
+#endif
+    ch->buf[ch->tail] = copy;
+    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->count++;
+    u_sync_cond_signal(&ch->not_empty);
+    u_sync_lock_release(&ch->lock);
+    return true;
+}
+static inline U_MAYBE_UNUSED bool u_sync_chan_str_try_send(int64_t h, const u_string_t* value) {
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return false;
+    u_sync_lock_acquire(&ch->lock);
+    if (ch->closed || ch->count == ch->cap) {
+        u_sync_lock_release(&ch->lock);
+        return false;
+    }
+    ch->buf[ch->tail] = u_string_clone(value);
+    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->count++;
+    u_sync_cond_signal(&ch->not_empty);
+    u_sync_lock_release(&ch->lock);
+    return true;
+}
+static inline U_MAYBE_UNUSED u_string_t u_sync_chan_str_recv(int64_t h) {
+    u_string_t empty = { NULL, 0 };
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) { u__io_last_ok = false; return empty; }
+    u_sync_lock_acquire(&ch->lock);
+#if !defined(__wasi__)
+    while (ch->count == 0 && !ch->closed) {
+        u_sync_cond_wait(&ch->not_empty, &ch->lock);
+    }
+#endif
+    if (ch->count == 0) {
+        u_sync_lock_release(&ch->lock);
+        u__io_last_ok = false;
+        return empty;
+    }
+    u_string_t val = ch->buf[ch->head];
+    ch->buf[ch->head].data = NULL;
+    ch->buf[ch->head].len = 0;
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->count--;
+    u_sync_cond_signal(&ch->not_full);
+    u_sync_lock_release(&ch->lock);
+    u__io_last_ok = true;
+    return val;
+}
+static inline U_MAYBE_UNUSED u_string_t u_sync_chan_str_try_recv(int64_t h) {
+    u_string_t empty = { NULL, 0 };
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) { u__io_last_ok = false; return empty; }
+    u_sync_lock_acquire(&ch->lock);
+    if (ch->count == 0) {
+        u_sync_lock_release(&ch->lock);
+        u__io_last_ok = false;
+        return empty;
+    }
+    u_string_t val = ch->buf[ch->head];
+    ch->buf[ch->head].data = NULL;
+    ch->buf[ch->head].len = 0;
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->count--;
+    u_sync_cond_signal(&ch->not_full);
+    u_sync_lock_release(&ch->lock);
+    u__io_last_ok = true;
+    return val;
+}
+static inline U_MAYBE_UNUSED void u_sync_chan_str_close(int64_t h) {
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return;
+    u_sync_lock_acquire(&ch->lock);
+    ch->closed = true;
+    u_sync_cond_broadcast(&ch->not_empty);
+    u_sync_cond_broadcast(&ch->not_full);
+    u_sync_lock_release(&ch->lock);
+}
+static inline U_MAYBE_UNUSED bool u_sync_chan_str_is_closed(int64_t h) {
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return true;
+    u_sync_lock_acquire(&ch->lock);
+    bool closed = ch->closed;
+    u_sync_lock_release(&ch->lock);
+    return closed;
+}
+static inline U_MAYBE_UNUSED int64_t u_sync_chan_str_len(int64_t h) {
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return 0;
+    u_sync_lock_acquire(&ch->lock);
+    int64_t n = (int64_t)ch->count;
+    u_sync_lock_release(&ch->lock);
+    return n;
+}
+static inline U_MAYBE_UNUSED void u_sync_chan_str_destroy(int64_t h) {
+    u_sync_chan_str_t* ch = (u_sync_chan_str_t*)u_sync_handle_to_ptr(h);
+    if (!ch) return;
+    for (size_t i = 0; i < ch->count; i++) {
+        size_t idx = (ch->head + i) % ch->cap;
+        u_string_drop(&ch->buf[idx]);
+    }
+    u_sync_cond_destroy(&ch->not_empty);
+    u_sync_cond_destroy(&ch->not_full);
+    u_sync_lock_destroy(&ch->lock);
+    u_dealloc(ch->buf);
+    u_dealloc(ch);
+}
 
 "#,
             );
@@ -8555,6 +9261,139 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 )
             }
             "net_tcp_close" => format!("u_net_tcp_close((int64_t)({}))", self.emit_expr(&args[0])),
+            "sync_mutex_new" => "u_sync_mutex_new()".to_string(),
+            "sync_mutex_lock" => format!("u_sync_mutex_lock((int64_t)({}))", self.emit_expr(&args[0])),
+            "sync_mutex_try_lock" => {
+                format!("u_sync_mutex_try_lock((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_mutex_unlock" => {
+                format!("u_sync_mutex_unlock((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_mutex_destroy" => {
+                format!("u_sync_mutex_destroy((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_rwlock_new" => "u_sync_rwlock_new()".to_string(),
+            "sync_rwlock_read_lock" => {
+                format!("u_sync_rwlock_read_lock((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_rwlock_try_read_lock" => format!(
+                "u_sync_rwlock_try_read_lock((int64_t)({}))",
+                self.emit_expr(&args[0])
+            ),
+            "sync_rwlock_read_unlock" => {
+                format!("u_sync_rwlock_read_unlock((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_rwlock_write_lock" => {
+                format!("u_sync_rwlock_write_lock((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_rwlock_try_write_lock" => format!(
+                "u_sync_rwlock_try_write_lock((int64_t)({}))",
+                self.emit_expr(&args[0])
+            ),
+            "sync_rwlock_write_unlock" => format!(
+                "u_sync_rwlock_write_unlock((int64_t)({}))",
+                self.emit_expr(&args[0])
+            ),
+            "sync_rwlock_destroy" => {
+                format!("u_sync_rwlock_destroy((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_i64_new" => {
+                format!("u_sync_chan_i64_new((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_i64_send" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_sync_chan_i64_send((int64_t)({}), (int64_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
+            "sync_chan_i64_try_send" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_sync_chan_i64_try_send((int64_t)({}), (int64_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
+            "sync_chan_i64_recv" => {
+                format!("u_sync_chan_i64_recv((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_i64_try_recv" => {
+                format!("u_sync_chan_i64_try_recv((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_i64_close" => {
+                format!("u_sync_chan_i64_close((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_i64_is_closed" => {
+                format!("u_sync_chan_i64_is_closed((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_i64_len" => {
+                format!("u_sync_chan_i64_len((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_i64_destroy" => {
+                format!("u_sync_chan_i64_destroy((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_str_new" => {
+                format!("u_sync_chan_str_new((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_str_send" => {
+                let ordered = self.emit_args_ordered(args);
+                format!("u_sync_chan_str_send((int64_t)({}), {})", ordered[0], ordered[1])
+            }
+            "sync_chan_str_try_send" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_sync_chan_str_try_send((int64_t)({}), {})",
+                    ordered[0], ordered[1]
+                )
+            }
+            "sync_chan_str_recv" => {
+                format!("u_sync_chan_str_recv((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_str_try_recv" => {
+                format!("u_sync_chan_str_try_recv((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_str_close" => {
+                format!("u_sync_chan_str_close((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_str_is_closed" => {
+                format!("u_sync_chan_str_is_closed((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_str_len" => {
+                format!("u_sync_chan_str_len((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_chan_str_destroy" => {
+                format!("u_sync_chan_str_destroy((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_atomic_i64_new" => {
+                format!("u_sync_atomic_i64_new((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_atomic_i64_load" => {
+                format!("u_sync_atomic_i64_load((int64_t)({}))", self.emit_expr(&args[0]))
+            }
+            "sync_atomic_i64_store" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_sync_atomic_i64_store((int64_t)({}), (int64_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
+            "sync_atomic_i64_fetch_add" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_sync_atomic_i64_fetch_add((int64_t)({}), (int64_t)({}))",
+                    ordered[0], ordered[1]
+                )
+            }
+            "sync_atomic_i64_compare_exchange" => {
+                let ordered = self.emit_args_ordered(args);
+                format!(
+                    "u_sync_atomic_i64_compare_exchange((int64_t)({}), (int64_t)({}), (int64_t)({}))",
+                    ordered[0], ordered[1], ordered[2]
+                )
+            }
+            "sync_atomic_i64_destroy" => {
+                format!("u_sync_atomic_i64_destroy((int64_t)({}))", self.emit_expr(&args[0]))
+            }
             "vec_new" => {
                 let inner_ty = match self.type_info.expr_types.get(&call_id) {
                     Some(Type::Vec(inner)) => (**inner).clone(),
@@ -9378,6 +10217,17 @@ fn program_uses_crypto_rand(program: &Program) -> bool {
         callee == "crypto_random_bytes_raw"
     }
     program_uses_callee(program, is_crypto_rand_callee)
+}
+
+pub fn program_uses_sync(program: &Program) -> bool {
+    fn is_sync_callee(callee: &str) -> bool {
+        callee.starts_with("sync_mutex_")
+            || callee.starts_with("sync_rwlock_")
+            || callee.starts_with("sync_chan_i64_")
+            || callee.starts_with("sync_chan_str_")
+            || callee.starts_with("sync_atomic_i64_")
+    }
+    program_uses_callee(program, is_sync_callee)
 }
 
 fn program_uses_callee(program: &Program, pred: fn(&str) -> bool) -> bool {
@@ -11841,5 +12691,176 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
         assert_eq!(stdout, "10\nkeep\n");
+    }
+
+    #[test]
+    fn test_codegen_sync_primitives_c99_no_leaks() {
+        let src = r#"
+            async fn worker_mutex(m: i64, a: i64, n: i64) -> i64 {
+                var i: i64 = 0;
+                while i < n {
+                    sync_mutex_lock(m);
+                    let cur = sync_atomic_i64_load(a);
+                    sync_atomic_i64_store(a, cur + 1);
+                    sync_mutex_unlock(m);
+                    i = i + 1;
+                }
+                return n;
+            }
+            async fn worker_chan_i64(ch: i64, start: i64, n: i64) -> i64 {
+                var i: i64 = 0;
+                while i < n {
+                    let _ok = sync_chan_i64_send(ch, start + i);
+                    i = i + 1;
+                }
+                return n;
+            }
+            async fn worker_chan_str(ch: i64, prefix: String, n: i64) -> i64 {
+                var i: i64 = 0;
+                while i < n {
+                    let num = int_to_string(i);
+                    let msg = string_concat(&prefix, &num);
+                    let _ok = sync_chan_str_send(ch, &msg);
+                    i = i + 1;
+                }
+                return n;
+            }
+            fn main() {
+                let m = sync_mutex_new();
+                if !sync_mutex_try_lock(m) { print("mfail"); }
+                if sync_mutex_try_lock(m) { print("mrec"); }
+                sync_mutex_unlock(m);
+
+                let rw = sync_rwlock_new();
+                if !sync_rwlock_try_read_lock(rw) { print("rfail1"); }
+                if !sync_rwlock_try_read_lock(rw) { print("rfail2"); }
+                if sync_rwlock_try_write_lock(rw) { print("wbad"); }
+                sync_rwlock_read_unlock(rw);
+                sync_rwlock_read_unlock(rw);
+                sync_rwlock_write_lock(rw);
+                if sync_rwlock_try_read_lock(rw) { print("rbad"); }
+                sync_rwlock_write_unlock(rw);
+                sync_rwlock_destroy(rw);
+
+                let a = sync_atomic_i64_new(0);
+                let fm1 = worker_mutex(m, a, 200);
+                let fm2 = worker_mutex(m, a, 200);
+                let _rm1 = await fm1;
+                let _rm2 = await fm2;
+                let _prev = sync_atomic_i64_fetch_add(a, 5);
+                let cas_ok = sync_atomic_i64_compare_exchange(a, 405, 410);
+                if !cas_ok { print("casfail"); }
+                print(sync_atomic_i64_load(a));
+                sync_atomic_i64_destroy(a);
+                sync_mutex_destroy(m);
+
+                let ci = sync_chan_i64_new(4);
+                let fc1 = worker_chan_i64(ci, 1, 25);
+                let fc2 = worker_chan_i64(ci, 26, 25);
+                var sum: i64 = 0;
+                var got: i64 = 0;
+                while got < 50 {
+                    let v = sync_chan_i64_recv(ci);
+                    if io_last_ok() {
+                        sum = sum + v;
+                        got = got + 1;
+                    }
+                }
+                let _rc1 = await fc1;
+                let _rc2 = await fc2;
+                sync_chan_i64_close(ci);
+                if !sync_chan_i64_is_closed(ci) { print("copen"); }
+                print(sync_chan_i64_len(ci));
+                print(sum);
+                sync_chan_i64_destroy(ci);
+
+                let cs = sync_chan_str_new(2);
+                let fs1 = worker_chan_str(cs, string_from("A:"), 10);
+                var sg: i64 = 0;
+                while sg < 10 {
+                    let _s = sync_chan_str_recv(cs);
+                    if io_last_ok() { sg = sg + 1; }
+                }
+                let _rs1 = await fs1;
+                let leftover = string_from("drop-me");
+                let _ok2 = sync_chan_str_try_send(cs, &leftover);
+                if sync_chan_str_len(cs) != 1 { print("slen"); }
+                sync_chan_str_close(cs);
+                let _ = sync_chan_str_is_closed(cs);
+                let _ = sync_chan_str_try_recv(cs);
+                let _ = sync_chan_str_try_send(cs, &leftover);
+                sync_chan_str_destroy(cs);
+                print(sg);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        assert!(program_uses_sync(&prog), "program_uses_sync must be true");
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        let cc = ["gcc", "clang", "cc"]
+            .into_iter()
+            .find(|cand| {
+                std::process::Command::new(cand)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            })
+            .expect("no host C compiler found");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "u-sync-primitives-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let c_path = tmp_dir.join("prog.c");
+        let bin_path = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+        std::fs::write(&c_path, &c_code).unwrap();
+
+        let mut cmd = std::process::Command::new(cc);
+        cmd.args([
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DU_CHECK_LEAKS",
+        ])
+        .arg(&c_path);
+        if !cfg!(windows) {
+            cmd.arg("-pthread");
+        }
+        cmd.arg("-o").arg(&bin_path);
+        let cc_out = cmd.output().expect("failed to invoke C compiler");
+        if !cc_out.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            panic!(
+                "C compiler failed under -std=c99 -Wall -Wextra -Werror!\n--- STDERR ---\n{}\n--- C ---\n{}",
+                String::from_utf8_lossy(&cc_out.stderr),
+                c_code
+            );
+        }
+
+        let run_out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("failed to run test binary");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "binary exited with {:?}\nstderr: {}",
+            run_out.status.code(),
+            stderr
+        );
+        assert!(
+            !stderr.contains("U_LEAK_DETECTED"),
+            "heap leak detected:\n{}",
+            stderr
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout, "410\n0\n1275\n10\n");
     }
 }

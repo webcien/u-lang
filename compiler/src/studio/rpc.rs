@@ -1221,6 +1221,9 @@ const STDLIB_MODULE_NAMES_FALLBACK: &[&str] = &[
     "std.log",
     "std.regex",
     "std.kv",
+    "std.aead",
+    "std.ed25519",
+    "std.sync",
 ];
 
 struct StdlibSymbolDoc {
@@ -2760,7 +2763,7 @@ mod tests {
         assert!(gen_items.len() <= 40);
         assert!(gen_items.iter().any(|i| i["label"] == "compute_total" && i["kind"] == "fn"));
 
-        // 2. After `import ` returns all 19 stdlib modules.
+        // 2. After `import ` returns all 22 stdlib modules.
         let imp_src = "import \n";
         let imp_resp: Value = serde_json::from_str(&handle_rpc(
             &state,
@@ -2774,7 +2777,7 @@ mod tests {
         .unwrap();
         assert_eq!(imp_resp["ok"], true);
         let imp_items = imp_resp["result"]["items"].as_array().unwrap();
-        assert_eq!(imp_items.len(), 19);
+        assert_eq!(imp_items.len(), 22);
         assert!(imp_items.iter().all(|i| i["kind"] == "stdlib"));
         assert!(imp_items.iter().any(|i| i["label"] == "std.math"));
         assert!(imp_items.iter().any(|i| i["label"] == "std.http"));
@@ -3183,6 +3186,6 @@ mod tests {
         // Non-existent dir gracefully yields empty list from directory scanner.
         let empty = load_stdlib_modules_from_dir(&root.join("missing_stdlib"));
         assert!(empty.is_empty());
-        assert_eq!(STDLIB_MODULE_NAMES_FALLBACK.len(), 19);
+        assert_eq!(STDLIB_MODULE_NAMES_FALLBACK.len(), 22);
     }
 }

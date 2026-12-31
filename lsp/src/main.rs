@@ -2237,6 +2237,9 @@ const STDLIB_MODULES: &[(&str, &str)] = &[
     ("log", "Structured stderr logging with ISO-8601 UTC timestamps and levels"),
     ("regex", "Regular expression pattern matching, searching, and replacement"),
     ("kv", "Key-value store utilities"),
+    ("aead", "Pure-U ChaCha20-Poly1305 and AES-256-GCM authenticated encryption"),
+    ("ed25519", "Pure-U Ed25519 (RFC 8032) digital signatures"),
+    ("sync", "User concurrency primitives (Mutex, RwLock, AtomicI64, typed channels)"),
 ];
 
 fn line_prefix_at_utf16_position(text: &str, pos: Position) -> Option<&str> {
@@ -3964,6 +3967,9 @@ mod tests {
             "log",
             "regex",
             "kv",
+            "aead",
+            "ed25519",
+            "sync",
         ];
         assert_eq!(items.len(), expected.len());
         for module in expected {
@@ -3979,7 +3985,7 @@ mod tests {
             );
         }
 
-        // Partial module prefix (`import std.ht`) also returns the 19 stdlib modules
+        // Partial module prefix (`import std.ht`) also returns the 22 stdlib modules
         let src_partial = "  import std.ht\nfn main() {}\n";
         server
             .documents
@@ -3993,7 +3999,7 @@ mod tests {
             partial_result_params: Default::default(),
             context: None,
         });
-        assert_eq!(partial_items.len(), 19);
+        assert_eq!(partial_items.len(), 22);
         assert!(partial_items.iter().any(|c| c.label == "http"));
         assert!(partial_items.iter().any(|c| c.label == "net"));
         assert!(partial_items.iter().any(|c| c.label == "json"));

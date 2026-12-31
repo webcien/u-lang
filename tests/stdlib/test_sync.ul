@@ -1,0 +1,285 @@
+// Standalone stdlib tests for std.sync (Mutex, RwLock, ChannelI64, ChannelString, AtomicI64)
+
+import std.core;
+import std.option;
+import std.result;
+import std.sync;
+
+fn test_mutex_basic() {
+    var m = mutex_new();
+    assert_true(m.handle != 0, "mutex handle allocated");
+
+    assert_true(mutex_try_lock(&m), "first try_lock succeeds");
+    assert_true(!mutex_try_lock(&m), "second try_lock on non-recursive mutex fails");
+    mutex_unlock(&m);
+
+    mutex_lock(&m);
+    assert_true(!mutex_try_lock(&m), "try_lock fails while locked");
+    mutex_unlock(&m);
+
+    mutex_destroy(&mut m);
+    assert_eq_i64(m.handle, 0, "mutex handle zeroed on destroy");
+}
+
+fn test_rwlock_basic() {
+    var rw = rwlock_new();
+    assert_true(rw.handle != 0, "rwlock handle allocated");
+
+    assert_true(rwlock_try_read_lock(&rw), "first read lock succeeds");
+    assert_true(rwlock_try_read_lock(&rw), "second concurrent read lock succeeds");
+    assert_true(!rwlock_try_write_lock(&rw), "write lock rejected while readers active");
+    rwlock_read_unlock(&rw);
+    rwlock_read_unlock(&rw);
+
+    rwlock_write_lock(&rw);
+    assert_true(!rwlock_try_read_lock(&rw), "read lock rejected while writer active");
+    assert_true(!rwlock_try_write_lock(&rw), "second write lock rejected while writer active");
+    rwlock_write_unlock(&rw);
+
+    assert_true(rwlock_try_write_lock(&rw), "write lock succeeds after unlock");
+    rwlock_write_unlock(&rw);
+
+    rwlock_destroy(&mut rw);
+    assert_eq_i64(rw.handle, 0, "rwlock handle zeroed on destroy");
+}
+
+fn test_chan_i64_fifo_and_close() {
+    var bad = chan_i64_new(0);
+    assert_eq_i64(bad.handle, 0, "zero capacity returns invalid handle");
+    assert_true(chan_i64_is_closed(&bad), "invalid channel reports closed");
+    assert_eq_i64(chan_i64_len(&bad), 0, "invalid channel length is 0");
+    assert_true(!chan_i64_try_send(&bad, 1), "try_send on invalid channel fails");
+    let bad_send = chan_i64_send(&bad, 1);
+    assert_true(bad_send.is_err(), "send on invalid channel errors");
+    let bad_try_recv = chan_i64_try_recv(&bad);
+    assert_true(bad_try_recv.is_none(), "try_recv on invalid channel is none");
+    let bad_recv = chan_i64_recv(&bad);
+    assert_true(bad_recv.is_none(), "recv on invalid channel is none");
+    chan_i64_destroy(&mut bad);
+
+    var ch = chan_i64_new(3);
+    assert_eq_i64(chan_i64_len(&ch), 0, "new channel is empty");
+    assert_true(!chan_i64_is_closed(&ch), "new channel is open");
+    let empty_try_recv = chan_i64_try_recv(&ch);
+    assert_true(empty_try_recv.is_none(), "empty try_recv returns none");
+
+    assert_true(chan_i64_try_send(&ch, 10), "send 10");
+    let send_20 = chan_i64_send(&ch, 20);
+    assert_true(send_20.is_ok(), "send 20");
+    assert_true(chan_i64_try_send(&ch, 30), "send 30");
+    assert_eq_i64(chan_i64_len(&ch), 3, "channel is full");
+    assert_true(!chan_i64_try_send(&ch, 40), "try_send rejects when full");
+
+    chan_i64_close(&ch);
+    assert_true(chan_i64_is_closed(&ch), "channel reports closed");
+    let closed_send = chan_i64_send(&ch, 50);
+    assert_true(closed_send.is_err(), "send after close errors");
+
+    // Draining buffered items preserves FIFO order
+    match chan_i64_recv(&ch) {
+        Option::Some(v) => { assert_eq_i64(v, 10, "fifo 1"); }
+        Option::None => { assert_true(false, "expected 10"); }
+    }
+    match chan_i64_try_recv(&ch) {
+        Option::Some(v) => { assert_eq_i64(v, 20, "fifo 2"); }
+        Option::None => { assert_true(false, "expected 20"); }
+    }
+    match chan_i64_recv(&ch) {
+        Option::Some(v) => { assert_eq_i64(v, 30, "fifo 3"); }
+        Option::None => { assert_true(false, "expected 30"); }
+    }
+    let drained_recv = chan_i64_recv(&ch);
+    assert_true(drained_recv.is_none(), "recv after close+drain returns none");
+
+    chan_i64_destroy(&mut ch);
+    assert_eq_i64(ch.handle, 0, "chan_i64 handle zeroed on destroy");
+}
+
+fn test_chan_str_fifo_and_drop_on_destroy() {
+    var ch = chan_str_new(4);
+    let s1 = string_from("alpha");
+    let s2 = string_from("beta");
+    let s3 = string_from("gamma");
+    let s4 = string_from("leftover");
+
+    assert_true(chan_str_try_send(&ch, &s1), "send alpha");
+    let send_beta = chan_str_send(&ch, &s2);
+    assert_true(send_beta.is_ok(), "send beta");
+    assert_true(chan_str_try_send(&ch, &s3), "send gamma");
+    assert_eq_i64(chan_str_len(&ch), 3, "three strings queued");
+
+    match chan_str_recv(&ch) {
+        Option::Some(v) => { assert_true(string_eq(&v, &s1), "fifo str 1"); }
+        Option::None => { assert_true(false, "expected alpha"); }
+    }
+    match chan_str_try_recv(&ch) {
+        Option::Some(v) => { assert_true(string_eq(&v, &s2), "fifo str 2"); }
+        Option::None => { assert_true(false, "expected beta"); }
+    }
+
+    // Push another item and leave two strings queued so destroy must free them cleanly
+    assert_true(chan_str_try_send(&ch, &s4), "send leftover");
+    assert_eq_i64(chan_str_len(&ch), 2, "two strings left before destroy");
+    chan_str_close(&ch);
+    let closed_send_str = chan_str_send(&ch, &s1);
+    assert_true(closed_send_str.is_err(), "send str after close errors");
+    chan_str_destroy(&mut ch);
+    assert_eq_i64(ch.handle, 0, "chan_str handle zeroed on destroy");
+
+    // Empty try_recv on invalid handle returns None without leaking
+    let empty_str_recv = chan_str_try_recv(&ch);
+    assert_true(empty_str_recv.is_none(), "try_recv str on destroyed handle is none");
+}
+
+fn test_atomic_i64_basic() {
+    var a = atomic_i64_new(10);
+    assert_eq_i64(atomic_i64_load(&a), 10, "initial load");
+    atomic_i64_store(&a, 25);
+    assert_eq_i64(atomic_i64_load(&a), 25, "after store");
+    let prev = atomic_i64_fetch_add(&a, 17);
+    assert_eq_i64(prev, 25, "fetch_add returns previous");
+    assert_eq_i64(atomic_i64_load(&a), 42, "fetch_add updated value");
+    assert_true(!atomic_i64_compare_exchange(&a, 99, 100), "CAS fails on mismatch");
+    assert_eq_i64(atomic_i64_load(&a), 42, "CAS mismatch leaves value unchanged");
+    assert_true(atomic_i64_compare_exchange(&a, 42, 100), "CAS succeeds on match");
+    assert_eq_i64(atomic_i64_load(&a), 100, "CAS updated value");
+    atomic_i64_destroy(&mut a);
+    assert_eq_i64(a.handle, 0, "atomic handle zeroed on destroy");
+}
+
+async fn producer_i64(ch_handle: i64, start: i64, count: i64) -> i64 {
+    let ch = ChannelI64 { handle: ch_handle };
+    var i: i64 = 0;
+    while i < count {
+        let _r = chan_i64_send(&ch, start + i);
+        i = i + 1;
+    }
+    return count;
+}
+
+async fn mutex_counter_worker(m_handle: i64, shared_handle: i64, iterations: i64) -> i64 {
+    let m = Mutex { handle: m_handle };
+    let shared = AtomicI64 { handle: shared_handle };
+    var i: i64 = 0;
+    while i < iterations {
+        mutex_lock(&m);
+        let cur = atomic_i64_load(&shared);
+        atomic_i64_store(&shared, cur + 1);
+        mutex_unlock(&m);
+        i = i + 1;
+    }
+    return iterations;
+}
+
+async fn atomic_worker(shared_handle: i64, iterations: i64) -> i64 {
+    let shared = AtomicI64 { handle: shared_handle };
+    var i: i64 = 0;
+    while i < iterations {
+        let _prev = atomic_i64_fetch_add(&shared, 1);
+        i = i + 1;
+    }
+    return iterations;
+}
+
+fn test_concurrent_mutex_and_atomic() {
+    var m = mutex_new();
+    var protected_counter = atomic_i64_new(0);
+    var lockfree_counter = atomic_i64_new(0);
+
+    let f1 = mutex_counter_worker(m.handle, protected_counter.handle, 200);
+    let f2 = mutex_counter_worker(m.handle, protected_counter.handle, 200);
+    let f3 = mutex_counter_worker(m.handle, protected_counter.handle, 200);
+
+    let a1 = atomic_worker(lockfree_counter.handle, 500);
+    let a2 = atomic_worker(lockfree_counter.handle, 500);
+
+    let _r1 = await f1;
+    let _r2 = await f2;
+    let _r3 = await f3;
+    let _ra1 = await a1;
+    let _ra2 = await a2;
+
+    assert_eq_i64(atomic_i64_load(&protected_counter), 600, "mutex protected counter exact");
+    assert_eq_i64(atomic_i64_load(&lockfree_counter), 1000, "atomic counter exact");
+
+    atomic_i64_destroy(&mut protected_counter);
+    atomic_i64_destroy(&mut lockfree_counter);
+    mutex_destroy(&mut m);
+}
+
+fn test_concurrent_channel_i64() {
+    // Capacity intentionally smaller than total items to exercise blocking backpressure
+    var ch = chan_i64_new(8);
+    let p1 = producer_i64(ch.handle, 1, 50);
+    let p2 = producer_i64(ch.handle, 51, 50);
+
+    var sum: i64 = 0;
+    var received: i64 = 0;
+    while received < 100 {
+        match chan_i64_recv(&ch) {
+            Option::Some(v) => {
+                sum = sum + v;
+                received = received + 1;
+            }
+            Option::None => {
+                assert_true(false, "channel closed prematurely");
+                break;
+            }
+        }
+    }
+
+    let _c1 = await p1;
+    let _c2 = await p2;
+    chan_i64_close(&ch);
+    let empty_recv = chan_i64_recv(&ch);
+    assert_true(empty_recv.is_none(), "closed empty channel returns none");
+    assert_eq_i64(sum, 5050, "sum of 1..=100 from two producers");
+    chan_i64_destroy(&mut ch);
+}
+
+async fn producer_str(ch_handle: i64, prefix: String, count: i64) -> i64 {
+    let ch = ChannelString { handle: ch_handle };
+    var i: i64 = 0;
+    while i < count {
+        let num = int_to_string(i);
+        let msg = string_concat(&prefix, &num);
+        let _r = chan_str_send(&ch, &msg);
+        i = i + 1;
+    }
+    return count;
+}
+
+fn test_concurrent_channel_str() {
+    var ch = chan_str_new(4);
+    let p1 = producer_str(ch.handle, string_from("A:"), 20);
+    let p2 = producer_str(ch.handle, string_from("B:"), 20);
+
+    var count_a: i64 = 0;
+    var count_b: i64 = 0;
+    var total: i64 = 0;
+    let pa = string_from("A:");
+    let pb = string_from("B:");
+    while total < 40 {
+        match chan_str_recv(&ch) {
+            Option::Some(s) => {
+                if str_starts_with(&s, &pa) {
+                    count_a = count_a + 1;
+                } else if str_starts_with(&s, &pb) {
+                    count_b = count_b + 1;
+                }
+                total = total + 1;
+            }
+            Option::None => {
+                assert_true(false, "string channel closed prematurely");
+                break;
+            }
+        }
+    }
+
+    let _r1 = await p1;
+    let _r2 = await p2;
+    assert_eq_i64(count_a, 20, "all A messages received");
+    assert_eq_i64(count_b, 20, "all B messages received");
+    chan_str_close(&ch);
+    chan_str_destroy(&mut ch);
+}

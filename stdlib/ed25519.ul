@@ -1,0 +1,763 @@
+// U-Lang Standard Library: Ed25519 Digital Signatures (RFC 8032)
+//
+// 100% pure U-Lang implementation reusing `sha512` and `ct_eq_bytes` from
+// `std.crypto`. Field arithmetic mod p = 2^255 - 19 uses 16 non-negative
+// 16-bit limbs in `u64` so all intermediate products stay well below 2^42.
+
+import std.crypto;
+import std.result;
+
+/// Extended twisted Edwards curve point `(X, Y, Z, T)` with `x = X/Z`, `y = Y/Z`, `x*y = T/Z`.
+pub struct EdPoint {
+    x: Vec<u64>,
+    y: Vec<u64>,
+    z: Vec<u64>,
+    t: Vec<u64>,
+}
+
+/// Copies a slice `buf[start..end]` into a new `Vec<u8>`.
+fn ed_slice_bytes(buf: &Vec<u8>, start: i64, end: i64) -> Vec<u8> {
+    var out = vec_new<u8>();
+    var i = start;
+    while i < end {
+        out.push(buf[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Appends all bytes of `src` to `dst`.
+fn ed_append_bytes(dst: &mut Vec<u8>, src: &Vec<u8>) {
+    let n = src.len();
+    var i: i64 = 0;
+    while i < n {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+/// Returns the zero element in GF(p).
+fn fe_zero() -> Vec<u64> {
+    var out = vec_new<u64>();
+    var i: i64 = 0;
+    while i < 16 {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Returns the multiplicative identity `1` in GF(p).
+fn fe_one() -> Vec<u64> {
+    var out = fe_zero();
+    out[0] = 1;
+    return out;
+}
+
+/// Returns a field element representing the small integer `v`.
+fn fe_from_u64(v: u64) -> Vec<u64> {
+    var out = fe_zero();
+    out[0] = v & 65535;
+    out[1] = (v >> 16) & 65535;
+    out[2] = (v >> 32) & 65535;
+    out[3] = (v >> 48) & 65535;
+    return out;
+}
+
+/// Returns a copy of field element `a`.
+fn fe_copy(a: &Vec<u64>) -> Vec<u64> {
+    var out = vec_new<u64>();
+    var i: i64 = 0;
+    while i < 16 {
+        out.push(a[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Propagates carries mod `p = 2^255 - 19` until every limb lies in `[0, 65535]`.
+fn fe_carry(a: &mut Vec<u64>) {
+    var pass: i64 = 0;
+    while pass < 2 {
+        var i: i64 = 0;
+        while i < 15 {
+            let c = a[i] >> 16;
+            a[i] = a[i] & 65535;
+            a[i + 1] = a[i + 1] + c;
+            i = i + 1;
+        }
+        let c15 = a[15] >> 16;
+        a[15] = a[15] & 65535;
+        a[0] = a[0] + 38 * c15;
+        pass = pass + 1;
+    }
+    var i: i64 = 0;
+    while i < 15 {
+        let c = a[i] >> 16;
+        a[i] = a[i] & 65535;
+        a[i + 1] = a[i + 1] + c;
+        i = i + 1;
+    }
+}
+
+/// Fully reduces `a` to its canonical representation in `[0, p - 1]`.
+fn fe_reduce(a: &Vec<u64>) -> Vec<u64> {
+    var t = fe_copy(a);
+    fe_carry(&mut t);
+
+    var pass: i64 = 0;
+    while pass < 2 {
+        var g = fe_copy(&t);
+        g[0] = g[0] + 19;
+        var i: i64 = 0;
+        while i < 15 {
+            let c = g[i] >> 16;
+            g[i] = g[i] & 65535;
+            g[i + 1] = g[i + 1] + c;
+            i = i + 1;
+        }
+        var ge_p: u64 = 0;
+        if g[15] >= 32768 {
+            ge_p = 1;
+            g[15] = g[15] - 32768;
+        }
+        let mask: u64 = 0 - ge_p;
+        let nmask: u64 = ~mask;
+        i = 0;
+        while i < 16 {
+            t[i] = (t[i] & nmask) | (g[i] & mask);
+            i = i + 1;
+        }
+        pass = pass + 1;
+    }
+    return t;
+}
+
+/// Computes `a + b mod p`.
+fn fe_add(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    var out = vec_new<u64>();
+    var i: i64 = 0;
+    while i < 16 {
+        out.push(a[i] + b[i]);
+        i = i + 1;
+    }
+    fe_carry(&mut out);
+    return out;
+}
+
+/// Computes `a - b mod p` using a strictly non-negative `4 * p` bias.
+fn fe_sub(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    var out = vec_new<u64>();
+    out.push(a[0] + 130996 - b[0]);
+    var i: i64 = 1;
+    while i < 16 {
+        out.push(a[i] + 131070 - b[i]);
+        i = i + 1;
+    }
+    fe_carry(&mut out);
+    return out;
+}
+
+/// Computes `-a mod p`.
+fn fe_neg(a: &Vec<u64>) -> Vec<u64> {
+    let z = fe_zero();
+    return fe_sub(&z, a);
+}
+
+/// Computes `a * b mod p`.
+fn fe_mul(a: &Vec<u64>, b: &Vec<u64>) -> Vec<u64> {
+    var t = vec_new<u64>();
+    var i: i64 = 0;
+    while i < 31 {
+        t.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 16 {
+        var j: i64 = 0;
+        while j < 16 {
+            t[i + j] = t[i + j] + a[i] * b[j];
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    var out = vec_new<u64>();
+    i = 0;
+    while i < 15 {
+        out.push(t[i] + 38 * t[i + 16]);
+        i = i + 1;
+    }
+    out.push(t[15]);
+    fe_carry(&mut out);
+    return out;
+}
+
+/// Computes `a^2 mod p`.
+fn fe_sq(a: &Vec<u64>) -> Vec<u64> {
+    return fe_mul(a, a);
+}
+
+/// Computes `a^(p - 2) mod p` (multiplicative inverse in GF(p)).
+fn fe_inv(a: &Vec<u64>) -> Vec<u64> {
+    var c = fe_copy(a);
+    var i: i64 = 253;
+    while i >= 0 {
+        c = fe_sq(&c);
+        if i != 2 && i != 4 {
+            c = fe_mul(&c, a);
+        }
+        i = i - 1;
+    }
+    return c;
+}
+
+/// Computes `a^((p - 5) / 8) = a^(2^252 - 3) mod p`.
+fn fe_pow22523(a: &Vec<u64>) -> Vec<u64> {
+    var c = fe_copy(a);
+    var i: i64 = 250;
+    while i >= 0 {
+        c = fe_sq(&c);
+        if i != 1 {
+            c = fe_mul(&c, a);
+        }
+        i = i - 1;
+    }
+    return c;
+}
+
+/// Encodes a field element as 32 canonical little-endian bytes.
+fn fe_to_bytes(a: &Vec<u64>) -> Vec<u8> {
+    let r = fe_reduce(a);
+    var out = vec_new<u8>();
+    var i: i64 = 0;
+    while i < 16 {
+        out.push((r[i] & 0xff) as u8);
+        out.push(((r[i] >> 8) & 0xff) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Decodes 32 little-endian bytes into a field element, masking the top sign bit.
+fn fe_from_bytes(b: &Vec<u8>) -> Vec<u64> {
+    var out = vec_new<u64>();
+    var i: i64 = 0;
+    while i < 16 {
+        let lo = b[i * 2] as u64;
+        var hi = b[i * 2 + 1] as u64;
+        if i == 15 {
+            hi = hi & 0x7f;
+        }
+        out.push(lo | (hi << 8));
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Returns `true` if two field elements are congruent modulo `p`.
+fn fe_eq(a: &Vec<u64>, b: &Vec<u64>) -> bool {
+    let ba = fe_to_bytes(a);
+    let bb = fe_to_bytes(b);
+    return ct_eq_bytes(&ba, &bb);
+}
+
+/// Returns `true` if `a` is zero modulo `p`.
+fn fe_is_zero(a: &Vec<u64>) -> bool {
+    let z = fe_zero();
+    return fe_eq(a, &z);
+}
+
+/// Returns the parity bit (`0` or `1`) of the canonical encoding of `a`.
+fn fe_is_odd(a: &Vec<u64>) -> u8 {
+    let b = fe_to_bytes(a);
+    return b[0] & 1;
+}
+
+/// Returns the curve constant `d = -121665 / 121666 mod p`.
+fn ed_const_d() -> Vec<u64> {
+    let num = fe_from_u64(121665);
+    let neg_num = fe_neg(&num);
+    let den = fe_from_u64(121666);
+    let den_inv = fe_inv(&den);
+    return fe_mul(&neg_num, &den_inv);
+}
+
+/// Returns `sqrt(-1) = 2^((p - 1) / 4) mod p`.
+fn ed_const_sqrt_m1() -> Vec<u64> {
+    let two = fe_from_u64(2);
+    var c = fe_copy(&two);
+    var i: i64 = 251;
+    while i >= 0 {
+        c = fe_sq(&c);
+        if i != 2 {
+            c = fe_mul(&c, &two);
+        }
+        i = i - 1;
+    }
+    return c;
+}
+
+/// Returns the neutral point `(0, 1, 1, 0)` on the Ed25519 curve.
+fn ed_point_zero() -> EdPoint {
+    return EdPoint {
+        x: fe_zero(),
+        y: fe_one(),
+        z: fe_one(),
+        t: fe_zero(),
+    };
+}
+
+/// Returns the Ed25519 base point `B` with `y = 4 / 5 mod p` and even `x`.
+fn ed_base_point() -> EdPoint {
+    let d = ed_const_d();
+    let sqrt_m1 = ed_const_sqrt_m1();
+    let four = fe_from_u64(4);
+    let five = fe_from_u64(5);
+    let five_inv = fe_inv(&five);
+    let y = fe_mul(&four, &five_inv);
+    let y2 = fe_sq(&y);
+    let one = fe_one();
+    let u = fe_sub(&y2, &one);
+    let dy2 = fe_mul(&d, &y2);
+    let v = fe_add(&dy2, &one);
+    let v2 = fe_sq(&v);
+    let v3 = fe_mul(&v2, &v);
+    let v6 = fe_sq(&v3);
+    let v7 = fe_mul(&v6, &v);
+    let uv7 = fe_mul(&u, &v7);
+    let p22523 = fe_pow22523(&uv7);
+    let uv3 = fe_mul(&u, &v3);
+    var x = fe_mul(&uv3, &p22523);
+    let x2 = fe_sq(&x);
+    let chk = fe_mul(&v, &x2);
+    if !fe_eq(&chk, &u) {
+        x = fe_mul(&x, &sqrt_m1);
+    }
+    if fe_is_odd(&x) != 0 {
+        x = fe_neg(&x);
+    }
+    let t = fe_mul(&x, &y);
+    return EdPoint {
+        x: x,
+        y: y,
+        z: fe_one(),
+        t: t,
+    };
+}
+
+/// Adds two extended twisted Edwards points using the complete RFC 8032 §5.1.4 formula.
+fn ed_point_add(p: &EdPoint, q: &EdPoint, d2: &Vec<u64>) -> EdPoint {
+    let y1_m_x1 = fe_sub(&p.y, &p.x);
+    let y2_m_x2 = fe_sub(&q.y, &q.x);
+    let a = fe_mul(&y1_m_x1, &y2_m_x2);
+
+    let y1_p_x1 = fe_add(&p.y, &p.x);
+    let y2_p_x2 = fe_add(&q.y, &q.x);
+    let b = fe_mul(&y1_p_x1, &y2_p_x2);
+
+    let t1_d2 = fe_mul(&p.t, d2);
+    let c = fe_mul(&t1_d2, &q.t);
+
+    let z1_2 = fe_add(&p.z, &p.z);
+    let dd = fe_mul(&z1_2, &q.z);
+
+    let e = fe_sub(&b, &a);
+    let f = fe_sub(&dd, &c);
+    let g = fe_add(&dd, &c);
+    let h = fe_add(&b, &a);
+
+    return EdPoint {
+        x: fe_mul(&e, &f),
+        y: fe_mul(&g, &h),
+        z: fe_mul(&f, &g),
+        t: fe_mul(&e, &h),
+    };
+}
+
+/// Swaps limbs of `a` and `b` in constant time when `swap == 1`.
+fn fe_cswap(a: &mut Vec<u64>, b: &mut Vec<u64>, swap: u64) {
+    let mask: u64 = 0 - (swap & 1);
+    var i: i64 = 0;
+    while i < 16 {
+        let diff = mask & (a[i] ^ b[i]);
+        a[i] = a[i] ^ diff;
+        b[i] = b[i] ^ diff;
+        i = i + 1;
+    }
+}
+
+/// Swaps two curve points in constant time when `swap == 1`.
+fn ed_point_cswap(p: &mut EdPoint, q: &mut EdPoint, swap: u64) {
+    fe_cswap(&mut p.x, &mut q.x, swap);
+    fe_cswap(&mut p.y, &mut q.y, swap);
+    fe_cswap(&mut p.z, &mut q.z, swap);
+    fe_cswap(&mut p.t, &mut q.t, swap);
+}
+
+/// Computes `[s]P` for a 32-byte little-endian scalar `s` using a constant-time Montgomery ladder.
+fn ed_scalar_mul(p: &EdPoint, s: &Vec<u8>, d2: &Vec<u64>) -> EdPoint {
+    var r0 = ed_point_zero();
+    var r1 = EdPoint {
+        x: fe_copy(&p.x),
+        y: fe_copy(&p.y),
+        z: fe_copy(&p.z),
+        t: fe_copy(&p.t),
+    };
+    var i: i64 = 255;
+    while i >= 0 {
+        let byte_idx = i / 8;
+        let bit_shift = (i % 8) as u64;
+        let b: u64 = ((s[byte_idx] as u64) >> bit_shift) & 1;
+        ed_point_cswap(&mut r0, &mut r1, b);
+        let sum = ed_point_add(&r0, &r1, d2);
+        let dbl = ed_point_add(&r0, &r0, d2);
+        r1 = sum;
+        r0 = dbl;
+        ed_point_cswap(&mut r0, &mut r1, b);
+        i = i - 1;
+    }
+    return r0;
+}
+
+/// Returns `true` if two extended points represent the same affine point.
+fn ed_point_eq(p: &EdPoint, q: &EdPoint) -> bool {
+    let x1z2 = fe_mul(&p.x, &q.z);
+    let x2z1 = fe_mul(&q.x, &p.z);
+    let y1z2 = fe_mul(&p.y, &q.z);
+    let y2z1 = fe_mul(&q.y, &p.z);
+    return fe_eq(&x1z2, &x2z1) && fe_eq(&y1z2, &y2z1);
+}
+
+/// Encodes a curve point into its canonical 32-byte compressed RFC 8032 format.
+fn ed_point_encode(p: &EdPoint) -> Vec<u8> {
+    let zi = fe_inv(&p.z);
+    let x = fe_mul(&p.x, &zi);
+    let y = fe_mul(&p.y, &zi);
+    var out = fe_to_bytes(&y);
+    let sign = fe_is_odd(&x);
+    out[31] = out[31] | (sign << 7);
+    return out;
+}
+
+/// Returns the canonical 32-byte little-endian encoding of `p = 2^255 - 19`.
+fn ed_prime_p_bytes() -> Vec<u8> {
+    var p = vec_new<u8>();
+    p.push(0xed);
+    var i: i64 = 1;
+    while i < 31 {
+        p.push(0xff);
+        i = i + 1;
+    }
+    p.push(0x7f);
+    return p;
+}
+
+/// Returns `true` if 32-byte little-endian integer `a` is strictly less than `b`.
+fn ed_bytes_lt_le(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+    var i: i64 = 31;
+    while i >= 0 {
+        if a[i] < b[i] {
+            return true;
+        }
+        if a[i] > b[i] {
+            return false;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+/// Decodes a 32-byte compressed Ed25519 point, enforcing canonical `y < p` and rejecting negative zero `x`.
+fn ed_point_decode(b: &Vec<u8>, d: &Vec<u64>, sqrt_m1: &Vec<u64>) -> Result<EdPoint, String> {
+    if b.len() != 32 {
+        return Result<EdPoint, String>::Err(string_from("ed25519 point must be 32 bytes"));
+    }
+    var y_bytes = ed_slice_bytes(b, 0, 32);
+    let x_0 = (y_bytes[31] >> 7) & 1;
+    y_bytes[31] = y_bytes[31] & 0x7f;
+
+    let p_bytes = ed_prime_p_bytes();
+    if !ed_bytes_lt_le(&y_bytes, &p_bytes) {
+        return Result<EdPoint, String>::Err(string_from("ed25519 non-canonical y coordinate"));
+    }
+
+    let y = fe_from_bytes(&y_bytes);
+    let y2 = fe_sq(&y);
+    let one = fe_one();
+    let u = fe_sub(&y2, &one);
+    let dy2 = fe_mul(d, &y2);
+    let v = fe_add(&dy2, &one);
+
+    let v2 = fe_sq(&v);
+    let v3 = fe_mul(&v2, &v);
+    let v6 = fe_sq(&v3);
+    let v7 = fe_mul(&v6, &v);
+    let uv7 = fe_mul(&u, &v7);
+    let p22523 = fe_pow22523(&uv7);
+    let uv3 = fe_mul(&u, &v3);
+    var x = fe_mul(&uv3, &p22523);
+
+    let x2 = fe_sq(&x);
+    let chk = fe_mul(&v, &x2);
+    let neg_u = fe_neg(&u);
+    if fe_eq(&chk, &u) {
+        // valid root
+    } else if fe_eq(&chk, &neg_u) {
+        x = fe_mul(&x, sqrt_m1);
+    } else {
+        return Result<EdPoint, String>::Err(string_from("ed25519 invalid curve point"));
+    }
+
+    if fe_is_zero(&x) && x_0 == 1 {
+        return Result<EdPoint, String>::Err(string_from("ed25519 negative zero x coordinate"));
+    }
+    if fe_is_odd(&x) != x_0 {
+        x = fe_neg(&x);
+    }
+
+    let t = fe_mul(&x, &y);
+    return Result<EdPoint, String>::Ok(EdPoint {
+        x: x,
+        y: y,
+        z: fe_one(),
+        t: t,
+    });
+}
+
+/// Returns the 32-byte little-endian group order `L = 2^252 + 27742317777372353535851937790883648493`.
+fn ed_order_l_bytes() -> Vec<u8> {
+    var l = vec_new<u8>();
+    l.push(0xed);
+    l.push(0xd3);
+    l.push(0xf5);
+    l.push(0x5c);
+    l.push(0x1a);
+    l.push(0x63);
+    l.push(0x12);
+    l.push(0x58);
+    l.push(0xd6);
+    l.push(0x9c);
+    l.push(0xf7);
+    l.push(0xa2);
+    l.push(0xde);
+    l.push(0xf9);
+    l.push(0xde);
+    l.push(0x14);
+    var i: i64 = 16;
+    while i < 31 {
+        l.push(0);
+        i = i + 1;
+    }
+    l.push(0x10);
+    return l;
+}
+
+/// Reduces an arbitrary-length little-endian unsigned integer `x` modulo `L`.
+fn ed_sc_reduce(x: &Vec<u8>) -> Vec<u8> {
+    let l_bytes = ed_order_l_bytes();
+    var l = vec_new<u64>();
+    var i: i64 = 0;
+    while i < 32 {
+        l.push(l_bytes[i] as u64);
+        i = i + 1;
+    }
+
+    var rem = vec_new<u64>();
+    var diff = vec_new<u64>();
+    i = 0;
+    while i < 33 {
+        rem.push(0);
+        diff.push(0);
+        i = i + 1;
+    }
+
+    let n = x.len();
+    var bit_idx: i64 = n * 8 - 1;
+    while bit_idx >= 0 {
+        let byte_idx = bit_idx / 8;
+        let bit_shift = (bit_idx % 8) as u64;
+        var carry: u64 = ((x[byte_idx] as u64) >> bit_shift) & 1;
+
+        i = 0;
+        while i < 33 {
+            let shifted = (rem[i] << 1) | carry;
+            rem[i] = shifted & 0xff;
+            carry = shifted >> 8;
+            i = i + 1;
+        }
+
+        var borrow: u64 = 0;
+        i = 0;
+        while i < 33 {
+            var li: u64 = 0;
+            if i < 32 {
+                li = l[i];
+            }
+            let sub = rem[i] - li - borrow;
+            borrow = (sub >> 63) & 1;
+            diff[i] = sub & 0xff;
+            i = i + 1;
+        }
+
+        let mask: u64 = borrow - 1;
+        let nmask: u64 = ~mask;
+        i = 0;
+        while i < 33 {
+            rem[i] = (rem[i] & nmask) | (diff[i] & mask);
+            i = i + 1;
+        }
+        bit_idx = bit_idx - 1;
+    }
+
+    var out = vec_new<u8>();
+    i = 0;
+    while i < 32 {
+        out.push(rem[i] as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Computes `(a * b + c) mod L` for 32-byte little-endian scalars `a`, `b`, and `c`.
+fn ed_sc_muladd(a: &Vec<u8>, b: &Vec<u8>, c: &Vec<u8>) -> Vec<u8> {
+    var acc = vec_new<u64>();
+    var i: i64 = 0;
+    while i < 65 {
+        acc.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 32 {
+        var j: i64 = 0;
+        while j < 32 {
+            acc[i + j] = acc[i + j] + (a[i] as u64) * (b[j] as u64);
+            j = j + 1;
+        }
+        acc[i] = acc[i] + (c[i] as u64);
+        i = i + 1;
+    }
+
+    var buf = vec_new<u8>();
+    var carry: u64 = 0;
+    i = 0;
+    while i < 65 {
+        let sum = acc[i] + carry;
+        buf.push((sum & 0xff) as u8);
+        carry = sum >> 8;
+        i = i + 1;
+    }
+    return ed_sc_reduce(&buf);
+}
+
+/// Applies RFC 8032 §5.1.5 secret-scalar clamping to the first 32 bytes of `hash`.
+fn ed_clamp_scalar(hash: &Vec<u8>) -> Vec<u8> {
+    var s = ed_slice_bytes(hash, 0, 32);
+    s[0] = s[0] & 248;
+    s[31] = s[31] & 127;
+    s[31] = s[31] | 64;
+    return s;
+}
+
+/// Derives the 32-byte compressed Ed25519 public key from a 32-byte secret `seed`.
+pub fn ed25519_public_key(seed: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if seed.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("ed25519 seed must be 32 bytes"));
+    }
+    let h = sha512(seed);
+    let a_scalar = ed_clamp_scalar(&h);
+    let d = ed_const_d();
+    let d2 = fe_add(&d, &d);
+    let base = ed_base_point();
+    let pub_pt = ed_scalar_mul(&base, &a_scalar, &d2);
+    return Result<Vec<u8>, String>::Ok(ed_point_encode(&pub_pt));
+}
+
+/// Signs `message` with Ed25519 (RFC 8032 §5.1.6) using a 32-byte secret `seed`,
+/// returning the 64-byte signature `R || S`.
+pub fn ed25519_sign(seed: &Vec<u8>, message: &Vec<u8>) -> Result<Vec<u8>, String> {
+    if seed.len() != 32 {
+        return Result<Vec<u8>, String>::Err(string_from("ed25519 seed must be 32 bytes"));
+    }
+    let h = sha512(seed);
+    let a_scalar = ed_clamp_scalar(&h);
+    let prefix = ed_slice_bytes(&h, 32, 64);
+
+    let d = ed_const_d();
+    let d2 = fe_add(&d, &d);
+    let base = ed_base_point();
+    let pub_pt = ed_scalar_mul(&base, &a_scalar, &d2);
+    let pub_bytes = ed_point_encode(&pub_pt);
+
+    var r_input = vec_new<u8>();
+    ed_append_bytes(&mut r_input, &prefix);
+    ed_append_bytes(&mut r_input, message);
+    let r_hash = sha512(&r_input);
+    let r_scalar = ed_sc_reduce(&r_hash);
+    let r_pt = ed_scalar_mul(&base, &r_scalar, &d2);
+    let r_bytes = ed_point_encode(&r_pt);
+
+    var k_input = vec_new<u8>();
+    ed_append_bytes(&mut k_input, &r_bytes);
+    ed_append_bytes(&mut k_input, &pub_bytes);
+    ed_append_bytes(&mut k_input, message);
+    let k_hash = sha512(&k_input);
+    let k_scalar = ed_sc_reduce(&k_hash);
+
+    let s_scalar = ed_sc_muladd(&k_scalar, &a_scalar, &r_scalar);
+
+    var sig = vec_new<u8>();
+    ed_append_bytes(&mut sig, &r_bytes);
+    ed_append_bytes(&mut sig, &s_scalar);
+    return Result<Vec<u8>, String>::Ok(sig);
+}
+
+/// Verifies an Ed25519 signature (RFC 8032 §5.1.7) over `message`, enforcing
+/// canonical encodings for `public_key`, `R`, and scalar `S < L`.
+pub fn ed25519_verify(public_key: &Vec<u8>, message: &Vec<u8>, signature: &Vec<u8>) -> bool {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return false;
+    }
+    let r_bytes = ed_slice_bytes(signature, 0, 32);
+    let s_bytes = ed_slice_bytes(signature, 32, 64);
+
+    let l_bytes = ed_order_l_bytes();
+    if !ed_bytes_lt_le(&s_bytes, &l_bytes) {
+        return false;
+    }
+
+    let d = ed_const_d();
+    let sqrt_m1 = ed_const_sqrt_m1();
+    var a_pt = ed_point_zero();
+    match ed_point_decode(public_key, &d, &sqrt_m1) {
+        Result::Ok(pt) => {
+            a_pt = pt;
+        }
+        Result::Err(_) => {
+            return false;
+        }
+    }
+    var r_pt = ed_point_zero();
+    match ed_point_decode(&r_bytes, &d, &sqrt_m1) {
+        Result::Ok(pt) => {
+            r_pt = pt;
+        }
+        Result::Err(_) => {
+            return false;
+        }
+    }
+
+    var k_input = vec_new<u8>();
+    ed_append_bytes(&mut k_input, &r_bytes);
+    ed_append_bytes(&mut k_input, public_key);
+    ed_append_bytes(&mut k_input, message);
+    let k_hash = sha512(&k_input);
+    let k_scalar = ed_sc_reduce(&k_hash);
+
+    let d2 = fe_add(&d, &d);
+    let base = ed_base_point();
+    let lhs = ed_scalar_mul(&base, &s_bytes, &d2);
+    let ka = ed_scalar_mul(&a_pt, &k_scalar, &d2);
+    let rhs = ed_point_add(&r_pt, &ka, &d2);
+    return ed_point_eq(&lhs, &rhs);
+}

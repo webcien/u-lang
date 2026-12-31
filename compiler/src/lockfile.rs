@@ -4,6 +4,7 @@
 // Handles reading, writing, deterministic serialization, and SHA-256 integrity
 // verification of `ul.lock` files.
 
+use crate::ed25519;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -43,6 +44,8 @@ pub struct LockedPackage {
     pub dependencies: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yanked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +98,99 @@ pub fn validate_signature_format(sig: &str) -> Result<(), String> {
     Err(format!(
         "unsupported signature scheme in '{}' (expected 'ed25519:', 'sigstore:', or 'sha256-minisign:')",
         sig
+    ))
+}
+
+/// Validate and decode an Ed25519 public key string (`ed25519:<64-hex>` or bare `<64-hex>`).
+pub fn validate_public_key_format(pk: &str) -> Result<[u8; 32], String> {
+    if pk.is_empty() {
+        return Err("public key must not be empty".to_string());
+    }
+    if pk.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("public key contains invalid control or whitespace characters".to_string());
+    }
+    let hex = pk.strip_prefix("ed25519:").unwrap_or(pk);
+    ed25519::decode_hex_fixed::<32>(hex)
+        .map_err(|e| format!("invalid ed25519 public key '{}': {}", pk, e))
+}
+
+/// Strictly parse an Ed25519 signature string (`ed25519:` + 128 ASCII hex chars / 64 bytes).
+pub fn parse_ed25519_signature(sig: &str) -> Result<[u8; 64], String> {
+    if sig.is_empty() {
+        return Err("ed25519 signature must not be empty".to_string());
+    }
+    if sig.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("ed25519 signature contains invalid control or whitespace characters".to_string());
+    }
+    let hex = sig
+        .strip_prefix("ed25519:")
+        .ok_or_else(|| format!("expected 'ed25519:' signature prefix, got '{}'", sig))?;
+    ed25519::decode_hex_fixed::<64>(hex)
+        .map_err(|e| format!("invalid ed25519 signature: {}", e))
+}
+
+/// Canonical domain-separated bytes signed for a [`LockedPackage`].
+pub fn signature_payload(pkg: &LockedPackage) -> Vec<u8> {
+    format!("ul-pkg-sha256:{}", pkg.sha256.to_ascii_lowercase()).into_bytes()
+}
+
+/// Cryptographically verify a [`LockedPackage`]'s Ed25519 signature.
+///
+/// - Returns `Ok(false)` if the package has no signature or uses a non-Ed25519 scheme.
+/// - Returns `Ok(true)` if the Ed25519 signature verifies against the embedded `public_key`
+///   (which must also be in `trusted_keys` when `trusted_keys` is non-empty) or against one
+///   of `trusted_keys`.
+/// - Returns `Err(_)` on malformed signature/key encoding, untrusted embedded key, missing
+///   key material, or failed cryptographic verification.
+pub fn verify_package_ed25519(
+    pkg: &LockedPackage,
+    trusted_keys: &[[u8; 32]],
+) -> Result<bool, String> {
+    let Some(sig_str) = pkg.signature.as_deref() else {
+        return Ok(false);
+    };
+    if !sig_str.starts_with("ed25519:") {
+        validate_signature_format(sig_str)?;
+        return Ok(false);
+    }
+
+    let sig = parse_ed25519_signature(sig_str)?;
+    let payload = signature_payload(pkg);
+
+    if let Some(pk_str) = pkg.public_key.as_deref() {
+        let pk = validate_public_key_format(pk_str)?;
+        if !trusted_keys.is_empty() && !trusted_keys.contains(&pk) {
+            return Err(format!(
+                "Locked package '{} {}' is signed by an untrusted public key",
+                pkg.name, pkg.version
+            ));
+        }
+        if !ed25519::verify(&pk, &payload, &sig) {
+            return Err(format!(
+                "Ed25519 signature verification failed for locked package '{} {}'",
+                pkg.name, pkg.version
+            ));
+        }
+        return Ok(true);
+    }
+
+    if trusted_keys.is_empty() {
+        return Err(format!(
+            "Locked package '{} {}' has an Ed25519 signature but no public_key or trusted keyring",
+            pkg.name, pkg.version
+        ));
+    }
+
+    if trusted_keys
+        .iter()
+        .any(|pk| ed25519::verify(pk, &payload, &sig))
+    {
+        return Ok(true);
+    }
+
+    Err(format!(
+        "Ed25519 signature verification failed for locked package '{} {}' against trusted keyring",
+        pkg.name, pkg.version
     ))
 }
 
@@ -237,6 +333,7 @@ mod tests {
                     sha256: sample_sha('c'),
                     dependencies: vec!["alpha 1.0.0".to_string(), "alpha 0.9.0".to_string()],
                     signature: None,
+                    public_key: None,
                     yanked: None,
                     published_at: None,
                 },
@@ -247,6 +344,7 @@ mod tests {
                     sha256: sample_sha('b'),
                     dependencies: vec![],
                     signature: None,
+                    public_key: None,
                     yanked: None,
                     published_at: None,
                 },
@@ -257,6 +355,7 @@ mod tests {
                     sha256: sample_sha('a'),
                     dependencies: vec![],
                     signature: None,
+                    public_key: None,
                     yanked: None,
                     published_at: None,
                 },
@@ -313,6 +412,7 @@ mod tests {
             sha256: expected_hash.to_string(),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -363,6 +463,7 @@ mod tests {
             sha256: sample_sha('f'),
             dependencies: vec!["u-std 1.0.0".to_string()],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
@@ -389,6 +490,7 @@ mod tests {
             sha256: sample_sha('d'),
             dependencies: vec![],
             signature: Some(sig.clone()),
+            public_key: None,
             yanked: Some(true),
             published_at: Some("2026-04-01T12:00:00Z".to_string()),
         });
@@ -414,6 +516,7 @@ mod tests {
             sha256: sample_sha('e'),
             dependencies: vec![],
             signature: None,
+            public_key: None,
             yanked: None,
             published_at: None,
         });
