@@ -5053,10 +5053,22 @@ static void sleep_ms(int ms) {
 }
 #endif
 
+static volatile int blocker_hold = 0;
+static volatile int blocker_started = 0;
+
 static void slow_send(u_actor_t* actor, u_message_t msg) {
     (void)actor;
     if (msg.type == U_MSG_INTEGER && msg.data.integer > 0) {
-        sleep_ms(msg.data.integer);
+        if (msg.data.integer == 999) {
+            blocker_started = 1;
+            int waited = 0;
+            while (blocker_hold && waited < 2000) {
+                sleep_ms(5);
+                waited += 5;
+            }
+        } else {
+            sleep_ms(msg.data.integer);
+        }
     }
 }
 
@@ -5087,15 +5099,21 @@ int main(void) {
     void* slow_reply = NULL;
     int call_to = u_actor_call_timeout_ms(actor, 2, NULL, &slow_reply, 30);
 
-    /* Fill mailbox while handler sleeps to trigger genuine send timeout */
+    /* Fill mailbox AFTER handler is actively blocked so popping the head cannot free a slot */
+    blocker_started = 0;
+    blocker_hold = 1;
     u_actor_id_t bid = u_actor_spawn_with_reply(NULL, slow_send, slow_call);
     u_actor_t* blocker = u_actor_find(bid);
-    (void)u_actor_send(blocker, u_msg_integer(300));
+    (void)u_actor_send(blocker, u_msg_integer(999));
+    for (int wait_start = 0; !blocker_started && wait_start < 1000; wait_start++) {
+        sleep_ms(1);
+    }
     int sent = 0;
     while (u_actor_send(blocker, u_msg_integer(0)) && sent < U_ACTOR_MAX_MAILBOX_SIZE + 16) {
         sent++;
     }
     int send_to = u_actor_send_timeout_ms(blocker, 11, NULL, 30);
+    blocker_hold = 0;
 
     /* Cancelled actor returns -1 */
     u_actor_cancel(actor);
