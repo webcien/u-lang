@@ -137,7 +137,7 @@ jobs:
           }
           EOF
           zig cc -target wasm32-freestanding -std=c99 -O2 -Wall -Wextra -Werror \
-            -nostdlib -shared -Wl,--export-dynamic \
+            -nostdlib -Wl,--no-entry -Wl,--export-dynamic \
             /tmp/u_wasm_check.c -o /tmp/u_wasm_check.wasm
           rm -f /tmp/u_wasm_check.c /tmp/u_wasm_check.wasm
 

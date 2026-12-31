@@ -1076,9 +1076,12 @@ static inline U_MAYBE_UNUSED double u_str_parse_f64(const u_string_t* s) {
     return ok ? v : 0.0;
 }
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 static inline U_MAYBE_UNUSED int32_t u_proc_exec(const u_string_t* cmd) {
     if (!cmd || !cmd->data) return -1;
-#if defined(__wasi__)
+#if defined(__wasi__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     return -1;
 #else
     return (int32_t)system(cmd->data);
