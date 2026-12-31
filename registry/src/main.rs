@@ -704,6 +704,7 @@ fn main() {
     println!("u-registry shut down cleanly");
 }
 
+#[cfg(test)]
 fn serve_listener(
     listener: TcpListener,
     state: Arc<Mutex<RegistryState>>,
@@ -1219,6 +1220,7 @@ fn authorize_request(
     }
 }
 
+#[cfg(test)]
 fn is_authorized(state: &RegistryState, header: Option<&str>) -> bool {
     let provided = match header.and_then(|h| h.strip_prefix("Bearer ")) {
         Some(tok) if !tok.trim().is_empty() => tok.trim(),

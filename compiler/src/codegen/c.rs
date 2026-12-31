@@ -1180,6 +1180,9 @@ static inline U_MAYBE_UNUSED void u_sock_close_raw(u_sock_t s) { closesocket(s);
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
+#ifndef NI_MAXHOST
+#define NI_MAXHOST 1025
+#endif
 typedef int u_sock_t;
 #define U_INVALID_SOCK (-1)
 typedef socklen_t u_socklen_t;
