@@ -1,0 +1,657 @@
+// selfhost/test_codegen_c.ul — Determinism and native GCC E2E tests for selfhost/codegen_c.ul
+
+import "./codegen_c.ul";
+import "./module_loader.ul";
+import std.core;
+import std.fs;
+import std.process;
+import std.result;
+
+/// Removes a temporary file if it exists (ignoring errors).
+fn cleanup_file(path: &String) {
+    if file_exists(path) {
+        let _ = remove_file(path);
+    }
+}
+
+/// Compiles `src` via `selfhost/codegen_c.ul`, verifies byte-for-byte determinism,
+/// builds the emitted C99 with `gcc -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS`,
+/// executes the native binary, asserts exit code 0 (zero leaks), and asserts exact stdout.
+fn compile_run_and_assert(tag: str, src: &String, expected_stdout: str) {
+    let res1 = compile_source_to_c(src);
+    if res1.errors.len() > 0 {
+        let ec = &res1.errors[0].code;
+        let em = &res1.errors[0].message;
+        print(f"CODEGEN FAIL [{tag}] {ec}: {em}");
+    }
+    assert_eq_i64(res1.errors.len(), 0, tag);
+    assert_true(string_len(&res1.c_code) > 0, tag);
+
+    // Verify deterministic byte-identical emission.
+    let res2 = compile_source_to_c(src);
+    assert_eq_i64(res2.errors.len(), 0, tag);
+    assert_eq_str(&res1.c_code, &res2.c_code, tag);
+
+    let c_path = f"__tmp_ul_cg_{tag}.c";
+    let exe_path = f"__tmp_ul_cg_{tag}.exe";
+    let out_path = f"__tmp_ul_cg_{tag}.out";
+
+    let w_res = write_string(&c_path, &res1.c_code);
+    match w_res {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            print(f"WRITE FAIL [{tag}]: {err}");
+            assert_true(false, tag);
+        }
+    }
+
+    let cc_cmd = f"gcc -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS {c_path} -o {exe_path}";
+    let cc_status = run_command(&cc_cmd);
+    if cc_status != 0 {
+        print(f"GCC FAIL [{tag}] status={cc_status}");
+        print(res1.c_code);
+    }
+    assert_eq_i32(cc_status, 0, tag);
+
+    let run_cmd = f"{exe_path} > {out_path}";
+    let run_status = run_command(&run_cmd);
+    if run_status != 0 {
+        print(f"EXEC FAIL [{tag}] status={run_status}");
+    }
+    assert_eq_i32(run_status, 0, tag);
+
+    let out_res = read_to_string(&out_path);
+    match out_res {
+        Result::Ok(raw_out) => {
+            let cr = string_from("\r");
+            let empty = string_from("");
+            let actual = str_replace(&raw_out, &cr, &empty);
+            let expected = string_from(expected_stdout);
+            if !string_eq(&actual, &expected) {
+                print(f"STDOUT MISMATCH [{tag}]");
+                print(f"EXPECTED:\n{expected}");
+                print(f"ACTUAL:\n{actual}");
+            }
+            assert_eq_str(&actual, &expected, tag);
+        }
+        Result::Err(err) => {
+            print(f"READ OUT FAIL [{tag}]: {err}");
+            cleanup_file(&c_path);
+            cleanup_file(&exe_path);
+            cleanup_file(&out_path);
+            assert_true(false, tag);
+        }
+    }
+
+    cleanup_file(&c_path);
+    cleanup_file(&exe_path);
+    cleanup_file(&out_path);
+}
+
+fn test_e2e_examples_arithmetic() {
+    let path = string_from("examples/arithmetic.ul");
+    let file_res = read_to_string(&path);
+    match file_res {
+        Result::Ok(src) => {
+            compile_run_and_assert("arithmetic", &src, "15\n50\n2\n");
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL examples/arithmetic.ul: {err}");
+            assert_true(false, "read examples/arithmetic.ul");
+        }
+    }
+}
+
+fn test_e2e_recursive_fib_and_loops() {
+    let src = string_from("const LIMIT: i32 = 10;\n\nfn fib(n: i32) -> i32 {\n    if n <= 1 {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\n\nfn main() {\n    print(fib(LIMIT));\n\n    var sum: i32 = 0;\n    var i: i32 = 1;\n    while i <= 5 {\n        sum = sum + i;\n        i = i + 1;\n    }\n    print(sum);\n\n    var rsum: i32 = 0;\n    for k in 0..6 {\n        if k == 3 {\n            continue;\n        }\n        rsum = rsum + k;\n    }\n    print(rsum);\n\n    var n: i32 = 0;\n    loop {\n        n = n + 2;\n        if n >= 8 {\n            break;\n        }\n    }\n    print(n);\n}\n");
+    compile_run_and_assert("fib_loops", &src, "55\n15\n12\n8\n");
+}
+
+fn test_e2e_structs_enums_and_match() {
+    let src = string_from("pub type Point {\n    x: i32,\n    y: i32,\n}\n\npub enum Shape {\n    Point,\n    Square(i32),\n    Rect(Point),\n}\n\nfn area(s: Shape) -> i32 {\n    match s {\n        Shape::Point => {\n            return 0;\n        }\n        Shape::Square(side) => {\n            return side * side;\n        }\n        Shape::Rect(p) => {\n            return p.x * p.y;\n        }\n    }\n}\n\nfn point_sum(p: &Point) -> i32 {\n    return p.x + p.y;\n}\n\nfn main() {\n    let p = Point { x: 4, y: 7 };\n    print(point_sum(&p));\n\n    let s0 = Shape::Point;\n    let s1 = Shape::Square(5);\n    let s2 = Shape::Rect(p);\n    print(area(s0));\n    print(area(s1));\n    print(area(s2));\n\n    let tag = match 2 {\n        1 => 100,\n        2 => 200,\n        _ => 999,\n    };\n    print(tag);\n}\n");
+    compile_run_and_assert("structs_enums", &src, "11\n0\n25\n28\n200\n");
+}
+
+fn test_e2e_owned_strings_zero_leaks() {
+    let src = string_from("fn greet(msg: String) -> i64 {\n    print(msg);\n    return string_len(&msg);\n}\n\nfn make_greeting() -> String {\n    let a = string_from(\"hello \");\n    let b = string_from(\"u-lang\");\n    return string_concat(&a, &b);\n}\n\nfn main() {\n    let s1 = string_from(\"alpha\");\n    let s2 = string_from(\"alpha\");\n    let s3 = string_from(\"beta\");\n    print(string_len(&s1));\n    print(string_eq(&s1, &s2));\n    print(string_eq(&s1, &s3));\n\n    var mutable_s = string_from(\"first\");\n    mutable_s = string_from(\"second\");\n    print(mutable_s);\n\n    let g = make_greeting();\n    let glen = greet(g);\n    print(glen);\n\n    print(string_len(&string_from(\"temp\")));\n    print(string_from(\"ephemeral\"));\n}\n");
+    compile_run_and_assert("strings_leaks", &src, "5\ntrue\nfalse\nsecond\nhello u-lang\n12\n4\nephemeral\n");
+}
+
+fn test_determinism_and_error_reporting() {
+    let bad_syntax = string_from("fn main( {");
+    let bad_res = compile_source_to_c(&bad_syntax);
+    assert_true(bad_res.errors.len() > 0, "parse errors propagate");
+    assert_eq_i64(string_len(&bad_res.c_code), 0, "empty c_code on parse error");
+
+    let unknown_fn = string_from("fn main() { nonexistent(1); }");
+    let unk_res = compile_source_to_c(&unknown_fn);
+    assert_true(unk_res.errors.len() > 0, "unknown fn produces EmitCError");
+}
+
+fn test_e2e_impl_methods_and_mini_arena() {
+    let src = string_from("type Entry {\n    label: String,\n    value: i32,\n}\n\ntype Arena {\n    entries: Vec<Entry>,\n}\n\nimpl Entry {\n    fn doubled(&self) -> i32 {\n        return self.value * 2;\n    }\n}\n\nimpl Arena {\n    fn push_entry(&mut self, label: String, value: i32) {\n        self.entries.push(Entry { label: label, value: value });\n    }\n\n    fn count(&self) -> i64 {\n        return self.entries.len();\n    }\n\n    fn sum_doubled(&self) -> i32 {\n        var total: i32 = 0;\n        for e in &self.entries {\n            total = total + e.doubled();\n        }\n        return total;\n    }\n\n    fn reset(&mut self) {\n        self.entries.clear();\n    }\n}\n\nfn main() {\n    var arena = Arena { entries: vec_new<Entry>() };\n    arena.push_entry(string_from(\"a\"), 3);\n    arena.push_entry(string_from(\"b\"), 7);\n    arena.push_entry(string_from(\"c\"), 10);\n    print(arena.count());\n    print(arena.sum_doubled());\n    print(arena.entries[1].label);\n    arena.reset();\n    print(arena.count());\n    arena.push_entry(string_from(\"z\"), 5);\n    print(arena.sum_doubled());\n}\n");
+    compile_run_and_assert("impl_arena", &src, "3\n40\nb\n0\n10\n");
+}
+
+fn test_e2e_tuples_and_owned_strings() {
+    let src = string_from("fn make_pair(n: i32, tag: String) -> (i32, String) {\n    return (n * 2, tag);\n}\n\nfn main() {\n    let p = make_pair(21, string_from(\"answer\"));\n    print(p.0);\n    print(p.1);\n\n    let (num, name) = make_pair(5, string_from(\"five\"));\n    print(num);\n    print(name);\n\n    let (kept, _) = (string_from(\"keep\"), string_from(\"drop-me\"));\n    print(kept);\n\n    let nested: (i32, (bool, String)) = (9, (true, string_from(\"ok\")));\n    let (a, (flag, msg)) = nested;\n    print(a);\n    print(flag);\n    print(msg);\n}\n");
+    compile_run_and_assert("tuples_owned", &src, "42\nanswer\n10\nfive\nkeep\n9\ntrue\nok\n");
+}
+
+fn test_e2e_typed_vec_string_and_foreach() {
+    let src = string_from("fn main() {\n    var items = vec_new<String>();\n    items.push(string_from(\"one\"));\n    items.push(string_from(\"two\"));\n    items.push(string_from(\"three\"));\n    items.push(string_from(\"four\"));\n    items.push(string_from(\"five\"));\n    items.push(string_from(\"six\"));\n    items.push(string_from(\"seven\"));\n    items.push(string_from(\"eight\"));\n    items.push(string_from(\"nine\"));\n    print(items.len());\n\n    for s in &items {\n        if string_len(s) == 5 {\n            print(s);\n        }\n    }\n\n    let popped = items.pop();\n    print(popped);\n    print(items.len());\n\n    var owned = vec_new<String>();\n    owned.push(string_from(\"x\"));\n    owned.push(string_from(\"y\"));\n    owned.push(string_from(\"z\"));\n    for w in owned {\n        print(w);\n        if string_eq(&w, &string_from(\"y\")) {\n            break;\n        }\n    }\n\n    var nums = vec_new<i32>();\n    nums.push(10);\n    nums.push(20);\n    nums[1] = 25;\n    print(nums[0] + nums[1]);\n}\n");
+    compile_run_and_assert("vec_string", &src, "9\nthree\nseven\neight\nnine\n8\nx\ny\n35\n");
+}
+
+fn test_e2e_format_string_and_spill() {
+    let src = string_from("fn main() {\n    let x: i32 = 42;\n    let big: i64 = 1000000000000;\n    let flag = true;\n    let ch = 'Q';\n    let pi: f64 = 3.5;\n    let name = string_from(\"ulang\");\n    let msg = f\"val={x}, big={big}, flag={flag}, ch={ch}, pi={pi}, s={name}\";\n    print(msg);\n\n    let pad = string_from(\"0123456789abcdef0123456789abcdef\");\n    let long_s = f\"[{pad}][{pad}][{pad}][{pad}][{pad}]={x}\";\n    print(string_len(&long_s));\n    print(f\"inline-{x}-{name}\");\n}\n");
+    compile_run_and_assert("format_str", &src, "val=42, big=1000000000000, flag=true, ch=Q, pi=3.5, s=ulang\n173\ninline-42-ulang\n");
+}
+
+fn test_e2e_if_let_and_while_let() {
+    let src = string_from("enum MaybeInt {\n    None,\n    Some(i32),\n}\n\nenum MaybeStr {\n    Empty,\n    Text(String),\n}\n\ntype Counter {\n    cur: i32,\n    limit: i32,\n}\n\nimpl Counter {\n    fn next(&mut self) -> MaybeInt {\n        if self.cur < self.limit {\n            let v = self.cur;\n            self.cur = self.cur + 1;\n            return MaybeInt::Some(v);\n        }\n        return MaybeInt::None;\n    }\n}\n\nfn make_text(ok: bool) -> MaybeStr {\n    if ok {\n        return MaybeStr::Text(string_from(\"hello\"));\n    }\n    return MaybeStr::Empty;\n}\n\nfn main() {\n    let a = MaybeInt::Some(12);\n    let b = MaybeInt::None;\n    if let MaybeInt::Some(v) = a {\n        print(v);\n    } else {\n        print(-1);\n    }\n    if let MaybeInt::Some(v) = b {\n        print(v);\n    } else {\n        print(-1);\n    }\n    if let MaybeInt::None = b {\n        print(77);\n    }\n\n    if let MaybeStr::Text(s) = make_text(true) {\n        print(s);\n    }\n    if let MaybeStr::Text(s) = make_text(false) {\n        print(s);\n    } else {\n        print(\"empty\");\n    }\n\n    var c = Counter { cur: 1, limit: 5 };\n    var sum: i32 = 0;\n    while let MaybeInt::Some(v) = c.next() {\n        sum = sum + v;\n    }\n    print(sum);\n}\n");
+    compile_run_and_assert("if_while_let", &src, "12\n-1\n77\nhello\nempty\n10\n");
+}
+
+fn compile_run_and_assert_stderr(tag: str, src: &String, expected_stdout: str, expected_stderr: str) {
+    let res1 = compile_source_to_c(src);
+    if res1.errors.len() > 0 {
+        let ec = &res1.errors[0].code;
+        let em = &res1.errors[0].message;
+        print(f"CODEGEN FAIL [{tag}] {ec}: {em}");
+    }
+    assert_eq_i64(res1.errors.len(), 0, tag);
+    assert_true(string_len(&res1.c_code) > 0, tag);
+
+    let res2 = compile_source_to_c(src);
+    assert_eq_i64(res2.errors.len(), 0, tag);
+    assert_eq_str(&res1.c_code, &res2.c_code, tag);
+
+    let c_path = f"__tmp_ul_cg_{tag}.c";
+    let exe_path = f"__tmp_ul_cg_{tag}.exe";
+    let out_path = f"__tmp_ul_cg_{tag}.out";
+    let err_path = f"__tmp_ul_cg_{tag}.err";
+
+    match write_string(&c_path, &res1.c_code) {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            print(f"WRITE FAIL [{tag}]: {err}");
+            assert_true(false, tag);
+        }
+    }
+
+    let cc_cmd = f"gcc -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS {c_path} -o {exe_path}";
+    let cc_status = run_command(&cc_cmd);
+    if cc_status != 0 {
+        print(f"GCC FAIL [{tag}] status={cc_status}");
+        print(res1.c_code);
+    }
+    assert_eq_i32(cc_status, 0, tag);
+
+    let run_cmd = f"{exe_path} > {out_path} 2> {err_path}";
+    let run_status = run_command(&run_cmd);
+    if run_status != 0 {
+        print(f"EXEC FAIL [{tag}] status={run_status}");
+    }
+    assert_eq_i32(run_status, 0, tag);
+
+    let cr = string_from("\r");
+    let empty = string_from("");
+    match read_to_string(&out_path) {
+        Result::Ok(raw_out) => {
+            let actual = str_replace(&raw_out, &cr, &empty);
+            let expected = string_from(expected_stdout);
+            assert_eq_str(&actual, &expected, tag);
+        }
+        Result::Err(_) => {
+            cleanup_file(&c_path);
+            cleanup_file(&exe_path);
+            cleanup_file(&out_path);
+            cleanup_file(&err_path);
+            assert_true(false, tag);
+        }
+    }
+    match read_to_string(&err_path) {
+        Result::Ok(raw_err) => {
+            let actual = str_replace(&raw_err, &cr, &empty);
+            let expected = string_from(expected_stderr);
+            assert_eq_str(&actual, &expected, tag);
+        }
+        Result::Err(_) => {
+            cleanup_file(&c_path);
+            cleanup_file(&exe_path);
+            cleanup_file(&out_path);
+            cleanup_file(&err_path);
+            assert_true(false, tag);
+        }
+    }
+
+    cleanup_file(&c_path);
+    cleanup_file(&exe_path);
+    cleanup_file(&out_path);
+    cleanup_file(&err_path);
+}
+
+fn test_e2e_string_char_conv_builtins() {
+    let src = string_from("fn main() {\n    let s = string_from(\"  Hello, U-Lang!  \");\n    let t = str_trim(&s);\n    print(t);\n    print(str_byte_at(&t, 0));\n    print(str_slice(&t, 0, 5));\n    print(str_contains(&t, &string_from(\"U-Lang\")));\n    print(str_starts_with(&t, &string_from(\"Hello\")));\n    print(str_ends_with(&t, &string_from(\"!\")));\n    print(str_find(&t, &string_from(\"U-Lang\")));\n    print(str_replace(&t, &string_from(\"U-Lang\"), &string_from(\"World\")));\n    print(str_to_upper(&string_from(\"abC\")));\n    print(str_to_lower(&string_from(\"AbC\")));\n    print(int_to_string(42));\n    print(float_to_string(2.5));\n    let ch = char_from_byte(90);\n    print(char_to_string(ch));\n    let parsed_i = string_to_int(&string_from(\" -123 \"));\n    print(parsed_i);\n    print(io_last_ok());\n    let parsed_f = string_to_float(&string_from(\"3.25\"));\n    print(parsed_f);\n    let cloned = string_clone(&t);\n    print(string_eq(&t, &cloned));\n    print(abs(-7));\n    print(min(9, 4));\n    print(max(9, 4));\n}\n");
+    compile_run_and_assert("str_conv_builtins", &src, "Hello, U-Lang!\n72\nHello\ntrue\ntrue\ntrue\n7\nHello, World!\nABC\nabc\n42\n2.5\nZ\n-123\ntrue\n3.25\ntrue\n7\n4\n9\n");
+}
+
+fn test_e2e_match_strings_and_guards() {
+    let src = string_from("enum Num {\n    Val(i32),\n    None,\n}\n\nfn classify_str(s: &String) -> i32 {\n    match s {\n        \"alpha\" => { return 1; }\n        \"beta\" => { return 2; }\n        other if string_len(other) > 5 => { return 10; }\n        _ => { return 99; }\n    }\n}\n\nfn classify_num(n: Num) -> str {\n    return match n {\n        Num::Val(v) if v < 0 => \"neg\",\n        Num::Val(v) if v == 0 => \"zero\",\n        Num::Val(v) if v > 100 => \"big\",\n        Num::Val(_) => \"pos\",\n        Num::None => \"none\",\n    };\n}\n\nfn main() {\n    print(classify_str(&string_from(\"alpha\")));\n    print(classify_str(&string_from(\"beta\")));\n    print(classify_str(&string_from(\"longword\")));\n    print(classify_str(&string_from(\"xy\")));\n    print(classify_num(Num::Val(-5)));\n    print(classify_num(Num::Val(0)));\n    print(classify_num(Num::Val(10)));\n    print(classify_num(Num::Val(200)));\n    print(classify_num(Num::None));\n    let lit_m = match \"hi\" {\n        \"bye\" => 1,\n        \"hi\" => 2,\n        _ => 3,\n    };\n    print(lit_m);\n}\n");
+    compile_run_and_assert("match_str_guard", &src, "1\n2\n10\n99\nneg\nzero\npos\nbig\nnone\n2\n");
+}
+
+fn test_e2e_block_expr_owned_string() {
+    let src = string_from("fn main() {\n    let n = match 1 {\n        1 => {\n            let a = string_from(\"hello \");\n            let b = string_from(\"world\");\n            let c = string_concat(&a, &b);\n            string_len(&c)\n        },\n        _ => 0,\n    };\n    print(n);\n\n    let out = match true {\n        true => {\n            let prefix = string_from(\"ok:\");\n            let unused = string_from(\"drop-this\");\n            let combined = string_concat(&prefix, &string_from(\"yes\"));\n            print(string_len(&unused));\n            combined\n        },\n        false => string_from(\"no\"),\n    };\n    print(out);\n\n    let nested = match 2 {\n        2 => {\n            let x = match 1 {\n                1 => {\n                    let s = string_from(\"abc\");\n                    string_len(&s)\n                },\n                _ => 0,\n            };\n            x + 10\n        },\n        _ => 0,\n    };\n    print(nested);\n}\n");
+    compile_run_and_assert("block_expr_owned", &src, "11\n9\nok:yes\n13\n");
+}
+
+fn test_e2e_eprintln_and_asserts() {
+    let src = string_from("fn main() {\n    assert_true(1 + 1 == 2, \"basic math\");\n    assert_false(1 == 2, \"not equal\");\n    assert_eq_i64(100, 100, \"i64 eq\");\n    assert_eq_i32(42, 42, \"i32 eq\");\n    let a = string_from(\"ulang\");\n    let b = string_from(\"ulang\");\n    assert_eq_str(&a, &b, \"str eq\");\n    print(\"stdout-ok\");\n    eprint(\"err:\");\n    eprintln(&a);\n    eprintln(123);\n}\n");
+    compile_run_and_assert_stderr("eprintln_asserts", &src, "stdout-ok\n", "err:ulang\n123\n");
+}
+
+fn test_e2e_fs_roundtrip_and_extern() {
+    let src = string_from("extern \"C\" {\n    fn abort();\n}\n\nfn main() {\n    let p = string_from(\"__tmp_ul_cg_fs_inner.txt\");\n    let content = string_from(\"line1\\nline2\\n\");\n    let wrote = u_fs_write_raw(&p, &content);\n    assert_true(wrote, \"u_fs_write_raw\");\n    assert_true(u_fs_exists(&p), \"u_fs_exists before remove\");\n    let read_back = u_fs_read_raw(&p);\n    assert_true(u_io_last_ok(), \"u_io_last_ok\");\n    assert_eq_str(&read_back, &content, \"read matches write\");\n    print(string_len(&read_back));\n    let removed = u_fs_remove(&p);\n    assert_true(removed, \"u_fs_remove\");\n    assert_false(u_fs_exists(&p), \"u_fs_exists after remove\");\n    match read_to_string(&p) {\n        Result::Ok(_) => { print(\"unexpected\"); }\n        Result::Err(_) => { print(\"missing-err-ok\"); }\n    }\n    assert_true(arg_count() >= 1, \"arg_count >= 1\");\n}\n");
+    compile_run_and_assert("fs_roundtrip", &src, "12\nmissing-err-ok\n");
+}
+
+fn test_e2e_generic_option_result() {
+    let src = string_from("enum Option<T> {\n    Some(T),\n    None,\n}\n\nenum Result<T, E> {\n    Ok(T),\n    Err(E),\n}\n\nfn maybe_name(ok: bool) -> Option<String> {\n    if ok {\n        return Option<String>::Some(string_from(\"u-lang\"));\n    }\n    return Option<String>::None;\n}\n\nfn divide(a: i32, b: i32) -> Result<i32, String> {\n    if b == 0 {\n        return Result<i32, String>::Err(string_from(\"div0\"));\n    }\n    return Result<i32, String>::Ok(a / b);\n}\n\nfn main() {\n    match maybe_name(true) {\n        Option::Some(n) => { print(n); }\n        Option::None => { print(\"none\"); }\n    }\n    match maybe_name(false) {\n        Option::Some(n) => { print(n); }\n        Option::None => { print(\"none\"); }\n    }\n    match divide(20, 4) {\n        Result::Ok(v) => { print(v); }\n        Result::Err(e) => { print(e); }\n    }\n    match divide(1, 0) {\n        Result::Ok(v) => { print(v); }\n        Result::Err(e) => { print(e); }\n    }\n}\n");
+    compile_run_and_assert("generic_opt_res", &src, "u-lang\nnone\n5\ndiv0\n");
+}
+
+fn test_e2e_examples_ownership_test_clone() {
+    let path = string_from("examples/ownership_test_clone.ul");
+    match read_to_string(&path) {
+        Result::Ok(src) => {
+            compile_run_and_assert("ownership_clone_ex", &src, "42\n");
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL examples/ownership_test_clone.ul: {err}");
+            assert_true(false, "read examples/ownership_test_clone.ul");
+        }
+    }
+
+    let src = string_from("type Pt { x: i32, y: i32 }\ntype Named { label: String, count: i32 }\nenum Val { Empty, Text(String) }\nfn deref_clone(p: &i32) -> i32 { return p.clone(); }\nfn main() {\n    let a: i32 = 7;\n    print(a.clone());\n    print(deref_clone(&a));\n    let b = true;\n    print(b.clone());\n    let c = 'Z';\n    print(c.clone());\n    let s: str = \"hi\";\n    print(s.clone());\n    let p = Pt { x: 3, y: 4 };\n    let p2 = p.clone();\n    print(p2.x + p2.y);\n    let n = Named { label: string_from(\"ok\"), count: 9 };\n    let n2 = n.clone();\n    print(n.label);\n    print(n2.label);\n    print(n2.count);\n    let v = Val::Text(string_from(\"enum-ok\"));\n    let v2 = v.clone();\n    match v2 {\n        Val::Empty => { print(\"empty\"); }\n        Val::Text(t) => { print(t); }\n    }\n    let tup = (string_from(\"t\"), 5);\n    let tup2 = tup.clone();\n    print(tup.0);\n    print(tup2.0);\n    print(tup2.1);\n}\n");
+    compile_run_and_assert("clone_all_types", &src, "7\n7\ntrue\nZ\nhi\n7\nok\nok\n9\nenum-ok\nt\nt\n5\n");
+}
+
+fn test_e2e_examples_traits_example() {
+    let path = string_from("examples/traits_example.ul");
+    match read_to_string(&path) {
+        Result::Ok(src) => {
+            compile_run_and_assert("traits_example", &src, "1\n0\n0\n0\n");
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL examples/traits_example.ul: {err}");
+            assert_true(false, "read examples/traits_example.ul");
+        }
+    }
+
+    let src = string_from("trait Area {\n    fn area(&self) -> i32;\n}\ntype Rect { w: i32, h: i32 }\nimpl Area for Rect {\n    fn area(&self) -> i32 { return self.w * self.h; }\n}\nfn main() {\n    let r = Rect { w: 6, h: 7 };\n    print(r.area());\n    print(Rect::area(&r));\n}\n");
+    compile_run_and_assert("trait_impl_self_ufcs", &src, "42\n42\n");
+}
+
+fn test_e2e_examples_collections_demo() {
+    let path = string_from("examples/collections_demo.ul");
+    match read_to_string(&path) {
+        Result::Ok(src) => {
+            compile_run_and_assert("collections_demo", &src, "3\n10\n25\n30\n2\n3\nalpha\nBETA\ngamma\n3\ntrue\n150\n-1\ntrue\n1\n2\n");
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL examples/collections_demo.ul: {err}");
+            assert_true(false, "read examples/collections_demo.ul");
+        }
+    }
+}
+
+fn test_e2e_hashmap_full_lifecycle() {
+    let src = string_from("enum Option<T> {\n    Some(T),\n    None,\n}\n\nfn main() {\n    var m = hashmap_new<String, i32>();\n    print(m.is_empty());\n    m.insert(string_from(\"a\"), 1);\n    m.insert(string_from(\"b\"), 2);\n    m.insert(string_from(\"a\"), 10);\n    print(m.is_empty());\n    print(m.len());\n    let ka = string_from(\"a\");\n    let kb = string_from(\"b\");\n    let kz = string_from(\"z\");\n    print(m.contains(&ka));\n    print(m.contains_key(&kz));\n    print(m.get_or(&ka, -1));\n    print(m.get_or(&kz, -1));\n    match m.get(&ka) {\n        Option::Some(v) => { print(v); }\n        Option::None => { print(-99); }\n    }\n    match m.get(&kz) {\n        Option::Some(v) => { print(v); }\n        Option::None => { print(-99); }\n    }\n    print(m.remove(&kb));\n    print(m.remove(&kb));\n    print(m.len());\n\n    // Tombstone churn & compaction\n    var i: i32 = 0;\n    while i < 40 {\n        let k = f\"k_{i}\";\n        m.insert(k, i * 2);\n        i = i + 1;\n    }\n    i = 0;\n    while i < 35 {\n        let k = f\"k_{i}\";\n        let _ = m.remove(&k);\n        i = i + 1;\n    }\n    i = 100;\n    while i < 120 {\n        let k = f\"k_{i}\";\n        m.insert(k, i);\n        i = i + 1;\n    }\n    let k115 = string_from(\"k_115\");\n    print(m.get_or(&k115, -1));\n    print(m.len());\n\n    let ks = m.keys();\n    print(ks.len());\n    let es = m.entries();\n    print(es.len());\n\n    let copy = m.clone();\n    m.clear();\n    print(m.is_empty());\n    print(copy.len());\n\n    var sm = hashmap_new<i32, String>();\n    sm.insert(1, string_from(\"one\"));\n    sm.insert(1, string_from(\"ONE\"));\n    sm.insert(2, string_from(\"two\"));\n    print(sm.get_or(1, string_from(\"miss\")));\n    print(sm.get_or(9, string_from(\"miss\")));\n    match sm.get(2) {\n        Option::Some(s) => { print(s); }\n        Option::None => { print(\"none\"); }\n    }\n}\n");
+    compile_run_and_assert("hm_lifecycle", &src, "true\nfalse\n2\ntrue\nfalse\n10\n-1\n10\n-99\ntrue\nfalse\n1\n115\n26\n26\n26\ntrue\n26\nONE\nmiss\ntwo\n");
+}
+
+fn test_e2e_generic_fn_struct_impl_mono() {
+    let src = string_from("type Pair<A, B> {\n    first: A,\n    second: B,\n}\n\nimpl<A, B> Pair<A, B> {\n    fn first_ref(&self) -> &A {\n        return &self.first;\n    }\n    fn second_ref(&self) -> &B {\n        return &self.second;\n    }\n}\n\ntype Arena<T> {\n    items: Vec<T>,\n}\n\nimpl<T> Arena<T> {\n    fn push_item(&mut self, item: T) {\n        self.items.push(item);\n    }\n    fn count(&self) -> i64 {\n        return self.items.len();\n    }\n}\n\nfn identity<T>(x: T) -> T {\n    return x;\n}\n\nfn swap_pair<A, B>(p: Pair<A, B>) -> Pair<B, A> {\n    return Pair<B, A> {\n        first: p.second.clone(),\n        second: p.first.clone(),\n    };\n}\n\nfn main() {\n    let a = identity(42);\n    let b = identity<i64>(1000000000000);\n    let s = identity(string_from(\"mono-ok\"));\n    print(a);\n    print(b);\n    print(s);\n\n    let pair = Pair<String, i32> {\n        first: string_from(\"score\"),\n        second: 99,\n    };\n    print(pair.first_ref());\n    print(*pair.second_ref());\n    let swapped = swap_pair(pair);\n    print(swapped.first);\n    print(swapped.second);\n\n    var arena = Arena<String> { items: vec_new<String>() };\n    arena.push_item(string_from(\"one\"));\n    arena.push_item(string_from(\"two\"));\n    print(arena.count());\n    print(arena.items[0]);\n    print(arena.items[1]);\n}\n");
+    compile_run_and_assert("generic_mono", &src, "42\n1000000000000\nmono-ok\nscore\n99\n99\nscore\n2\none\ntwo\n");
+}
+
+fn test_e2e_hashset_full_lifecycle() {
+    let src = string_from("pub type HashSet<T> {\n    inner: HashMap<T, bool>,\n}\n\npub fn hashset_new<T>() -> HashSet<T> {\n    return HashSet<T> { inner: hashmap_new<T, bool>() };\n}\n\npub fn hashset_insert<T>(s: &mut HashSet<T>, value: T) {\n    s.inner.insert(value, true);\n}\n\npub fn hashset_contains<T>(s: &HashSet<T>, value: &T) -> bool {\n    return s.inner.contains_key(value);\n}\n\npub fn hashset_remove<T>(s: &mut HashSet<T>, value: &T) -> bool {\n    return s.inner.remove(value);\n}\n\npub fn hashset_len<T>(s: &HashSet<T>) -> i64 {\n    return s.inner.len();\n}\n\npub fn hashset_is_empty<T>(s: &HashSet<T>) -> bool {\n    return s.inner.len() == 0;\n}\n\npub fn hashset_clear<T>(s: &mut HashSet<T>) {\n    s.inner.clear();\n}\n\npub fn hashset_values<T>(s: &HashSet<T>) -> Vec<T> {\n    return s.inner.keys();\n}\n\npub fn set_from_vec_i32(v: &Vec<i32>) -> HashSet<i32> {\n    var s = hashset_new<i32>();\n    let n = v.len();\n    var i: i64 = 0;\n    while i < n {\n        hashset_insert(&mut s, v[i]);\n        i = i + 1;\n    }\n    return s;\n}\n\npub fn set_from_vec_str(v: &Vec<String>) -> HashSet<String> {\n    var s = hashset_new<String>();\n    let n = v.len();\n    var i: i64 = 0;\n    while i < n {\n        hashset_insert(&mut s, v[i].clone());\n        i = i + 1;\n    }\n    return s;\n}\n\nfn main() {\n    var nums = vec_new<i32>();\n    nums.push(3);\n    nums.push(7);\n    nums.push(3);\n    nums.push(9);\n    var iset = set_from_vec_i32(&nums);\n    print(hashset_len(&iset));\n    let k7: i32 = 7;\n    let k8: i32 = 8;\n    print(hashset_contains(&iset, &k7));\n    print(hashset_contains(&iset, &k8));\n    print(hashset_remove(&mut iset, &k7));\n    print(hashset_remove(&mut iset, &k7));\n    print(hashset_len(&iset));\n    let ivals = hashset_values(&iset);\n    print(ivals.len());\n    hashset_clear(&mut iset);\n    print(hashset_is_empty(&iset));\n\n    var words = vec_new<String>();\n    words.push(string_from(\"alpha\"));\n    words.push(string_from(\"beta\"));\n    words.push(string_from(\"alpha\"));\n    var sset = set_from_vec_str(&words);\n    print(hashset_len(&sset));\n    let ka = string_from(\"alpha\");\n    let kz = string_from(\"gamma\");\n    print(hashset_contains(&sset, &ka));\n    print(hashset_contains(&sset, &kz));\n    print(hashset_remove(&mut sset, &ka));\n    print(hashset_len(&sset));\n    let svals = hashset_values(&sset);\n    print(svals[0]);\n    hashset_clear(&mut sset);\n    print(hashset_is_empty(&sset));\n}\n");
+    compile_run_and_assert("hashset_lifecycle", &src, "3\ntrue\nfalse\ntrue\nfalse\n2\n2\ntrue\n2\ntrue\nfalse\ntrue\n1\nbeta\ntrue\n");
+}
+
+fn test_e2e_net_helpers_and_gating() {
+    // Non-net program must not include Winsock/POSIX socket headers or u_net_ helpers.
+    let plain_src = string_from("fn main() { print(1); }\n");
+    let plain_res = compile_source_to_c(&plain_src);
+    assert_eq_i64(plain_res.errors.len(), 0, "plain net gating ok");
+    let needle_hdr = string_from("winsock2.h");
+    let needle_fn = string_from("u_net_tcp_listen");
+    assert_false(str_contains(&plain_res.c_code, &needle_hdr), "no winsock2.h in non-net");
+    assert_false(str_contains(&plain_res.c_code, &needle_fn), "no u_net_tcp_listen in non-net");
+
+    // Net program emits deterministic C99 with net helpers and compiles cleanly under -Werror + -lws2_32.
+    let net_src = string_from("fn main() {\n    let host = string_from(\"127.0.0.1\");\n    let lfd = net_tcp_listen(&host, 0);\n    assert_true(lfd >= 0, \"listen\");\n    let port = net_tcp_local_port(lfd);\n    assert_true(port > 0, \"local_port\");\n    let ok_to = net_tcp_set_timeout_ms(lfd, 50);\n    assert_true(ok_to, \"timeout\");\n    net_tcp_close(lfd);\n    let addrs = net_dns_resolve(&host);\n    assert_true(io_last_ok(), \"dns ok\");\n    assert_true(addrs.len() >= 1, \"dns len\");\n    print(addrs[0]);\n}\n");
+    let res1 = compile_source_to_c(&net_src);
+    if res1.errors.len() > 0 {
+        let ec = &res1.errors[0].code;
+        let em = &res1.errors[0].message;
+        print(f"CODEGEN FAIL [net_helpers] {ec}: {em}");
+    }
+    assert_eq_i64(res1.errors.len(), 0, "net codegen ok");
+    let res2 = compile_source_to_c(&net_src);
+    assert_eq_str(&res1.c_code, &res2.c_code, "net deterministic");
+    assert_true(str_contains(&res1.c_code, &needle_fn), "u_net_tcp_listen emitted");
+
+    let c_path = string_from("__tmp_ul_cg_net_helpers.c");
+    let exe_path = string_from("__tmp_ul_cg_net_helpers.exe");
+    let out_path = string_from("__tmp_ul_cg_net_helpers.out");
+    match write_string(&c_path, &res1.c_code) {
+        Result::Ok(_) => {}
+        Result::Err(_) => { assert_true(false, "write net c"); }
+    }
+    let cc_cmd = f"gcc -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS {c_path} -o {exe_path} -lws2_32";
+    let cc_status = run_command(&cc_cmd);
+    if cc_status != 0 {
+        print(f"GCC FAIL [net_helpers] status={cc_status}");
+    }
+    assert_eq_i32(cc_status, 0, "gcc net_helpers");
+
+    let run_cmd = f"{exe_path} > {out_path}";
+    let run_status = run_command(&run_cmd);
+    assert_eq_i32(run_status, 0, "run net_helpers zero leaks");
+    match read_to_string(&out_path) {
+        Result::Ok(raw_out) => {
+            let cr = string_from("\r");
+            let empty = string_from("");
+            let actual = str_replace(&raw_out, &cr, &empty);
+            let expected = string_from("127.0.0.1\n");
+            assert_eq_str(&actual, &expected, "dns resolved 127.0.0.1");
+        }
+        Result::Err(_) => {
+            cleanup_file(&c_path);
+            cleanup_file(&exe_path);
+            cleanup_file(&out_path);
+            assert_true(false, "read net out");
+        }
+    }
+    cleanup_file(&c_path);
+    cleanup_file(&exe_path);
+    cleanup_file(&out_path);
+}
+
+fn compile_file_run_and_assert(tag: str, entry_path_lit: str, expected_stdout: str) {
+    let entry_path = string_from(entry_path_lit);
+    let ml1 = ml_load_file(&entry_path);
+    if ml1.errors.len() > 0 {
+        let ec = &ml1.errors[0].code;
+        let em = &ml1.errors[0].message;
+        print(f"LOAD FAIL [{tag}] {ec}: {em}");
+    }
+    assert_eq_i64(ml1.errors.len(), 0, tag);
+
+    let res1 = emit_c_parsed(&ml1.parsed);
+    if res1.errors.len() > 0 {
+        let ec = &res1.errors[0].code;
+        let em = &res1.errors[0].message;
+        print(f"CODEGEN FAIL [{tag}] {ec}: {em}");
+    }
+    assert_eq_i64(res1.errors.len(), 0, tag);
+    assert_true(string_len(&res1.c_code) > 0, tag);
+
+    // Verify deterministic byte-identical emission across reloads.
+    let ml2 = ml_load_file(&entry_path);
+    let res2 = emit_c_parsed(&ml2.parsed);
+    assert_eq_i64(res2.errors.len(), 0, tag);
+    assert_eq_str(&res1.c_code, &res2.c_code, tag);
+
+    let c_path = f"__tmp_ul_cg_{tag}.c";
+    let exe_path = f"__tmp_ul_cg_{tag}.exe";
+    let out_path = f"__tmp_ul_cg_{tag}.out";
+
+    match write_string(&c_path, &res1.c_code) {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            print(f"WRITE FAIL [{tag}]: {err}");
+            assert_true(false, tag);
+        }
+    }
+
+    let cc_cmd = f"gcc -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS {c_path} -o {exe_path}";
+    let cc_status = run_command(&cc_cmd);
+    if cc_status != 0 {
+        print(f"GCC FAIL [{tag}] status={cc_status}");
+    }
+    assert_eq_i32(cc_status, 0, tag);
+
+    let run_cmd = f"{exe_path} > {out_path}";
+    let run_status = run_command(&run_cmd);
+    if run_status != 0 {
+        print(f"EXEC FAIL [{tag}] status={run_status}");
+    }
+    assert_eq_i32(run_status, 0, tag);
+
+    match read_to_string(&out_path) {
+        Result::Ok(raw_out) => {
+            let cr = string_from("\r");
+            let empty = string_from("");
+            let actual = str_replace(&raw_out, &cr, &empty);
+            let expected = string_from(expected_stdout);
+            if !string_eq(&actual, &expected) {
+                print(f"STDOUT MISMATCH [{tag}]");
+                print(f"EXPECTED:\n{expected}");
+                print(f"ACTUAL:\n{actual}");
+            }
+            assert_eq_str(&actual, &expected, tag);
+        }
+        Result::Err(err) => {
+            print(f"READ OUT FAIL [{tag}]: {err}");
+            cleanup_file(&c_path);
+            cleanup_file(&exe_path);
+            cleanup_file(&out_path);
+            assert_true(false, tag);
+        }
+    }
+
+    cleanup_file(&c_path);
+    cleanup_file(&exe_path);
+    cleanup_file(&out_path);
+}
+
+fn test_e2e_box_new_deref_clone_and_nested() {
+    let src = string_from("type Wrapper {\n    num: Box<i32>,\n    text: Box<String>,\n}\n\nfn main() {\n    let b = box_new(42);\n    print(*b);\n    let b2 = b.clone();\n    print(*b2);\n    let bs = box_new(string_from(\"boxed-hello\"));\n    let bs2 = bs.clone();\n    print(string_len(&*bs));\n    print(*bs2);\n    let nested = box_new(box_new(77));\n    let nested2 = nested.clone();\n    print(**nested);\n    print(**nested2);\n    let w = Wrapper { num: b, text: bs };\n    print(*w.num);\n    print(*w.text);\n}\n");
+    compile_run_and_assert("box_lifecycle", &src, "42\n42\n11\nboxed-hello\n77\n77\n42\nboxed-hello\n");
+}
+
+fn test_e2e_examples_generics_adt() {
+    compile_file_run_and_assert(
+    "generics_adt",
+    "examples/generics_adt.ul",
+    "42\ninferred-string\nscore\n99\nscore\n24\nRect\n24\n12\n-1\n25\n0\n",
+    );
+}
+
+fn test_e2e_try_operator_option_and_result() {
+    let src = string_from("enum Option<T> {\n    Some(T),\n    None,\n}\n\nenum Result<T, E> {\n    Ok(T),\n    Err(E),\n}\n\nfn maybe_pos(n: i32) -> Option<i32> {\n    if n > 0 {\n        return Option<i32>::Some(n);\n    }\n    return Option<i32>::None;\n}\n\nfn add_pos(a: i32, b: i32) -> Option<i32> {\n    let guard = string_from(\"drop-on-none\");\n    let x = maybe_pos(a)?;\n    let y = maybe_pos(b)?;\n    let _ = string_len(&guard);\n    return Option<i32>::Some(x + y);\n}\n\nfn checked_div(a: i32, b: i32) -> Result<i32, String> {\n    if b == 0 {\n        return Result<i32, String>::Err(string_from(\"div-zero\"));\n    }\n    return Result<i32, String>::Ok(a / b);\n}\n\nfn compute_ratio(a: i32, b: i32, c: i32) -> Result<i32, String> {\n    let local_a = string_from(\"live-owned-local-1\");\n    let local_b = string_from(\"live-owned-local-2\");\n    let r1 = checked_div(a, b)?;\n    let r2 = checked_div(r1, c)?;\n    let _ = string_len(&local_a) + string_len(&local_b);\n    return Result<i32, String>::Ok(r2);\n}\n\nfn maybe_str(ok: bool) -> Result<String, String> {\n    if ok {\n        return Result<String, String>::Ok(string_from(\"ok-text\"));\n    }\n    return Result<String, String>::Err(string_from(\"err-text\"));\n}\n\nfn chain_str(ok: bool) -> Result<String, String> {\n    let tmp = string_from(\"owned-prefix:\");\n    let s = maybe_str(ok)?;\n    return Result<String, String>::Ok(string_concat(&tmp, &s));\n}\n\nfn main() {\n    match add_pos(10, 5) {\n        Option::Some(v) => { print(v); }\n        Option::None => { print(-1); }\n    }\n    match add_pos(10, -2) {\n        Option::Some(v) => { print(v); }\n        Option::None => { print(-1); }\n    }\n    match compute_ratio(100, 5, 4) {\n        Result::Ok(v) => { print(v); }\n        Result::Err(e) => { print(e); }\n    }\n    match compute_ratio(100, 0, 4) {\n        Result::Ok(v) => { print(v); }\n        Result::Err(e) => { print(e); }\n    }\n    match compute_ratio(100, 5, 0) {\n        Result::Ok(v) => { print(v); }\n        Result::Err(e) => { print(e); }\n    }\n    match chain_str(true) {\n        Result::Ok(s) => { print(s); }\n        Result::Err(e) => { print(e); }\n    }\n    match chain_str(false) {\n        Result::Ok(s) => { print(s); }\n        Result::Err(e) => { print(e); }\n    }\n}\n");
+    compile_run_and_assert(
+    "try_opt_res",
+    &src,
+    "15\n-1\n5\ndiv-zero\ndiv-zero\nowned-prefix:ok-text\nerr-text\n",
+    );
+}
+
+fn test_e2e_closures_capture_factory_and_trampoline() {
+    let src = string_from("fn double_it(x: i32) -> i32 {\n    return x * 2;\n}\n\nfn apply(x: i32, f: fn(i32) -> i32) -> i32 {\n    return f(x);\n}\n\nfn make_adder(k: i32) -> fn(i32) -> i32 {\n    return |x: i32| x + k;\n}\n\nfn main() {\n    let base = 10;\n    let add_base = |x: i32| x + base;\n    print(apply(5, add_base));\n    print(apply(6, double_it));\n    let add20 = make_adder(20);\n    print(add20(7));\n    print((|x: i32| x * 3)(9));\n    let block_cl = |x: i32| {\n        let s = int_to_string((x + base) as i64);\n        s\n    };\n    print(block_cl(32));\n}\n");
+    compile_run_and_assert("closures_core", &src, "15\n12\n27\n27\n42\n");
+}
+
+fn test_e2e_examples_functional_closures() {
+    compile_file_run_and_assert(
+    "functional_closures",
+    "examples/functional_closures.ul",
+    "6\n7\n57\n3\n28\n4\n10\n28\n3\n78\ntrue\ntrue\n4\n15\n-1\n6\n36\n1024\n100\ntrue\ntrue\ntrue\n",
+    );
+}
+
+fn test_e2e_examples_rpi_hardware_check() {
+    compile_file_run_and_assert(
+    "rpi_hardware_check",
+    "examples/rpi_hardware_check.ul",
+    "=== U-Lang Hardware Validation ===\ncfg: arch=non-aarch64, ptr_width=64, os=non-linux\nprimitives: sum=1216, masked=1026815, shifted=393, temp=42.5\ntuples: div_mod=(3, 1), nested.1.0=30, id=7, ok=true\nvec_closures: scaled_len=5, big_len=4, total=118\nhashmap: has_rpi5=true, rpi5=8, miss=-1, removed=true, len=1\nmath: gcd=6, lcm=36, pow2_10=1024\nRPI_ARM64_OK\n",
+    );
+}
+
+fn cg_test_actor_run_and_assert(tag: str, file_path: str, expected_stdout: str) {
+    let entry_path = string_from(file_path);
+    let ml1 = ml_load_file(&entry_path);
+    if ml1.errors.len() > 0 {
+        let em = &ml1.errors[0].message;
+        print(f"LOAD FAIL [{tag}]: {em}");
+    }
+    assert_eq_i64(ml1.errors.len(), 0, tag);
+
+    let res1 = emit_c_parsed(&ml1.parsed);
+    if res1.errors.len() > 0 {
+        let ec = &res1.errors[0].code;
+        let em = &res1.errors[0].message;
+        print(f"CODEGEN FAIL [{tag}] {ec}: {em}");
+    }
+    assert_eq_i64(res1.errors.len(), 0, tag);
+    assert_true(string_len(&res1.c_code) > 0, tag);
+
+    let ml2 = ml_load_file(&entry_path);
+    let res2 = emit_c_parsed(&ml2.parsed);
+    assert_eq_i64(res2.errors.len(), 0, tag);
+    assert_eq_str(&res1.c_code, &res2.c_code, tag);
+
+    let c_path = f"__tmp_ul_cg_{tag}.c";
+    let exe_path = f"__tmp_ul_cg_{tag}.exe";
+    let out_path = f"__tmp_ul_cg_{tag}.out";
+
+    match write_string(&c_path, &res1.c_code) {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            print(f"WRITE FAIL [{tag}]: {err}");
+            assert_true(false, tag);
+        }
+    }
+
+    let cc_cmd = f"gcc -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS -I runtime {c_path} runtime/actor_runtime.c -pthread -o {exe_path}";
+    let cc_status = run_command(&cc_cmd);
+    if cc_status != 0 {
+        print(f"GCC FAIL [{tag}] status={cc_status}");
+    }
+    assert_eq_i32(cc_status, 0, tag);
+
+    let run_cmd = f"{exe_path} > {out_path}";
+    let run_status = run_command(&run_cmd);
+    if run_status != 0 {
+        print(f"EXEC FAIL [{tag}] status={run_status}");
+    }
+    assert_eq_i32(run_status, 0, tag);
+
+    match read_to_string(&out_path) {
+        Result::Ok(raw_out) => {
+            let cr = string_from("\r");
+            let empty = string_from("");
+            let actual = str_replace(&raw_out, &cr, &empty);
+            let expected = string_from(expected_stdout);
+            if !string_eq(&actual, &expected) {
+                print(f"STDOUT MISMATCH [{tag}]");
+                print(f"EXPECTED:\n{expected}");
+                print(f"ACTUAL:\n{actual}");
+            }
+            assert_eq_str(&actual, &expected, tag);
+        }
+        Result::Err(err) => {
+            print(f"READ OUT FAIL [{tag}]: {err}");
+            cleanup_file(&c_path);
+            cleanup_file(&exe_path);
+            cleanup_file(&out_path);
+            assert_true(false, tag);
+        }
+    }
+
+    cleanup_file(&c_path);
+    cleanup_file(&exe_path);
+    cleanup_file(&out_path);
+}
+
+fn cg_test_net_async_compile_only(tag: str, file_path: str) {
+    let entry_path = string_from(file_path);
+    let ml1 = ml_load_file(&entry_path);
+    if ml1.errors.len() > 0 {
+        let em = &ml1.errors[0].message;
+        print(f"LOAD FAIL [{tag}]: {em}");
+    }
+    assert_eq_i64(ml1.errors.len(), 0, tag);
+
+    let res1 = emit_c_parsed(&ml1.parsed);
+    if res1.errors.len() > 0 {
+        let ec = &res1.errors[0].code;
+        let em = &res1.errors[0].message;
+        print(f"CODEGEN FAIL [{tag}] {ec}: {em}");
+    }
+    assert_eq_i64(res1.errors.len(), 0, tag);
+    assert_true(string_len(&res1.c_code) > 0, tag);
+
+    let ml2 = ml_load_file(&entry_path);
+    let res2 = emit_c_parsed(&ml2.parsed);
+    assert_eq_i64(res2.errors.len(), 0, tag);
+    assert_eq_str(&res1.c_code, &res2.c_code, tag);
+
+    let c_path = f"__tmp_ul_cg_{tag}.c";
+    let exe_path = f"__tmp_ul_cg_{tag}.exe";
+
+    match write_string(&c_path, &res1.c_code) {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            print(f"WRITE FAIL [{tag}]: {err}");
+            assert_true(false, tag);
+        }
+    }
+
+    let cc_cmd = f"gcc -std=c99 -O2 -Wall -Wextra -Werror -DU_CHECK_LEAKS -I runtime {c_path} runtime/actor_runtime.c -pthread -lws2_32 -o {exe_path}";
+    let cc_status = run_command(&cc_cmd);
+    if cc_status != 0 {
+        print(f"GCC FAIL [{tag}] status={cc_status}");
+    }
+    assert_eq_i32(cc_status, 0, tag);
+
+    cleanup_file(&c_path);
+    cleanup_file(&exe_path);
+}
+
+fn test_e2e_examples_actor_counter() {
+    cg_test_actor_run_and_assert(
+    "actor_counter",
+    "examples/actor_counter.ul",
+    "3\n2\n0\n",
+    );
+}
+
+fn test_e2e_examples_actor_test() {
+    cg_test_actor_run_and_assert(
+    "actor_test",
+    "examples/actor_test.ul",
+    "1\n2\n",
+    );
+}
+
+fn test_e2e_examples_async_concurrent() {
+    cg_test_actor_run_and_assert(
+    "async_concurrent",
+    "examples/async_concurrent.ul",
+    "5050\n15050\n20100\nStatus: All concurrent tasks complete\n",
+    );
+}
+
+fn test_e2e_examples_http_json_server_compile() {
+    cg_test_net_async_compile_only("http_json_server", "examples/http_json_server.ul");
+}
+
+fn test_e2e_examples_net_tcp_echo_compile() {
+    cg_test_net_async_compile_only("net_tcp_echo", "examples/net_tcp_echo.ul");
+}

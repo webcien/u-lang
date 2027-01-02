@@ -33,7 +33,14 @@ pub struct DropPlan {
     pub moved_field_exprs: HashMap<NodeId, (String, String)>,
     /// Variables that undergo at least one partial move -> droppable field keys & types
     /// in reverse declaration order (drop order).
+    /// Retained for compatibility with backends that do not yet track declaration scopes.
     pub partial_moved_vars: HashMap<String, Vec<(String, Type)>>,
+    /// Variables that undergo at least one partial move, scoped by `(decl_id, var_name)`
+    /// where `decl_id` is the owning binding's `NodeId` (`func.id` / `closure.id` for params,
+    /// `stmt.id` for `let` / `let (...)` / `for`, `arm.id` for match arms).
+    pub partial_moved_vars_by_decl: HashMap<(NodeId, String), Vec<(String, Type)>>,
+    /// Direct field/tuple-index move expr NodeId -> owning declaration `NodeId` of the variable.
+    pub moved_field_expr_decls: HashMap<NodeId, NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +94,7 @@ struct LoopFlow {
 struct VarState {
     ty: Type,
     mutable: bool,
+    decl_id: Option<NodeId>,
     decl_depth: usize,
     is_param: bool,
     is_actor_state: bool,
@@ -111,7 +119,11 @@ struct FlowState {
 struct ScopeFrame {
     vars: HashMap<String, VarState>,
     decl_order: Vec<String>,
+    /// Synthetic borrower tokens scoped to this frame (e.g. `for x in &vec` iterable borrows).
+    extra_borrowers: Vec<String>,
 }
+
+const MAX_LOOP_FIXPOINT_ITERS: usize = 16;
 
 impl FlowState {
     fn new() -> Self {
@@ -129,14 +141,19 @@ impl FlowState {
         self.scopes.push(ScopeFrame {
             vars: HashMap::new(),
             decl_order: Vec::new(),
+            extra_borrowers: Vec::new(),
         });
     }
 
     fn exit_scope(&mut self, type_info: &TypeInfo) -> Vec<(String, Type)> {
         let mut drops = Vec::new();
         if let Some(frame) = self.scopes.pop() {
-            // Release all borrows owned by variables leaving this scope
-            let dying_names: HashSet<&String> = frame.vars.keys().collect();
+            // Release all borrows owned by variables and loop-iter tokens leaving this scope
+            let dying_names: HashSet<&String> = frame
+                .vars
+                .keys()
+                .chain(frame.extra_borrowers.iter())
+                .collect();
             for outer in &mut self.scopes {
                 for v in outer.vars.values_mut() {
                     v.borrows.retain(|b| match &b.borrower {
@@ -164,9 +181,10 @@ impl FlowState {
         ty: Type,
         mutable: bool,
         is_param: bool,
+        decl_id: Option<NodeId>,
         borrows_from: Vec<BorrowOrigin>,
     ) {
-        self.bind_with_span(name, ty, mutable, is_param, false, None, borrows_from);
+        self.bind_with_span(name, ty, mutable, is_param, false, decl_id, None, borrows_from);
     }
 
     fn bind_with_actor(
@@ -176,9 +194,10 @@ impl FlowState {
         mutable: bool,
         is_param: bool,
         is_actor_state: bool,
+        decl_id: Option<NodeId>,
         borrows_from: Vec<BorrowOrigin>,
     ) {
-        self.bind_with_span(name, ty, mutable, is_param, is_actor_state, None, borrows_from);
+        self.bind_with_span(name, ty, mutable, is_param, is_actor_state, decl_id, None, borrows_from);
     }
 
     fn bind_with_span(
@@ -188,6 +207,7 @@ impl FlowState {
         mutable: bool,
         is_param: bool,
         is_actor_state: bool,
+        decl_id: Option<NodeId>,
         let_span: Option<Span>,
         borrows_from: Vec<BorrowOrigin>,
     ) {
@@ -201,6 +221,7 @@ impl FlowState {
                 VarState {
                     ty,
                     mutable,
+                    decl_id,
                     decl_depth: depth,
                     is_param,
                     is_actor_state,
@@ -286,11 +307,23 @@ impl FlowState {
 
     /// Join two branch post-states on their shared outer scopes.
     fn join_from(&mut self, other: &FlowState) {
+        let _ = self.join_from_changed(other);
+    }
+
+    /// Join `other` into `self` on shared outer scopes, returning `true` if any state grew.
+    fn join_from_changed(&mut self, other: &FlowState) -> bool {
+        let mut changed = false;
         let shared = self.scopes.len().min(other.scopes.len());
         for i in 0..shared {
             for (name, self_var) in self.scopes[i].vars.iter_mut() {
                 if let Some(other_var) = other.scopes[i].vars.get(name) {
-                    self_var.init = join_init(&self_var.init, &other_var.init);
+                    let joined_init = join_init(&self_var.init, &other_var.init);
+                    if std::mem::discriminant(&joined_init)
+                        != std::mem::discriminant(&self_var.init)
+                    {
+                        self_var.init = joined_init;
+                        changed = true;
+                    }
                     // Merge moved_fields across branches (missing key = InitState::Owned)
                     let all_keys: HashSet<String> = self_var
                         .moved_fields
@@ -309,6 +342,9 @@ impl FlowState {
                             .get(&key)
                             .unwrap_or(&InitState::Owned);
                         let joined = join_init(a, b);
+                        if std::mem::discriminant(&joined) != std::mem::discriminant(a) {
+                            changed = true;
+                        }
                         if !matches!(joined, InitState::Owned) {
                             merged_fields.insert(key, joined);
                         }
@@ -318,17 +354,20 @@ impl FlowState {
                     for ob in &other_var.borrows {
                         if !self_var.borrows.contains(ob) {
                             self_var.borrows.push(ob.clone());
+                            changed = true;
                         }
                     }
                     // Merge borrow origins across branches
                     for origin in &other_var.borrows_from {
                         if !self_var.borrows_from.contains(origin) {
                             self_var.borrows_from.push(origin.clone());
+                            changed = true;
                         }
                     }
                 }
             }
         }
+        changed
     }
 }
 
@@ -793,6 +832,7 @@ impl<'a> OwnershipChecker<'a> {
                         *smutable,
                         true,
                         true,
+                        Some(func.id),
                         Vec::new(),
                     );
                 }
@@ -801,7 +841,7 @@ impl<'a> OwnershipChecker<'a> {
 
         for p in &func.params {
             let p_mut = matches!(p.ty, Type::Ref { mutable: true, .. });
-            state.bind(p.name.clone(), p.ty.clone(), p_mut, true, Vec::new());
+            state.bind(p.name.clone(), p.ty.clone(), p_mut, true, Some(func.id), Vec::new());
         }
 
         // Body scope (scope 1)
@@ -825,6 +865,7 @@ impl<'a> OwnershipChecker<'a> {
         &mut self,
         pats: &[TuplePattern],
         ty: &Type,
+        decl_id: NodeId,
         state: &mut FlowState,
     ) {
         if let Type::Tuple(elems) = ty {
@@ -832,10 +873,17 @@ impl<'a> OwnershipChecker<'a> {
                 match pat {
                     TuplePattern::Wildcard => {}
                     TuplePattern::Ident { name, mutable } => {
-                        state.bind(name.clone(), elem_ty.clone(), *mutable, false, Vec::new());
+                        state.bind(
+                            name.clone(),
+                            elem_ty.clone(),
+                            *mutable,
+                            false,
+                            Some(decl_id),
+                            Vec::new(),
+                        );
                     }
                     TuplePattern::Tuple(inner) => {
-                        self.bind_tuple_pattern_ownership(inner, elem_ty, state);
+                        self.bind_tuple_pattern_ownership(inner, elem_ty, decl_id, state);
                     }
                 }
             }
@@ -856,13 +904,27 @@ impl<'a> OwnershipChecker<'a> {
             } => {
                 if bname != "_" {
                     if let Some((_, _, Some(bty))) = self.type_info.match_arm_info.get(&arm_id) {
-                        state.bind(bname.clone(), bty.clone(), false, false, Vec::new());
+                        state.bind(
+                            bname.clone(),
+                            bty.clone(),
+                            false,
+                            false,
+                            Some(arm_id),
+                            Vec::new(),
+                        );
                     }
                 }
             }
             MatchPattern::Ident(name) => {
                 if name != "_" {
-                    state.bind(name.clone(), ty.clone(), false, false, Vec::new());
+                    state.bind(
+                        name.clone(),
+                        ty.clone(),
+                        false,
+                        false,
+                        Some(arm_id),
+                        Vec::new(),
+                    );
                 }
             }
             MatchPattern::Tuple(pats) => {
@@ -917,7 +979,16 @@ impl<'a> OwnershipChecker<'a> {
                 } else {
                     None
                 };
-                state.bind_with_span(name.clone(), ty, *mutable, false, false, let_span, borrows_from);
+                state.bind_with_span(
+                    name.clone(),
+                    ty,
+                    *mutable,
+                    false,
+                    false,
+                    Some(stmt.id),
+                    let_span,
+                    borrows_from,
+                );
                 false
             }
             StmtKind::LetTuple {
@@ -934,7 +1005,7 @@ impl<'a> OwnershipChecker<'a> {
                     .or(ty.as_ref())
                     .cloned()
                 {
-                    self.bind_tuple_pattern_ownership(bindings, &tuple_ty, state);
+                    self.bind_tuple_pattern_ownership(bindings, &tuple_ty, stmt.id, state);
                 }
                 false
             }
@@ -1026,29 +1097,118 @@ impl<'a> OwnershipChecker<'a> {
                         op: UnaryOp::Deref,
                         operand,
                     } => {
+                        let operand_ty = self.type_info.expr_types.get(&operand.id).cloned();
                         self.check_expr(operand, false, state, record_plan);
                         state.release_temp_borrows();
+
+                        match operand_ty.as_ref() {
+                            Some(Type::Ref { mutable: false, .. }) => {
+                                self.error_with_hint(
+                                    "E0406",
+                                    "cannot assign through immutable reference",
+                                    stmt.span,
+                                    "use a mutable reference '&mut ...' to modify the referenced value",
+                                );
+                            }
+                            Some(Type::Box(_)) => {
+                                if let Some((root_name, _)) = self.place_root_var(operand, state) {
+                                    if let Some(vs) = state.lookup(&root_name).cloned() {
+                                        if !vs.mutable
+                                            && !matches!(vs.ty, Type::Ref { mutable: true, .. })
+                                        {
+                                            self.error_immutable_e0406(
+                                                format!(
+                                                    "cannot assign through immutable Box '{}'",
+                                                    root_name
+                                                ),
+                                                stmt.span,
+                                                &root_name,
+                                                &vs,
+                                            );
+                                        }
+                                        if let Some(borrow) = vs.borrows.first() {
+                                            self.error_with_hint(
+                                                "E0405",
+                                                format!(
+                                                    "cannot assign through '{}' while it is borrowed",
+                                                    root_name
+                                                ),
+                                                stmt.span,
+                                                format!(
+                                                    "active borrow started at line {}; finish using the borrow before mutating '{}'",
+                                                    borrow.span.line, root_name
+                                                ),
+                                            );
+                                        }
+                                        self.check_indirect_write_lifetime(
+                                            &root_name,
+                                            vs.decl_depth,
+                                            &rhs_sources,
+                                            stmt.span,
+                                        );
+                                    }
+                                }
+                            }
+                            Some(Type::Ref { mutable: true, .. }) => {
+                                if let Some((root_name, _)) = self.place_root_var(operand, state) {
+                                    if let Some(vs) = state.lookup(&root_name).cloned() {
+                                        if let Some(borrow) = vs.borrows.first() {
+                                            self.error_with_hint(
+                                                "E0405",
+                                                format!(
+                                                    "cannot assign through '{}' while it is borrowed",
+                                                    root_name
+                                                ),
+                                                stmt.span,
+                                                format!(
+                                                    "active borrow started at line {}; finish using the borrow before mutating '{}'",
+                                                    borrow.span.line, root_name
+                                                ),
+                                            );
+                                        }
+                                        let target_depth = vs
+                                            .borrows_from
+                                            .iter()
+                                            .map(|o| o.depth)
+                                            .min()
+                                            .unwrap_or(vs.decl_depth);
+                                        self.check_indirect_write_lifetime(
+                                            &root_name,
+                                            target_depth,
+                                            &rhs_sources,
+                                            stmt.span,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        // Note: DropPlan::overwrite_drops strictly targets bare local names;
+                        // codegen/c.rs handles deref/field drop-before-overwrite directly via
+                        // `is_owned_place_overwrite`.
                     }
                     ExprKind::FieldAccess { receiver, field } => {
-                        if let ExprKind::Ident(var_name) = &receiver.kind {
-                            self.check_place_write_field(var_name, stmt.span, state);
-                            if let Some(vmut) = state.lookup_mut(var_name) {
-                                vmut.moved_fields.remove(field);
-                            }
-                        } else {
-                            self.check_place_write(receiver, stmt.span, state);
-                        }
+                        self.check_field_assign(
+                            receiver,
+                            field,
+                            value,
+                            &rhs_sources,
+                            errs_before,
+                            stmt.span,
+                            state,
+                        );
                     }
                     ExprKind::TupleIndex { receiver, index } => {
-                        if let ExprKind::Ident(var_name) = &receiver.kind {
-                            let field_key = index.to_string();
-                            self.check_place_write_field(var_name, stmt.span, state);
-                            if let Some(vmut) = state.lookup_mut(var_name) {
-                                vmut.moved_fields.remove(&field_key);
-                            }
-                        } else {
-                            self.check_place_write(receiver, stmt.span, state);
-                        }
+                        let field_key = index.to_string();
+                        self.check_field_assign(
+                            receiver,
+                            &field_key,
+                            value,
+                            &rhs_sources,
+                            errs_before,
+                            stmt.span,
+                            state,
+                        );
                     }
                     ExprKind::Index {
                         target: vec_expr,
@@ -1151,55 +1311,19 @@ impl<'a> OwnershipChecker<'a> {
                 all_diverged
             }
             StmtKind::While { condition, body } => {
-                self.check_expr(condition, false, state, record_plan);
-                state.release_temp_borrows();
-
-                // Pass 1 through loop body
-                let pre_loop = state.clone();
-                let mut iter_state = state.clone();
-                let body_depth = iter_state.depth();
-                iter_state.loop_depths.push(body_depth);
-                self.loop_stack.push(LoopFlow {
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
-                });
-                iter_state.enter_scope();
-                let body_div = self.check_stmts(body, &mut iter_state, record_plan);
-                let body_drops = iter_state.exit_scope(self.type_info);
-                iter_state.loop_depths.pop();
-                let lf1 = self.loop_stack.pop().unwrap();
-                if record_plan {
-                    self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
-                }
-
-                // Join entry state with reachable back-edge states (`iter_state` if non-diverging + `continue`s)
-                let mut loop_head = pre_loop;
-                if !body_div {
-                    loop_head.join_from(&iter_state);
-                }
-                for cs in &lf1.continue_states {
-                    loop_head.join_from(cs);
-                }
-
-                let mut second_pass = loop_head.clone();
-                self.check_expr(condition, false, &mut second_pass, false);
-                second_pass.release_temp_borrows();
-                second_pass.loop_depths.push(second_pass.depth());
-                self.loop_stack.push(LoopFlow {
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
-                });
-                second_pass.enter_scope();
-                self.check_stmts(body, &mut second_pass, false);
-                second_pass.exit_scope(self.type_info);
-                second_pass.loop_depths.pop();
-                let lf2 = self.loop_stack.pop().unwrap();
-
-                let mut exit_state = loop_head;
-                for bs in lf1.break_states.into_iter().chain(lf2.break_states) {
-                    exit_state.join_from(&bs);
-                }
-                *state = exit_state;
+                let mut loop_head = state.clone();
+                self.check_loop_fixpoint(
+                    stmt.id,
+                    Some(condition),
+                    body,
+                    None,
+                    &[],
+                    &[],
+                    false,
+                    &mut loop_head,
+                    record_plan,
+                );
+                *state = loop_head;
                 false
             }
             StmtKind::ForRange {
@@ -1219,51 +1343,19 @@ impl<'a> OwnershipChecker<'a> {
                     .cloned()
                     .unwrap_or(Type::I32);
 
-                let pre_loop = state.clone();
-                let mut iter_state = state.clone();
-                let body_depth = iter_state.depth();
-                iter_state.loop_depths.push(body_depth);
-                self.loop_stack.push(LoopFlow {
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
-                });
-                iter_state.enter_scope();
-                iter_state.bind(variable.clone(), iter_ty.clone(), false, false, Vec::new());
-                let body_div = self.check_stmts(body, &mut iter_state, record_plan);
-                let body_drops = iter_state.exit_scope(self.type_info);
-                iter_state.loop_depths.pop();
-                let lf1 = self.loop_stack.pop().unwrap();
-                if record_plan {
-                    self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
-                }
-
-                // Join entry state with reachable back-edge states for fixed-point check
-                let mut loop_head = pre_loop;
-                if !body_div {
-                    loop_head.join_from(&iter_state);
-                }
-                for cs in &lf1.continue_states {
-                    loop_head.join_from(cs);
-                }
-
-                let mut second_pass = loop_head.clone();
-                second_pass.loop_depths.push(second_pass.depth());
-                self.loop_stack.push(LoopFlow {
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
-                });
-                second_pass.enter_scope();
-                second_pass.bind(variable.clone(), iter_ty, false, false, Vec::new());
-                self.check_stmts(body, &mut second_pass, false);
-                second_pass.exit_scope(self.type_info);
-                second_pass.loop_depths.pop();
-                let lf2 = self.loop_stack.pop().unwrap();
-
-                let mut exit_state = loop_head;
-                for bs in lf1.break_states.into_iter().chain(lf2.break_states) {
-                    exit_state.join_from(&bs);
-                }
-                *state = exit_state;
+                let mut loop_head = state.clone();
+                self.check_loop_fixpoint(
+                    stmt.id,
+                    None,
+                    body,
+                    Some((variable.as_str(), &iter_ty)),
+                    &[],
+                    &[],
+                    false,
+                    &mut loop_head,
+                    record_plan,
+                );
+                *state = loop_head;
                 false
             }
             StmtKind::ForEach {
@@ -1315,11 +1407,28 @@ impl<'a> OwnershipChecker<'a> {
                         self.diagnostics.push(diag);
                     }
                 }
-                // Borrow the iterable for the duration of the loop if it's a reference borrow
-                let it_borrows =
-                    Self::origins_from_sources(&self.extract_borrow_sources_detailed(iterable, state));
+                // Keep iterable borrowed for the entire loop body (prevents mutating `vec` inside `for x in &vec` / `for x in vec`)
+                let mut it_sources = self.extract_borrow_sources_detailed(iterable, state);
+                if it_sources.is_empty() && matches!(&iter_ty, Type::Vec(_) | Type::Ref { .. }) {
+                    if let Some((target, depth)) = self.place_root_var(iterable, state) {
+                        it_sources.push(BorrowSource {
+                            target,
+                            depth,
+                            field_key: Self::direct_field_key(iterable),
+                            mutable: matches!(&iter_ty, Type::Ref { mutable: true, .. }),
+                            span: iterable.span,
+                        });
+                    }
+                }
+                let it_borrows = Self::origins_from_sources(&it_sources);
+                let errs_before_iter = self.diagnostics.len();
                 self.check_expr(iterable, false, state, record_plan);
                 state.release_temp_borrows();
+                let active_it_sources = if self.diagnostics.len() == errs_before_iter {
+                    it_sources.as_slice()
+                } else {
+                    &[]
+                };
 
                 let item_ty = self
                     .type_info
@@ -1329,57 +1438,19 @@ impl<'a> OwnershipChecker<'a> {
                     .unwrap_or(Type::I32);
                 let item_mut = matches!(item_ty, Type::Ref { mutable: true, .. });
 
-                let pre_loop = state.clone();
-                let mut iter_state = state.clone();
-                let body_depth = iter_state.depth();
-                iter_state.loop_depths.push(body_depth);
-                self.loop_stack.push(LoopFlow {
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
-                });
-                iter_state.enter_scope();
-                iter_state.bind(
-                    variable.clone(),
-                    item_ty.clone(),
+                let mut loop_head = state.clone();
+                self.check_loop_fixpoint(
+                    stmt.id,
+                    None,
+                    body,
+                    Some((variable.as_str(), &item_ty)),
+                    &it_borrows,
+                    active_it_sources,
                     item_mut,
-                    false,
-                    it_borrows.clone(),
+                    &mut loop_head,
+                    record_plan,
                 );
-                let body_div = self.check_stmts(body, &mut iter_state, record_plan);
-                let body_drops = iter_state.exit_scope(self.type_info);
-                iter_state.loop_depths.pop();
-                let lf1 = self.loop_stack.pop().unwrap();
-                if record_plan {
-                    self.plan.block_exit_drops.insert((stmt.id, 0), body_drops);
-                }
-
-                // Join entry state with reachable back-edge states for fixed-point check
-                let mut loop_head = pre_loop;
-                if !body_div {
-                    loop_head.join_from(&iter_state);
-                }
-                for cs in &lf1.continue_states {
-                    loop_head.join_from(cs);
-                }
-
-                let mut second_pass = loop_head.clone();
-                second_pass.loop_depths.push(second_pass.depth());
-                self.loop_stack.push(LoopFlow {
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
-                });
-                second_pass.enter_scope();
-                second_pass.bind(variable.clone(), item_ty, item_mut, false, it_borrows);
-                self.check_stmts(body, &mut second_pass, false);
-                second_pass.exit_scope(self.type_info);
-                second_pass.loop_depths.pop();
-                let lf2 = self.loop_stack.pop().unwrap();
-
-                let mut exit_state = loop_head;
-                for bs in lf1.break_states.into_iter().chain(lf2.break_states) {
-                    exit_state.join_from(&bs);
-                }
-                *state = exit_state;
+                *state = loop_head;
                 false
             }
             StmtKind::Return(opt_expr) => {
@@ -1817,8 +1888,230 @@ impl<'a> OwnershipChecker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_loop_fixpoint(
+        &mut self,
+        stmt_id: NodeId,
+        condition: Option<&Expression>,
+        body: &[Statement],
+        loop_var: Option<(&str, &Type)>,
+        loop_var_borrows: &[BorrowOrigin],
+        iter_borrow_sources: &[BorrowSource],
+        loop_var_mut: bool,
+        loop_head: &mut FlowState,
+        record_plan: bool,
+    ) {
+        let iter_borrower = (!iter_borrow_sources.is_empty()).then(|| format!("__for_iter_{}", stmt_id));
+
+        // Converge loop-head FlowState silently with a bounded iteration cap.
+        let saved_diags = std::mem::take(&mut self.diagnostics);
+        for _ in 0..MAX_LOOP_FIXPOINT_ITERS {
+            let mut iter_state = loop_head.clone();
+            let (body_div, lf, _) = self.run_loop_body_pass(
+                stmt_id,
+                condition,
+                body,
+                loop_var,
+                loop_var_borrows,
+                iter_borrower.as_deref(),
+                iter_borrow_sources,
+                loop_var_mut,
+                &mut iter_state,
+                false,
+            );
+            let mut changed = false;
+            if !body_div {
+                changed |= loop_head.join_from_changed(&iter_state);
+            }
+            for cs in &lf.continue_states {
+                changed |= loop_head.join_from_changed(cs);
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.diagnostics = saved_diags;
+
+        // Final pass from the converged loop head: emit diagnostics once and record DropPlan.
+        let mut final_state = loop_head.clone();
+        let (_, final_lf, body_drops) = self.run_loop_body_pass(
+            stmt_id,
+            condition,
+            body,
+            loop_var,
+            loop_var_borrows,
+            iter_borrower.as_deref(),
+            iter_borrow_sources,
+            loop_var_mut,
+            &mut final_state,
+            record_plan,
+        );
+        if record_plan {
+            self.plan.block_exit_drops.insert((stmt_id, 0), body_drops);
+        }
+        for bs in final_lf.break_states {
+            loop_head.join_from(&bs);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_loop_body_pass(
+        &mut self,
+        stmt_id: NodeId,
+        condition: Option<&Expression>,
+        body: &[Statement],
+        loop_var: Option<(&str, &Type)>,
+        loop_var_borrows: &[BorrowOrigin],
+        iter_borrower: Option<&str>,
+        iter_borrow_sources: &[BorrowSource],
+        loop_var_mut: bool,
+        state: &mut FlowState,
+        record_plan: bool,
+    ) -> (bool, LoopFlow, Vec<(String, Type)>) {
+        if let Some(cond) = condition {
+            self.check_expr(cond, false, state, record_plan);
+            state.release_temp_borrows();
+        }
+        let body_depth = state.depth();
+        state.loop_depths.push(body_depth);
+        self.loop_stack.push(LoopFlow {
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        state.enter_scope();
+        if let Some(borrower) = iter_borrower {
+            if let Some(frame) = state.scopes.last_mut() {
+                frame.extra_borrowers.push(borrower.to_string());
+            }
+            for src in iter_borrow_sources {
+                self.register_borrow_with_field(
+                    &src.target,
+                    src.field_key.as_deref(),
+                    Some(borrower.to_string()),
+                    src.mutable,
+                    src.span,
+                    state,
+                );
+            }
+        }
+        if let Some((var_name, var_ty)) = loop_var {
+            state.bind(
+                var_name.to_string(),
+                var_ty.clone(),
+                loop_var_mut,
+                false,
+                Some(stmt_id),
+                loop_var_borrows.to_vec(),
+            );
+        }
+        let body_div = self.check_stmts(body, state, record_plan);
+        let body_drops = state.exit_scope(self.type_info);
+        state.loop_depths.pop();
+        let lf = self.loop_stack.pop().unwrap();
+        (body_div, lf, body_drops)
+    }
+
+    fn check_indirect_write_lifetime(
+        &mut self,
+        root_name: &str,
+        target_depth: usize,
+        rhs_sources: &[BorrowSource],
+        span: Span,
+    ) {
+        for src in rhs_sources {
+            if src.depth > target_depth {
+                self.error_with_hint(
+                    "E0407",
+                    format!(
+                        "borrowed value '{}' does not live long enough to be assigned through '{}'",
+                        src.target, root_name
+                    ),
+                    span,
+                    format!(
+                        "assign an owned value (e.g. '{}.clone()') instead, or ensure '{}' outlives the referent of '{}'",
+                        src.target, src.target, root_name
+                    ),
+                );
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_field_assign(
+        &mut self,
+        receiver: &Expression,
+        field_key: &str,
+        value: &Expression,
+        rhs_sources: &[BorrowSource],
+        errs_before: usize,
+        span: Span,
+        state: &mut FlowState,
+    ) {
+        if let ExprKind::Ident(var_name) = &receiver.kind {
+            self.check_place_write_field(var_name, span, state);
+            if let Some(vs) = state.lookup(var_name).cloned() {
+                let mut has_lifetime_err = false;
+                if !rhs_sources.is_empty() {
+                    let target_depth = match &vs.ty {
+                        Type::Ref { .. } => vs
+                            .borrows_from
+                            .iter()
+                            .map(|o| o.depth)
+                            .min()
+                            .unwrap_or(vs.decl_depth),
+                        _ => vs.decl_depth,
+                    };
+                    for src in rhs_sources {
+                        if src.depth > target_depth {
+                            has_lifetime_err = true;
+                            self.error_with_hint(
+                                "E0407",
+                                format!(
+                                    "borrowed value '{}' does not live long enough to be assigned to '{}.{}'",
+                                    src.target, var_name, field_key
+                                ),
+                                span,
+                                format!(
+                                    "assign an owned value (e.g. '{}.clone()') instead, or ensure '{}' outlives '{}'",
+                                    src.target, src.target, var_name
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+                if !has_lifetime_err
+                    && !rhs_sources.is_empty()
+                    && self.diagnostics.len() == errs_before
+                    && vs.borrows.is_empty()
+                {
+                    self.transfer_and_register_named_borrows(value, var_name, rhs_sources, state);
+                }
+            }
+            if let Some(vmut) = state.lookup_mut(var_name) {
+                vmut.moved_fields.remove(field_key);
+                for origin in Self::origins_from_sources(rhs_sources) {
+                    if !vmut.borrows_from.contains(&origin) {
+                        vmut.borrows_from.push(origin);
+                    }
+                }
+            }
+        } else {
+            self.check_place_write(receiver, span, state);
+        }
+    }
+
     fn check_place_write_field(&mut self, name: &str, span: Span, state: &mut FlowState) {
         if let Some(vs) = state.lookup(name).cloned() {
+            if matches!(vs.ty, Type::Ref { mutable: false, .. }) {
+                self.error_with_hint(
+                    "E0406",
+                    format!("cannot mutate through immutable reference '{}'", name),
+                    span,
+                    "use a mutable reference '&mut ...' instead",
+                );
+            }
             self.ensure_whole_owned(name, &vs, span);
             if let Some(borrow) = vs.borrows.first() {
                 self.error_with_hint(
@@ -2163,7 +2456,15 @@ impl<'a> OwnershipChecker<'a> {
                                     .insert(expr.id, (var_name.clone(), field_key));
                                 self.plan
                                     .partial_moved_vars
-                                    .insert(var_name.clone(), droppable_fields);
+                                    .insert(var_name.clone(), droppable_fields.clone());
+                                if let Some(decl_id) = vs.decl_id {
+                                    self.plan
+                                        .moved_field_expr_decls
+                                        .insert(expr.id, decl_id);
+                                    self.plan
+                                        .partial_moved_vars_by_decl
+                                        .insert((decl_id, var_name.clone()), droppable_fields);
+                                }
                             }
                             return;
                         }
@@ -2605,11 +2906,25 @@ impl<'a> OwnershipChecker<'a> {
                 let mut cl_state = FlowState::new();
                 cl_state.enter_scope(); // scope 0: captures + parameters
                 for (cap_name, cap_ty) in &captures {
-                    cl_state.bind(cap_name.clone(), cap_ty.clone(), false, true, Vec::new());
+                    cl_state.bind(
+                        cap_name.clone(),
+                        cap_ty.clone(),
+                        false,
+                        true,
+                        Some(expr.id),
+                        Vec::new(),
+                    );
                 }
                 for p in params {
                     let p_mut = matches!(p.ty, Type::Ref { mutable: true, .. });
-                    cl_state.bind(p.name.clone(), p.ty.clone(), p_mut, true, Vec::new());
+                    cl_state.bind(
+                        p.name.clone(),
+                        p.ty.clone(),
+                        p_mut,
+                        true,
+                        Some(expr.id),
+                        Vec::new(),
+                    );
                 }
                 cl_state.enter_scope(); // scope 1: body
                 self.check_expr(body, true, &mut cl_state, record_plan);
@@ -3363,6 +3678,7 @@ mod tests {
         let local_vs = VarState {
             ty: Type::I32,
             mutable: false,
+            decl_id: None,
             decl_depth: 1,
             is_param: false,
             is_actor_state: false,
@@ -3499,5 +3815,180 @@ mod tests {
             }
         "#;
         assert!(run_ownership(src).is_ok(), "got {:?}", run_ownership(src).err());
+    }
+
+    #[test]
+    fn test_foreach_iterable_borrow_blocks_mutation_allows_read() {
+        // Mutating a borrowed Vec inside `for x in &vec` must be rejected (E0404/E0405).
+        let mut_inside = r#"
+            fn main() {
+                var items = vec_new<i32>();
+                items.push(1);
+                for x in &items {
+                    items.push(*x);
+                }
+            }
+        "#;
+        let err = run_ownership(mut_inside).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.code == "E0404" || d.code == "E0405"),
+            "expected E0404/E0405, got {err:?}"
+        );
+
+        // Reading the borrowed Vec immutably inside `for x in &vec` and mutating after exit is allowed.
+        let read_inside_and_mut_after = r#"
+            fn main() {
+                var items = vec_new<i32>();
+                items.push(1);
+                for x in &items {
+                    let n = items.len();
+                    print(*x + (n as i32));
+                }
+                items.push(2);
+            }
+        "#;
+        assert!(
+            run_ownership(read_inside_and_mut_after).is_ok(),
+            "got {:?}",
+            run_ownership(read_inside_and_mut_after).err()
+        );
+
+        // Breaking out of `for x in &vec` releases the iterable borrow cleanly.
+        let break_releases = r#"
+            fn main() {
+                var items = vec_new<i32>();
+                items.push(1);
+                for x in &items {
+                    if *x == 1 {
+                        break;
+                    }
+                }
+                items.push(2);
+            }
+        "#;
+        assert!(
+            run_ownership(break_releases).is_ok(),
+            "got {:?}",
+            run_ownership(break_releases).err()
+        );
+    }
+
+    #[test]
+    fn test_loop_fixpoint_three_step_chain() {
+        // 3-step chained move across loop iterations: a -> b -> c
+        let move_chain = r#"
+            fn consume(s: String) { print(s); }
+            fn main() {
+                var a = string_from("a");
+                var b = string_from("b");
+                var c = string_from("c");
+                var i = 0;
+                while i < 5 {
+                    consume(c);
+                    c = b;
+                    b = a;
+                    i = i + 1;
+                }
+            }
+        "#;
+        let err = run_ownership(move_chain).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.code == "E0401" || d.code == "E0402"),
+            "expected E0401/E0402, got {err:?}"
+        );
+
+        // 3-step chained ref reassignment requires >2 passes to propagate `a` into `r3`.
+        let ref_chain = r#"
+            fn main() {
+                var a = 1;
+                var b = 2;
+                var c = 3;
+                let r1 = &a;
+                var r2 = &b;
+                var r3 = &c;
+                var i = 0;
+                while i < 5 {
+                    r3 = r2;
+                    r2 = r1;
+                    i = i + 1;
+                }
+                a = 10;
+                print(*r3);
+            }
+        "#;
+        let err = run_ownership(ref_chain).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.code == "E0405"),
+            "expected E0405 from 3-step ref chain fixpoint, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_deref_assignment_mutability_and_lifetime() {
+        // Writing through mutable `&mut T` is accepted.
+        let mut_ok = r#"
+            fn main() {
+                var x = 1;
+                let r = &mut x;
+                *r = 42;
+                print(*r);
+            }
+        "#;
+        assert!(
+            run_ownership(mut_ok).is_ok(),
+            "got {:?}",
+            run_ownership(mut_ok).err()
+        );
+
+        // Writing through immutable `&T` is rejected by OwnershipChecker directly with E0406
+        // (and TypeChecker also rejects it earlier with E0308).
+        let immut_src = r#"
+            fn main() {
+                var x = 1;
+                let r = &x;
+                *r = 42;
+            }
+        "#;
+        let tokens = Lexer::new(immut_src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let mut tinfo = TypeInfo::default();
+        // Record `r: &i32` on the deref operand ExprKind::Ident("r") in `*r = 42;`.
+        if let Declaration::Function(f) = &prog.declarations[0] {
+            if let StmtKind::Assign { target, .. } = &f.body[2].kind {
+                if let ExprKind::Unary { operand, .. } = &target.kind {
+                    tinfo.expr_types.insert(
+                        operand.id,
+                        Type::Ref {
+                            mutable: false,
+                            inner: Box::new(Type::I32),
+                        },
+                    );
+                }
+            }
+        }
+        let err = OwnershipChecker::new(&tinfo).check(&prog).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.code == "E0406"),
+            "expected E0406 for immutable deref assign, got {err:?}"
+        );
+
+        // Assigning a shorter-lived local reference through `*r = &local` is rejected (E0407).
+        let dangling_deref = r#"
+            fn main() {
+                var x = 1;
+                var p = &x;
+                let r = &mut p;
+                if true {
+                    let local = 2;
+                    *r = &local;
+                }
+                print(**r);
+            }
+        "#;
+        let err = run_ownership(dangling_deref).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.code == "E0407"),
+            "expected E0407 for dangling deref assign, got {err:?}"
+        );
     }
 }

@@ -1,0 +1,3831 @@
+// selfhost/ownership_checker.ul — GC-free, declaration-scoped ownership & borrow checker.
+//
+// Enforces:
+// - Copy vs Move classification with bounded fixed-point resolution for structs/enums
+// - Declaration-scoped `decl_id` tracking across shadowing, scopes, and partial moves
+// - Use-after-move (`E0401`) and branch/loop maybe-moved (`E0402`)
+// - Aliasing XOR mutability borrow conflicts (`E0403`, `E0404`, `E0405`)
+// - Immutable assignment and `&mut` of immutable binding (`E0406`)
+// - Dangling reference return (`E0407`)
+// - Scoped `ForEach` iterable borrow (`for x in &items { items.push(...); }` -> `E0404`)
+// - Bounded fixed-point loop convergence for `while`/`while let`/`loop`/`for`
+// - Deterministic LIFO drop elaboration (`DropEntry`) with zero hash-order dependence
+// - Library module (no `fn main()`).
+
+import "./lexer.ul";
+import "./ast.ul";
+import "./parser.ul";
+
+// ── Public Diagnostic & Drop Types ───────────────────────────────────────────
+
+/// A deterministic ownership/borrow diagnostic.
+pub type OwnError {
+    code: String,
+    message: String,
+    span: AstSpan,
+}
+
+/// A deterministic LIFO drop entry scoped by unique declaration ID.
+pub type DropEntry {
+    decl_id: usize,
+    name: String,
+    ty_name: String,
+}
+
+/// Output of ownership checking a parsed AST or source string.
+pub type OwnResult {
+    errors: Vec<OwnError>,
+    drops: Vec<DropEntry>,
+}
+
+// ── Internal Constants ───────────────────────────────────────────────────────
+
+const INIT_OWNED: i32 = 0;
+const INIT_MOVED: i32 = 1;
+const INIT_MAYBE_MOVED: i32 = 2;
+
+const MAX_LOOP_FIXPOINT_ITERS: i64 = 16;
+const MAX_TYPE_CLASSIFY_ITERS: i64 = 16;
+
+// ── Type & Signature Tables (100% Deterministic Vec Storage) ─────────────────
+
+type OwnFieldInfo {
+    name: String,
+    ty_name: String,
+}
+
+type OwnStructInfo {
+    name: String,
+    type_params: Vec<String>,
+    fields: Vec<OwnFieldInfo>,
+    is_copy: bool,
+    needs_drop: bool,
+}
+
+type EnumVariantInfo {
+    name: String,
+    has_payload: bool,
+    payload_ty: String,
+}
+
+type OwnEnumInfo {
+    name: String,
+    type_params: Vec<String>,
+    variants: Vec<EnumVariantInfo>,
+    is_copy: bool,
+    needs_drop: bool,
+}
+
+type OwnFnSig {
+    name: String,
+    type_params: Vec<String>,
+    ret_ty: String,
+    param_tys: Vec<String>,
+}
+
+type OwnMethodSig {
+    target_type: String,
+    type_params: Vec<String>,
+    name: String,
+    has_self: bool,
+    self_is_ref: bool,
+    self_is_mut: bool,
+    ret_ty: String,
+    param_tys: Vec<String>,
+}
+
+type OwnTypeTable {
+    structs: Vec<OwnStructInfo>,
+    enums: Vec<OwnEnumInfo>,
+    fns: Vec<OwnFnSig>,
+    methods: Vec<OwnMethodSig>,
+    consts: Vec<String>,
+    copy_type_params: Vec<String>,
+}
+
+type TypeProps {
+    ty_name: String,
+    is_move: bool,
+    is_ref: bool,
+    is_mut_ref: bool,
+    needs_drop: bool,
+}
+
+// ── Flow State & Declaration-Scoped Variable Tracking ────────────────────────
+
+type FieldMoveState {
+    field_key: String,
+    state: i32,
+    at: AstSpan,
+    reason: String,
+}
+
+type BorrowEntry {
+    has_borrower: bool,
+    borrower_id: usize,
+    borrower_name: String,
+    mutable: bool,
+    span: AstSpan,
+}
+
+type BorrowOrigin {
+    target_id: usize,
+    target_name: String,
+    depth: usize,
+    mutable: bool,
+}
+
+type VarState {
+    decl_id: usize,
+    name: String,
+    ty_name: String,
+    is_move: bool,
+    is_ref: bool,
+    is_mut_ref: bool,
+    needs_drop: bool,
+    mutable: bool,
+    is_param: bool,
+    decl_depth: usize,
+    init: i32,
+    moved_at: AstSpan,
+    moved_reason: String,
+    moved_fields: Vec<FieldMoveState>,
+    borrows: Vec<BorrowEntry>,
+    borrows_from: Vec<BorrowOrigin>,
+}
+
+type ScopeFrame {
+    vars: Vec<VarState>,
+    extra_borrower_ids: Vec<usize>,
+}
+
+type FlowState {
+    scopes: Vec<ScopeFrame>,
+    loop_depths: Vec<usize>,
+}
+
+type LoopFlow {
+    break_states: Vec<FlowState>,
+    continue_states: Vec<FlowState>,
+}
+
+type ExprEval {
+    ty: TypeProps,
+    origins: Vec<BorrowOrigin>,
+    temp_borrow_ids: Vec<usize>,
+}
+
+type VarLoc {
+    found: bool,
+    scope_idx: i64,
+    var_idx: i64,
+}
+
+type BorrowTarget {
+    found: bool,
+    decl_id: usize,
+    name: String,
+    has_field: bool,
+    field_key: String,
+    depth: usize,
+    is_deref: bool,
+}
+
+type PendingArgBorrow {
+    target_id: usize,
+    mutable: bool,
+    temp_id: usize,
+    name: String,
+    span: AstSpan,
+    check_mutability: bool,
+}
+
+type StmtOutcome {
+    terminated: bool,
+}
+
+type OwnChecker {
+    table: OwnTypeTable,
+    errors: Vec<OwnError>,
+    drops: Vec<DropEntry>,
+    next_decl_id: usize,
+    fn_base_depth: usize,
+    emit_diagnostics: bool,
+    loop_stack: Vec<LoopFlow>,
+}
+
+// ── String & Type-Name Helpers ───────────────────────────────────────────────
+
+fn own_str_eq_lit(s: &String, lit: str) -> bool {
+    let tmp = string_from(lit);
+    return string_eq(s, &tmp);
+}
+
+fn own_str_has_prefix(s: &String, prefix: str) -> bool {
+    let p = string_from(prefix);
+    let plen = string_len(&p);
+    let slen = string_len(s);
+    if slen < plen {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < plen {
+        if str_byte_at(s, i) != str_byte_at(&p, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn own_str_has_suffix(s: &String, suffix: str) -> bool {
+    let p = string_from(suffix);
+    let plen = string_len(&p);
+    let slen = string_len(s);
+    if slen < plen {
+        return false;
+    }
+    let off = slen - plen;
+    var i: i64 = 0;
+    while i < plen {
+        if str_byte_at(s, off + i) != str_byte_at(&p, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn str_slice_range(s: &String, start: i64, end: i64) -> String {
+    let n = string_len(s);
+    var st = start;
+    var en = end;
+    if st < 0 {
+        st = 0;
+    }
+    if en > n {
+        en = n;
+    }
+    if st >= en {
+        return string_from("");
+    }
+    return str_slice(s, st, en);
+}
+
+fn find_byte_from(s: &String, target: i32, start: i64) -> i64 {
+    let n = string_len(s);
+    var i = start;
+    while i < n {
+        if str_byte_at(s, i) == target {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Strips generic arguments (`Foo<Bar>` -> `Foo`).
+fn base_type_name(ty_name: &String) -> String {
+    let lt = find_byte_from(ty_name, 60, 0);
+    if lt >= 0 {
+        return str_slice_range(ty_name, 0, lt);
+    }
+    return ty_name.clone();
+}
+
+/// Extracts the inner type text from `Name<Inner>`.
+fn extract_generic_inner(ty_name: &String) -> String {
+    let lt = find_byte_from(ty_name, 60, 0);
+    let n = string_len(ty_name);
+    if lt < 0 || n <= lt + 2 {
+        return string_from("_");
+    }
+    var end = n;
+    if str_byte_at(ty_name, n - 1) == 62 {
+        end = n - 1;
+    }
+    return str_slice_range(ty_name, lt + 1, end);
+}
+
+/// Splits top-level comma-separated type arguments, respecting `<...>` and `(...)`.
+fn split_top_level_types(s: &String) -> Vec<String> {
+    var parts = vec_new<String>();
+    let n = string_len(s);
+    var depth_angle: i64 = 0;
+    var depth_paren: i64 = 0;
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b == 60 {
+            depth_angle = depth_angle + 1;
+        } else if b == 62 {
+            if depth_angle > 0 {
+                depth_angle = depth_angle - 1;
+            }
+        } else if b == 40 {
+            depth_paren = depth_paren + 1;
+        } else if b == 41 {
+            if depth_paren > 0 {
+                depth_paren = depth_paren - 1;
+            }
+        } else if b == 44 && depth_angle == 0 && depth_paren == 0 {
+            let raw = str_slice_range(s, start, i);
+            parts.push(str_trim(&raw));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < n {
+        let tail = str_slice_range(s, start, n);
+        let trimmed = str_trim(&tail);
+        if string_len(&trimmed) > 0 {
+            parts.push(trimmed);
+        }
+    }
+    return parts;
+}
+
+/// Extracts top-level generic arguments from `Name<A, B>`.
+fn extract_generic_args(ty_name: &String) -> Vec<String> {
+    if find_byte_from(ty_name, 60, 0) < 0 {
+        return vec_new<String>();
+    }
+    let inner = extract_generic_inner(ty_name);
+    return split_top_level_types(&inner);
+}
+
+/// Substitutes generic type parameters positionally inside a formatted type name.
+fn substitute_type_name(ty_name: &String, type_params: &Vec<String>, type_args: &Vec<String>) -> String {
+    if type_params.len() == 0 || type_args.len() == 0 {
+        return ty_name.clone();
+    }
+    if own_str_has_prefix(ty_name, "&mut ") {
+        let stripped = str_slice_range(ty_name, 5, string_len(ty_name));
+        let sub = substitute_type_name(&stripped, type_params, type_args);
+        return f"&mut {sub}";
+    }
+    if own_str_has_prefix(ty_name, "&") {
+        let stripped = str_slice_range(ty_name, 1, string_len(ty_name));
+        let sub = substitute_type_name(&stripped, type_params, type_args);
+        return f"&{sub}";
+    }
+    if own_str_has_prefix(ty_name, "(") && own_str_has_suffix(ty_name, ")") {
+        let inner = str_slice_range(ty_name, 1, string_len(ty_name) - 1);
+        let elems = split_top_level_types(&inner);
+        var buf = string_from("(");
+        var i: i64 = 0;
+        while i < elems.len() {
+            if i > 0 {
+                let sep = string_from(", ");
+                buf = string_concat(&buf, &sep);
+            }
+            let sub = substitute_type_name(&elems[i], type_params, type_args);
+            buf = string_concat(&buf, &sub);
+            i = i + 1;
+        }
+        let close = string_from(")");
+        return string_concat(&buf, &close);
+    }
+    let lt = find_byte_from(ty_name, 60, 0);
+    if lt >= 0 {
+        let bname = str_slice_range(ty_name, 0, lt);
+        let gargs = extract_generic_args(ty_name);
+        let lt_str = string_from("<");
+        var buf = string_concat(&bname, &lt_str);
+        var i: i64 = 0;
+        while i < gargs.len() {
+            if i > 0 {
+                let sep = string_from(", ");
+                buf = string_concat(&buf, &sep);
+            }
+            let sub = substitute_type_name(&gargs[i], type_params, type_args);
+            buf = string_concat(&buf, &sub);
+            i = i + 1;
+        }
+        let close = string_from(">");
+        return string_concat(&buf, &close);
+    }
+    var pi: i64 = 0;
+    while pi < type_params.len() && pi < type_args.len() {
+        if string_eq(&type_params[pi], ty_name) {
+            return type_args[pi].clone();
+        }
+        pi = pi + 1;
+    }
+    return ty_name.clone();
+}
+
+/// Strips one `&mut ` or `&` prefix from a reference type name.
+fn strip_ref_prefix(ty_name: &String) -> String {
+    if own_str_has_prefix(ty_name, "&mut ") {
+        let n = string_len(ty_name);
+        return str_slice_range(ty_name, 5, n);
+    }
+    if own_str_has_prefix(ty_name, "&") {
+        let n = string_len(ty_name);
+        return str_slice_range(ty_name, 1, n);
+    }
+    return ty_name.clone();
+}
+
+/// Formats a tuple element type by index if `ty_name` is `(...)`.
+fn tuple_elem_type(ty_name: &String, idx: usize) -> String {
+    if !own_str_has_prefix(ty_name, "(") || !own_str_has_suffix(ty_name, ")") {
+        return string_from("_");
+    }
+    let inner = str_slice_range(ty_name, 1, string_len(ty_name) - 1);
+    let elems = split_top_level_types(&inner);
+    if (idx as i64) < elems.len() {
+        return elems[idx as i64].clone();
+    }
+    return string_from("_");
+}
+
+/// Returns `true` if `ty_name` is a known primitive/builtin `Copy` type.
+fn is_builtin_copy_name(ty_name: &String) -> bool {
+    return own_str_eq_lit(ty_name, "i8")
+    || own_str_eq_lit(ty_name, "i16")
+    || own_str_eq_lit(ty_name, "i32")
+    || own_str_eq_lit(ty_name, "i64")
+    || own_str_eq_lit(ty_name, "u8")
+    || own_str_eq_lit(ty_name, "u16")
+    || own_str_eq_lit(ty_name, "u32")
+    || own_str_eq_lit(ty_name, "u64")
+    || own_str_eq_lit(ty_name, "usize")
+    || own_str_eq_lit(ty_name, "f32")
+    || own_str_eq_lit(ty_name, "f64")
+    || own_str_eq_lit(ty_name, "bool")
+    || own_str_eq_lit(ty_name, "char")
+    || own_str_eq_lit(ty_name, "void")
+    || own_str_eq_lit(ty_name, "str")
+    || own_str_eq_lit(ty_name, "ptr")
+    || own_str_eq_lit(ty_name, "")
+    || own_str_eq_lit(ty_name, "_");
+}
+
+/// Returns `true` if `ty_name` is a known heap-owning Move container or string.
+fn is_builtin_move_name(ty_name: &String) -> bool {
+    return own_str_eq_lit(ty_name, "String")
+    || own_str_has_prefix(ty_name, "Vec<")
+    || own_str_has_prefix(ty_name, "HashMap<")
+    || own_str_has_prefix(ty_name, "Box<")
+    || own_str_has_prefix(ty_name, "Future<")
+    || own_str_has_prefix(ty_name, "dyn ");
+}
+
+/// Parses a non-negative integer string used for tuple indices (returns `(ok, idx)`).
+fn parse_usize_str(s: &String) -> (bool, usize) {
+    let n = string_len(s);
+    if n == 0 {
+        return (false, 0);
+    }
+    var val: usize = 0;
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b < 48 || b > 57 {
+            return (false, 0);
+        }
+        val = val * 10 + ((b - 48) as usize);
+        i = i + 1;
+    }
+    return (true, val);
+}
+
+// ── Cloning Helpers (Zero Aliasing, Deterministic Ordering) ──────────────────
+
+fn clone_field_move(f: &FieldMoveState) -> FieldMoveState {
+    return FieldMoveState {
+        field_key: f.field_key.clone(),
+        state: f.state,
+        at: ast_span_copy(&f.at),
+        reason: f.reason.clone(),
+    };
+}
+
+fn clone_borrow_entry(b: &BorrowEntry) -> BorrowEntry {
+    return BorrowEntry {
+        has_borrower: b.has_borrower,
+        borrower_id: b.borrower_id,
+        borrower_name: b.borrower_name.clone(),
+        mutable: b.mutable,
+        span: ast_span_copy(&b.span),
+    };
+}
+
+fn clone_borrow_origin(o: &BorrowOrigin) -> BorrowOrigin {
+    return BorrowOrigin {
+        target_id: o.target_id,
+        target_name: o.target_name.clone(),
+        depth: o.depth,
+        mutable: o.mutable,
+    };
+}
+
+fn clone_origins(items: &Vec<BorrowOrigin>) -> Vec<BorrowOrigin> {
+    var out = vec_new<BorrowOrigin>();
+    for item in items {
+        out.push(clone_borrow_origin(item));
+    }
+    return out;
+}
+
+fn clone_type_props(tp: &TypeProps) -> TypeProps {
+    return TypeProps {
+        ty_name: tp.ty_name.clone(),
+        is_move: tp.is_move,
+        is_ref: tp.is_ref,
+        is_mut_ref: tp.is_mut_ref,
+        needs_drop: tp.needs_drop,
+    };
+}
+
+fn clone_var_state(v: &VarState) -> VarState {
+    var mf = vec_new<FieldMoveState>();
+    for f in &v.moved_fields {
+        mf.push(clone_field_move(f));
+    }
+    var bs = vec_new<BorrowEntry>();
+    for b in &v.borrows {
+        bs.push(clone_borrow_entry(b));
+    }
+    var bo = vec_new<BorrowOrigin>();
+    for o in &v.borrows_from {
+        bo.push(clone_borrow_origin(o));
+    }
+    return VarState {
+        decl_id: v.decl_id,
+        name: v.name.clone(),
+        ty_name: v.ty_name.clone(),
+        is_move: v.is_move,
+        is_ref: v.is_ref,
+        is_mut_ref: v.is_mut_ref,
+        needs_drop: v.needs_drop,
+        mutable: v.mutable,
+        is_param: v.is_param,
+        decl_depth: v.decl_depth,
+        init: v.init,
+        moved_at: ast_span_copy(&v.moved_at),
+        moved_reason: v.moved_reason.clone(),
+        moved_fields: mf,
+        borrows: bs,
+        borrows_from: bo,
+    };
+}
+
+fn clone_scope_frame(f: &ScopeFrame) -> ScopeFrame {
+    var vars = vec_new<VarState>();
+    for v in &f.vars {
+        vars.push(clone_var_state(v));
+    }
+    var ex = vec_new<usize>();
+    for id in &f.extra_borrower_ids {
+        ex.push(*id);
+    }
+    return ScopeFrame { vars: vars, extra_borrower_ids: ex };
+}
+
+fn clone_flow(flow: &FlowState) -> FlowState {
+    var scopes = vec_new<ScopeFrame>();
+    for s in &flow.scopes {
+        scopes.push(clone_scope_frame(s));
+    }
+    var ld = vec_new<usize>();
+    for d in &flow.loop_depths {
+        ld.push(*d);
+    }
+    return FlowState { scopes: scopes, loop_depths: ld };
+}
+
+fn merge_origins_into(dst: &mut Vec<BorrowOrigin>, src: &Vec<BorrowOrigin>) {
+    for o in src {
+        var found = false;
+        for d in &*dst {
+            if d.target_id == o.target_id && d.mutable == o.mutable {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            dst.push(clone_borrow_origin(o));
+        }
+    }
+}
+
+fn append_temp_ids(dst: &mut Vec<usize>, src: &Vec<usize>) {
+    for id in src {
+        dst.push(*id);
+    }
+}
+
+// ── Type Table Lookup & Classification ───────────────────────────────────────
+
+fn empty_type_table() -> OwnTypeTable {
+    return OwnTypeTable {
+        structs: vec_new<OwnStructInfo>(),
+        enums: vec_new<OwnEnumInfo>(),
+        fns: vec_new<OwnFnSig>(),
+        methods: vec_new<OwnMethodSig>(),
+        consts: vec_new<String>(),
+        copy_type_params: vec_new<String>(),
+    };
+}
+
+fn own_find_struct_idx(table: &OwnTypeTable, name: &String) -> i64 {
+    let n = table.structs.len();
+    var i: i64 = 0;
+    while i < n {
+        if string_eq(&table.structs[i].name, name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn own_find_enum_idx(table: &OwnTypeTable, name: &String) -> i64 {
+    let n = table.enums.len();
+    var i: i64 = 0;
+    while i < n {
+        if string_eq(&table.enums[i].name, name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn own_find_fn_idx(table: &OwnTypeTable, name: &String) -> i64 {
+    let n = table.fns.len();
+    var i: i64 = 0;
+    while i < n {
+        if string_eq(&table.fns[i].name, name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn own_find_method_idx(table: &OwnTypeTable, target_type: &String, method: &String) -> i64 {
+    let n = table.methods.len();
+    var i: i64 = 0;
+    while i < n {
+        if string_eq(&table.methods[i].target_type, target_type)
+        && string_eq(&table.methods[i].name, method)
+        {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_field_type(table: &OwnTypeTable, struct_name: &String, field_name: &String) -> String {
+    let bname = base_type_name(struct_name);
+    let idx = own_find_struct_idx(table, &bname);
+    if idx < 0 {
+        return string_from("_");
+    }
+    let st = &table.structs[idx];
+    let gargs = extract_generic_args(struct_name);
+    for f in &st.fields {
+        if string_eq(&f.name, field_name) {
+            return substitute_type_name(&f.ty_name, &st.type_params, &gargs);
+        }
+    }
+    return string_from("_");
+}
+
+fn find_enum_variant_payload(table: &OwnTypeTable, enum_ty_name: &String, variant_name: &String) -> (bool, String) {
+    let bname = base_type_name(enum_ty_name);
+    if own_str_eq_lit(&bname, "Option") || own_str_eq_lit(&bname, "Result") {
+        let args = extract_generic_args(enum_ty_name);
+        if own_str_eq_lit(variant_name, "Err") && args.len() > 1 {
+            return (true, args[1].clone());
+        }
+        if args.len() > 0 {
+            return (true, args[0].clone());
+        }
+        return (false, string_from("_"));
+    }
+    let eidx = own_find_enum_idx(table, &bname);
+    if eidx < 0 {
+        return (false, string_from("_"));
+    }
+    let en = &table.enums[eidx];
+    let gargs = extract_generic_args(enum_ty_name);
+    for vr in &en.variants {
+        if string_eq(&vr.name, variant_name) && vr.has_payload {
+            return (true, substitute_type_name(&vr.payload_ty, &en.type_params, &gargs));
+        }
+    }
+    return (false, string_from("_"));
+}
+
+fn clone_str_vec(items: &Vec<String>) -> Vec<String> {
+    var out = vec_new<String>();
+    for s in items {
+        out.push(s.clone());
+    }
+    return out;
+}
+
+fn is_index_expr(arena: &AstArena, expr_id: usize) -> bool {
+    if !has_node(expr_id) {
+        return false;
+    }
+    let node = get_expr(arena, expr_id);
+    match &node.kind {
+        ExprKind::Index(_) => { return true; }
+        _ => { return false; }
+    }
+}
+
+fn is_const_name(table: &OwnTypeTable, name: &String) -> bool {
+    for c in &table.consts {
+        if string_eq(c, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn classify_type_name(table: &OwnTypeTable, ty_name: &String) -> TypeProps {
+    if is_builtin_copy_name(ty_name) {
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: false,
+            is_ref: false,
+            is_mut_ref: false,
+            needs_drop: false,
+        };
+    }
+    for cp in &table.copy_type_params {
+        if string_eq(cp, ty_name) {
+            return TypeProps {
+                ty_name: ty_name.clone(),
+                is_move: false,
+                is_ref: false,
+                is_mut_ref: false,
+                needs_drop: false,
+            };
+        }
+    }
+    if own_str_has_prefix(ty_name, "&mut ") {
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: false,
+            is_ref: true,
+            is_mut_ref: true,
+            needs_drop: false,
+        };
+    }
+    if own_str_has_prefix(ty_name, "&") {
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: false,
+            is_ref: true,
+            is_mut_ref: false,
+            needs_drop: false,
+        };
+    }
+    if own_str_has_prefix(ty_name, "fn(") || own_str_has_prefix(ty_name, "Actor<") {
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: false,
+            is_ref: false,
+            is_mut_ref: false,
+            needs_drop: false,
+        };
+    }
+    if is_builtin_move_name(ty_name) {
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: true,
+            is_ref: false,
+            is_mut_ref: false,
+            needs_drop: true,
+        };
+    }
+    if own_str_has_prefix(ty_name, "(") && own_str_has_suffix(ty_name, ")") {
+        let inner = str_slice_range(ty_name, 1, string_len(ty_name) - 1);
+        let elems = split_top_level_types(&inner);
+        var any_move = false;
+        var any_drop = false;
+        for el in &elems {
+            let p = classify_type_name(table, el);
+            if p.is_move {
+                any_move = true;
+            }
+            if p.needs_drop {
+                any_drop = true;
+            }
+        }
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: any_move,
+            is_ref: false,
+            is_mut_ref: false,
+            needs_drop: any_drop,
+        };
+    }
+    let bname = base_type_name(ty_name);
+    if own_str_eq_lit(&bname, "Option") || own_str_eq_lit(&bname, "Result") {
+        let inner = extract_generic_inner(ty_name);
+        let args = split_top_level_types(&inner);
+        var any_move = false;
+        var any_drop = false;
+        for arg in &args {
+            let p = classify_type_name(table, arg);
+            if p.is_move {
+                any_move = true;
+            }
+            if p.needs_drop {
+                any_drop = true;
+            }
+        }
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: any_move,
+            is_ref: false,
+            is_mut_ref: false,
+            needs_drop: any_drop,
+        };
+    }
+    let sidx = own_find_struct_idx(table, &bname);
+    if sidx >= 0 {
+        let st = &table.structs[sidx];
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: !st.is_copy,
+            is_ref: false,
+            is_mut_ref: false,
+            needs_drop: st.needs_drop,
+        };
+    }
+    let eidx = own_find_enum_idx(table, &bname);
+    if eidx >= 0 {
+        let en = &table.enums[eidx];
+        return TypeProps {
+            ty_name: ty_name.clone(),
+            is_move: !en.is_copy,
+            is_ref: false,
+            is_mut_ref: false,
+            needs_drop: en.needs_drop,
+        };
+    }
+    // Unknown non-builtin named type defaults conservatively to Move.
+    return TypeProps {
+        ty_name: ty_name.clone(),
+        is_move: true,
+        is_ref: false,
+        is_mut_ref: false,
+        needs_drop: true,
+    };
+}
+
+fn props_copy_primitive(lit: str) -> TypeProps {
+    return TypeProps {
+        ty_name: string_from(lit),
+        is_move: false,
+        is_ref: false,
+        is_mut_ref: false,
+        needs_drop: false,
+    };
+}
+
+fn props_move_builtin(lit: str) -> TypeProps {
+    return TypeProps {
+        ty_name: string_from(lit),
+        is_move: true,
+        is_ref: false,
+        is_mut_ref: false,
+        needs_drop: true,
+    };
+}
+
+fn make_ref_props(inner: &TypeProps, mutable: bool) -> TypeProps {
+    let name = if mutable {
+        f"&mut {inner.ty_name}"
+    } else {
+        f"&{inner.ty_name}"
+    };
+    return TypeProps {
+        ty_name: name,
+        is_move: false,
+        is_ref: true,
+        is_mut_ref: mutable,
+        needs_drop: false,
+    };
+}
+
+fn collect_type_table(parsed: &ParseResult) -> OwnTypeTable {
+    let arena = &parsed.arena;
+    var table = empty_type_table();
+
+    for decl_id in &parsed.root_decls {
+        let decl = get_decl(arena, *decl_id);
+        match &decl.kind {
+            DeclKind::Const(cd) => {
+                table.consts.push(cd.name.clone());
+            }
+            DeclKind::Struct(sd) => {
+                var tparams = vec_new<String>();
+                var ti: usize = 0;
+                while ti < sd.type_params.len {
+                    let tpid = get_idx(arena, &sd.type_params, ti);
+                    let tp = get_type_param(arena, tpid);
+                    tparams.push(tp.name.clone());
+                    ti = ti + 1;
+                }
+                var fields = vec_new<OwnFieldInfo>();
+                var i: usize = 0;
+                while i < sd.fields.len {
+                    let fid = get_idx(arena, &sd.fields, i);
+                    let fn_node = get_field(arena, fid);
+                    fields.push(OwnFieldInfo {
+                        name: fn_node.name.clone(),
+                        ty_name: ast_dump_type(arena, fn_node.ty),
+                    });
+                    i = i + 1;
+                }
+                table.structs.push(OwnStructInfo {
+                    name: sd.name.clone(),
+                    type_params: tparams,
+                    fields: fields,
+                    is_copy: true,
+                    needs_drop: false,
+                });
+            }
+            DeclKind::Enum(ed) => {
+                var tparams = vec_new<String>();
+                var ti: usize = 0;
+                while ti < ed.type_params.len {
+                    let tpid = get_idx(arena, &ed.type_params, ti);
+                    let tp = get_type_param(arena, tpid);
+                    tparams.push(tp.name.clone());
+                    ti = ti + 1;
+                }
+                var variants = vec_new<EnumVariantInfo>();
+                var i: usize = 0;
+                while i < ed.variants.len {
+                    let vid = get_idx(arena, &ed.variants, i);
+                    let vn = get_variant(arena, vid);
+                    let has_p = has_node(vn.payload);
+                    let pty = if has_p { ast_dump_type(arena, vn.payload) } else { string_from("void") };
+                    variants.push(EnumVariantInfo {
+                        name: vn.name.clone(),
+                        has_payload: has_p,
+                        payload_ty: pty,
+                    });
+                    i = i + 1;
+                }
+                table.enums.push(OwnEnumInfo {
+                    name: ed.name.clone(),
+                    type_params: tparams,
+                    variants: variants,
+                    is_copy: true,
+                    needs_drop: false,
+                });
+            }
+            DeclKind::Function(fd) => {
+                var tparams = vec_new<String>();
+                var ti: usize = 0;
+                while ti < fd.type_params.len {
+                    let tpid = get_idx(arena, &fd.type_params, ti);
+                    let tp = get_type_param(arena, tpid);
+                    tparams.push(tp.name.clone());
+                    ti = ti + 1;
+                }
+                var ptys = vec_new<String>();
+                var i: usize = 0;
+                while i < fd.params.len {
+                    let pid = get_idx(arena, &fd.params, i);
+                    let pn = get_param(arena, pid);
+                    ptys.push(ast_dump_type(arena, pn.ty));
+                    i = i + 1;
+                }
+                let ret_s = if has_node(fd.return_type) {
+                    ast_dump_type(arena, fd.return_type)
+                } else {
+                    string_from("void")
+                };
+                table.fns.push(OwnFnSig {
+                    name: fd.name.clone(),
+                    type_params: tparams,
+                    ret_ty: ret_s,
+                    param_tys: ptys,
+                });
+            }
+            DeclKind::ExternBlock(eb) => {
+                var i: usize = 0;
+                while i < eb.functions.len {
+                    let eid = get_idx(arena, &eb.functions, i);
+                    let efn = get_extern_fn(arena, eid);
+                    var ptys = vec_new<String>();
+                    var j: usize = 0;
+                    while j < efn.params.len {
+                        let pid = get_idx(arena, &efn.params, j);
+                        let pn = get_param(arena, pid);
+                        ptys.push(ast_dump_type(arena, pn.ty));
+                        j = j + 1;
+                    }
+                    let ret_s = if has_node(efn.return_type) {
+                        ast_dump_type(arena, efn.return_type)
+                    } else {
+                        string_from("void")
+                    };
+                    table.fns.push(OwnFnSig {
+                        name: efn.name.clone(),
+                        type_params: vec_new<String>(),
+                        ret_ty: ret_s,
+                        param_tys: ptys,
+                    });
+                    i = i + 1;
+                }
+            }
+            DeclKind::Impl(imd) => {
+                var impl_targs = vec_new<String>();
+                var ti: usize = 0;
+                while ti < imd.target_type_args.len {
+                    let taid = get_idx(arena, &imd.target_type_args, ti);
+                    impl_targs.push(ast_dump_type(arena, taid));
+                    ti = ti + 1;
+                }
+                var i: usize = 0;
+                while i < imd.methods.len {
+                    let mid = get_idx(arena, &imd.methods, i);
+                    let mdecl = get_decl(arena, mid);
+                    match &mdecl.kind {
+                        DeclKind::Function(fd) => {
+                            var has_self = false;
+                            var self_ref = false;
+                            var self_mut = false;
+                            var ptys = vec_new<String>();
+                            var j: usize = 0;
+                            while j < fd.params.len {
+                                let pid = get_idx(arena, &fd.params, j);
+                                let pn = get_param(arena, pid);
+                                let pty = ast_dump_type(arena, pn.ty);
+                                if pn.is_self || own_str_eq_lit(&pn.name, "self") {
+                                    has_self = true;
+                                    if own_str_has_prefix(&pty, "&mut ") {
+                                        self_ref = true;
+                                        self_mut = true;
+                                    } else if own_str_has_prefix(&pty, "&") {
+                                        self_ref = true;
+                                    }
+                                } else {
+                                    ptys.push(pty);
+                                }
+                                j = j + 1;
+                            }
+                            let ret_s = if has_node(fd.return_type) {
+                                ast_dump_type(arena, fd.return_type)
+                            } else {
+                                string_from("void")
+                            };
+                            table.methods.push(OwnMethodSig {
+                                target_type: imd.target_type.clone(),
+                                type_params: clone_str_vec(&impl_targs),
+                                name: fd.name.clone(),
+                                has_self: has_self,
+                                self_is_ref: self_ref,
+                                self_is_mut: self_mut,
+                                ret_ty: ret_s,
+                                param_tys: ptys,
+                            });
+                        }
+                        _ => {}
+                    }
+                    i = i + 1;
+                }
+            }
+            DeclKind::Actor(ad) => {
+                var i: usize = 0;
+                while i < ad.methods.len {
+                    let mid = get_idx(arena, &ad.methods, i);
+                    let mdecl = get_decl(arena, mid);
+                    match &mdecl.kind {
+                        DeclKind::Function(fd) => {
+                            var has_self = false;
+                            var self_ref = false;
+                            var self_mut = false;
+                            var ptys = vec_new<String>();
+                            var j: usize = 0;
+                            while j < fd.params.len {
+                                let pid = get_idx(arena, &fd.params, j);
+                                let pn = get_param(arena, pid);
+                                let pty = ast_dump_type(arena, pn.ty);
+                                if pn.is_self || own_str_eq_lit(&pn.name, "self") {
+                                    has_self = true;
+                                    if own_str_has_prefix(&pty, "&mut ") {
+                                        self_ref = true;
+                                        self_mut = true;
+                                    } else if own_str_has_prefix(&pty, "&") {
+                                        self_ref = true;
+                                    }
+                                } else {
+                                    ptys.push(pty);
+                                }
+                                j = j + 1;
+                            }
+                            let ret_s = if has_node(fd.return_type) {
+                                ast_dump_type(arena, fd.return_type)
+                            } else {
+                                string_from("void")
+                            };
+                            table.methods.push(OwnMethodSig {
+                                target_type: ad.name.clone(),
+                                type_params: vec_new<String>(),
+                                name: fd.name.clone(),
+                                has_self: has_self,
+                                self_is_ref: self_ref,
+                                self_is_mut: self_mut,
+                                ret_ty: ret_s,
+                                param_tys: ptys,
+                            });
+                        }
+                        _ => {}
+                    }
+                    i = i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Bounded fixed-point Copy / needs_drop classification for structs and enums.
+    var iter: i64 = 0;
+    while iter < MAX_TYPE_CLASSIFY_ITERS {
+        var changed = false;
+
+        let sn = table.structs.len();
+        var si: i64 = 0;
+        while si < sn {
+            var all_copy = true;
+            var any_drop = false;
+            let fn_cnt = table.structs[si].fields.len();
+            var fi: i64 = 0;
+            while fi < fn_cnt {
+                let p = classify_type_name(&table, &table.structs[si].fields[fi].ty_name);
+                if p.is_move {
+                    all_copy = false;
+                }
+                if p.needs_drop {
+                    any_drop = true;
+                }
+                fi = fi + 1;
+            }
+            if table.structs[si].is_copy != all_copy || table.structs[si].needs_drop != any_drop {
+                let old_name = table.structs[si].name.clone();
+                let old_tp = clone_str_vec(&table.structs[si].type_params);
+                var f_copy = vec_new<OwnFieldInfo>();
+                for fl in &table.structs[si].fields {
+                    f_copy.push(OwnFieldInfo { name: fl.name.clone(), ty_name: fl.ty_name.clone() });
+                }
+                table.structs[si] = OwnStructInfo {
+                    name: old_name,
+                    type_params: old_tp,
+                    fields: f_copy,
+                    is_copy: all_copy,
+                    needs_drop: any_drop,
+                };
+                changed = true;
+            }
+            si = si + 1;
+        }
+
+        let en = table.enums.len();
+        var ei: i64 = 0;
+        while ei < en {
+            var all_copy = true;
+            var any_drop = false;
+            let vn_cnt = table.enums[ei].variants.len();
+            var vi: i64 = 0;
+            while vi < vn_cnt {
+                if table.enums[ei].variants[vi].has_payload {
+                    let p = classify_type_name(&table, &table.enums[ei].variants[vi].payload_ty);
+                    if p.is_move {
+                        all_copy = false;
+                    }
+                    if p.needs_drop {
+                        any_drop = true;
+                    }
+                }
+                vi = vi + 1;
+            }
+            if table.enums[ei].is_copy != all_copy || table.enums[ei].needs_drop != any_drop {
+                let old_name = table.enums[ei].name.clone();
+                let old_tp = clone_str_vec(&table.enums[ei].type_params);
+                var v_copy = vec_new<EnumVariantInfo>();
+                for vr in &table.enums[ei].variants {
+                    v_copy.push(EnumVariantInfo {
+                        name: vr.name.clone(),
+                        has_payload: vr.has_payload,
+                        payload_ty: vr.payload_ty.clone(),
+                    });
+                }
+                table.enums[ei] = OwnEnumInfo {
+                    name: old_name,
+                    type_params: old_tp,
+                    variants: v_copy,
+                    is_copy: all_copy,
+                    needs_drop: any_drop,
+                };
+                changed = true;
+            }
+            ei = ei + 1;
+        }
+
+        if !changed {
+            break;
+        }
+        iter = iter + 1;
+    }
+
+    return table;
+}
+
+// ── FlowState Operations ─────────────────────────────────────────────────────
+
+fn flow_new() -> FlowState {
+    return FlowState {
+        scopes: vec_new<ScopeFrame>(),
+        loop_depths: vec_new<usize>(),
+    };
+}
+
+fn flow_depth(flow: &FlowState) -> usize {
+    return flow.scopes.len() as usize;
+}
+
+fn flow_enter_scope(flow: &mut FlowState) {
+    flow.scopes.push(ScopeFrame {
+        vars: vec_new<VarState>(),
+        extra_borrower_ids: vec_new<usize>(),
+    });
+}
+
+fn flow_lookup_by_name(flow: &FlowState, name: &String) -> VarLoc {
+    var si = flow.scopes.len() - 1;
+    while si >= 0 {
+        let vars = &flow.scopes[si].vars;
+        var vi = vars.len() - 1;
+        while vi >= 0 {
+            if string_eq(&vars[vi].name, name) {
+                return VarLoc { found: true, scope_idx: si, var_idx: vi };
+            }
+            vi = vi - 1;
+        }
+        si = si - 1;
+    }
+    return VarLoc { found: false, scope_idx: -1, var_idx: -1 };
+}
+
+fn flow_lookup_by_id(flow: &FlowState, decl_id: usize) -> VarLoc {
+    var si = flow.scopes.len() - 1;
+    while si >= 0 {
+        let vars = &flow.scopes[si].vars;
+        var vi = vars.len() - 1;
+        while vi >= 0 {
+            if vars[vi].decl_id == decl_id {
+                return VarLoc { found: true, scope_idx: si, var_idx: vi };
+            }
+            vi = vi - 1;
+        }
+        si = si - 1;
+    }
+    return VarLoc { found: false, scope_idx: -1, var_idx: -1 };
+}
+
+fn flow_get_var(flow: &FlowState, loc: &VarLoc) -> &VarState {
+    return &flow.scopes[loc.scope_idx].vars[loc.var_idx];
+}
+
+fn flow_set_var(flow: &mut FlowState, loc: &VarLoc, updated: VarState) {
+    var frame = clone_scope_frame(&flow.scopes[loc.scope_idx]);
+    frame.vars[loc.var_idx] = updated;
+    flow.scopes[loc.scope_idx] = frame;
+}
+
+fn flow_add_extra_borrower(flow: &mut FlowState, borrower_id: usize) {
+    let top = flow.scopes.len() - 1;
+    if top < 0 {
+        return;
+    }
+    var frame = clone_scope_frame(&flow.scopes[top]);
+    frame.extra_borrower_ids.push(borrower_id);
+    flow.scopes[top] = frame;
+}
+
+fn flow_bind(
+flow: &mut FlowState,
+decl_id: usize,
+name: String,
+ty: &TypeProps,
+mutable: bool,
+is_param: bool,
+origins: Vec<BorrowOrigin>,
+) {
+    let top = flow.scopes.len() - 1;
+    if top < 0 {
+        return;
+    }
+    let depth = flow_depth(&*flow);
+    var frame = clone_scope_frame(&flow.scopes[top]);
+    frame.vars.push(VarState {
+        decl_id: decl_id,
+        name: name,
+        ty_name: ty.ty_name.clone(),
+        is_move: ty.is_move,
+        is_ref: ty.is_ref,
+        is_mut_ref: ty.is_mut_ref,
+        needs_drop: ty.needs_drop,
+        mutable: mutable,
+        is_param: is_param,
+        decl_depth: depth,
+        init: INIT_OWNED,
+        moved_at: ast_span_empty(),
+        moved_reason: string_from(""),
+        moved_fields: vec_new<FieldMoveState>(),
+        borrows: vec_new<BorrowEntry>(),
+        borrows_from: origins,
+    });
+    flow.scopes[top] = frame;
+}
+
+fn id_in_list(ids: &Vec<usize>, target: usize) -> bool {
+    for id in ids {
+        if *id == target {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn release_borrowers_in_flow(flow: &mut FlowState, dying_ids: &Vec<usize>) {
+    if dying_ids.len() == 0 {
+        return;
+    }
+    let sn = flow.scopes.len();
+    var si: i64 = 0;
+    while si < sn {
+        var frame = clone_scope_frame(&flow.scopes[si]);
+        var frame_changed = false;
+        let vn = frame.vars.len();
+        var vi: i64 = 0;
+        while vi < vn {
+            var keep = vec_new<BorrowEntry>();
+            var removed = false;
+            for b in &frame.vars[vi].borrows {
+                if b.has_borrower && id_in_list(dying_ids, b.borrower_id) {
+                    removed = true;
+                } else {
+                    keep.push(clone_borrow_entry(b));
+                }
+            }
+            if removed {
+                var v = clone_var_state(&frame.vars[vi]);
+                v.borrows = keep;
+                frame.vars[vi] = v;
+                frame_changed = true;
+            }
+            vi = vi + 1;
+        }
+        if frame_changed {
+            flow.scopes[si] = frame;
+        }
+        si = si + 1;
+    }
+}
+
+fn var_has_mut_borrow(v: &VarState) -> bool {
+    for b in &v.borrows {
+        if b.mutable {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn var_has_any_borrow(v: &VarState) -> bool {
+    return v.borrows.len() > 0;
+}
+
+fn find_field_move_idx(v: &VarState, field_key: &String) -> i64 {
+    let n = v.moved_fields.len();
+    var i: i64 = 0;
+    while i < n {
+        if string_eq(&v.moved_fields[i].field_key, field_key) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn var_has_moved_field(v: &VarState) -> bool {
+    for f in &v.moved_fields {
+        if f.state == INIT_MOVED {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn var_has_maybe_moved_field(v: &VarState) -> bool {
+    for f in &v.moved_fields {
+        if f.state == INIT_MAYBE_MOVED {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn join_init(a: i32, b: i32) -> i32 {
+    if a == INIT_OWNED && b == INIT_OWNED {
+        return INIT_OWNED;
+    }
+    if a == INIT_MOVED && b == INIT_MOVED {
+        return INIT_MOVED;
+    }
+    return INIT_MAYBE_MOVED;
+}
+
+fn join_var_state(a: &VarState, b: &VarState) -> (VarState, bool) {
+    var out = clone_var_state(a);
+    var changed = false;
+
+    let new_init = join_init(a.init, b.init);
+    if new_init != out.init {
+        out.init = new_init;
+        changed = true;
+    }
+    if out.init != INIT_OWNED && string_len(&out.moved_reason) == 0 && string_len(&b.moved_reason) > 0 {
+        out.moved_at = ast_span_copy(&b.moved_at);
+        out.moved_reason = b.moved_reason.clone();
+    }
+
+    // Join moved_fields deterministically by field_key.
+    var new_fields = vec_new<FieldMoveState>();
+    for fa in &a.moved_fields {
+        let bidx = find_field_move_idx(b, &fa.field_key);
+        if bidx >= 0 {
+            let fb = &b.moved_fields[bidx];
+            let jst = join_init(fa.state, fb.state);
+            if jst != fa.state {
+                changed = true;
+            }
+            new_fields.push(FieldMoveState {
+                field_key: fa.field_key.clone(),
+                state: jst,
+                at: ast_span_copy(&fa.at),
+                reason: fa.reason.clone(),
+            });
+        } else {
+            let jst = join_init(fa.state, INIT_OWNED);
+            if jst != fa.state {
+                changed = true;
+            }
+            new_fields.push(FieldMoveState {
+                field_key: fa.field_key.clone(),
+                state: jst,
+                at: ast_span_copy(&fa.at),
+                reason: fa.reason.clone(),
+            });
+        }
+    }
+    for fb in &b.moved_fields {
+        if find_field_move_idx(a, &fb.field_key) < 0 {
+            let jst = join_init(INIT_OWNED, fb.state);
+            if jst != INIT_OWNED {
+                changed = true;
+            }
+            new_fields.push(FieldMoveState {
+                field_key: fb.field_key.clone(),
+                state: jst,
+                at: ast_span_copy(&fb.at),
+                reason: fb.reason.clone(),
+            });
+        }
+    }
+    out.moved_fields = new_fields;
+
+    // Union active borrows (deduplicated by borrower_id + mutable flag).
+    for bb in &b.borrows {
+        var exists = false;
+        for ba in &out.borrows {
+            if ba.has_borrower == bb.has_borrower
+            && ba.borrower_id == bb.borrower_id
+            && ba.mutable == bb.mutable
+            {
+                exists = true;
+                break;
+            }
+        }
+        if !exists {
+            out.borrows.push(clone_borrow_entry(bb));
+            changed = true;
+        }
+    }
+
+    // Union borrow origins (deduplicated by target_id + mutable flag).
+    for ob in &b.borrows_from {
+        var exists = false;
+        for oa in &out.borrows_from {
+            if oa.target_id == ob.target_id && oa.mutable == ob.mutable {
+                exists = true;
+                break;
+            }
+        }
+        if !exists {
+            out.borrows_from.push(clone_borrow_origin(ob));
+            changed = true;
+        }
+    }
+
+    return (out, changed);
+}
+
+/// Joins `other` into `base` for all variables matching by `decl_id`.
+/// Returns `(joined_flow, changed)`.
+fn join_flows(base: &FlowState, other: &FlowState) -> (FlowState, bool) {
+    var out = clone_flow(base);
+    var changed = false;
+    let sn = out.scopes.len();
+    var si: i64 = 0;
+    while si < sn {
+        var frame = clone_scope_frame(&out.scopes[si]);
+        var fchanged = false;
+        let vn = frame.vars.len();
+        var vi: i64 = 0;
+        while vi < vn {
+            let id = frame.vars[vi].decl_id;
+            let oloc = flow_lookup_by_id(other, id);
+            if oloc.found {
+                let ov = flow_get_var(other, &oloc);
+                let jr = join_var_state(&frame.vars[vi], ov);
+                if jr.1 {
+                    frame.vars[vi] = jr.0;
+                    fchanged = true;
+                    changed = true;
+                }
+            }
+            vi = vi + 1;
+        }
+        if fchanged {
+            out.scopes[si] = frame;
+        }
+        si = si + 1;
+    }
+    return (out, changed);
+}
+
+// ── OwnChecker Methods ───────────────────────────────────────────────────────
+
+fn own_checker_new(table: OwnTypeTable) -> OwnChecker {
+    return OwnChecker {
+        table: table,
+        errors: vec_new<OwnError>(),
+        drops: vec_new<DropEntry>(),
+        next_decl_id: 1,
+        fn_base_depth: 0,
+        emit_diagnostics: true,
+        loop_stack: vec_new<LoopFlow>(),
+    };
+}
+
+fn is_builtin_non_consuming_fn(name: &String) -> bool {
+    return own_str_eq_lit(name, "print")
+    || own_str_eq_lit(name, "print_str")
+    || own_str_eq_lit(name, "print_int")
+    || own_str_eq_lit(name, "assert_true")
+    || own_str_eq_lit(name, "assert_false")
+    || own_str_eq_lit(name, "assert_eq_i64")
+    || own_str_eq_lit(name, "assert_eq_str");
+}
+
+fn is_vec_mut_method(method: &String) -> bool {
+    return own_str_eq_lit(method, "push")
+    || own_str_eq_lit(method, "pop")
+    || own_str_eq_lit(method, "insert")
+    || own_str_eq_lit(method, "remove")
+    || own_str_eq_lit(method, "clear")
+    || own_str_eq_lit(method, "swap")
+    || own_str_eq_lit(method, "reverse")
+    || own_str_eq_lit(method, "sort")
+    || own_str_eq_lit(method, "retain")
+    || own_str_eq_lit(method, "extend")
+    || own_str_eq_lit(method, "truncate")
+    || own_str_eq_lit(method, "resize")
+    || own_str_eq_lit(method, "set");
+}
+
+fn is_hashmap_mut_method(method: &String) -> bool {
+    return own_str_eq_lit(method, "insert")
+    || own_str_eq_lit(method, "remove")
+    || own_str_eq_lit(method, "clear")
+    || own_str_eq_lit(method, "set");
+}
+
+impl OwnChecker {
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_decl_id;
+        self.next_decl_id = self.next_decl_id + 1;
+        return id;
+    }
+
+    fn push_err(&mut self, code: str, message: String, span: &AstSpan) {
+        if !self.emit_diagnostics {
+            return;
+        }
+        self.errors.push(OwnError {
+            code: string_from(code),
+            message: message,
+            span: ast_span_copy(span),
+        });
+    }
+
+    fn exit_scope(&mut self, flow: &mut FlowState) {
+        if flow.scopes.len() == 0 {
+            return;
+        }
+        let frame = flow.scopes.pop();
+        var dying_ids = vec_new<usize>();
+        for v in &frame.vars {
+            dying_ids.push(v.decl_id);
+        }
+        for eid in &frame.extra_borrower_ids {
+            dying_ids.push(*eid);
+        }
+        release_borrowers_in_flow(&mut *flow, &dying_ids);
+
+        if self.emit_diagnostics {
+            // Deterministic LIFO drop emission.
+            var i = frame.vars.len() - 1;
+            while i >= 0 {
+                let v = &frame.vars[i];
+                if v.needs_drop && v.init != INIT_MOVED {
+                    self.drops.push(DropEntry {
+                        decl_id: v.decl_id,
+                        name: v.name.clone(),
+                        ty_name: v.ty_name.clone(),
+                    });
+                }
+                i = i - 1;
+            }
+        }
+    }
+
+    fn emit_early_exit_drops(&mut self, flow: &FlowState, min_depth: usize) {
+        if !self.emit_diagnostics {
+            return;
+        }
+        var si = flow.scopes.len() - 1;
+        while si >= 0 && ((si + 1) as usize) >= min_depth {
+            let vars = &flow.scopes[si].vars;
+            var vi = vars.len() - 1;
+            while vi >= 0 {
+                let v = &vars[vi];
+                if v.needs_drop && v.init != INIT_MOVED {
+                    self.drops.push(DropEntry {
+                        decl_id: v.decl_id,
+                        name: v.name.clone(),
+                        ty_name: v.ty_name.clone(),
+                    });
+                }
+                vi = vi - 1;
+            }
+            si = si - 1;
+        }
+    }
+
+    fn extract_borrow_target(&self, arena: &AstArena, flow: &FlowState, expr_id: usize) -> BorrowTarget {
+        if !has_node(expr_id) {
+            return BorrowTarget {
+                found: false,
+                decl_id: 0,
+                name: string_from(""),
+                has_field: false,
+                field_key: string_from(""),
+                depth: 0,
+                is_deref: false,
+            };
+        }
+        let node = get_expr(arena, expr_id);
+        match &node.kind {
+            ExprKind::Ident(name) => {
+                let loc = flow_lookup_by_name(&*flow, name);
+                if loc.found {
+                    let v = flow_get_var(&*flow, &loc);
+                    return BorrowTarget {
+                        found: true,
+                        decl_id: v.decl_id,
+                        name: v.name.clone(),
+                        has_field: false,
+                        field_key: string_from(""),
+                        depth: v.decl_depth,
+                        is_deref: false,
+                    };
+                }
+            }
+            ExprKind::SelfValue => {
+                let sname = string_from("self");
+                let loc = flow_lookup_by_name(&*flow, &sname);
+                if loc.found {
+                    let v = flow_get_var(&*flow, &loc);
+                    return BorrowTarget {
+                        found: true,
+                        decl_id: v.decl_id,
+                        name: v.name.clone(),
+                        has_field: false,
+                        field_key: string_from(""),
+                        depth: v.decl_depth,
+                        is_deref: false,
+                    };
+                }
+            }
+            ExprKind::FieldAccess(fa) => {
+                var base = self.extract_borrow_target(arena, &*flow, fa.receiver);
+                if base.found && !base.has_field {
+                    base.has_field = true;
+                    base.field_key = fa.field.clone();
+                }
+                return base;
+            }
+            ExprKind::TupleIndex(ti) => {
+                var base = self.extract_borrow_target(arena, &*flow, ti.receiver);
+                if base.found && !base.has_field {
+                    base.has_field = true;
+                    base.field_key = int_to_string(ti.index as i64);
+                }
+                return base;
+            }
+            ExprKind::Index(ix) => {
+                return self.extract_borrow_target(arena, &*flow, ix.target);
+            }
+            ExprKind::Unary(un) => {
+                match &un.op {
+                    UnOp::Deref => {
+                        var inner = self.extract_borrow_target(arena, &*flow, un.operand);
+                        inner.is_deref = true;
+                        return inner;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return BorrowTarget {
+            found: false,
+            decl_id: 0,
+            name: string_from(""),
+            has_field: false,
+            field_key: string_from(""),
+            depth: 0,
+            is_deref: false,
+        };
+    }
+
+    fn record_borrow(
+    &mut self,
+    flow: &mut FlowState,
+    target_id: usize,
+    mutable: bool,
+    has_borrower: bool,
+    borrower_id: usize,
+    borrower_name: String,
+    span: &AstSpan,
+    check_mutability: bool,
+    ) -> bool {
+        let loc = flow_lookup_by_id(&*flow, target_id);
+        if !loc.found {
+            return false;
+        }
+        let v_read = flow_get_var(&*flow, &loc);
+        let name = v_read.name.clone();
+        if v_read.init == INIT_MOVED {
+            self.push_err("E0401", f"borrow of moved value '{name}'", span);
+            return false;
+        }
+        if v_read.init == INIT_MAYBE_MOVED {
+            self.push_err("E0402", f"borrow of possibly-moved value '{name}'", span);
+            return false;
+        }
+        if mutable {
+            if check_mutability && !v_read.mutable && !v_read.is_mut_ref {
+                self.push_err("E0406", f"cannot borrow immutable variable '{name}' as mutable", span);
+                return false;
+            }
+            if var_has_any_borrow(v_read) {
+                self.push_err("E0404", f"cannot borrow '{name}' as mutable because it is already borrowed", span);
+                return false;
+            }
+        } else {
+            if var_has_mut_borrow(v_read) {
+                self.push_err("E0403", f"cannot borrow '{name}' as immutable while it is mutably borrowed", span);
+                return false;
+            }
+        }
+        var updated = clone_var_state(v_read);
+        updated.borrows.push(BorrowEntry {
+            has_borrower: has_borrower,
+            borrower_id: borrower_id,
+            borrower_name: borrower_name,
+            mutable: mutable,
+            span: ast_span_copy(span),
+        });
+        flow_set_var(&mut *flow, &loc, updated);
+        return true;
+    }
+
+    fn bind_borrower_to_origins(
+    &mut self,
+    flow: &mut FlowState,
+    borrower_id: usize,
+    borrower_name: &String,
+    origins: &Vec<BorrowOrigin>,
+    span: &AstSpan,
+    ) {
+        for o in origins {
+            let loc = flow_lookup_by_id(&*flow, o.target_id);
+            if loc.found {
+                var v = clone_var_state(flow_get_var(&*flow, &loc));
+                var already = false;
+                for b in &v.borrows {
+                    if b.has_borrower && b.borrower_id == borrower_id && b.mutable == o.mutable {
+                        already = true;
+                        break;
+                    }
+                }
+                if !already {
+                    v.borrows.push(BorrowEntry {
+                        has_borrower: true,
+                        borrower_id: borrower_id,
+                        borrower_name: borrower_name.clone(),
+                        mutable: o.mutable,
+                        span: ast_span_copy(span),
+                    });
+                    flow_set_var(&mut *flow, &loc, v);
+                }
+            }
+        }
+    }
+
+    fn check_var_use(&mut self, flow: &mut FlowState, loc: &VarLoc, consume: bool, span: &AstSpan) -> (TypeProps, Vec<BorrowOrigin>) {
+        let v = flow_get_var(&*flow, loc);
+        let name = v.name.clone();
+        let tp = TypeProps {
+            ty_name: v.ty_name.clone(),
+            is_move: v.is_move,
+            is_ref: v.is_ref,
+            is_mut_ref: v.is_mut_ref,
+            needs_drop: v.needs_drop,
+        };
+        let origins = clone_origins(&v.borrows_from);
+
+        if v.init == INIT_MOVED {
+            self.push_err("E0401", f"use of moved value '{name}'", span);
+            return (tp, origins);
+        }
+        if v.init == INIT_MAYBE_MOVED {
+            self.push_err("E0402", f"use of possibly-moved value '{name}'", span);
+            return (tp, origins);
+        }
+        if var_has_moved_field(v) {
+            self.push_err("E0401", f"use of partially moved value '{name}'", span);
+            return (tp, origins);
+        }
+        if var_has_maybe_moved_field(v) {
+            self.push_err("E0402", f"use of possibly partially moved value '{name}'", span);
+            return (tp, origins);
+        }
+
+        if consume && v.is_move {
+            if var_has_any_borrow(v) {
+                self.push_err("E0405", f"cannot move '{name}' because it is borrowed", span);
+                return (tp, origins);
+            }
+            var updated = clone_var_state(v);
+            updated.init = INIT_MOVED;
+            updated.moved_at = ast_span_copy(span);
+            updated.moved_reason = string_from("moved");
+            flow_set_var(&mut *flow, loc, updated);
+        } else if var_has_mut_borrow(v) {
+            self.push_err("E0403", f"cannot use '{name}' while it is mutably borrowed", span);
+        }
+
+        return (tp, origins);
+    }
+
+    fn resolve_target_type(&self, arena: &AstArena, flow: &FlowState, expr_id: usize) -> TypeProps {
+        if !has_node(expr_id) {
+            return props_copy_primitive("_");
+        }
+        let node = get_expr(arena, expr_id);
+        match &node.kind {
+            ExprKind::Ident(name) => {
+                let loc = flow_lookup_by_name(flow, name);
+                if loc.found {
+                    return classify_type_name(&self.table, &flow_get_var(flow, &loc).ty_name);
+                }
+            }
+            ExprKind::SelfValue => {
+                let sname = string_from("self");
+                let loc = flow_lookup_by_name(flow, &sname);
+                if loc.found {
+                    return classify_type_name(&self.table, &flow_get_var(flow, &loc).ty_name);
+                }
+            }
+            ExprKind::Unary(un) => {
+                match &un.op {
+                    UnOp::Deref => {
+                        let inner = self.resolve_target_type(arena, flow, un.operand);
+                        let stripped = strip_ref_prefix(&inner.ty_name);
+                        return classify_type_name(&self.table, &stripped);
+                    }
+                    _ => {}
+                }
+            }
+            ExprKind::FieldAccess(fa) => {
+                let recv = self.resolve_target_type(arena, flow, fa.receiver);
+                let inner_name = if recv.is_ref {
+                    strip_ref_prefix(&recv.ty_name)
+                } else {
+                    recv.ty_name.clone()
+                };
+                let ft = find_field_type(&self.table, &inner_name, &fa.field);
+                return classify_type_name(&self.table, &ft);
+            }
+            ExprKind::TupleIndex(ti) => {
+                let recv = self.resolve_target_type(arena, flow, ti.receiver);
+                let inner_name = if recv.is_ref {
+                    strip_ref_prefix(&recv.ty_name)
+                } else {
+                    recv.ty_name.clone()
+                };
+                let et = tuple_elem_type(&inner_name, ti.index);
+                return classify_type_name(&self.table, &et);
+            }
+            ExprKind::Index(ix) => {
+                let recv = self.resolve_target_type(arena, flow, ix.target);
+                let inner_name = if recv.is_ref {
+                    strip_ref_prefix(&recv.ty_name)
+                } else {
+                    recv.ty_name.clone()
+                };
+                if own_str_has_prefix(&inner_name, "Vec<") {
+                    let elem = extract_generic_inner(&inner_name);
+                    return classify_type_name(&self.table, &elem);
+                }
+            }
+            _ => {}
+        }
+        return props_copy_primitive("_");
+    }
+
+    fn check_arg_expr_deferred(
+    &mut self,
+    arena: &AstArena,
+    flow: &mut FlowState,
+    arg_id: usize,
+    consume: bool,
+    pending: &mut Vec<PendingArgBorrow>,
+    temps: &mut Vec<usize>,
+    ) -> TypeProps {
+        if has_node(arg_id) {
+            let arg_node = get_expr(arena, arg_id);
+            match &arg_node.kind {
+                ExprKind::Borrow(br) => {
+                    let bt = self.extract_borrow_target(arena, &*flow, br.operand);
+                    if bt.found {
+                        let inner_ty = self.resolve_target_type(arena, &*flow, br.operand);
+                        let temp_id = self.alloc_id();
+                        pending.push(PendingArgBorrow {
+                            target_id: bt.decl_id,
+                            mutable: br.mutable,
+                            temp_id: temp_id,
+                            name: string_from("<borrow>"),
+                            span: ast_span_copy(&arg_node.span),
+                            check_mutability: !bt.is_deref,
+                        });
+                        return make_ref_props(&inner_ty, br.mutable);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ev = self.check_expr(arena, &mut *flow, arg_id, consume);
+        append_temp_ids(temps, &ev.temp_borrow_ids);
+        return ev.ty;
+    }
+
+    fn activate_pending_borrows(
+    &mut self,
+    flow: &mut FlowState,
+    pending: &Vec<PendingArgBorrow>,
+    temps: &mut Vec<usize>,
+    ) {
+        for p in pending {
+            let ok = self.record_borrow(
+            &mut *flow,
+            p.target_id,
+            p.mutable,
+            true,
+            p.temp_id,
+            p.name.clone(),
+            &p.span,
+            p.check_mutability,
+            );
+            if ok {
+                temps.push(p.temp_id);
+            }
+        }
+    }
+
+    fn check_field_use(
+    &mut self,
+    arena: &AstArena,
+    flow: &mut FlowState,
+    receiver_id: usize,
+    field_key: &String,
+    field_ty: &TypeProps,
+    consume: bool,
+    span: &AstSpan,
+    ) -> Vec<BorrowOrigin> {
+        let bt = self.extract_borrow_target(arena, &*flow, receiver_id);
+        if !bt.found {
+            let ev = self.check_expr(arena, &mut *flow, receiver_id, false);
+            release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+            return ev.origins;
+        }
+        let loc = flow_lookup_by_id(&*flow, bt.decl_id);
+        if !loc.found {
+            return vec_new<BorrowOrigin>();
+        }
+        let v = flow_get_var(&*flow, &loc);
+        let name = v.name.clone();
+        let origins = clone_origins(&v.borrows_from);
+
+        if v.init == INIT_MOVED {
+            self.push_err("E0401", f"use of moved value '{name}'", span);
+            return origins;
+        }
+        if v.init == INIT_MAYBE_MOVED {
+            self.push_err("E0402", f"use of possibly-moved value '{name}'", span);
+            return origins;
+        }
+        let checked_key = if bt.has_field { &bt.field_key } else { field_key };
+        let fidx = find_field_move_idx(v, checked_key);
+        if fidx >= 0 {
+            let fstate = v.moved_fields[fidx].state;
+            if fstate == INIT_MOVED {
+                self.push_err("E0401", f"use of moved field '{name}.{checked_key}'", span);
+                return origins;
+            }
+            if fstate == INIT_MAYBE_MOVED {
+                self.push_err("E0402", f"use of possibly-moved field '{name}.{checked_key}'", span);
+                return origins;
+            }
+        }
+        if var_has_mut_borrow(v) {
+            self.push_err("E0403", f"cannot use '{name}.{checked_key}' while '{name}' is mutably borrowed", span);
+            return origins;
+        }
+        // Moving out of a dereferenced reference is forbidden (`E0409`).
+        if consume && field_ty.is_move {
+            if bt.is_deref || v.is_ref {
+                self.push_err("E0409", f"cannot move out of borrowed reference '{name}.{checked_key}'", span);
+                return origins;
+            }
+            if var_has_any_borrow(v) {
+                self.push_err("E0405", f"cannot move '{name}.{checked_key}' because '{name}' is borrowed", span);
+                return origins;
+            }
+            var updated = clone_var_state(v);
+            if fidx >= 0 {
+                updated.moved_fields[fidx] = FieldMoveState {
+                    field_key: checked_key.clone(),
+                    state: INIT_MOVED,
+                    at: ast_span_copy(span),
+                    reason: string_from("moved field"),
+                };
+            } else {
+                updated.moved_fields.push(FieldMoveState {
+                    field_key: checked_key.clone(),
+                    state: INIT_MOVED,
+                    at: ast_span_copy(span),
+                    reason: string_from("moved field"),
+                });
+            }
+            flow_set_var(&mut *flow, &loc, updated);
+        }
+        return origins;
+    }
+
+    fn infer_builtin_fn_ret(&self, arena: &AstArena, callee: &String, type_args: &RangeSlice, arg_tys: &Vec<TypeProps>) -> (bool, TypeProps) {
+        if own_str_eq_lit(callee, "string_from")
+        || own_str_eq_lit(callee, "string_concat")
+        || own_str_eq_lit(callee, "str_replace")
+        || own_str_eq_lit(callee, "str_slice")
+        || own_str_eq_lit(callee, "str_trim")
+        || own_str_eq_lit(callee, "int_to_string")
+        || own_str_eq_lit(callee, "float_to_string")
+        || own_str_eq_lit(callee, "bool_to_string")
+        || own_str_eq_lit(callee, "char_to_string")
+        {
+            return (true, props_move_builtin("String"));
+        }
+        if own_str_eq_lit(callee, "string_len")
+        || own_str_eq_lit(callee, "str_byte_at")
+        || own_str_eq_lit(callee, "str_find")
+        || own_str_eq_lit(callee, "vec_len")
+        {
+            return (true, props_copy_primitive("i64"));
+        }
+        if own_str_eq_lit(callee, "string_eq")
+        || own_str_eq_lit(callee, "str_contains")
+        || own_str_eq_lit(callee, "str_starts_with")
+        || own_str_eq_lit(callee, "str_ends_with")
+        {
+            return (true, props_copy_primitive("bool"));
+        }
+        if own_str_eq_lit(callee, "vec_new") {
+            let elem = if type_args.len > 0 {
+                ast_dump_type(arena, get_idx(arena, type_args, 0))
+            } else {
+                string_from("_")
+            };
+            let vname = f"Vec<{elem}>";
+            return (true, classify_type_name(&self.table, &vname));
+        }
+        if own_str_eq_lit(callee, "hashmap_new") {
+            let kt = if type_args.len > 0 {
+                ast_dump_type(arena, get_idx(arena, type_args, 0))
+            } else {
+                string_from("_")
+            };
+            let vt = if type_args.len > 1 {
+                ast_dump_type(arena, get_idx(arena, type_args, 1))
+            } else {
+                string_from("_")
+            };
+            let hname = f"HashMap<{kt}, {vt}>";
+            return (true, classify_type_name(&self.table, &hname));
+        }
+        if own_str_eq_lit(callee, "box_new") {
+            let inner = if arg_tys.len() > 0 {
+                arg_tys[0].ty_name.clone()
+            } else {
+                string_from("_")
+            };
+            let bname = f"Box<{inner}>";
+            return (true, classify_type_name(&self.table, &bname));
+        }
+        if is_builtin_non_consuming_fn(callee) {
+            return (true, props_copy_primitive("void"));
+        }
+        return (false, props_copy_primitive("_"));
+    }
+
+    fn check_expr(&mut self, arena: &AstArena, flow: &mut FlowState, expr_id: usize, consume: bool) -> ExprEval {
+        if !has_node(expr_id) {
+            return ExprEval {
+                ty: props_copy_primitive("void"),
+                origins: vec_new<BorrowOrigin>(),
+                temp_borrow_ids: vec_new<usize>(),
+            };
+        }
+        let node = get_expr(arena, expr_id);
+        let span = ast_span_copy(&node.span);
+
+        match &node.kind {
+            ExprKind::Lit(lit) => {
+                match lit {
+                    Literal::Int(_) => {
+                        return ExprEval { ty: props_copy_primitive("i64"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                    Literal::Float(_) => {
+                        return ExprEval { ty: props_copy_primitive("f64"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                    Literal::Bool(_) => {
+                        return ExprEval { ty: props_copy_primitive("bool"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                    Literal::Char(_) => {
+                        return ExprEval { ty: props_copy_primitive("char"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                    Literal::Str(_) => {
+                        return ExprEval { ty: props_copy_primitive("str"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                    Literal::Null => {
+                        return ExprEval { ty: props_copy_primitive("ptr"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                }
+            }
+            ExprKind::FormatString(parts) => {
+                var i: usize = 0;
+                while i < parts.len {
+                    let pid = get_idx(arena, parts, i);
+                    let part = get_fmt_part(arena, pid);
+                    if part.is_expr {
+                        let ev = self.check_expr(arena, &mut *flow, part.expr_id, false);
+                        release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                    }
+                    i = i + 1;
+                }
+                return ExprEval { ty: props_move_builtin("String"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Ident(name) => {
+                let loc = flow_lookup_by_name(&*flow, name);
+                if loc.found {
+                    let r = self.check_var_use(&mut *flow, &loc, consume, &span);
+                    return ExprEval { ty: r.0, origins: r.1, temp_borrow_ids: vec_new<usize>() };
+                }
+                return ExprEval { ty: props_copy_primitive("_"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::SelfValue => {
+                let sname = string_from("self");
+                let loc = flow_lookup_by_name(&*flow, &sname);
+                if loc.found {
+                    let r = self.check_var_use(&mut *flow, &loc, consume, &span);
+                    return ExprEval { ty: r.0, origins: r.1, temp_borrow_ids: vec_new<usize>() };
+                }
+                return ExprEval { ty: props_copy_primitive("_"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::StructInit(si) => {
+                var temps = vec_new<usize>();
+                var origins = vec_new<BorrowOrigin>();
+                var i: usize = 0;
+                while i < si.fields.len {
+                    let fid = get_idx(arena, &si.fields, i);
+                    let fi = get_field_init(arena, fid);
+                    let ev = self.check_expr(arena, &mut *flow, fi.value, true);
+                    if ev.ty.is_ref || (!is_builtin_copy_name(&ev.ty.ty_name) && !is_builtin_move_name(&ev.ty.ty_name)) {
+                        merge_origins_into(&mut origins, &ev.origins);
+                    }
+                    append_temp_ids(&mut temps, &ev.temp_borrow_ids);
+                    i = i + 1;
+                }
+                release_borrowers_in_flow(&mut *flow, &temps);
+                let ty = classify_type_name(&self.table, &si.name);
+                return ExprEval { ty: ty, origins: origins, temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::EnumInit(ei) => {
+                var origins = vec_new<BorrowOrigin>();
+                if has_node(ei.payload) {
+                    let ev = self.check_expr(arena, &mut *flow, ei.payload, true);
+                    if ev.ty.is_ref || (!is_builtin_copy_name(&ev.ty.ty_name) && !is_builtin_move_name(&ev.ty.ty_name)) {
+                        origins = ev.origins;
+                    }
+                    release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                }
+                let ty = classify_type_name(&self.table, &ei.enum_name);
+                return ExprEval { ty: ty, origins: origins, temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Binary(bin) => {
+                let lhs = self.check_expr(arena, &mut *flow, bin.left, false);
+                let rhs = self.check_expr(arena, &mut *flow, bin.right, false);
+                release_borrowers_in_flow(&mut *flow, &lhs.temp_borrow_ids);
+                release_borrowers_in_flow(&mut *flow, &rhs.temp_borrow_ids);
+                let out_ty = if binop_is_comparison(&bin.op) || binop_is_logical(&bin.op) {
+                    props_copy_primitive("bool")
+                } else {
+                    clone_type_props(&lhs.ty)
+                };
+                return ExprEval { ty: out_ty, origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Unary(un) => {
+                let ev = self.check_expr(arena, &mut *flow, un.operand, false);
+                match &un.op {
+                    UnOp::Deref => {
+                        let inner_name = strip_ref_prefix(&ev.ty.ty_name);
+                        let inner_ty = classify_type_name(&self.table, &inner_name);
+                        if consume && inner_ty.is_move {
+                            self.push_err("E0409", string_from("cannot move out of dereference"), &span);
+                        }
+                        let out_origins = if is_builtin_copy_name(&inner_ty.ty_name) && !own_str_eq_lit(&inner_ty.ty_name, "_") {
+                            vec_new<BorrowOrigin>()
+                        } else {
+                            ev.origins
+                        };
+                        return ExprEval { ty: inner_ty, origins: out_origins, temp_borrow_ids: ev.temp_borrow_ids };
+                    }
+                    UnOp::Not => {
+                        release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                        return ExprEval { ty: props_copy_primitive("bool"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                    _ => {
+                        release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                        return ExprEval { ty: ev.ty, origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                    }
+                }
+            }
+            ExprKind::Borrow(br) => {
+                let bt = self.extract_borrow_target(arena, &*flow, br.operand);
+                if bt.found {
+                    let temp_id = self.alloc_id();
+                    let ok = self.record_borrow(
+                    &mut *flow,
+                    bt.decl_id,
+                    br.mutable,
+                    true,
+                    temp_id,
+                    string_from("<borrow>"),
+                    &span,
+                    !bt.is_deref,
+                    );
+                    let loc = flow_lookup_by_id(&*flow, bt.decl_id);
+                    var inner_ty = props_copy_primitive("_");
+                    if loc.found {
+                        let v = flow_get_var(&*flow, &loc);
+                        if bt.is_deref {
+                            let stripped = strip_ref_prefix(&v.ty_name);
+                            inner_ty = classify_type_name(&self.table, &stripped);
+                        } else if bt.has_field {
+                            let ft = find_field_type(&self.table, &v.ty_name, &bt.field_key);
+                            if !own_str_eq_lit(&ft, "_") {
+                                inner_ty = classify_type_name(&self.table, &ft);
+                            } else {
+                                let p = parse_usize_str(&bt.field_key);
+                                if p.0 {
+                                    let et = tuple_elem_type(&v.ty_name, p.1);
+                                    inner_ty = classify_type_name(&self.table, &et);
+                                }
+                            }
+                        } else {
+                            inner_ty = classify_type_name(&self.table, &v.ty_name);
+                        }
+                    }
+                    var origins = vec_new<BorrowOrigin>();
+                    var temps = vec_new<usize>();
+                    if ok {
+                        let through_ref = bt.is_deref || bt.has_field || is_index_expr(arena, br.operand);
+                        var forwarded = false;
+                        if loc.found && through_ref {
+                            let lv = flow_get_var(&*flow, &loc);
+                            if lv.is_ref && lv.borrows_from.len() > 0 {
+                                merge_origins_into(&mut origins, &lv.borrows_from);
+                                forwarded = true;
+                            }
+                        }
+                        if !forwarded {
+                            origins.push(BorrowOrigin {
+                                target_id: bt.decl_id,
+                                target_name: bt.name.clone(),
+                                depth: bt.depth,
+                                mutable: br.mutable,
+                            });
+                        }
+                        temps.push(temp_id);
+                    }
+                    return ExprEval {
+                        ty: make_ref_props(&inner_ty, br.mutable),
+                        origins: origins,
+                        temp_borrow_ids: temps,
+                    };
+                }
+                let inner = self.check_expr(arena, &mut *flow, br.operand, false);
+                let ref_ty = make_ref_props(&inner.ty, br.mutable);
+                return ExprEval {
+                    ty: ref_ty,
+                    origins: inner.origins,
+                    temp_borrow_ids: inner.temp_borrow_ids,
+                };
+            }
+            ExprKind::Call(call) => {
+                let non_consuming = is_builtin_non_consuming_fn(&call.callee);
+                var temps = vec_new<usize>();
+                var pending = vec_new<PendingArgBorrow>();
+                var arg_tys = vec_new<TypeProps>();
+                var i: usize = 0;
+                while i < call.args.len {
+                    let aid = get_idx(arena, &call.args, i);
+                    let aty = self.check_arg_expr_deferred(arena, &mut *flow, aid, !non_consuming, &mut pending, &mut temps);
+                    arg_tys.push(aty);
+                    i = i + 1;
+                }
+                self.activate_pending_borrows(&mut *flow, &pending, &mut temps);
+                // Release temporary argument borrows once the call completes.
+                release_borrowers_in_flow(&mut *flow, &temps);
+
+                let builtin = self.infer_builtin_fn_ret(arena, &call.callee, &call.type_args, &arg_tys);
+                if builtin.0 {
+                    return ExprEval { ty: builtin.1, origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                }
+                let fidx = own_find_fn_idx(&self.table, &call.callee);
+                if fidx >= 0 {
+                    let sig = &self.table.fns[fidx];
+                    var call_targs = vec_new<String>();
+                    var tai: usize = 0;
+                    while tai < call.type_args.len {
+                        let taid = get_idx(arena, &call.type_args, tai);
+                        call_targs.push(ast_dump_type(arena, taid));
+                        tai = tai + 1;
+                    }
+                    let rname = substitute_type_name(&sig.ret_ty, &sig.type_params, &call_targs);
+                    return ExprEval {
+                        ty: classify_type_name(&self.table, &rname),
+                        origins: vec_new<BorrowOrigin>(),
+                        temp_borrow_ids: vec_new<usize>(),
+                    };
+                }
+                return ExprEval { ty: props_copy_primitive("_"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::CallExpr(cv) => {
+                var temps = vec_new<usize>();
+                var pending = vec_new<PendingArgBorrow>();
+                let cev = self.check_expr(arena, &mut *flow, cv.callee, false);
+                append_temp_ids(&mut temps, &cev.temp_borrow_ids);
+                var i: usize = 0;
+                while i < cv.args.len {
+                    let aid = get_idx(arena, &cv.args, i);
+                    let _ = self.check_arg_expr_deferred(arena, &mut *flow, aid, true, &mut pending, &mut temps);
+                    i = i + 1;
+                }
+                self.activate_pending_borrows(&mut *flow, &pending, &mut temps);
+                release_borrowers_in_flow(&mut *flow, &temps);
+                return ExprEval { ty: props_copy_primitive("_"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::MethodCall(mc) => {
+                var temps = vec_new<usize>();
+                var pending = vec_new<PendingArgBorrow>();
+                let bt = self.extract_borrow_target(arena, &*flow, mc.receiver);
+                var recv_ty = props_copy_primitive("_");
+                var self_is_ref = true;
+                var self_is_mut = false;
+                var has_sig = false;
+                var ret_ty = props_copy_primitive("_");
+
+                if bt.found {
+                    recv_ty = self.resolve_target_type(arena, &*flow, mc.receiver);
+                } else {
+                    let rev = self.check_expr(arena, &mut *flow, mc.receiver, false);
+                    recv_ty = rev.ty;
+                    append_temp_ids(&mut temps, &rev.temp_borrow_ids);
+                }
+
+                let inner_recv = if recv_ty.is_ref {
+                    strip_ref_prefix(&recv_ty.ty_name)
+                } else {
+                    recv_ty.ty_name.clone()
+                };
+                let recv_base = base_type_name(&inner_recv);
+
+                let midx = own_find_method_idx(&self.table, &recv_base, &mc.method);
+                if midx >= 0 {
+                    let sig = &self.table.methods[midx];
+                    has_sig = true;
+                    self_is_ref = sig.self_is_ref;
+                    self_is_mut = sig.self_is_mut;
+                    let recv_args = extract_generic_args(&inner_recv);
+                    let rname = substitute_type_name(&sig.ret_ty, &sig.type_params, &recv_args);
+                    ret_ty = classify_type_name(&self.table, &rname);
+                } else if own_str_eq_lit(&mc.method, "clone") {
+                    self_is_ref = true;
+                    self_is_mut = false;
+                    ret_ty = classify_type_name(&self.table, &inner_recv);
+                } else if own_str_eq_lit(&recv_base, "Vec") {
+                    self_is_ref = true;
+                    self_is_mut = is_vec_mut_method(&mc.method);
+                    if own_str_eq_lit(&mc.method, "len") || own_str_eq_lit(&mc.method, "capacity") {
+                        ret_ty = props_copy_primitive("i64");
+                    } else if own_str_eq_lit(&mc.method, "is_empty") || own_str_eq_lit(&mc.method, "contains") {
+                        ret_ty = props_copy_primitive("bool");
+                    }
+                } else if own_str_eq_lit(&recv_base, "HashMap") {
+                    self_is_ref = true;
+                    self_is_mut = is_hashmap_mut_method(&mc.method);
+                    if own_str_eq_lit(&mc.method, "len") {
+                        ret_ty = props_copy_primitive("i64");
+                    } else if own_str_eq_lit(&mc.method, "is_empty") || own_str_eq_lit(&mc.method, "contains_key") {
+                        ret_ty = props_copy_primitive("bool");
+                    }
+                }
+
+                if bt.found && self_is_ref {
+                    pending.push(PendingArgBorrow {
+                        target_id: bt.decl_id,
+                        mutable: self_is_mut,
+                        temp_id: self.alloc_id(),
+                        name: string_from("<method>"),
+                        span: ast_span_copy(&span),
+                        check_mutability: !bt.is_deref,
+                    });
+                }
+
+                var i: usize = 0;
+                while i < mc.args.len {
+                    let aid = get_idx(arena, &mc.args, i);
+                    let _ = self.check_arg_expr_deferred(arena, &mut *flow, aid, true, &mut pending, &mut temps);
+                    i = i + 1;
+                }
+
+                if bt.found && !self_is_ref && has_sig {
+                    let loc = flow_lookup_by_id(&*flow, bt.decl_id);
+                    if loc.found {
+                        self.check_var_use(&mut *flow, &loc, true, &span);
+                    }
+                }
+                self.activate_pending_borrows(&mut *flow, &pending, &mut temps);
+                release_borrowers_in_flow(&mut *flow, &temps);
+                return ExprEval { ty: ret_ty, origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::FieldAccess(fa) => {
+                let bt = self.extract_borrow_target(arena, &*flow, fa.receiver);
+                var recv_ty = props_copy_primitive("_");
+                if bt.found {
+                    recv_ty = self.resolve_target_type(arena, &*flow, fa.receiver);
+                } else {
+                    let rev = self.check_expr(arena, &mut *flow, fa.receiver, false);
+                    release_borrowers_in_flow(&mut *flow, &rev.temp_borrow_ids);
+                    recv_ty = rev.ty;
+                }
+                let inner_name = if recv_ty.is_ref {
+                    strip_ref_prefix(&recv_ty.ty_name)
+                } else {
+                    recv_ty.ty_name.clone()
+                };
+                let fty_name = find_field_type(&self.table, &inner_name, &fa.field);
+                let fty = classify_type_name(&self.table, &fty_name);
+                let do_consume = consume && fty.is_move;
+                let origins = self.check_field_use(arena, &mut *flow, fa.receiver, &fa.field, &fty, do_consume, &span);
+                return ExprEval { ty: fty, origins: origins, temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Tuple(elems) => {
+                var origins = vec_new<BorrowOrigin>();
+                var temps = vec_new<usize>();
+                var ty_buf = string_from("(");
+                var i: usize = 0;
+                while i < elems.len {
+                    if i > 0 {
+                        let sep = string_from(", ");
+                        ty_buf = string_concat(&ty_buf, &sep);
+                    }
+                    let eid = get_idx(arena, elems, i);
+                    let ev = self.check_expr(arena, &mut *flow, eid, true);
+                    ty_buf = string_concat(&ty_buf, &ev.ty.ty_name);
+                    merge_origins_into(&mut origins, &ev.origins);
+                    append_temp_ids(&mut temps, &ev.temp_borrow_ids);
+                    i = i + 1;
+                }
+                let close = string_from(")");
+                ty_buf = string_concat(&ty_buf, &close);
+                release_borrowers_in_flow(&mut *flow, &temps);
+                return ExprEval {
+                    ty: classify_type_name(&self.table, &ty_buf),
+                    origins: origins,
+                    temp_borrow_ids: vec_new<usize>(),
+                };
+            }
+            ExprKind::TupleIndex(ti) => {
+                let bt = self.extract_borrow_target(arena, &*flow, ti.receiver);
+                var recv_ty = props_copy_primitive("_");
+                if bt.found {
+                    let loc = flow_lookup_by_id(&*flow, bt.decl_id);
+                    if loc.found {
+                        recv_ty = classify_type_name(&self.table, &flow_get_var(&*flow, &loc).ty_name);
+                    }
+                } else {
+                    let rev = self.check_expr(arena, &mut *flow, ti.receiver, false);
+                    recv_ty = rev.ty;
+                    release_borrowers_in_flow(&mut *flow, &rev.temp_borrow_ids);
+                }
+                let inner_name = if recv_ty.is_ref {
+                    strip_ref_prefix(&recv_ty.ty_name)
+                } else {
+                    recv_ty.ty_name.clone()
+                };
+                let ety_name = tuple_elem_type(&inner_name, ti.index);
+                let ety = classify_type_name(&self.table, &ety_name);
+                let key = int_to_string(ti.index as i64);
+                let origins = self.check_field_use(arena, &mut *flow, ti.receiver, &key, &ety, consume, &span);
+                return ExprEval { ty: ety, origins: origins, temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Index(ix) => {
+                let tev = self.check_expr(arena, &mut *flow, ix.target, false);
+                let iev = self.check_expr(arena, &mut *flow, ix.index, false);
+                release_borrowers_in_flow(&mut *flow, &tev.temp_borrow_ids);
+                release_borrowers_in_flow(&mut *flow, &iev.temp_borrow_ids);
+                let inner_name = if tev.ty.is_ref {
+                    strip_ref_prefix(&tev.ty.ty_name)
+                } else {
+                    tev.ty.ty_name.clone()
+                };
+                if own_str_has_prefix(&inner_name, "Vec<") {
+                    let elem = extract_generic_inner(&inner_name);
+                    let ety = classify_type_name(&self.table, &elem);
+                    if consume && ety.is_move {
+                        self.push_err("E0409", string_from("cannot move non-Copy element out of Vec index"), &span);
+                    }
+                    return ExprEval { ty: ety, origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                }
+                return ExprEval { ty: props_copy_primitive("_"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Spawn(actor_name) => {
+                let aname = f"Actor<{actor_name}>";
+                return ExprEval {
+                    ty: classify_type_name(&self.table, &aname),
+                    origins: vec_new<BorrowOrigin>(),
+                    temp_borrow_ids: vec_new<usize>(),
+                };
+            }
+            ExprKind::Await(inner) => {
+                let ev = self.check_expr(arena, &mut *flow, *inner, true);
+                release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                if own_str_has_prefix(&ev.ty.ty_name, "Future<") {
+                    let ft = extract_generic_inner(&ev.ty.ty_name);
+                    return ExprEval {
+                        ty: classify_type_name(&self.table, &ft),
+                        origins: vec_new<BorrowOrigin>(),
+                        temp_borrow_ids: vec_new<usize>(),
+                    };
+                }
+                return ExprEval { ty: props_copy_primitive("_"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Try(inner) => {
+                let ev = self.check_expr(arena, &mut *flow, *inner, true);
+                release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                let b = base_type_name(&ev.ty.ty_name);
+                if own_str_eq_lit(&b, "Option") || own_str_eq_lit(&b, "Result") {
+                    let args_s = extract_generic_inner(&ev.ty.ty_name);
+                    let args = split_top_level_types(&args_s);
+                    if args.len() > 0 {
+                        return ExprEval {
+                            ty: classify_type_name(&self.table, &args[0]),
+                            origins: ev.origins,
+                            temp_borrow_ids: vec_new<usize>(),
+                        };
+                    }
+                }
+                return ExprEval { ty: ev.ty, origins: ev.origins, temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Cast(ce) => {
+                let ev = self.check_expr(arena, &mut *flow, ce.expr, false);
+                release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                let tname = ast_dump_type(arena, ce.ty);
+                return ExprEval {
+                    ty: classify_type_name(&self.table, &tname),
+                    origins: vec_new<BorrowOrigin>(),
+                    temp_borrow_ids: vec_new<usize>(),
+                };
+            }
+            ExprKind::Closure(cl) => {
+                let saved_base = self.fn_base_depth;
+                flow_enter_scope(&mut *flow);
+                self.fn_base_depth = flow_depth(&*flow);
+                var i: usize = 0;
+                while i < cl.params.len {
+                    let pid = get_idx(arena, &cl.params, i);
+                    let pn = get_param(arena, pid);
+                    let pty_name = ast_dump_type(arena, pn.ty);
+                    let pty = classify_type_name(&self.table, &pty_name);
+                    let did = self.alloc_id();
+                    flow_bind(&mut *flow, did, pn.name.clone(), &pty, pty.is_mut_ref, true, vec_new<BorrowOrigin>());
+                    i = i + 1;
+                }
+                let bev = self.check_expr(arena, &mut *flow, cl.body, true);
+                release_borrowers_in_flow(&mut *flow, &bev.temp_borrow_ids);
+                self.exit_scope(&mut *flow);
+                self.fn_base_depth = saved_base;
+                return ExprEval { ty: props_copy_primitive("fn() -> _"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::If(ife) => {
+                let cev = self.check_expr(arena, &mut *flow, ife.cond, false);
+                release_borrowers_in_flow(&mut *flow, &cev.temp_borrow_ids);
+
+                var then_flow = clone_flow(&*flow);
+                let tev = self.check_expr(arena, &mut then_flow, ife.then_expr, consume);
+                release_borrowers_in_flow(&mut then_flow, &tev.temp_borrow_ids);
+
+                var else_flow = clone_flow(&*flow);
+                let eev = self.check_expr(arena, &mut else_flow, ife.else_expr, consume);
+                release_borrowers_in_flow(&mut else_flow, &eev.temp_borrow_ids);
+
+                let jr = join_flows(&then_flow, &else_flow);
+                *flow = jr.0;
+                var origins = tev.origins;
+                merge_origins_into(&mut origins, &eev.origins);
+                return ExprEval { ty: tev.ty, origins: origins, temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Match(me) => {
+                let sev = self.check_expr(arena, &mut *flow, me.scrutinee, false);
+                release_borrowers_in_flow(&mut *flow, &sev.temp_borrow_ids);
+                let match_origins = self.scrutinee_borrow_origins(arena, &*flow, me.scrutinee, &sev);
+
+                let pre = clone_flow(&*flow);
+                var has_merged = false;
+                var merged = clone_flow(&*flow);
+                var out_ty = props_copy_primitive("void");
+                var out_origins = vec_new<BorrowOrigin>();
+
+                var i: usize = 0;
+                while i < me.arms.len {
+                    let aid = get_idx(arena, &me.arms, i);
+                    let arm = get_match_arm(arena, aid);
+                    var arm_flow = clone_flow(&pre);
+                    flow_enter_scope(&mut arm_flow);
+                    self.bind_pattern_with_origins(arena, &mut arm_flow, arm.pattern, &sev.ty, false, &match_origins);
+                    if has_node(arm.guard) {
+                        let gev = self.check_expr(arena, &mut arm_flow, arm.guard, false);
+                        release_borrowers_in_flow(&mut arm_flow, &gev.temp_borrow_ids);
+                    }
+                    let aev = if arm.is_expr {
+                        self.check_expr(arena, &mut arm_flow, arm.value, consume)
+                    } else {
+                        let _ = self.check_stmt_slice(arena, &mut arm_flow, &arm.body);
+                        ExprEval { ty: props_copy_primitive("void"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() }
+                    };
+                    release_borrowers_in_flow(&mut arm_flow, &aev.temp_borrow_ids);
+                    self.exit_scope(&mut arm_flow);
+                    if !has_merged {
+                        merged = arm_flow;
+                        out_ty = aev.ty;
+                        out_origins = aev.origins;
+                        has_merged = true;
+                    } else {
+                        let jr = join_flows(&merged, &arm_flow);
+                        merged = jr.0;
+                        merge_origins_into(&mut out_origins, &aev.origins);
+                    }
+                    i = i + 1;
+                }
+                if has_merged {
+                    *flow = merged;
+                }
+                return ExprEval { ty: out_ty, origins: out_origins, temp_borrow_ids: vec_new<usize>() };
+            }
+            ExprKind::Block(be) => {
+                flow_enter_scope(&mut *flow);
+                let out = self.check_stmt_slice(arena, &mut *flow, &be.stmts);
+                var ev = ExprEval { ty: props_copy_primitive("void"), origins: vec_new<BorrowOrigin>(), temp_borrow_ids: vec_new<usize>() };
+                if !out.terminated && has_node(be.tail) {
+                    ev = self.check_expr(arena, &mut *flow, be.tail, consume);
+                    release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                    ev.temp_borrow_ids = vec_new<usize>();
+                }
+                self.exit_scope(&mut *flow);
+                return ev;
+            }
+        }
+    }
+
+    fn scrutinee_borrow_origins(
+    &self,
+    arena: &AstArena,
+    flow: &FlowState,
+    scrut_id: usize,
+    sev: &ExprEval,
+    ) -> Vec<BorrowOrigin> {
+        if !sev.ty.is_ref {
+            return vec_new<BorrowOrigin>();
+        }
+        if sev.origins.len() > 0 {
+            return clone_origins(&sev.origins);
+        }
+        let bt = self.extract_borrow_target(arena, flow, scrut_id);
+        if bt.found {
+            let loc = flow_lookup_by_id(flow, bt.decl_id);
+            if loc.found {
+                let v = flow_get_var(flow, &loc);
+                if v.borrows_from.len() > 0 {
+                    return clone_origins(&v.borrows_from);
+                }
+                var out = vec_new<BorrowOrigin>();
+                out.push(BorrowOrigin {
+                    target_id: v.decl_id,
+                    target_name: v.name.clone(),
+                    depth: v.decl_depth,
+                    mutable: v.is_mut_ref,
+                });
+                return out;
+            }
+        }
+        return vec_new<BorrowOrigin>();
+    }
+
+    fn bind_pattern(&mut self, arena: &AstArena, flow: &mut FlowState, pat_id: usize, ty: &TypeProps, default_mut: bool) {
+        let empty = vec_new<BorrowOrigin>();
+        self.bind_pattern_with_origins(arena, &mut *flow, pat_id, ty, default_mut, &empty);
+    }
+
+    fn bind_pattern_with_origins(
+    &mut self,
+    arena: &AstArena,
+    flow: &mut FlowState,
+    pat_id: usize,
+    ty: &TypeProps,
+    default_mut: bool,
+    origins: &Vec<BorrowOrigin>,
+    ) {
+        if !has_node(pat_id) {
+            return;
+        }
+        let pat = get_pat(arena, pat_id);
+        match &pat.kind {
+            PatKind::Wildcard => {}
+            PatKind::Literal(_) => {}
+            PatKind::Ident(id) => {
+                let did = self.alloc_id();
+                let is_mut = id.mutable || default_mut;
+                let bind_origins = if ty.is_ref { clone_origins(origins) } else { vec_new<BorrowOrigin>() };
+                flow_bind(&mut *flow, did, id.name.clone(), ty, is_mut, false, bind_origins);
+            }
+            PatKind::Variant(vd) => {
+                if vd.has_binding {
+                    let did = self.alloc_id();
+                    var pty = props_copy_primitive("_");
+                    let inner_name = if ty.is_ref {
+                        strip_ref_prefix(&ty.ty_name)
+                    } else {
+                        ty.ty_name.clone()
+                    };
+                    let found_payload = find_enum_variant_payload(&self.table, &inner_name, &vd.variant_name);
+                    if found_payload.0 {
+                        let base_pty = classify_type_name(&self.table, &found_payload.1);
+                        if ty.is_ref {
+                            pty = make_ref_props(&base_pty, ty.is_mut_ref);
+                        } else {
+                            pty = base_pty;
+                        }
+                    }
+                    let bind_origins = if ty.is_ref { clone_origins(origins) } else { vec_new<BorrowOrigin>() };
+                    flow_bind(&mut *flow, did, vd.binding.clone(), &pty, default_mut, false, bind_origins);
+                }
+            }
+            PatKind::Tuple(elems) => {
+                var i: usize = 0;
+                while i < elems.len {
+                    let sub_id = get_idx(arena, elems, i);
+                    let ety_name = tuple_elem_type(&ty.ty_name, i);
+                    let ety = classify_type_name(&self.table, &ety_name);
+                    self.bind_pattern_with_origins(arena, &mut *flow, sub_id, &ety, default_mut, origins);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+
+    fn check_assign(&mut self, arena: &AstArena, flow: &mut FlowState, target_id: usize, value_id: usize, span: &AstSpan) {
+        let bt = self.extract_borrow_target(arena, &*flow, target_id);
+        let rhs = self.check_expr(arena, &mut *flow, value_id, true);
+        release_borrowers_in_flow(&mut *flow, &rhs.temp_borrow_ids);
+
+        if !bt.found {
+            // Check if target is a known immutable const.
+            let tnode = get_expr(arena, target_id);
+            match &tnode.kind {
+                ExprKind::Ident(name) => {
+                    if is_const_name(&self.table, name) {
+                        self.push_err("E0406", f"cannot assign to immutable constant '{name}'", span);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let loc = flow_lookup_by_id(&*flow, bt.decl_id);
+        if !loc.found {
+            return;
+        }
+        let v = flow_get_var(&*flow, &loc);
+        let name = v.name.clone();
+
+        if bt.is_deref {
+            if !v.is_mut_ref {
+                self.push_err("E0406", f"cannot assign through immutable reference '{name}'", span);
+            }
+            return;
+        }
+
+        if !v.mutable && !v.is_mut_ref {
+            self.push_err("E0406", f"cannot assign to immutable variable '{name}'", span);
+            return;
+        }
+
+        if var_has_any_borrow(v) {
+            self.push_err("E0405", f"cannot assign to '{name}' because it is borrowed", span);
+            return;
+        }
+
+        var updated = clone_var_state(v);
+        if bt.has_field {
+            let fidx = find_field_move_idx(&updated, &bt.field_key);
+            if fidx >= 0 {
+                updated.moved_fields[fidx] = FieldMoveState {
+                    field_key: bt.field_key.clone(),
+                    state: INIT_OWNED,
+                    at: ast_span_empty(),
+                    reason: string_from(""),
+                };
+            }
+        } else {
+            updated.init = INIT_OWNED;
+            updated.moved_at = ast_span_empty();
+            updated.moved_reason = string_from("");
+            updated.moved_fields = vec_new<FieldMoveState>();
+            updated.borrows_from = rhs.origins;
+        }
+        flow_set_var(&mut *flow, &loc, updated);
+    }
+
+    fn check_dangling_return(&mut self, flow: &FlowState, origins: &Vec<BorrowOrigin>, span: &AstSpan) {
+        for o in origins {
+            let loc = flow_lookup_by_id(&*flow, o.target_id);
+            if loc.found {
+                let v = flow_get_var(&*flow, &loc);
+                if !v.is_param && v.decl_depth >= self.fn_base_depth {
+                    self.push_err("E0407", f"cannot return reference to local variable '{v.name}'", span);
+                }
+            }
+        }
+    }
+
+    fn push_loop_frame(&mut self) {
+        self.loop_stack.push(LoopFlow {
+            break_states: vec_new<FlowState>(),
+            continue_states: vec_new<FlowState>(),
+        });
+    }
+
+    fn pop_loop_frame(&mut self) -> LoopFlow {
+        if self.loop_stack.len() == 0 {
+            return LoopFlow {
+                break_states: vec_new<FlowState>(),
+                continue_states: vec_new<FlowState>(),
+            };
+        }
+        return self.loop_stack.pop();
+    }
+
+    fn record_break_state(&mut self, flow: &FlowState) {
+        let top = self.loop_stack.len() - 1;
+        if top < 0 {
+            return;
+        }
+        var bs = vec_new<FlowState>();
+        for s in &self.loop_stack[top].break_states {
+            bs.push(clone_flow(s));
+        }
+        bs.push(clone_flow(&*flow));
+        var cs = vec_new<FlowState>();
+        for s in &self.loop_stack[top].continue_states {
+            cs.push(clone_flow(s));
+        }
+        self.loop_stack[top] = LoopFlow { break_states: bs, continue_states: cs };
+    }
+
+    fn record_continue_state(&mut self, flow: &FlowState) {
+        let top = self.loop_stack.len() - 1;
+        if top < 0 {
+            return;
+        }
+        var bs = vec_new<FlowState>();
+        for s in &self.loop_stack[top].break_states {
+            bs.push(clone_flow(s));
+        }
+        var cs = vec_new<FlowState>();
+        for s in &self.loop_stack[top].continue_states {
+            cs.push(clone_flow(s));
+        }
+        cs.push(clone_flow(&*flow));
+        self.loop_stack[top] = LoopFlow { break_states: bs, continue_states: cs };
+    }
+
+    fn check_stmt(&mut self, arena: &AstArena, flow: &mut FlowState, stmt_id: usize) -> StmtOutcome {
+        if !has_node(stmt_id) {
+            return StmtOutcome { terminated: false };
+        }
+        let stmt = get_stmt(arena, stmt_id);
+        let span = ast_span_copy(&stmt.span);
+
+        match &stmt.kind {
+            StmtKind::Let(ld) => {
+                let ev = self.check_expr(arena, &mut *flow, ld.value, true);
+                release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                let ty = if has_node(ld.ty) {
+                    let tname = ast_dump_type(arena, ld.ty);
+                    classify_type_name(&self.table, &tname)
+                } else {
+                    ev.ty
+                };
+                let did = self.alloc_id();
+                self.bind_borrower_to_origins(&mut *flow, did, &ld.name, &ev.origins, &span);
+                flow_bind(&mut *flow, did, ld.name.clone(), &ty, ld.mutable, false, ev.origins);
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::LetTuple(lt) => {
+                let ev = self.check_expr(arena, &mut *flow, lt.value, true);
+                release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                let ty = if has_node(lt.ty) {
+                    let tname = ast_dump_type(arena, lt.ty);
+                    classify_type_name(&self.table, &tname)
+                } else {
+                    ev.ty
+                };
+                self.bind_pattern(arena, &mut *flow, lt.pattern, &ty, false);
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::Assign(asg) => {
+                self.check_assign(arena, &mut *flow, asg.target, asg.value, &span);
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::If(ifs) => {
+                let cev = self.check_expr(arena, &mut *flow, ifs.cond, false);
+                release_borrowers_in_flow(&mut *flow, &cev.temp_borrow_ids);
+
+                var then_flow = clone_flow(&*flow);
+                flow_enter_scope(&mut then_flow);
+                let tout = self.check_stmt_slice(arena, &mut then_flow, &ifs.then_body);
+                if !tout.terminated {
+                    self.exit_scope(&mut then_flow);
+                } else {
+                    let _ = then_flow.scopes.pop();
+                }
+
+                var else_flow = clone_flow(&*flow);
+                var eout = StmtOutcome { terminated: false };
+                if ifs.has_else {
+                    flow_enter_scope(&mut else_flow);
+                    eout = self.check_stmt_slice(arena, &mut else_flow, &ifs.else_body);
+                    if !eout.terminated {
+                        self.exit_scope(&mut else_flow);
+                    } else {
+                        let _ = else_flow.scopes.pop();
+                    }
+                }
+
+                if tout.terminated && eout.terminated {
+                    return StmtOutcome { terminated: true };
+                } else if tout.terminated {
+                    *flow = else_flow;
+                    return StmtOutcome { terminated: false };
+                } else if eout.terminated {
+                    *flow = then_flow;
+                    return StmtOutcome { terminated: false };
+                }
+                let jr = join_flows(&then_flow, &else_flow);
+                *flow = jr.0;
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::IfLet(ifl) => {
+                let ev = self.check_expr(arena, &mut *flow, ifl.expr, false);
+                release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                let match_origins = self.scrutinee_borrow_origins(arena, &*flow, ifl.expr, &ev);
+
+                var then_flow = clone_flow(&*flow);
+                flow_enter_scope(&mut then_flow);
+                self.bind_pattern_with_origins(arena, &mut then_flow, ifl.pattern, &ev.ty, false, &match_origins);
+                let tout = self.check_stmt_slice(arena, &mut then_flow, &ifl.then_body);
+                if !tout.terminated {
+                    self.exit_scope(&mut then_flow);
+                } else {
+                    let _ = then_flow.scopes.pop();
+                }
+
+                var else_flow = clone_flow(&*flow);
+                var eout = StmtOutcome { terminated: false };
+                if ifl.has_else {
+                    flow_enter_scope(&mut else_flow);
+                    eout = self.check_stmt_slice(arena, &mut else_flow, &ifl.else_body);
+                    if !eout.terminated {
+                        self.exit_scope(&mut else_flow);
+                    } else {
+                        let _ = else_flow.scopes.pop();
+                    }
+                }
+
+                if tout.terminated && eout.terminated {
+                    return StmtOutcome { terminated: true };
+                } else if tout.terminated {
+                    *flow = else_flow;
+                    return StmtOutcome { terminated: false };
+                } else if eout.terminated {
+                    *flow = then_flow;
+                    return StmtOutcome { terminated: false };
+                }
+                let jr = join_flows(&then_flow, &else_flow);
+                *flow = jr.0;
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::Match(ms) => {
+                let sev = self.check_expr(arena, &mut *flow, ms.scrutinee, false);
+                release_borrowers_in_flow(&mut *flow, &sev.temp_borrow_ids);
+                let match_origins = self.scrutinee_borrow_origins(arena, &*flow, ms.scrutinee, &sev);
+
+                let pre = clone_flow(&*flow);
+                var has_survivor = false;
+                var merged = clone_flow(&*flow);
+                var all_term = ms.arms.len > 0;
+
+                var i: usize = 0;
+                while i < ms.arms.len {
+                    let aid = get_idx(arena, &ms.arms, i);
+                    let arm = get_match_arm(arena, aid);
+                    var arm_flow = clone_flow(&pre);
+                    flow_enter_scope(&mut arm_flow);
+                    self.bind_pattern_with_origins(arena, &mut arm_flow, arm.pattern, &sev.ty, false, &match_origins);
+                    if has_node(arm.guard) {
+                        let gev = self.check_expr(arena, &mut arm_flow, arm.guard, false);
+                        release_borrowers_in_flow(&mut arm_flow, &gev.temp_borrow_ids);
+                    }
+                    let aout = if arm.is_expr {
+                        let ev = self.check_expr(arena, &mut arm_flow, arm.value, false);
+                        release_borrowers_in_flow(&mut arm_flow, &ev.temp_borrow_ids);
+                        StmtOutcome { terminated: false }
+                    } else {
+                        self.check_stmt_slice(arena, &mut arm_flow, &arm.body)
+                    };
+                    if !aout.terminated {
+                        self.exit_scope(&mut arm_flow);
+                        all_term = false;
+                        if !has_survivor {
+                            merged = arm_flow;
+                            has_survivor = true;
+                        } else {
+                            let jr = join_flows(&merged, &arm_flow);
+                            merged = jr.0;
+                        }
+                    } else {
+                        let _ = arm_flow.scopes.pop();
+                    }
+                    i = i + 1;
+                }
+                if has_survivor {
+                    *flow = merged;
+                }
+                return StmtOutcome { terminated: all_term };
+            }
+            StmtKind::While(ws) => {
+                let saved_emit = self.emit_diagnostics;
+                var entry = clone_flow(&*flow);
+
+                // Phase 1: silent bounded fixed-point convergence.
+                self.emit_diagnostics = false;
+                var iter: i64 = 0;
+                while iter < MAX_LOOP_FIXPOINT_ITERS {
+                    var body_flow = clone_flow(&entry);
+                    let cev = self.check_expr(arena, &mut body_flow, ws.cond, false);
+                    release_borrowers_in_flow(&mut body_flow, &cev.temp_borrow_ids);
+                    self.push_loop_frame();
+                    let b_depth = flow_depth(&body_flow);
+                    body_flow.loop_depths.push(b_depth);
+                    flow_enter_scope(&mut body_flow);
+                    let bout = self.check_stmt_slice(arena, &mut body_flow, &ws.body);
+                    if !bout.terminated {
+                        self.exit_scope(&mut body_flow);
+                    } else {
+                        let _ = body_flow.scopes.pop();
+                    }
+                    let _ = body_flow.loop_depths.pop();
+                    let lf = self.pop_loop_frame();
+                    var changed = false;
+                    if !bout.terminated {
+                        let jr = join_flows(&entry, &body_flow);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    for cs in &lf.continue_states {
+                        let jr = join_flows(&entry, cs);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    iter = iter + 1;
+                }
+
+                // Phase 2: single diagnostic-emitting pass at converged entry state.
+                self.emit_diagnostics = saved_emit;
+                var final_flow = clone_flow(&entry);
+                let cev2 = self.check_expr(arena, &mut final_flow, ws.cond, false);
+                release_borrowers_in_flow(&mut final_flow, &cev2.temp_borrow_ids);
+                self.push_loop_frame();
+                let f_depth = flow_depth(&final_flow);
+                final_flow.loop_depths.push(f_depth);
+                flow_enter_scope(&mut final_flow);
+                let bout2 = self.check_stmt_slice(arena, &mut final_flow, &ws.body);
+                if !bout2.terminated {
+                    self.exit_scope(&mut final_flow);
+                } else {
+                    let _ = final_flow.scopes.pop();
+                }
+                let _ = final_flow.loop_depths.pop();
+                let lf2 = self.pop_loop_frame();
+
+                var post = entry;
+                for bs in &lf2.break_states {
+                    let jr = join_flows(&post, bs);
+                    post = jr.0;
+                }
+                *flow = post;
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::WhileLet(wl) => {
+                let saved_emit = self.emit_diagnostics;
+                var entry = clone_flow(&*flow);
+
+                self.emit_diagnostics = false;
+                var iter: i64 = 0;
+                while iter < MAX_LOOP_FIXPOINT_ITERS {
+                    var body_flow = clone_flow(&entry);
+                    let ev = self.check_expr(arena, &mut body_flow, wl.expr, false);
+                    release_borrowers_in_flow(&mut body_flow, &ev.temp_borrow_ids);
+                    let wl_origins = self.scrutinee_borrow_origins(arena, &body_flow, wl.expr, &ev);
+                    self.push_loop_frame();
+                    let b_depth = flow_depth(&body_flow);
+                    body_flow.loop_depths.push(b_depth);
+                    flow_enter_scope(&mut body_flow);
+                    self.bind_pattern_with_origins(arena, &mut body_flow, wl.pattern, &ev.ty, false, &wl_origins);
+                    let bout = self.check_stmt_slice(arena, &mut body_flow, &wl.body);
+                    if !bout.terminated {
+                        self.exit_scope(&mut body_flow);
+                    } else {
+                        let _ = body_flow.scopes.pop();
+                    }
+                    let _ = body_flow.loop_depths.pop();
+                    let lf = self.pop_loop_frame();
+                    var changed = false;
+                    if !bout.terminated {
+                        let jr = join_flows(&entry, &body_flow);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    for cs in &lf.continue_states {
+                        let jr = join_flows(&entry, cs);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    iter = iter + 1;
+                }
+
+                self.emit_diagnostics = saved_emit;
+                var final_flow = clone_flow(&entry);
+                let ev2 = self.check_expr(arena, &mut final_flow, wl.expr, false);
+                release_borrowers_in_flow(&mut final_flow, &ev2.temp_borrow_ids);
+                let wl_origins2 = self.scrutinee_borrow_origins(arena, &final_flow, wl.expr, &ev2);
+                self.push_loop_frame();
+                let f_depth = flow_depth(&final_flow);
+                final_flow.loop_depths.push(f_depth);
+                flow_enter_scope(&mut final_flow);
+                self.bind_pattern_with_origins(arena, &mut final_flow, wl.pattern, &ev2.ty, false, &wl_origins2);
+                let bout2 = self.check_stmt_slice(arena, &mut final_flow, &wl.body);
+                if !bout2.terminated {
+                    self.exit_scope(&mut final_flow);
+                } else {
+                    let _ = final_flow.scopes.pop();
+                }
+                let _ = final_flow.loop_depths.pop();
+                let lf2 = self.pop_loop_frame();
+
+                var post = entry;
+                for bs in &lf2.break_states {
+                    let jr = join_flows(&post, bs);
+                    post = jr.0;
+                }
+                *flow = post;
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::Loop(body) => {
+                let saved_emit = self.emit_diagnostics;
+                var entry = clone_flow(&*flow);
+
+                self.emit_diagnostics = false;
+                var iter: i64 = 0;
+                while iter < MAX_LOOP_FIXPOINT_ITERS {
+                    var body_flow = clone_flow(&entry);
+                    self.push_loop_frame();
+                    let b_depth = flow_depth(&body_flow);
+                    body_flow.loop_depths.push(b_depth);
+                    flow_enter_scope(&mut body_flow);
+                    let bout = self.check_stmt_slice(arena, &mut body_flow, body);
+                    if !bout.terminated {
+                        self.exit_scope(&mut body_flow);
+                    } else {
+                        let _ = body_flow.scopes.pop();
+                    }
+                    let _ = body_flow.loop_depths.pop();
+                    let lf = self.pop_loop_frame();
+                    var changed = false;
+                    if !bout.terminated {
+                        let jr = join_flows(&entry, &body_flow);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    for cs in &lf.continue_states {
+                        let jr = join_flows(&entry, cs);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    iter = iter + 1;
+                }
+
+                self.emit_diagnostics = saved_emit;
+                var final_flow = clone_flow(&entry);
+                self.push_loop_frame();
+                let f_depth = flow_depth(&final_flow);
+                final_flow.loop_depths.push(f_depth);
+                flow_enter_scope(&mut final_flow);
+                let bout2 = self.check_stmt_slice(arena, &mut final_flow, body);
+                if !bout2.terminated {
+                    self.exit_scope(&mut final_flow);
+                } else {
+                    let _ = final_flow.scopes.pop();
+                }
+                let _ = final_flow.loop_depths.pop();
+                let lf2 = self.pop_loop_frame();
+
+                if lf2.break_states.len() == 0 {
+                    return StmtOutcome { terminated: true };
+                }
+                var post = clone_flow(&lf2.break_states[0]);
+                var bi: i64 = 1;
+                while bi < lf2.break_states.len() {
+                    let jr = join_flows(&post, &lf2.break_states[bi]);
+                    post = jr.0;
+                    bi = bi + 1;
+                }
+                *flow = post;
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::ForRange(fr) => {
+                let sev = self.check_expr(arena, &mut *flow, fr.start, false);
+                let eev = self.check_expr(arena, &mut *flow, fr.end, false);
+                release_borrowers_in_flow(&mut *flow, &sev.temp_borrow_ids);
+                release_borrowers_in_flow(&mut *flow, &eev.temp_borrow_ids);
+
+                let saved_emit = self.emit_diagnostics;
+                var entry = clone_flow(&*flow);
+                let idx_ty = props_copy_primitive("i64");
+
+                self.emit_diagnostics = false;
+                var iter: i64 = 0;
+                while iter < MAX_LOOP_FIXPOINT_ITERS {
+                    var body_flow = clone_flow(&entry);
+                    self.push_loop_frame();
+                    let b_depth = flow_depth(&body_flow);
+                    body_flow.loop_depths.push(b_depth);
+                    flow_enter_scope(&mut body_flow);
+                    let did = self.alloc_id();
+                    flow_bind(&mut body_flow, did, fr.variable.clone(), &idx_ty, false, false, vec_new<BorrowOrigin>());
+                    let bout = self.check_stmt_slice(arena, &mut body_flow, &fr.body);
+                    if !bout.terminated {
+                        self.exit_scope(&mut body_flow);
+                    } else {
+                        let _ = body_flow.scopes.pop();
+                    }
+                    let _ = body_flow.loop_depths.pop();
+                    let lf = self.pop_loop_frame();
+                    var changed = false;
+                    if !bout.terminated {
+                        let jr = join_flows(&entry, &body_flow);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    for cs in &lf.continue_states {
+                        let jr = join_flows(&entry, cs);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    iter = iter + 1;
+                }
+
+                self.emit_diagnostics = saved_emit;
+                var final_flow = clone_flow(&entry);
+                self.push_loop_frame();
+                let f_depth = flow_depth(&final_flow);
+                final_flow.loop_depths.push(f_depth);
+                flow_enter_scope(&mut final_flow);
+                let did2 = self.alloc_id();
+                flow_bind(&mut final_flow, did2, fr.variable.clone(), &idx_ty, false, false, vec_new<BorrowOrigin>());
+                let bout2 = self.check_stmt_slice(arena, &mut final_flow, &fr.body);
+                if !bout2.terminated {
+                    self.exit_scope(&mut final_flow);
+                } else {
+                    let _ = final_flow.scopes.pop();
+                }
+                let _ = final_flow.loop_depths.pop();
+                let lf2 = self.pop_loop_frame();
+
+                var post = entry;
+                for bs in &lf2.break_states {
+                    let jr = join_flows(&post, bs);
+                    post = jr.0;
+                }
+                *flow = post;
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::ForEach(fe) => {
+                // Determine whether iterable is a borrow (`&items` / `&mut items`) or owned.
+                let iter_node = get_expr(arena, fe.iterable);
+                var is_borrow_iter = false;
+                var borrow_mut = false;
+                var borrow_target_id: usize = 0;
+                var has_borrow_target = false;
+                var elem_ty = props_copy_primitive("_");
+
+                match &iter_node.kind {
+                    ExprKind::Borrow(br) => {
+                        is_borrow_iter = true;
+                        borrow_mut = br.mutable;
+                        let bt = self.extract_borrow_target(arena, &*flow, br.operand);
+                        if bt.found {
+                            has_borrow_target = true;
+                            borrow_target_id = bt.decl_id;
+                            let target_ty = self.resolve_target_type(arena, &*flow, br.operand);
+                            let inner_s = if target_ty.is_ref { strip_ref_prefix(&target_ty.ty_name) } else { target_ty.ty_name.clone() };
+                            if own_str_has_prefix(&inner_s, "Vec<") {
+                                let el = extract_generic_inner(&inner_s);
+                                let base_el = classify_type_name(&self.table, &el);
+                                elem_ty = make_ref_props(&base_el, br.mutable);
+                            }
+                        }
+                    }
+                    _ => {
+                        let iev = self.check_expr(arena, &mut *flow, fe.iterable, false);
+                        release_borrowers_in_flow(&mut *flow, &iev.temp_borrow_ids);
+                        let inner_s = if iev.ty.is_ref { strip_ref_prefix(&iev.ty.ty_name) } else { iev.ty.ty_name.clone() };
+                        if own_str_has_prefix(&inner_s, "Vec<") {
+                            let el = extract_generic_inner(&inner_s);
+                            let base_el = classify_type_name(&self.table, &el);
+                            if base_el.is_move && !iev.ty.is_ref {
+                                self.push_err("E0409", string_from("cannot move non-Copy elements during for-each iteration; use 'for x in &items'"), &span);
+                            }
+                            if iev.ty.is_ref {
+                                elem_ty = make_ref_props(&base_el, iev.ty.is_mut_ref);
+                            } else {
+                                elem_ty = base_el;
+                            }
+                        }
+                    }
+                }
+
+                let saved_emit = self.emit_diagnostics;
+                var entry = clone_flow(&*flow);
+
+                // Phase 1: silent bounded fixed-point convergence.
+                self.emit_diagnostics = false;
+                var iter: i64 = 0;
+                while iter < MAX_LOOP_FIXPOINT_ITERS {
+                    var body_flow = clone_flow(&entry);
+                    self.push_loop_frame();
+                    let b_depth = flow_depth(&body_flow);
+                    body_flow.loop_depths.push(b_depth);
+                    flow_enter_scope(&mut body_flow);
+                    if is_borrow_iter && has_borrow_target {
+                        let tok_id = self.alloc_id();
+                        let ok = self.record_borrow(
+                        &mut body_flow,
+                        borrow_target_id,
+                        borrow_mut,
+                        true,
+                        tok_id,
+                        string_from("<foreach>"),
+                        &span,
+                        true,
+                        );
+                        if ok {
+                            flow_add_extra_borrower(&mut body_flow, tok_id);
+                        }
+                    }
+                    let did = self.alloc_id();
+                    flow_bind(&mut body_flow, did, fe.variable.clone(), &elem_ty, false, false, vec_new<BorrowOrigin>());
+                    let bout = self.check_stmt_slice(arena, &mut body_flow, &fe.body);
+                    if !bout.terminated {
+                        self.exit_scope(&mut body_flow);
+                    } else {
+                        let _ = body_flow.scopes.pop();
+                    }
+                    let _ = body_flow.loop_depths.pop();
+                    let lf = self.pop_loop_frame();
+                    var changed = false;
+                    if !bout.terminated {
+                        let jr = join_flows(&entry, &body_flow);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    for cs in &lf.continue_states {
+                        let jr = join_flows(&entry, cs);
+                        entry = jr.0;
+                        if jr.1 {
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                    iter = iter + 1;
+                }
+
+                // Phase 2: single diagnostic-emitting pass with scoped iterable borrow.
+                self.emit_diagnostics = saved_emit;
+                var final_flow = clone_flow(&entry);
+                self.push_loop_frame();
+                let f_depth = flow_depth(&final_flow);
+                final_flow.loop_depths.push(f_depth);
+                flow_enter_scope(&mut final_flow);
+                if is_borrow_iter && has_borrow_target {
+                    let tok_id = self.alloc_id();
+                    let ok = self.record_borrow(
+                    &mut final_flow,
+                    borrow_target_id,
+                    borrow_mut,
+                    true,
+                    tok_id,
+                    string_from("<foreach>"),
+                    &span,
+                    true,
+                    );
+                    if ok {
+                        flow_add_extra_borrower(&mut final_flow, tok_id);
+                    }
+                }
+                let did2 = self.alloc_id();
+                flow_bind(&mut final_flow, did2, fe.variable.clone(), &elem_ty, false, false, vec_new<BorrowOrigin>());
+                let bout2 = self.check_stmt_slice(arena, &mut final_flow, &fe.body);
+                if !bout2.terminated {
+                    self.exit_scope(&mut final_flow);
+                } else {
+                    let _ = final_flow.scopes.pop();
+                }
+                let _ = final_flow.loop_depths.pop();
+                let lf2 = self.pop_loop_frame();
+
+                var post = entry;
+                for bs in &lf2.break_states {
+                    let jr = join_flows(&post, bs);
+                    post = jr.0;
+                }
+                *flow = post;
+                return StmtOutcome { terminated: false };
+            }
+            StmtKind::Return(val_id) => {
+                if has_node(*val_id) {
+                    let ev = self.check_expr(arena, &mut *flow, *val_id, true);
+                    self.check_dangling_return(&*flow, &ev.origins, &span);
+                    release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                }
+                self.emit_early_exit_drops(&*flow, self.fn_base_depth);
+                return StmtOutcome { terminated: true };
+            }
+            StmtKind::Break => {
+                if flow.loop_depths.len() > 0 {
+                    let ld = flow.loop_depths[flow.loop_depths.len() - 1];
+                    self.emit_early_exit_drops(&*flow, ld + 1);
+                    var bflow = clone_flow(&*flow);
+                    while flow_depth(&bflow) > ld {
+                        let popped = bflow.scopes.pop();
+                        var dying = vec_new<usize>();
+                        for v in &popped.vars {
+                            dying.push(v.decl_id);
+                        }
+                        for eid in &popped.extra_borrower_ids {
+                            dying.push(*eid);
+                        }
+                        release_borrowers_in_flow(&mut bflow, &dying);
+                    }
+                    self.record_break_state(&bflow);
+                }
+                return StmtOutcome { terminated: true };
+            }
+            StmtKind::Continue => {
+                if flow.loop_depths.len() > 0 {
+                    let ld = flow.loop_depths[flow.loop_depths.len() - 1];
+                    self.emit_early_exit_drops(&*flow, ld + 1);
+                    var cflow = clone_flow(&*flow);
+                    while flow_depth(&cflow) > ld {
+                        let popped = cflow.scopes.pop();
+                        var dying = vec_new<usize>();
+                        for v in &popped.vars {
+                            dying.push(v.decl_id);
+                        }
+                        for eid in &popped.extra_borrower_ids {
+                            dying.push(*eid);
+                        }
+                        release_borrowers_in_flow(&mut cflow, &dying);
+                    }
+                    self.record_continue_state(&cflow);
+                }
+                return StmtOutcome { terminated: true };
+            }
+            StmtKind::Unsafe(body) => {
+                flow_enter_scope(&mut *flow);
+                let out = self.check_stmt_slice(arena, &mut *flow, body);
+                if !out.terminated {
+                    self.exit_scope(&mut *flow);
+                } else {
+                    let _ = flow.scopes.pop();
+                }
+                return out;
+            }
+            StmtKind::Expr(eid) => {
+                let ev = self.check_expr(arena, &mut *flow, *eid, false);
+                release_borrowers_in_flow(&mut *flow, &ev.temp_borrow_ids);
+                return StmtOutcome { terminated: false };
+            }
+        }
+    }
+
+    fn check_stmt_slice(&mut self, arena: &AstArena, flow: &mut FlowState, stmts: &RangeSlice) -> StmtOutcome {
+        var i: usize = 0;
+        while i < stmts.len {
+            let sid = get_idx(arena, stmts, i);
+            let out = self.check_stmt(arena, &mut *flow, sid);
+            if out.terminated {
+                return StmtOutcome { terminated: true };
+            }
+            i = i + 1;
+        }
+        return StmtOutcome { terminated: false };
+    }
+
+    fn check_function(&mut self, arena: &AstArena, fd: &FnDeclData, self_ty_override: &String, has_self_override: bool) {
+        var flow = flow_new();
+        flow_enter_scope(&mut flow);
+        let saved_base = self.fn_base_depth;
+        self.fn_base_depth = flow_depth(&flow);
+        let saved_cp_len = self.table.copy_type_params.len();
+        var tpi: usize = 0;
+        while tpi < fd.type_params.len {
+            let tpid = get_idx(arena, &fd.type_params, tpi);
+            let tp = get_type_param(arena, tpid);
+            var bi: usize = 0;
+            while bi < tp.bounds.len {
+                let bid = get_idx(arena, &tp.bounds, bi);
+                let bname = get_string(arena, bid);
+                if own_str_eq_lit(bname, "Copy") {
+                    self.table.copy_type_params.push(tp.name.clone());
+                }
+                bi = bi + 1;
+            }
+            tpi = tpi + 1;
+        }
+
+        var i: usize = 0;
+        while i < fd.params.len {
+            let pid = get_idx(arena, &fd.params, i);
+            let pn = get_param(arena, pid);
+            var pty_name = ast_dump_type(arena, pn.ty);
+            if has_self_override && (pn.is_self || own_str_eq_lit(&pn.name, "self")) {
+                if own_str_has_prefix(&pty_name, "&mut ") {
+                    pty_name = f"&mut {self_ty_override}";
+                } else if own_str_has_prefix(&pty_name, "&") {
+                    pty_name = f"&{self_ty_override}";
+                } else {
+                    pty_name = self_ty_override.clone();
+                }
+            }
+            let pty = classify_type_name(&self.table, &pty_name);
+            let did = self.alloc_id();
+            let is_mut = pty.is_mut_ref;
+            flow_bind(&mut flow, did, pn.name.clone(), &pty, is_mut, true, vec_new<BorrowOrigin>());
+            i = i + 1;
+        }
+
+        let out = self.check_stmt_slice(arena, &mut flow, &fd.body);
+        if !out.terminated {
+            self.exit_scope(&mut flow);
+        } else {
+            let _ = flow.scopes.pop();
+        }
+        while self.table.copy_type_params.len() > saved_cp_len {
+            let _ = self.table.copy_type_params.pop();
+        }
+        self.fn_base_depth = saved_base;
+    }
+
+    fn check_program(&mut self, parsed: &ParseResult) {
+        let arena = &parsed.arena;
+        let empty_s = string_from("");
+        for decl_id in &parsed.root_decls {
+            let decl = get_decl(arena, *decl_id);
+            match &decl.kind {
+                DeclKind::Function(fd) => {
+                    self.check_function(arena, fd, &empty_s, false);
+                }
+                DeclKind::Impl(imd) => {
+                    var i: usize = 0;
+                    while i < imd.methods.len {
+                        let mid = get_idx(arena, &imd.methods, i);
+                        let mdecl = get_decl(arena, mid);
+                        match &mdecl.kind {
+                            DeclKind::Function(fd) => {
+                                self.check_function(arena, fd, &imd.target_type, true);
+                            }
+                            _ => {}
+                        }
+                        i = i + 1;
+                    }
+                }
+                DeclKind::Trait(td) => {
+                    var i: usize = 0;
+                    while i < td.methods.len {
+                        let mid = get_idx(arena, &td.methods, i);
+                        let tm = get_trait_method(arena, mid);
+                        if tm.has_body {
+                            var flow = flow_new();
+                            flow_enter_scope(&mut flow);
+                            let saved_base = self.fn_base_depth;
+                            self.fn_base_depth = flow_depth(&flow);
+                            var j: usize = 0;
+                            while j < tm.params.len {
+                                let pid = get_idx(arena, &tm.params, j);
+                                let pn = get_param(arena, pid);
+                                let pty_name = ast_dump_type(arena, pn.ty);
+                                let pty = classify_type_name(&self.table, &pty_name);
+                                let did = self.alloc_id();
+                                flow_bind(&mut flow, did, pn.name.clone(), &pty, pty.is_mut_ref, true, vec_new<BorrowOrigin>());
+                                j = j + 1;
+                            }
+                            let out = self.check_stmt_slice(arena, &mut flow, &tm.body);
+                            if !out.terminated {
+                                self.exit_scope(&mut flow);
+                            } else {
+                                let _ = flow.scopes.pop();
+                            }
+                            self.fn_base_depth = saved_base;
+                        }
+                        i = i + 1;
+                    }
+                }
+                DeclKind::Actor(ad) => {
+                    var i: usize = 0;
+                    while i < ad.methods.len {
+                        let mid = get_idx(arena, &ad.methods, i);
+                        let mdecl = get_decl(arena, mid);
+                        match &mdecl.kind {
+                            DeclKind::Function(fd) => {
+                                self.check_function(arena, fd, &ad.name, true);
+                            }
+                            _ => {}
+                        }
+                        i = i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ── Public Entry Points ──────────────────────────────────────────────────────
+
+/// Ownership- and borrow-checks an already-parsed `ParseResult`.
+pub fn own_check_parsed(parsed: &ParseResult) -> OwnResult {
+    let table = collect_type_table(parsed);
+    var checker = own_checker_new(table);
+    checker.check_program(parsed);
+    return OwnResult {
+        errors: checker.errors,
+        drops: checker.drops,
+    };
+}
+
+/// Lexes, parses, and ownership-checks U-Lang source code.
+pub fn own_check_source(src: &String) -> OwnResult {
+    let parsed = parse_source(src);
+    return own_check_parsed(&parsed);
+}
+
+/// Deterministically formats all diagnostics in `res` (`CODE line:col message\n`).
+pub fn own_dump_errors(res: &OwnResult) -> String {
+    var out = string_from("");
+    for err in &res.errors {
+        let ln = err.span.line;
+        let col = err.span.column;
+        let line = f"{err.code} {ln}:{col} {err.message}\n";
+        out = string_concat(&out, &line);
+    }
+    return out;
+}

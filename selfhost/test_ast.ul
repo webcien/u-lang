@@ -1,0 +1,565 @@
+// selfhost/test_ast.ul — Unit tests for the GC-free Arena AST (`selfhost/ast.ul`).
+
+import std.core;
+import "./ast.ul";
+
+fn build_arith_tree(a: &mut AstArena) -> usize {
+    let s1 = ast_span_new(1, 2, 1, 2);
+    let s2 = ast_span_new(5, 6, 1, 6);
+    let s3 = ast_span_new(10, 11, 1, 11);
+    let s_add = ast_span_merge(&s1, &s2);
+    let s_mul = ast_span_merge(&s_add, &s3);
+
+    let e1 = alloc_expr(&mut *a, ExprKind::Lit(Literal::Int(1)), s1);
+    let e2 = alloc_expr(&mut *a, ExprKind::Lit(Literal::Int(2)), s2);
+    let e3 = alloc_expr(&mut *a, ExprKind::Lit(Literal::Int(3)), s3);
+    let add = alloc_expr(
+    &mut *a,
+    ExprKind::Binary(BinaryExprData { left: e1, op: BinOp::Add, right: e2 }),
+    s_add,
+    );
+    return alloc_expr(
+    &mut *a,
+    ExprKind::Binary(BinaryExprData { left: add, op: BinOp::Mul, right: e3 }),
+    s_mul,
+    );
+}
+
+fn verify_arith_root(a: &AstArena, root: usize) {
+    let node = get_expr(a, root);
+    assert_eq_i64(node.span.start as i64, 1, "merged span start");
+    assert_eq_i64(node.span.end as i64, 11, "merged span end");
+    assert_eq_i64(node.span.line as i64, 1, "merged span line");
+
+    match &node.kind {
+        ExprKind::Binary(data) => {
+            let sym = string_from(binop_symbol(&data.op));
+            let mul_sym = string_from("*");
+            assert_eq_str(&sym, &mul_sym, "root op is *");
+            assert_false(binop_is_comparison(&data.op), "* is not comparison");
+            assert_false(binop_is_logical(&data.op), "* is not logical");
+            let left_d = ast_dump_expr(a, data.left);
+            let left_exp = string_from("(bin + (int 1) (int 2))");
+            assert_eq_str(&left_d, &left_exp, "left subtree");
+            let right_d = ast_dump_expr(a, data.right);
+            let right_exp = string_from("(int 3)");
+            assert_eq_str(&right_d, &right_exp, "right subtree");
+        }
+        _ => {
+            assert_true(false, "expected Binary root");
+        }
+    }
+}
+
+fn test_ast_arithmetic_tree_and_dump() {
+    var a = ast_arena_new();
+    let root = build_arith_tree(&mut a);
+
+    let dumped = ast_dump_expr(&a, root);
+    let expected = string_from("(bin * (bin + (int 1) (int 2)) (int 3))");
+    assert_eq_str(&dumped, &expected, "arithmetic AST S-expr dump");
+
+    verify_arith_root(&a, root);
+
+    // Mutate leaf node 0 (1 -> 10) in place via set_expr.
+    set_expr(&mut a, 0, ExprNode { kind: ExprKind::Lit(Literal::Int(10)), span: ast_span_new(1, 3, 1, 2) });
+    let mutated = ast_dump_expr(&a, root);
+    let mutated_exp = string_from("(bin * (bin + (int 10) (int 2)) (int 3))");
+    assert_eq_str(&mutated, &mutated_exp, "mutated AST dump");
+}
+
+fn test_ast_function_with_control_flow() {
+    var a = ast_arena_new();
+    let sp = ast_span_empty();
+
+    let t_i32 = alloc_type(&mut a, TypeKind::I32, ast_span_copy(&sp));
+    let t_bool = alloc_type(&mut a, TypeKind::Bool, ast_span_copy(&sp));
+    let p_n = alloc_param(
+    &mut a,
+    ParamNode { name: string_from("n"), ty: t_i32, is_self: false, span: ast_span_copy(&sp) },
+    );
+    var param_ids = vec_new<usize>();
+    param_ids.push(p_n);
+    let params = push_idx_slice(&mut a, &param_ids);
+
+    // var acc: i32 = 0;
+    let e_zero = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(0)), ast_span_copy(&sp));
+    let s_let = alloc_stmt(
+    &mut a,
+    StmtKind::Let(LetStmtData {
+        name: string_from("acc"),
+        mutable: true,
+        ty: t_i32,
+        value: e_zero,
+    }),
+    ast_span_copy(&sp),
+    );
+
+    // if n > 0 { acc = 1; } else { acc = -1; }
+    let e_n1 = alloc_expr(&mut a, ExprKind::Ident(string_from("n")), ast_span_copy(&sp));
+    let e_z1 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(0)), ast_span_copy(&sp));
+    let cond_gt = alloc_expr(
+    &mut a,
+    ExprKind::Binary(BinaryExprData { left: e_n1, op: BinOp::Gt, right: e_z1 }),
+    ast_span_copy(&sp),
+    );
+    let t_acc = alloc_expr(&mut a, ExprKind::Ident(string_from("acc")), ast_span_copy(&sp));
+    let v_one = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(1)), ast_span_copy(&sp));
+    let s_then = alloc_stmt(&mut a, StmtKind::Assign(AssignStmtData { target: t_acc, value: v_one }), ast_span_copy(&sp));
+    var then_ids = vec_new<usize>();
+    then_ids.push(s_then);
+    let then_body = push_idx_slice(&mut a, &then_ids);
+
+    let t_acc2 = alloc_expr(&mut a, ExprKind::Ident(string_from("acc")), ast_span_copy(&sp));
+    let v_one2 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(1)), ast_span_copy(&sp));
+    let v_neg1 = alloc_expr(&mut a, ExprKind::Unary(UnaryExprData { op: UnOp::Neg, operand: v_one2 }), ast_span_copy(&sp));
+    let s_else = alloc_stmt(&mut a, StmtKind::Assign(AssignStmtData { target: t_acc2, value: v_neg1 }), ast_span_copy(&sp));
+    var else_ids = vec_new<usize>();
+    else_ids.push(s_else);
+    let else_body = push_idx_slice(&mut a, &else_ids);
+
+    let s_if = alloc_stmt(
+    &mut a,
+    StmtKind::If(IfStmtData {
+        cond: cond_gt,
+        then_body: then_body,
+        else_body: else_body,
+        has_else: true,
+    }),
+    ast_span_copy(&sp),
+    );
+
+    // while acc < 10 { break; }
+    let w_acc = alloc_expr(&mut a, ExprKind::Ident(string_from("acc")), ast_span_copy(&sp));
+    let w_ten = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(10)), ast_span_copy(&sp));
+    let w_cond = alloc_expr(
+    &mut a,
+    ExprKind::Binary(BinaryExprData { left: w_acc, op: BinOp::Lt, right: w_ten }),
+    ast_span_copy(&sp),
+    );
+    let s_brk = alloc_stmt(&mut a, StmtKind::Break, ast_span_copy(&sp));
+    var w_ids = vec_new<usize>();
+    w_ids.push(s_brk);
+    let w_body = push_idx_slice(&mut a, &w_ids);
+    let s_while = alloc_stmt(&mut a, StmtKind::While(WhileStmtData { cond: w_cond, body: w_body }), ast_span_copy(&sp));
+
+    // match acc { 0 => { continue; } _ => { return acc; } }
+    let m_scrut = alloc_expr(&mut a, ExprKind::Ident(string_from("acc")), ast_span_copy(&sp));
+    let p_lit0 = alloc_pat(&mut a, PatKind::Literal(Literal::Int(0)), ast_span_copy(&sp));
+    let s_cont = alloc_stmt(&mut a, StmtKind::Continue, ast_span_copy(&sp));
+    var arm0_ids = vec_new<usize>();
+    arm0_ids.push(s_cont);
+    let arm0_body = push_idx_slice(&mut a, &arm0_ids);
+    let arm0 = alloc_match_arm(
+    &mut a,
+    MatchArmNode {
+        pattern: p_lit0,
+        guard: NO_NODE,
+        body: arm0_body,
+        value: NO_NODE,
+        is_expr: false,
+        span: ast_span_copy(&sp),
+    },
+    );
+
+    let p_wild = alloc_pat(&mut a, PatKind::Wildcard, ast_span_copy(&sp));
+    let r_acc1 = alloc_expr(&mut a, ExprKind::Ident(string_from("acc")), ast_span_copy(&sp));
+    let s_ret1 = alloc_stmt(&mut a, StmtKind::Return(r_acc1), ast_span_copy(&sp));
+    var arm1_ids = vec_new<usize>();
+    arm1_ids.push(s_ret1);
+    let arm1_body = push_idx_slice(&mut a, &arm1_ids);
+    let arm1 = alloc_match_arm(
+    &mut a,
+    MatchArmNode {
+        pattern: p_wild,
+        guard: NO_NODE,
+        body: arm1_body,
+        value: NO_NODE,
+        is_expr: false,
+        span: ast_span_copy(&sp),
+    },
+    );
+
+    var arm_ids = vec_new<usize>();
+    arm_ids.push(arm0);
+    arm_ids.push(arm1);
+    let arms = push_idx_slice(&mut a, &arm_ids);
+    let s_match = alloc_stmt(&mut a, StmtKind::Match(MatchStmtData { scrutinee: m_scrut, arms: arms }), ast_span_copy(&sp));
+
+    // return acc;
+    let r_acc2 = alloc_expr(&mut a, ExprKind::Ident(string_from("acc")), ast_span_copy(&sp));
+    let s_ret = alloc_stmt(&mut a, StmtKind::Return(r_acc2), ast_span_copy(&sp));
+
+    var body_ids = vec_new<usize>();
+    body_ids.push(s_let);
+    body_ids.push(s_if);
+    body_ids.push(s_while);
+    body_ids.push(s_match);
+    body_ids.push(s_ret);
+    let body = push_idx_slice(&mut a, &body_ids);
+
+    let fn_id = alloc_decl(
+    &mut a,
+    DeclKind::Function(FnDeclData {
+        name: string_from("classify"),
+        is_async: false,
+        is_pub: true,
+        is_export: false,
+        export_name: string_from(""),
+        has_export_name: false,
+        is_no_mangle: false,
+        is_test: false,
+        is_ignore: false,
+        module_id: 0,
+        type_params: range_slice_empty(),
+        params: params,
+        return_type: t_i32,
+        body: body,
+    }),
+    ast_span_new(0, 120, 1, 1),
+    );
+
+    assert_true(has_node(t_bool), "allocated bool type has valid id");
+    let fn_dump = ast_dump_decl(&a, fn_id);
+    let expected = string_from("(fn classify (n: i32) -> i32 (var acc : i32 (int 0)) (if (bin > (ident n) (int 0)) (then (assign (ident acc) (int 1))) (else (assign (ident acc) (un - (int 1))))) (while (bin < (ident acc) (int 10)) (break)) (match (ident acc) (arm (int 0) ((continue))) (arm _ ((return (ident acc))))) (return (ident acc)))");
+    assert_eq_str(&fn_dump, &expected, "function with control flow dump");
+
+    let stmt_count = get_decl(&a, fn_id);
+    match &stmt_count.kind {
+        DeclKind::Function(data) => {
+            assert_eq_i64(data.body.len as i64, 5, "function body has 5 statements");
+            assert_true(data.is_pub, "function is pub");
+            assert_false(data.is_async, "function is not async");
+        }
+        _ => {
+            assert_true(false, "expected Function decl");
+        }
+    }
+}
+
+fn test_ast_struct_generic_impl_and_enum() {
+    var a = ast_arena_new();
+    let sp = ast_span_empty();
+
+    // Type parameter T: Copy
+    let bound_copy = alloc_string(&mut a, string_from("Copy"));
+    var b_ids = vec_new<usize>();
+    b_ids.push(bound_copy);
+    let bounds = push_idx_slice(&mut a, &b_ids);
+    let tp_t = alloc_type_param(
+    &mut a,
+    TypeParamNode { name: string_from("T"), bounds: bounds, span: ast_span_copy(&sp) },
+    );
+    var tp_ids = vec_new<usize>();
+    tp_ids.push(tp_t);
+    let tps = push_idx_slice(&mut a, &tp_ids);
+
+    // struct Pair<T: Copy> { first: T, second: T }
+    let t_t = alloc_type(&mut a, TypeKind::Named(string_from("T")), ast_span_copy(&sp));
+    let f1 = alloc_field(&mut a, FieldNode { name: string_from("first"), ty: t_t, span: ast_span_copy(&sp) });
+    let f2 = alloc_field(&mut a, FieldNode { name: string_from("second"), ty: t_t, span: ast_span_copy(&sp) });
+    var f_ids = vec_new<usize>();
+    f_ids.push(f1);
+    f_ids.push(f2);
+    let fields = push_idx_slice(&mut a, &f_ids);
+    let d_struct = alloc_decl(
+    &mut a,
+    DeclKind::Struct(StructDeclData {
+        name: string_from("Pair"),
+        is_pub: true,
+        is_repr_c: false,
+        module_id: 0,
+        type_params: range_slice_copy(&tps),
+        fields: fields,
+    }),
+    ast_span_copy(&sp),
+    );
+
+    // enum Maybe<T> { Just(T), Nothing }
+    let v_just = alloc_variant(&mut a, VariantNode { name: string_from("Just"), payload: t_t, span: ast_span_copy(&sp) });
+    let v_none = alloc_variant(&mut a, VariantNode { name: string_from("Nothing"), payload: NO_NODE, span: ast_span_copy(&sp) });
+    var v_ids = vec_new<usize>();
+    v_ids.push(v_just);
+    v_ids.push(v_none);
+    let variants = push_idx_slice(&mut a, &v_ids);
+    let d_enum = alloc_decl(
+    &mut a,
+    DeclKind::Enum(EnumDeclData {
+        name: string_from("Maybe"),
+        is_pub: true,
+        is_repr_c: false,
+        module_id: 0,
+        type_params: range_slice_copy(&tps),
+        variants: variants,
+    }),
+    ast_span_copy(&sp),
+    );
+
+    // Method inside generic impl<T> Pair<T>
+    var t_arg_ids = vec_new<usize>();
+    t_arg_ids.push(t_t);
+    let t_args = push_idx_slice(&mut a, &t_arg_ids);
+    let t_pair_t = alloc_type(
+    &mut a,
+    TypeKind::Generic(GenericTypeData { name: string_from("Pair"), args: range_slice_copy(&t_args) }),
+    ast_span_copy(&sp),
+    );
+    let t_ref_self = alloc_type(
+    &mut a,
+    TypeKind::Ref(RefTypeData { mutable: false, inner: t_pair_t }),
+    ast_span_copy(&sp),
+    );
+    let p_self = alloc_param(
+    &mut a,
+    ParamNode { name: string_from("self"), ty: t_ref_self, is_self: true, span: ast_span_copy(&sp) },
+    );
+    var m_params = vec_new<usize>();
+    m_params.push(p_self);
+    let m_param_slice = push_idx_slice(&mut a, &m_params);
+    let e_self = alloc_expr(&mut a, ExprKind::SelfValue, ast_span_copy(&sp));
+    let e_field = alloc_expr(
+    &mut a,
+    ExprKind::FieldAccess(FieldAccessData { receiver: e_self, field: string_from("first") }),
+    ast_span_copy(&sp),
+    );
+    let s_ret = alloc_stmt(&mut a, StmtKind::Return(e_field), ast_span_copy(&sp));
+    var m_body = vec_new<usize>();
+    m_body.push(s_ret);
+    let m_body_slice = push_idx_slice(&mut a, &m_body);
+    let d_method = alloc_decl(
+    &mut a,
+    DeclKind::Function(FnDeclData {
+        name: string_from("get_first"),
+        is_async: false,
+        is_pub: true,
+        is_export: false,
+        export_name: string_from(""),
+        has_export_name: false,
+        is_no_mangle: false,
+        is_test: false,
+        is_ignore: false,
+        module_id: 0,
+        type_params: range_slice_empty(),
+        params: m_param_slice,
+        return_type: t_t,
+        body: m_body_slice,
+    }),
+    ast_span_copy(&sp),
+    );
+    var impl_methods = vec_new<usize>();
+    impl_methods.push(d_method);
+    let impl_method_slice = push_idx_slice(&mut a, &impl_methods);
+
+    let d_impl = alloc_decl(
+    &mut a,
+    DeclKind::Impl(ImplDeclData {
+        type_params: tps,
+        trait_name: string_from(""),
+        has_trait_name: false,
+        target_type: string_from("Pair"),
+        target_type_args: t_args,
+        assoc_types: range_slice_empty(),
+        methods: impl_method_slice,
+        module_id: 0,
+    }),
+    ast_span_copy(&sp),
+    );
+
+    let s_dump = ast_dump_decl(&a, d_struct);
+    let s_exp = string_from("(struct Pair (first T) (second T))");
+    assert_eq_str(&s_dump, &s_exp, "struct dump");
+
+    let e_dump = ast_dump_decl(&a, d_enum);
+    let e_exp = string_from("(enum Maybe (Just T) (Nothing))");
+    assert_eq_str(&e_dump, &e_exp, "enum dump");
+
+    let i_dump = ast_dump_decl(&a, d_impl);
+    let i_exp = string_from("(impl Pair)");
+    assert_eq_str(&i_dump, &i_exp, "impl dump");
+
+    let ref_ty_dump = ast_dump_type(&a, t_ref_self);
+    let ref_ty_exp = string_from("&Pair<T>");
+    assert_eq_str(&ref_ty_dump, &ref_ty_exp, "generic ref type dump");
+
+    let tp_ref = get_type_param(&a, tp_t);
+    let bound_id = get_idx(&a, &tp_ref.bounds, 0);
+    let bound_exp = string_from("Copy");
+    assert_eq_str(get_string(&a, bound_id), &bound_exp, "type param bound");
+}
+
+fn test_ast_rangeslice_no_aliasing() {
+    var a = ast_arena_new();
+    let sp = ast_span_empty();
+
+    // Interleave allocations for function A and function B before committing slices.
+    var stmts_a = vec_new<usize>();
+    var stmts_b = vec_new<usize>();
+
+    let a0 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(100)), ast_span_copy(&sp));
+    let b0 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(200)), ast_span_copy(&sp));
+    stmts_a.push(alloc_stmt(&mut a, StmtKind::Expr(a0), ast_span_copy(&sp)));
+    stmts_b.push(alloc_stmt(&mut a, StmtKind::Expr(b0), ast_span_copy(&sp)));
+
+    let a1 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(101)), ast_span_copy(&sp));
+    let b1 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(201)), ast_span_copy(&sp));
+    let b2 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(202)), ast_span_copy(&sp));
+    stmts_a.push(alloc_stmt(&mut a, StmtKind::Expr(a1), ast_span_copy(&sp)));
+    stmts_b.push(alloc_stmt(&mut a, StmtKind::Expr(b1), ast_span_copy(&sp)));
+    stmts_b.push(alloc_stmt(&mut a, StmtKind::Expr(b2), ast_span_copy(&sp)));
+
+    let slice_a = push_idx_slice(&mut a, &stmts_a);
+    let slice_b = push_idx_slice(&mut a, &stmts_b);
+
+    // Commit a third unrelated slice to confirm earlier slices stay valid.
+    var stmts_c = vec_new<usize>();
+    let c0 = alloc_expr(&mut a, ExprKind::Lit(Literal::Int(300)), ast_span_copy(&sp));
+    stmts_c.push(alloc_stmt(&mut a, StmtKind::Expr(c0), ast_span_copy(&sp)));
+    let slice_c = push_idx_slice(&mut a, &stmts_c);
+
+    assert_eq_i64(slice_a.start as i64, 0, "slice A starts at 0");
+    assert_eq_i64(slice_a.len as i64, 2, "slice A len 2");
+    assert_eq_i64(slice_b.start as i64, 2, "slice B starts at 2");
+    assert_eq_i64(slice_b.len as i64, 3, "slice B len 3");
+    assert_eq_i64(slice_c.start as i64, 5, "slice C starts at 5");
+    assert_eq_i64(slice_c.len as i64, 1, "slice C len 1");
+
+    let a_s0 = ast_dump_stmt(&a, get_idx(&a, &slice_a, 0));
+    let a_s1 = ast_dump_stmt(&a, get_idx(&a, &slice_a, 1));
+    let b_s0 = ast_dump_stmt(&a, get_idx(&a, &slice_b, 0));
+    let b_s1 = ast_dump_stmt(&a, get_idx(&a, &slice_b, 1));
+    let b_s2 = ast_dump_stmt(&a, get_idx(&a, &slice_b, 2));
+    let c_s0 = ast_dump_stmt(&a, get_idx(&a, &slice_c, 0));
+
+    let ea0 = string_from("(expr (int 100))");
+    let ea1 = string_from("(expr (int 101))");
+    let eb0 = string_from("(expr (int 200))");
+    let eb1 = string_from("(expr (int 201))");
+    let eb2 = string_from("(expr (int 202))");
+    let ec0 = string_from("(expr (int 300))");
+
+    assert_eq_str(&a_s0, &ea0, "slice A[0]");
+    assert_eq_str(&a_s1, &ea1, "slice A[1]");
+    assert_eq_str(&b_s0, &eb0, "slice B[0]");
+    assert_eq_str(&b_s1, &eb1, "slice B[1]");
+    assert_eq_str(&b_s2, &eb2, "slice B[2]");
+    assert_eq_str(&c_s0, &ec0, "slice C[0]");
+}
+
+fn build_rich_expr(a: &mut AstArena) -> usize {
+    let sp = ast_span_empty();
+    let t_i64 = alloc_type(&mut *a, TypeKind::I64, ast_span_copy(&sp));
+    let e_name = alloc_expr(&mut *a, ExprKind::Ident(string_from("items")), ast_span_copy(&sp));
+    let e_idx = alloc_expr(&mut *a, ExprKind::Lit(Literal::Int(0)), ast_span_copy(&sp));
+    let e_at = alloc_expr(&mut *a, ExprKind::Index(IndexExprData { target: e_name, index: e_idx }), ast_span_copy(&sp));
+    let e_cast = alloc_expr(&mut *a, ExprKind::Cast(CastExprData { expr: e_at, ty: t_i64 }), ast_span_copy(&sp));
+    let e_msg = alloc_expr(&mut *a, ExprKind::Lit(Literal::Str(string_from("hi\n\"u\""))), ast_span_copy(&sp));
+
+    var args = vec_new<usize>();
+    args.push(e_cast);
+    args.push(e_msg);
+    let arg_slice = push_idx_slice(&mut *a, &args);
+
+    let e_call = alloc_expr(
+    &mut *a,
+    ExprKind::Call(CallExprData {
+        callee: string_from("emit"),
+        type_args: range_slice_empty(),
+        args: arg_slice,
+    }),
+    ast_span_copy(&sp),
+    );
+    let e_try = alloc_expr(&mut *a, ExprKind::Try(e_call), ast_span_copy(&sp));
+
+    let e_cond = alloc_expr(&mut *a, ExprKind::Lit(Literal::Bool(true)), ast_span_copy(&sp));
+    let e_null = alloc_expr(&mut *a, ExprKind::Lit(Literal::Null), ast_span_copy(&sp));
+    return alloc_expr(
+    &mut *a,
+    ExprKind::If(IfExprData { cond: e_cond, then_expr: e_try, else_expr: e_null }),
+    ast_span_copy(&sp),
+    );
+}
+
+fn test_ast_deterministic_dump_and_stats() {
+    var a1 = ast_arena_new();
+    let r1 = build_rich_expr(&mut a1);
+    let d1 = ast_dump_expr(&a1, r1);
+
+    var a2 = ast_arena_new();
+    let r2 = build_rich_expr(&mut a2);
+    let d2 = ast_dump_expr(&a2, r2);
+
+    assert_eq_str(&d1, &d2, "identical arenas produce identical dumps");
+    let expected = string_from("(if (bool true) (try (call emit (cast (index (ident items) (int 0)) i64) (str \"hi\\n\\\"u\\\"\"))) (null))");
+    assert_eq_str(&d1, &expected, "escaped string & rich expr dump");
+
+    let s1 = ast_stats_summary(&a1);
+    let s2 = ast_stats_summary(&a2);
+    assert_eq_str(&s1, &s2, "deterministic arena stats summary");
+    let stats_exp = string_from("decls=0 stmts=0 exprs=10 types=1 pats=0 indices=2");
+    assert_eq_str(&s1, &stats_exp, "exact arena stats counts");
+}
+
+fn test_ast_extra_stmts_and_types() {
+    var a = ast_arena_new();
+    let sp = ast_span_empty();
+
+    let t_str = alloc_type(&mut a, TypeKind::OwnedStr, ast_span_copy(&sp));
+    let t_i32 = alloc_type(&mut a, TypeKind::I32, ast_span_copy(&sp));
+    let t_map = alloc_type(&mut a, TypeKind::HashMapType((t_str, t_i32)), ast_span_copy(&sp));
+    let t_vec = alloc_type(&mut a, TypeKind::VecType(t_map), ast_span_copy(&sp));
+    let map_dump = ast_dump_type(&a, t_vec);
+    let map_exp = string_from("Vec<HashMap<String, i32>>");
+    assert_eq_str(&map_dump, &map_exp, "nested generic type dump");
+
+    let p_enum = alloc_pat(
+    &mut a,
+    PatKind::Variant(VariantPatData {
+        enum_name: string_from("Option"),
+        has_enum_name: true,
+        variant_name: string_from("Some"),
+        binding: string_from("v"),
+        has_binding: true,
+    }),
+    ast_span_copy(&sp),
+    );
+    let p_dump = ast_dump_pat(&a, p_enum);
+    let p_exp = string_from("(variant Option::Some v)");
+    assert_eq_str(&p_dump, &p_exp, "variant pattern dump");
+
+    let e_opt = alloc_expr(&mut a, ExprKind::Ident(string_from("opt")), ast_span_copy(&sp));
+    let s_iflet = alloc_stmt(
+    &mut a,
+    StmtKind::IfLet(IfLetStmtData {
+        pattern: p_enum,
+        expr: e_opt,
+        then_body: range_slice_empty(),
+        else_body: range_slice_empty(),
+        has_else: false,
+    }),
+    ast_span_copy(&sp),
+    );
+    let s_dump = ast_dump_stmt(&a, s_iflet);
+    let s_exp = string_from("(if_let (variant Option::Some v) (ident opt) (then ))");
+    assert_eq_str(&s_dump, &s_exp, "if_let stmt dump");
+
+    let p_w = alloc_pat(&mut a, PatKind::Wildcard, ast_span_copy(&sp));
+    let e_it = alloc_expr(&mut a, ExprKind::Ident(string_from("iter")), ast_span_copy(&sp));
+    let s_wl = alloc_stmt(
+    &mut a,
+    StmtKind::WhileLet(WhileLetStmtData { pattern: p_w, expr: e_it, body: range_slice_empty() }),
+    ast_span_copy(&sp),
+    );
+    let wl_dump = ast_dump_stmt(&a, s_wl);
+    let wl_exp = string_from("(while_let _ (ident iter) )");
+    assert_eq_str(&wl_dump, &wl_exp, "while_let stmt dump");
+
+    let s_loop = alloc_stmt(&mut a, StmtKind::Loop(range_slice_empty()), ast_span_copy(&sp));
+    let l_dump = ast_dump_stmt(&a, s_loop);
+    let l_exp = string_from("(loop )");
+    assert_eq_str(&l_dump, &l_exp, "loop stmt dump");
+
+    assert_false(has_node(NO_NODE), "NO_NODE reports false from has_node");
+    let none_expr = ast_dump_expr(&a, NO_NODE);
+    let none_exp = string_from("(none)");
+    assert_eq_str(&none_expr, &none_exp, "NO_NODE expr dump");
+}

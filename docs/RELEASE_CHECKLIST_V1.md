@@ -31,10 +31,10 @@ All jobs in [`.github/workflows/test.yml`](../.github/workflows/test.yml) must b
   - [ ] `docs/ul.toml.schema.json` parses cleanly and relative links in `llms.txt` and `docs/README.md` resolve.
   - [ ] All fenced `u`/`ul`/`ulang` code blocks in `README.md` pass `ul check`.
   - [ ] `ul explain` JSON outputs, `ul mcp` stdio contract (8 tools, 4 resources), `ul fix`, `ul clean`, and `ul new` templates (`cli`, `lib`, `web-app`, `gui`, `embedded`) pass.
-- [ ] **Standard Library 19-Module Check** (`ai-tooling-verify`):
-  - [ ] All 19 `stdlib/*.ul` modules pass `ul check` (including `bytes`, `crypto`, `log`, `regex`, and `kv`).
+- [ ] **Standard Library 22-Module Check** (`ai-tooling-verify`):
+  - [ ] All 22 `stdlib/*.ul` modules pass `ul check` (including `aead`, `bytes`, `crypto`, `ed25519`, `kv`, `log`, `regex`, and `sync`).
   - [ ] `ul test examples/stdlib_usage.ul` and `--check-leaks` smoke runs pass.
-  - [ ] `ul doc stdlib --format json` returns all 19 modules with `schema_version: 1`.
+  - [ ] `ul doc stdlib --format json` returns all 22 modules with `schema_version: 1`.
   - [ ] Review and clear any CI `::warning::` annotations for stdlib items missing doc comments prior to final release notes.
 - [ ] **Mobile Scaffolding Smoke** (`ai-tooling-verify`):
   - [ ] `ul new smoke_android --template android` generates a valid project and `src/main.ul` passes `ul check`.

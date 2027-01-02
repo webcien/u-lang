@@ -38,6 +38,7 @@ pub struct CGenerator<'a> {
     current_in_sm: bool,
     current_sm_frame_vars: HashSet<String>,
     current_sm_await_results: HashMap<NodeId, String>,
+    current_decl_scopes: Vec<HashMap<String, NodeId>>,
     current_fn_return: Type,
     current_is_main: bool,
     uses_exports: bool,
@@ -81,6 +82,7 @@ impl<'a> CGenerator<'a> {
             current_in_sm: false,
             current_sm_frame_vars: HashSet::new(),
             current_sm_await_results: HashMap::new(),
+            current_decl_scopes: Vec::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
             uses_exports: false,
@@ -370,31 +372,132 @@ typedef struct {
 } u_alloc_hdr_t;
 #define U_ALLOC_HDR_SIZE ((sizeof(u_alloc_hdr_t) + 15u) & ~(size_t)15u)
 #define U_ALLOC_HDR_MAGIC ((size_t)0x554C4D45UL)
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+static _Atomic int64_t u__live_allocs = 0;
+static _Atomic int64_t u__total_allocs = 0;
+static _Atomic int64_t u__total_frees = 0;
+static _Atomic int64_t u__peak_live_allocs = 0;
+static _Atomic int64_t u__live_bytes = 0;
+static _Atomic int64_t u__peak_live_bytes = 0;
+static inline U_MAYBE_UNUSED int64_t u__stat_load(_Atomic int64_t* p) {
+    return atomic_load_explicit(p, memory_order_relaxed);
+}
+static inline U_MAYBE_UNUSED void u__stat_update_peak(_Atomic int64_t* peak_ptr, int64_t val) {
+    int64_t peak = atomic_load_explicit(peak_ptr, memory_order_relaxed);
+    while (val > peak &&
+           !atomic_compare_exchange_weak_explicit(
+               peak_ptr, &peak, val, memory_order_relaxed, memory_order_relaxed)) {
+    }
+}
+static inline U_MAYBE_UNUSED void u__record_alloc(size_t sz) {
+    int64_t live = atomic_fetch_add_explicit(&u__live_allocs, 1, memory_order_relaxed) + 1;
+    (void)atomic_fetch_add_explicit(&u__total_allocs, 1, memory_order_relaxed);
+    int64_t bytes = atomic_fetch_add_explicit(&u__live_bytes, (int64_t)sz, memory_order_relaxed) + (int64_t)sz;
+    u__stat_update_peak(&u__peak_live_allocs, live);
+    u__stat_update_peak(&u__peak_live_bytes, bytes);
+}
+static inline U_MAYBE_UNUSED void u__record_free(size_t sz) {
+    (void)atomic_fetch_sub_explicit(&u__live_allocs, 1, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(&u__total_frees, 1, memory_order_relaxed);
+    (void)atomic_fetch_sub_explicit(&u__live_bytes, (int64_t)sz, memory_order_relaxed);
+}
+#elif defined(_MSC_VER)
+#include <intrin.h>
 static volatile int64_t u__live_allocs = 0;
 static volatile int64_t u__total_allocs = 0;
 static volatile int64_t u__total_frees = 0;
 static volatile int64_t u__peak_live_allocs = 0;
 static volatile int64_t u__live_bytes = 0;
 static volatile int64_t u__peak_live_bytes = 0;
+static inline U_MAYBE_UNUSED int64_t u__stat_load(volatile int64_t* p) {
+    return _InterlockedCompareExchange64((volatile __int64*)p, 0, 0);
+}
+static inline U_MAYBE_UNUSED int64_t u__stat_add(volatile int64_t* p, int64_t delta) {
+#if defined(_M_X64) || defined(_M_ARM64)
+    return _InterlockedExchangeAdd64((volatile __int64*)p, delta) + delta;
+#else
+    int64_t cur = u__stat_load(p);
+    for (;;) {
+        int64_t next = cur + delta;
+        int64_t prev = _InterlockedCompareExchange64((volatile __int64*)p, next, cur);
+        if (prev == cur) return next;
+        cur = prev;
+    }
+#endif
+}
+static inline U_MAYBE_UNUSED void u__stat_update_peak(volatile int64_t* peak_ptr, int64_t val) {
+    int64_t peak = u__stat_load(peak_ptr);
+    while (val > peak) {
+        int64_t prev = _InterlockedCompareExchange64((volatile __int64*)peak_ptr, val, peak);
+        if (prev == peak) break;
+        peak = prev;
+    }
+}
+static inline U_MAYBE_UNUSED void u__record_alloc(size_t sz) {
+    int64_t live = _InterlockedIncrement64((volatile __int64*)&u__live_allocs);
+    (void)_InterlockedIncrement64((volatile __int64*)&u__total_allocs);
+    int64_t bytes = u__stat_add(&u__live_bytes, (int64_t)sz);
+    u__stat_update_peak(&u__peak_live_allocs, live);
+    u__stat_update_peak(&u__peak_live_bytes, bytes);
+}
+static inline U_MAYBE_UNUSED void u__record_free(size_t sz) {
+    (void)_InterlockedDecrement64((volatile __int64*)&u__live_allocs);
+    (void)_InterlockedIncrement64((volatile __int64*)&u__total_frees);
+    (void)u__stat_add(&u__live_bytes, -(int64_t)sz);
+}
+#elif defined(__GNUC__) || defined(__clang__)
+static volatile int64_t u__live_allocs = 0;
+static volatile int64_t u__total_allocs = 0;
+static volatile int64_t u__total_frees = 0;
+static volatile int64_t u__peak_live_allocs = 0;
+static volatile int64_t u__live_bytes = 0;
+static volatile int64_t u__peak_live_bytes = 0;
+#ifdef __ATOMIC_RELAXED
+static inline U_MAYBE_UNUSED int64_t u__stat_load(volatile int64_t* p) {
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static inline U_MAYBE_UNUSED void u__stat_update_peak(volatile int64_t* peak_ptr, int64_t val) {
+    int64_t peak = __atomic_load_n(peak_ptr, __ATOMIC_RELAXED);
+    while (val > peak &&
+           !__atomic_compare_exchange_n(peak_ptr, &peak, val, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+static inline U_MAYBE_UNUSED void u__record_alloc(size_t sz) {
+    int64_t live = __atomic_add_fetch(&u__live_allocs, 1, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_add(&u__total_allocs, 1, __ATOMIC_RELAXED);
+    int64_t bytes = __atomic_add_fetch(&u__live_bytes, (int64_t)sz, __ATOMIC_RELAXED);
+    u__stat_update_peak(&u__peak_live_allocs, live);
+    u__stat_update_peak(&u__peak_live_bytes, bytes);
+}
+static inline U_MAYBE_UNUSED void u__record_free(size_t sz) {
+    (void)__atomic_fetch_sub(&u__live_allocs, 1, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_add(&u__total_frees, 1, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_sub(&u__live_bytes, (int64_t)sz, __ATOMIC_RELAXED);
+}
+#else
+static inline U_MAYBE_UNUSED int64_t u__stat_load(volatile int64_t* p) {
+    return __sync_fetch_and_add((volatile int64_t*)p, 0);
+}
+static inline U_MAYBE_UNUSED void u__stat_update_peak(volatile int64_t* peak_ptr, int64_t val) {
+    int64_t peak = u__stat_load(peak_ptr);
+    while (val > peak && !__sync_bool_compare_and_swap(peak_ptr, peak, val)) {
+        peak = u__stat_load(peak_ptr);
+    }
+}
 static inline U_MAYBE_UNUSED void u__record_alloc(size_t sz) {
     int64_t live = __sync_add_and_fetch(&u__live_allocs, 1);
     (void)__sync_fetch_and_add(&u__total_allocs, 1);
     int64_t bytes = __sync_add_and_fetch(&u__live_bytes, (int64_t)sz);
-    int64_t peak = u__peak_live_allocs;
-    while (live > peak && !__sync_bool_compare_and_swap(&u__peak_live_allocs, peak, live)) {
-        peak = u__peak_live_allocs;
-    }
-    int64_t peak_b = u__peak_live_bytes;
-    while (bytes > peak_b && !__sync_bool_compare_and_swap(&u__peak_live_bytes, peak_b, bytes)) {
-        peak_b = u__peak_live_bytes;
-    }
+    u__stat_update_peak(&u__peak_live_allocs, live);
+    u__stat_update_peak(&u__peak_live_bytes, bytes);
 }
 static inline U_MAYBE_UNUSED void u__record_free(size_t sz) {
     (void)__sync_fetch_and_sub(&u__live_allocs, 1);
     (void)__sync_fetch_and_add(&u__total_frees, 1);
     (void)__sync_fetch_and_sub(&u__live_bytes, (int64_t)sz);
 }
+#endif
 #else
 static int64_t u__live_allocs = 0;
 static int64_t u__total_allocs = 0;
@@ -402,6 +505,9 @@ static int64_t u__total_frees = 0;
 static int64_t u__peak_live_allocs = 0;
 static int64_t u__live_bytes = 0;
 static int64_t u__peak_live_bytes = 0;
+static inline U_MAYBE_UNUSED int64_t u__stat_load(const int64_t* p) {
+    return *p;
+}
 static inline U_MAYBE_UNUSED void u__record_alloc(size_t sz) {
     u__live_allocs++;
     u__total_allocs++;
@@ -415,8 +521,6 @@ static inline U_MAYBE_UNUSED void u__record_free(size_t sz) {
     u__live_bytes -= (int64_t)sz;
 }
 #endif
-#define U_ALLOC_INC() u__record_alloc(0)
-#define U_ALLOC_DEC() u__record_free(0)
 static inline U_MAYBE_UNUSED void* u_alloc(size_t sz) {
     size_t req = sz ? sz : 1;
     if (req > (size_t)-1 - U_ALLOC_HDR_SIZE) {
@@ -436,7 +540,13 @@ static inline U_MAYBE_UNUSED void u_dealloc(void* p) {
     unsigned char* raw = ((unsigned char*)p) - U_ALLOC_HDR_SIZE;
     u_alloc_hdr_t* hdr = (u_alloc_hdr_t*)raw;
     if (hdr->magic != U_ALLOC_HDR_MAGIC) {
-        fprintf(stderr, "[U_CHECK_LEAKS] U_LEAK_DETECTED: invalid or double free in u_dealloc\n");
+        fprintf(
+            stderr,
+            "[U_CHECK_LEAKS] U_LEAK_DETECTED: %s in u_dealloc (ptr=%p, magic=0x%llx)\n",
+            hdr->magic == 0u ? "double free" : "invalid free or corrupted header",
+            p,
+            (unsigned long long)hdr->magic
+        );
         _Exit(99);
     }
     size_t sz = hdr->size;
@@ -444,17 +554,45 @@ static inline U_MAYBE_UNUSED void u_dealloc(void* p) {
     u__record_free(sz);
     free(raw);
 }
+static inline U_MAYBE_UNUSED void* u_realloc(void* p, size_t sz) {
+    if (!p) return u_alloc(sz);
+    unsigned char* raw = ((unsigned char*)p) - U_ALLOC_HDR_SIZE;
+    u_alloc_hdr_t* hdr = (u_alloc_hdr_t*)raw;
+    if (hdr->magic != U_ALLOC_HDR_MAGIC) {
+        fprintf(
+            stderr,
+            "[U_CHECK_LEAKS] U_LEAK_DETECTED: %s in u_realloc (ptr=%p, magic=0x%llx)\n",
+            hdr->magic == 0u ? "double free" : "invalid free or corrupted header",
+            p,
+            (unsigned long long)hdr->magic
+        );
+        _Exit(99);
+    }
+    size_t old_sz = hdr->size;
+    size_t req = sz ? sz : 1;
+    void* np = u_alloc(req);
+    size_t copy_sz = old_sz < req ? old_sz : req;
+    if (copy_sz > 0) memcpy(np, p, copy_sz);
+    u_dealloc(p);
+    return np;
+}
 static void U_MAYBE_UNUSED u__check_leaks_atexit(void) {
-    if (u__live_allocs != 0 || u__live_bytes != 0) {
+    int64_t live_allocs = u__stat_load(&u__live_allocs);
+    int64_t live_bytes = u__stat_load(&u__live_bytes);
+    int64_t total_allocs = u__stat_load(&u__total_allocs);
+    int64_t total_frees = u__stat_load(&u__total_frees);
+    int64_t peak_allocs = u__stat_load(&u__peak_live_allocs);
+    int64_t peak_bytes = u__stat_load(&u__peak_live_bytes);
+    if (live_allocs != 0 || live_bytes != 0 || total_allocs != total_frees) {
         fprintf(
             stderr,
             "[U_CHECK_LEAKS] U_LEAK_DETECTED: %lld live allocation(s), %lld live byte(s) not freed (total allocs=%lld, frees=%lld, peak_allocs=%lld, peak_bytes=%lld)\n",
-            (long long)u__live_allocs,
-            (long long)u__live_bytes,
-            (long long)u__total_allocs,
-            (long long)u__total_frees,
-            (long long)u__peak_live_allocs,
-            (long long)u__peak_live_bytes
+            (long long)live_allocs,
+            (long long)live_bytes,
+            (long long)total_allocs,
+            (long long)total_frees,
+            (long long)peak_allocs,
+            (long long)peak_bytes
         );
         _Exit(99);
     }
@@ -468,7 +606,21 @@ static inline U_MAYBE_UNUSED void* u_alloc(size_t sz) {
 static inline U_MAYBE_UNUSED void u_dealloc(void* p) {
     free(p);
 }
+static inline U_MAYBE_UNUSED void* u_realloc(void* p, size_t sz) {
+    void* np = realloc(p, sz ? sz : 1);
+    if (!np) { fprintf(stderr, "u runtime: out of memory\n"); abort(); }
+    return np;
+}
 #endif
+
+#if defined(__GNUC__) || defined(__clang__)
+static U_MAYBE_UNUSED __attribute__((noinline, noreturn)) void u__vec_oob_panic(int64_t idx, size_t len) {
+#else
+static U_MAYBE_UNUSED void u__vec_oob_panic(int64_t idx, size_t len) {
+#endif
+    fprintf(stderr, "u runtime panic: Vec index %lld out of bounds (len %zu)\n", (long long)idx, len);
+    abort();
+}
 
 typedef struct {
     char* data;
@@ -683,16 +835,30 @@ static inline U_MAYBE_UNUSED void u_print_str(const char* s) { printf("%s\n", s 
 static inline U_MAYBE_UNUSED void u_print_string(const u_string_t* s) { printf("%s\n", (s && s->data) ? s->data : ""); }
 static inline U_MAYBE_UNUSED void u_print_ptr(const void* p) { printf("%p\n", p); }
 
+static inline U_MAYBE_UNUSED u_string_t u_string_from_len(const char* s, size_t len) {
+    char* buf = (char*)u_alloc(len + 1u);
+    if (len > 0 && s) memcpy(buf, s, len);
+    buf[len] = '\0';
+    u_string_t out;
+    out.data = buf;
+    out.len = len;
+    return out;
+}
+
 static inline U_MAYBE_UNUSED u_string_t u_int_to_string(int64_t n) {
     char buf[32];
-    snprintf(buf, sizeof(buf), "%lld", (long long)n);
-    return u_string_from(buf);
+    int len = snprintf(buf, sizeof(buf), "%lld", (long long)n);
+    if (len < 0) len = 0;
+    else if ((size_t)len >= sizeof(buf)) len = (int)(sizeof(buf) - 1u);
+    return u_string_from_len(buf, (size_t)len);
 }
 
 static inline U_MAYBE_UNUSED u_string_t u_uint_to_string(uint64_t n) {
     char buf[32];
-    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)n);
-    return u_string_from(buf);
+    int len = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)n);
+    if (len < 0) len = 0;
+    else if ((size_t)len >= sizeof(buf)) len = (int)(sizeof(buf) - 1u);
+    return u_string_from_len(buf, (size_t)len);
 }
 
 static inline U_MAYBE_UNUSED u_string_t u_str_from_u64(uint64_t n) {
@@ -713,8 +879,115 @@ static inline U_MAYBE_UNUSED u_string_t u_str_from_char(uint32_t c) {
 
 static inline U_MAYBE_UNUSED u_string_t u_float_to_string(double v) {
     char buf[64];
-    snprintf(buf, sizeof(buf), "%g", v);
-    return u_string_from(buf);
+    int len = snprintf(buf, sizeof(buf), "%g", v);
+    if (len < 0) len = 0;
+    else if ((size_t)len >= sizeof(buf)) len = (int)(sizeof(buf) - 1u);
+    return u_string_from_len(buf, (size_t)len);
+}
+
+typedef struct {
+    char sbuf[128];
+    char* data;
+    size_t len;
+    size_t cap;
+} u_strbuf_t;
+
+static inline U_MAYBE_UNUSED void u_strbuf_init(u_strbuf_t* b) {
+    b->data = b->sbuf;
+    b->len = 0;
+    b->cap = sizeof(b->sbuf);
+    b->sbuf[0] = '\0';
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_reserve(u_strbuf_t* b, size_t extra) {
+    if (extra >= (size_t)-1 - b->len) {
+        fprintf(stderr, "u runtime: allocation size overflow\n");
+        abort();
+    }
+    size_t needed = b->len + extra + 1u;
+    if (needed <= b->cap) return;
+    size_t new_cap = b->cap ? b->cap : 128u;
+    while (new_cap < needed) {
+        if (new_cap > (size_t)-1 / 2u) {
+            new_cap = needed;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (b->data == b->sbuf) {
+        char* heap = (char*)u_alloc(new_cap);
+        if (b->len > 0) memcpy(heap, b->sbuf, b->len);
+        b->data = heap;
+    } else {
+        b->data = (char*)u_realloc(b->data, new_cap);
+    }
+    b->cap = new_cap;
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_append_bytes(u_strbuf_t* b, const char* s, size_t len) {
+    if (!b || !s || len == 0) return;
+    u_strbuf_reserve(b, len);
+    memcpy(b->data + b->len, s, len);
+    b->len += len;
+    b->data[b->len] = '\0';
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_append_cstr(u_strbuf_t* b, const char* s) {
+    if (!b || !s) return;
+    u_strbuf_append_bytes(b, s, strlen(s));
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_append_str(u_strbuf_t* b, const u_string_t* s) {
+    if (!b || !s || !s->data || s->len == 0) return;
+    u_strbuf_append_bytes(b, s->data, s->len);
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_append_i64(u_strbuf_t* b, int64_t n) {
+    char tmp[32];
+    int len = snprintf(tmp, sizeof(tmp), "%lld", (long long)n);
+    if (len < 0) len = 0;
+    else if ((size_t)len >= sizeof(tmp)) len = (int)(sizeof(tmp) - 1u);
+    u_strbuf_append_bytes(b, tmp, (size_t)len);
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_append_u64(u_strbuf_t* b, uint64_t n) {
+    char tmp[32];
+    int len = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)n);
+    if (len < 0) len = 0;
+    else if ((size_t)len >= sizeof(tmp)) len = (int)(sizeof(tmp) - 1u);
+    u_strbuf_append_bytes(b, tmp, (size_t)len);
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_append_f64(u_strbuf_t* b, double v) {
+    char tmp[64];
+    int len = snprintf(tmp, sizeof(tmp), "%g", v);
+    if (len < 0) len = 0;
+    else if ((size_t)len >= sizeof(tmp)) len = (int)(sizeof(tmp) - 1u);
+    u_strbuf_append_bytes(b, tmp, (size_t)len);
+}
+
+static inline U_MAYBE_UNUSED void u_strbuf_append_char(u_strbuf_t* b, uint32_t c) {
+    char tmp[4];
+    size_t n = u_encode_utf8(c, tmp);
+    u_strbuf_append_bytes(b, tmp, n);
+}
+
+static inline U_MAYBE_UNUSED u_string_t u_strbuf_finish(u_strbuf_t* b) {
+    size_t len = b->len;
+    char* out_buf = (char*)u_alloc(len + 1u);
+    if (len > 0) memcpy(out_buf, b->data, len);
+    out_buf[len] = '\0';
+    if (b->data != b->sbuf) {
+        u_dealloc(b->data);
+    }
+    b->data = b->sbuf;
+    b->len = 0;
+    b->cap = sizeof(b->sbuf);
+    b->sbuf[0] = '\0';
+    u_string_t out;
+    out.data = out_buf;
+    out.len = len;
+    return out;
 }
 
 static inline U_MAYBE_UNUSED u_string_t u_str_replace(const u_string_t* s, const u_string_t* from, const u_string_t* to) {
@@ -1049,32 +1322,36 @@ static inline U_MAYBE_UNUSED u_string_t u_str_trim(const u_string_t* s) {
 
 static inline U_MAYBE_UNUSED int64_t u_str_parse_i64(const u_string_t* s) {
     u__io_last_ok = false;
-    u_string_t trimmed = u_str_trim(s);
-    if (trimmed.len == 0) {
-        u_string_drop(&trimmed);
-        return 0;
-    }
+    if (!s || !s->data || s->len == 0) return 0;
+    size_t start = 0;
+    size_t end = s->len;
+    while (start < end && u__is_ascii_space(s->data[start])) start++;
+    while (end > start && u__is_ascii_space(s->data[end - 1])) end--;
+    if (start == end) return 0;
+    const char* p = s->data + start;
+    const char* p_end = s->data + end;
     errno = 0;
     char* endp = NULL;
-    long long v = strtoll(trimmed.data, &endp, 10);
-    bool ok = (errno == 0 && endp != trimmed.data && *endp == '\0');
-    u_string_drop(&trimmed);
+    long long v = strtoll(p, &endp, 10);
+    bool ok = (errno == 0 && endp != p && endp == p_end);
     u__io_last_ok = ok;
     return ok ? (int64_t)v : 0;
 }
 
 static inline U_MAYBE_UNUSED double u_str_parse_f64(const u_string_t* s) {
     u__io_last_ok = false;
-    u_string_t trimmed = u_str_trim(s);
-    if (trimmed.len == 0) {
-        u_string_drop(&trimmed);
-        return 0.0;
-    }
+    if (!s || !s->data || s->len == 0) return 0.0;
+    size_t start = 0;
+    size_t end = s->len;
+    while (start < end && u__is_ascii_space(s->data[start])) start++;
+    while (end > start && u__is_ascii_space(s->data[end - 1])) end--;
+    if (start == end) return 0.0;
+    const char* p = s->data + start;
+    const char* p_end = s->data + end;
     errno = 0;
     char* endp = NULL;
-    double v = strtod(trimmed.data, &endp);
-    bool ok = (errno == 0 && endp != trimmed.data && *endp == '\0');
-    u_string_drop(&trimmed);
+    double v = strtod(p, &endp);
+    bool ok = (errno == 0 && endp != p && endp == p_end);
     u__io_last_ok = ok;
     return ok ? v : 0.0;
 }
@@ -3469,7 +3746,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
                 ck, cv, mk, mv
             ));
             self.emit_line(&format!(
-                "struct u_hm_{0}_{1} {{ u_hm_slot_{0}_{1}* slots; size_t len; size_t cap; }};",
+                "struct u_hm_{0}_{1} {{ u_hm_slot_{0}_{1}* slots; size_t len; size_t tombs; size_t cap; }};",
                 mk, mv
             ));
         }
@@ -3976,15 +4253,9 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             self.indent += 1;
             self.emit_line("size_t new_cap = v->cap ? v->cap * 2 : 4;");
             self.emit_line(&format!(
-                "{0}* new_data = ({0}*)u_alloc(new_cap * sizeof({0}));",
+                "v->data = ({0}*)u_realloc(v->data, new_cap * sizeof({0}));",
                 cty
             ));
-            self.emit_line(&format!(
-                "if (v->len > 0) memcpy(new_data, v->data, v->len * sizeof({}));",
-                cty
-            ));
-            self.emit_line("if (v->data) u_dealloc(v->data);");
-            self.emit_line("v->data = new_data;");
             self.emit_line("v->cap = new_cap;");
             self.indent -= 1;
             self.emit_line("}");
@@ -4007,7 +4278,7 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
                 m, cty
             ));
             self.indent += 1;
-            self.emit_line("if (idx < 0 || (size_t)idx >= v->len) { fprintf(stderr, \"u runtime panic: Vec index %lld out of bounds (len %zu)\\n\", (long long)idx, v->len); abort(); }");
+            self.emit_line("if (idx < 0 || (size_t)idx >= v->len) { u__vec_oob_panic(idx, v->len); }");
             self.emit_line("return &v->data[(size_t)idx];");
             self.indent -= 1;
             self.emit_line("}");
@@ -4047,10 +4318,27 @@ static U_MAYBE_UNUSED void u_actor_drain_and_shutdown(void) {
             ));
             self.indent += 1;
             self.emit_line(&format!("u_vec_{0} dst = u_vec_new_{0}();", m));
-            self.emit_line("for (size_t i = 0; i < src->len; i++) {");
+            self.emit_line("if (src->len > 0) {");
             self.indent += 1;
-            let cloned_elem = self.emit_clone_expr("(src->data[i])", &elem);
-            self.emit_line(&format!("u_vec_push_{}(&dst, {});", m, cloned_elem));
+            self.emit_line(&format!(
+                "dst.data = ({0}*)u_alloc(src->len * sizeof({0}));",
+                cty
+            ));
+            self.emit_line("dst.cap = src->len;");
+            if !needs_drop {
+                self.emit_line(&format!(
+                    "memcpy(dst.data, src->data, src->len * sizeof({}));",
+                    cty
+                ));
+            } else {
+                self.emit_line("for (size_t i = 0; i < src->len; i++) {");
+                self.indent += 1;
+                let cloned_elem = self.emit_clone_expr("(src->data[i])", &elem);
+                self.emit_line(&format!("dst.data[i] = {};", cloned_elem));
+                self.indent -= 1;
+                self.emit_line("}");
+            }
+            self.emit_line("dst.len = src->len;");
             self.indent -= 1;
             self.emit_line("}");
             self.emit_line("return dst;");
@@ -4428,7 +4716,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
 
             self.emit_line(&format!("static inline U_MAYBE_UNUSED u_hm_{0} u_hm_new_{0}(void) {{", tag));
             self.indent += 1;
-            self.emit_line(&format!("u_hm_{} m = {{ NULL, 0, 0 }};", tag));
+            self.emit_line(&format!("u_hm_{} m = {{ NULL, 0, 0, 0 }};", tag));
             self.emit_line("return m;");
             self.indent -= 1;
             self.emit_line("}");
@@ -4438,6 +4726,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 tag
             ));
             self.indent += 1;
+            self.emit_line("if (m->cap > 0 && new_cap == m->cap * 2 && (m->len + 1) * 10 < m->cap * 7) {");
+            self.indent += 1;
+            self.emit_line("new_cap = m->cap;");
+            self.indent -= 1;
+            self.emit_line("}");
             self.emit_line(&format!(
                 "u_hm_slot_{0}* ns = (u_hm_slot_{0}*)u_alloc(new_cap * sizeof(u_hm_slot_{0}));",
                 tag
@@ -4447,8 +4740,8 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             self.indent += 1;
             self.emit_line("if (m->slots[i].state == 1) {");
             self.indent += 1;
-            self.emit_line(&format!("size_t idx = (size_t)({}(&m->slots[i].key) % new_cap);", hash_fn));
-            self.emit_line("while (ns[idx].state == 1) idx = (idx + 1) % new_cap;");
+            self.emit_line(&format!("size_t idx = (size_t)({}(&m->slots[i].key) & (new_cap - 1u));", hash_fn));
+            self.emit_line("while (ns[idx].state == 1) idx = (idx + 1u) & (new_cap - 1u);");
             self.emit_line("ns[idx] = m->slots[i];");
             self.indent -= 1;
             self.emit_line("}");
@@ -4457,6 +4750,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             self.emit_line("if (m->slots) u_dealloc(m->slots);");
             self.emit_line("m->slots = ns;");
             self.emit_line("m->cap = new_cap;");
+            self.emit_line("m->tombs = 0;");
             self.indent -= 1;
             self.emit_line("}");
 
@@ -4465,12 +4759,12 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 tag, ck, cv
             ));
             self.indent += 1;
-            self.emit_line("if (m->cap == 0 || (m->len + 1) * 10 >= m->cap * 7) {");
+            self.emit_line("if (m->cap == 0 || (m->len + m->tombs + 1) * 10 >= m->cap * 7) {");
             self.indent += 1;
             self.emit_line(&format!("u_hm_grow_{}(m, m->cap ? m->cap * 2 : 8);", tag));
             self.indent -= 1;
             self.emit_line("}");
-            self.emit_line(&format!("size_t idx = (size_t)({}(&key) % m->cap);", hash_fn));
+            self.emit_line(&format!("size_t idx = (size_t)({}(&key) & (m->cap - 1u));", hash_fn));
             self.emit_line("size_t first_tomb = m->cap;");
             self.emit_line("while (m->slots[idx].state != 0) {");
             self.indent += 1;
@@ -4489,10 +4783,20 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             self.indent -= 1;
             self.emit_line("}");
             self.emit_line("if (m->slots[idx].state == 2 && first_tomb == m->cap) first_tomb = idx;");
-            self.emit_line("idx = (idx + 1) % m->cap;");
+            self.emit_line("idx = (idx + 1u) & (m->cap - 1u);");
             self.indent -= 1;
             self.emit_line("}");
-            self.emit_line("size_t dst = (first_tomb < m->cap) ? first_tomb : idx;");
+            self.emit_line("size_t dst;");
+            self.emit_line("if (first_tomb < m->cap) {");
+            self.indent += 1;
+            self.emit_line("dst = first_tomb;");
+            self.emit_line("m->tombs--;");
+            self.indent -= 1;
+            self.emit_line("} else {");
+            self.indent += 1;
+            self.emit_line("dst = idx;");
+            self.indent -= 1;
+            self.emit_line("}");
             self.emit_line("m->slots[dst].key = key;");
             self.emit_line("m->slots[dst].val = val;");
             self.emit_line("m->slots[dst].state = 1;");
@@ -4506,12 +4810,12 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             ));
             self.indent += 1;
             self.emit_line("if (m->cap == 0) return false;");
-            self.emit_line(&format!("size_t idx = (size_t)({}(key) % m->cap);", hash_fn));
+            self.emit_line(&format!("size_t idx = (size_t)({}(key) & (m->cap - 1u));", hash_fn));
             self.emit_line("for (size_t n = 0; n < m->cap; n++) {");
             self.indent += 1;
             self.emit_line("if (m->slots[idx].state == 0) return false;");
             self.emit_line(&format!("if (m->slots[idx].state == 1 && {}(&m->slots[idx].key, key)) return true;", eq_fn));
-            self.emit_line("idx = (idx + 1) % m->cap;");
+            self.emit_line("idx = (idx + 1u) & (m->cap - 1u);");
             self.indent -= 1;
             self.emit_line("}");
             self.emit_line("return false;");
@@ -4524,7 +4828,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             ));
             self.indent += 1;
             self.emit_line("if (m->cap == 0) return def_val;");
-            self.emit_line(&format!("size_t idx = (size_t)({}(key) % m->cap);", hash_fn));
+            self.emit_line(&format!("size_t idx = (size_t)({}(key) & (m->cap - 1u));", hash_fn));
             self.emit_line("for (size_t n = 0; n < m->cap; n++) {");
             self.indent += 1;
             self.emit_line("if (m->slots[idx].state == 0) return def_val;");
@@ -4540,7 +4844,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             }
             self.indent -= 1;
             self.emit_line("}");
-            self.emit_line("idx = (idx + 1) % m->cap;");
+            self.emit_line("idx = (idx + 1u) & (m->cap - 1u);");
             self.indent -= 1;
             self.emit_line("}");
             self.emit_line("return def_val;");
@@ -4553,7 +4857,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             ));
             self.indent += 1;
             self.emit_line("if (m->cap == 0) return false;");
-            self.emit_line(&format!("size_t idx = (size_t)({}(key) % m->cap);", hash_fn));
+            self.emit_line(&format!("size_t idx = (size_t)({}(key) & (m->cap - 1u));", hash_fn));
             self.emit_line("for (size_t n = 0; n < m->cap; n++) {");
             self.indent += 1;
             self.emit_line("if (m->slots[idx].state == 0) return false;");
@@ -4569,10 +4873,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             }
             self.emit_line("m->slots[idx].state = 2;");
             self.emit_line("m->len--;");
+            self.emit_line("m->tombs++;");
             self.emit_line("return true;");
             self.indent -= 1;
             self.emit_line("}");
-            self.emit_line("idx = (idx + 1) % m->cap;");
+            self.emit_line("idx = (idx + 1u) & (m->cap - 1u);");
             self.indent -= 1;
             self.emit_line("}");
             self.emit_line("return false;");
@@ -4596,12 +4901,13 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 let dv = self.emit_drop_call("&m->slots[i].val", &v);
                 self.emit_line(&dv);
             }
+            self.indent -= 1;
+            self.emit_line("}");
             self.emit_line("m->slots[i].state = 0;");
             self.indent -= 1;
             self.emit_line("}");
-            self.indent -= 1;
-            self.emit_line("}");
             self.emit_line("m->len = 0;");
+            self.emit_line("m->tombs = 0;");
             self.indent -= 1;
             self.emit_line("}");
 
@@ -4623,6 +4929,13 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             ));
             self.indent += 1;
             self.emit_line(&format!("u_hm_{0} dst = u_hm_new_{0}();", tag));
+            self.emit_line("if (src->len > 0) {");
+            self.indent += 1;
+            self.emit_line("size_t init_cap = 8;");
+            self.emit_line("while ((src->len + 1) * 10 >= init_cap * 7) init_cap *= 2;");
+            self.emit_line(&format!("u_hm_grow_{}(&dst, init_cap);", tag));
+            self.indent -= 1;
+            self.emit_line("}");
             self.emit_line("for (size_t i = 0; i < src->cap; i++) {");
             self.indent += 1;
             self.emit_line("if (src->slots[i].state == 1) {");
@@ -4649,7 +4962,12 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 ));
                 self.indent += 1;
                 self.emit_line(&format!("u_vec_{0} out = u_vec_new_{0}();", mk));
-                self.emit_line("if (!m) return out;");
+                self.emit_line("if (!m || m->len == 0) return out;");
+                self.emit_line(&format!(
+                    "out.data = ({0}*)u_alloc(m->len * sizeof({0}));",
+                    ck
+                ));
+                self.emit_line("out.cap = m->len;");
                 self.emit_line("for (size_t i = 0; i < m->cap; i++) {");
                 self.indent += 1;
                 self.emit_line("if (m->slots[i].state == 1) {");
@@ -4659,7 +4977,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 } else {
                     "m->slots[i].key".to_string()
                 };
-                self.emit_line(&format!("u_vec_push_{}(&out, {});", mk, k_val));
+                self.emit_line(&format!("out.data[out.len++] = {};", k_val));
                 self.indent -= 1;
                 self.emit_line("}");
                 self.indent -= 1;
@@ -4678,7 +4996,12 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 ));
                 self.indent += 1;
                 self.emit_line(&format!("u_vec_{0} out = u_vec_new_{0}();", mp));
-                self.emit_line("if (!m) return out;");
+                self.emit_line("if (!m || m->len == 0) return out;");
+                self.emit_line(&format!(
+                    "out.data = (u_tup_{0}*)u_alloc(m->len * sizeof(u_tup_{0}));",
+                    mp
+                ));
+                self.emit_line("out.cap = m->len;");
                 self.emit_line("for (size_t i = 0; i < m->cap; i++) {");
                 self.indent += 1;
                 self.emit_line("if (m->slots[i].state == 1) {");
@@ -4696,7 +5019,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 };
                 self.emit_line(&format!("pair.f0 = {};", k_val));
                 self.emit_line(&format!("pair.f1 = {};", v_val));
-                self.emit_line(&format!("u_vec_push_{}(&out, pair);", mp));
+                self.emit_line("out.data[out.len++] = pair;");
                 self.indent -= 1;
                 self.emit_line("}");
                 self.indent -= 1;
@@ -5156,6 +5479,20 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 c_params.join(", ")
             ));
             self.indent += 1;
+            let saved_is_main = self.current_is_main;
+            let saved_fn_return = self.current_fn_return.clone();
+            let saved_actor_state = std::mem::take(&mut self.current_actor_state);
+            let saved_decl_scopes = std::mem::take(&mut self.current_decl_scopes);
+            self.current_is_main = false;
+            self.current_fn_return = cinfo.return_type.clone();
+            self.last_emitted_line = 0;
+            self.push_decl_scope();
+            for (cap_name, _) in &cinfo.captures {
+                self.bind_var_decl(cap_name, cl_expr.id);
+            }
+            for p in &cinfo.params {
+                self.bind_var_decl(&p.name, cl_expr.id);
+            }
             if !cinfo.captures.is_empty() {
                 self.emit_line(&format!("u_env_{} __env;", cl_expr.id));
                 self.emit_line(&format!(
@@ -5181,13 +5518,6 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     self.emit_drop_flag_decls(&p.name, &cname, &p.ty);
                 }
             }
-
-            let saved_is_main = self.current_is_main;
-            let saved_fn_return = self.current_fn_return.clone();
-            let saved_actor_state = std::mem::take(&mut self.current_actor_state);
-            self.current_is_main = false;
-            self.current_fn_return = cinfo.return_type.clone();
-            self.last_emitted_line = 0;
             self.emit_line_directive(body.span.line);
 
             let val = self.emit_expr(body);
@@ -5214,6 +5544,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 self.emit_line(&format!("return {};", rtmp));
             }
 
+            self.current_decl_scopes = saved_decl_scopes;
             self.current_is_main = saved_is_main;
             self.current_fn_return = saved_fn_return;
             self.current_actor_state = saved_actor_state;
@@ -5277,9 +5608,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         let impl_sig = self.actor_impl_signature(m, actor_name);
         self.emit_line(&format!("{} {{", impl_sig));
         self.indent += 1;
+        self.push_decl_scope();
         self.emit_line("(void)self;");
         for p in &m.params {
             if !p.is_self {
+                self.bind_var_decl(&p.name, m.id);
                 let cname = c_ident(&p.name);
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&p.ty) {
@@ -5293,6 +5626,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         if let Some(drops) = self.drop_plan.block_exit_drops.get(&(m.id, 0)).cloned() {
             self.emit_drops(&drops);
         }
+        self.pop_decl_scope();
         self.indent -= 1;
         self.emit_line("}");
 
@@ -5460,8 +5794,10 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         }
 
         // Silence unused parameter warnings in generated C and declare drop flags for owned params
+        self.push_decl_scope();
         for p in &f.params {
             if !p.is_self {
+                self.bind_var_decl(&p.name, f.id);
                 let cname = c_ident(&p.name);
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&p.ty) {
@@ -5478,6 +5814,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         if let Some(drops) = self.drop_plan.block_exit_drops.get(&(f.id, 0)).cloned() {
             self.emit_drops(&drops);
         }
+        self.pop_decl_scope();
 
         if self.current_is_main && self.uses_actors {
             self.emit_line("u_actor_drain_and_shutdown();");
@@ -5519,7 +5856,9 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             inner_ret_c, f.name, pstr
         ));
         self.indent += 1;
+        self.push_decl_scope();
         for p in &f.params {
+            self.bind_var_decl(&p.name, f.id);
             let cname = c_ident(&p.name);
             self.emit_line(&format!("(void){};", cname));
             if self.type_info.type_needs_drop(&p.ty) {
@@ -5532,6 +5871,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         if let Some(drops) = self.drop_plan.block_exit_drops.get(&(f.id, 0)).cloned() {
             self.emit_drops(&drops);
         }
+        self.pop_decl_scope();
         self.indent -= 1;
         self.emit_line("}");
 
@@ -5609,7 +5949,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         let inner_m = mangle_type(&f.return_type);
 
         // Collect all top-level persisted locals and all await points in post-order
-        let mut top_locals: Vec<(String, Type)> = Vec::new();
+        let mut top_locals: Vec<(NodeId, String, Type)> = Vec::new();
         let mut awaits: Vec<(NodeId, Type)> = Vec::new();
         for stmt in &f.body {
             let mut stmt_awaits: Vec<&Expression> = Vec::new();
@@ -5638,7 +5978,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                         .get(&stmt.id)
                         .cloned()
                         .unwrap_or(Type::I32);
-                    top_locals.push((name.clone(), ty));
+                    top_locals.push((stmt.id, name.clone(), ty));
                 }
             } else if let StmtKind::LetTuple {
                 bindings,
@@ -5655,7 +5995,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     Some(Type::Tuple(elems)) => elems.clone(),
                     _ => Vec::new(),
                 };
-                collect_tuple_pattern_locals(bindings, &elem_tys, &mut top_locals);
+                let mut tuple_locals = Vec::new();
+                collect_tuple_pattern_locals(bindings, &elem_tys, &mut tuple_locals);
+                for (name, ty) in tuple_locals {
+                    top_locals.push((stmt.id, name, ty));
+                }
             }
         }
 
@@ -5675,19 +6019,19 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             self.emit_line(&format!("{};", self.param_to_c(&cname, &p.ty)));
             if self.type_info.type_needs_drop(&p.ty) {
                 self.emit_line(&format!("bool __drop_{};", cname));
-                if let Some(fields) = self.drop_plan.partial_moved_vars.get(&p.name) {
+                if let Some(fields) = self.partial_moved_fields_for_decl(f.id, &p.name) {
                     for (field_key, _) in fields {
                         self.emit_line(&format!("bool __drop_{}_{};", cname, field_key));
                     }
                 }
             }
         }
-        for (name, ty) in &top_locals {
+        for (decl_id, name, ty) in &top_locals {
             let cname = c_ident(name);
             self.emit_line(&format!("{};", self.param_to_c(&cname, ty)));
             if self.type_info.type_needs_drop(ty) {
                 self.emit_line(&format!("bool __drop_{};", cname));
-                if let Some(fields) = self.drop_plan.partial_moved_vars.get(name) {
+                if let Some(fields) = self.partial_moved_fields_for_decl(*decl_id, name) {
                     for (field_key, _) in fields {
                         self.emit_line(&format!("bool __drop_{}_{};", cname, field_key));
                     }
@@ -5712,7 +6056,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         for p in &f.params {
             frame_vars.insert(p.name.clone());
         }
-        for (name, _) in &top_locals {
+        for (_, name, _) in &top_locals {
             frame_vars.insert(name.clone());
         }
 
@@ -5721,6 +6065,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         let saved_in_sm = self.current_in_sm;
         let saved_sm_vars = std::mem::replace(&mut self.current_sm_frame_vars, frame_vars);
         let saved_sm_awaits = std::mem::take(&mut self.current_sm_await_results);
+        let saved_decl_scopes = std::mem::take(&mut self.current_decl_scopes);
+        self.push_decl_scope();
+        for p in &f.params {
+            self.bind_var_decl(&p.name, f.id);
+        }
         self.current_is_main = false;
         self.current_fn_return = f.return_type.clone();
         self.current_in_sm = true;
@@ -5809,6 +6158,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         self.indent -= 1;
         self.emit_line("}");
 
+        self.current_decl_scopes = saved_decl_scopes;
         self.current_is_main = saved_is_main;
         self.current_fn_return = saved_fn_return;
         self.current_in_sm = saved_in_sm;
@@ -5869,6 +6219,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                         self.emit_line(&dcall);
                     }
                 } else {
+                    self.bind_var_decl(name, stmt.id);
                     let cname = c_ident(name);
                     if self.current_sm_frame_vars.contains(name) {
                         self.emit_line(&format!("__sm->{} = {};", cname, rhs));
@@ -5911,7 +6262,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 self.flush_pre_stmts();
                 self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &tup_ty), rhs));
                 self.emit_line(&format!("(void){};", tmp));
-                self.emit_let_tuple_pattern(bindings, &elem_tys, &tmp);
+                self.emit_let_tuple_pattern(bindings, &elem_tys, &tmp, stmt.id);
             }
             StmtKind::Assign { target, value } => {
                 if let Some((var_name, var_ty)) = self.drop_plan.overwrite_drops.get(&stmt.id).cloned()
@@ -6000,9 +6351,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                         let partial_field_flag = match &target.kind {
                             ExprKind::FieldAccess { receiver, field } => {
                                 if let ExprKind::Ident(var_name) = &receiver.kind {
-                                    self.drop_plan
-                                        .partial_moved_vars
-                                        .get(var_name)
+                                    self.partial_moved_fields_for_var(var_name)
                                         .filter(|fs| fs.iter().any(|(k, _)| k == field))
                                         .map(|_| self.field_drop_flag(var_name, field))
                                 } else {
@@ -6012,9 +6361,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             ExprKind::TupleIndex { receiver, index } => {
                                 if let ExprKind::Ident(var_name) = &receiver.kind {
                                     let idx_key = index.to_string();
-                                    self.drop_plan
-                                        .partial_moved_vars
-                                        .get(var_name)
+                                    self.partial_moved_fields_for_var(var_name)
                                         .filter(|fs| fs.iter().any(|(k, _)| *k == idx_key))
                                         .map(|_| self.field_drop_flag(var_name, &idx_key))
                                 } else {
@@ -6067,16 +6414,19 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 self.flush_pre_stmts();
                 self.emit_line(&format!("if ({}) {{", strip_outer_parens(&cond)));
                 self.indent += 1;
+                self.push_decl_scope();
                 for s in then_branch {
                     self.emit_stmt(s);
                 }
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 if let Some(eb) = else_branch {
                     self.emit_line("} else {");
                     self.indent += 1;
+                    self.push_decl_scope();
                     for s in eb {
                         self.emit_stmt(s);
                     }
@@ -6085,6 +6435,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     {
                         self.emit_drops(&drops);
                     }
+                    self.pop_decl_scope();
                     self.indent -= 1;
                 }
                 self.emit_line("}");
@@ -6140,10 +6491,12 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 }
                                 _ => false,
                             };
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             if matches!(arm.pattern, MatchPattern::Ident(_)) {
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -6209,6 +6562,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                     emitted_unconditional = true;
                                 }
                             }
+                            self.pop_decl_scope();
                             if has_pat_cond {
                                 self.indent -= 1;
                                 self.emit_line("}");
@@ -6265,9 +6619,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                     self.emit_line("{");
                                 }
                                 self.indent += 1;
+                                self.push_decl_scope();
                                 let mut arm_drops = Vec::new();
                                 let mut bind_lines = Vec::new();
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -6290,6 +6646,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                     self.emit_drops(&block_drops);
                                 }
                                 self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                                self.pop_decl_scope();
                                 if drop_owned_scr {
                                     self.emit_line(&format!("u_string_drop(&{});", mtmp));
                                 }
@@ -6376,9 +6733,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 self.emit_line(&format!("if ({}) {{", cond));
                                 self.indent += 1;
                             }
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -6442,6 +6801,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                     emitted_unconditional = true;
                                 }
                             }
+                            self.pop_decl_scope();
                             if !is_catch_all {
                                 self.indent -= 1;
                                 self.emit_line("}");
@@ -6485,9 +6845,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             self.emit_line(&format!("}} else if ({}) {{", cond));
                         }
                         self.indent += 1;
+                        self.push_decl_scope();
                         let mut arm_drops = Vec::new();
                         let mut bind_lines = Vec::new();
                         self.emit_match_pattern_bindings(
+                            arm.id,
                             &arm.pattern,
                             &mtmp,
                             &scr_ty,
@@ -6510,6 +6872,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             self.emit_drops(&block_drops);
                         }
                         self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                        self.pop_decl_scope();
                         if is_catch_all {
                             self.indent -= 1;
                             self.emit_line("}");
@@ -6579,6 +6942,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             self.emit_line(&format!("if (!{}) {{", matched));
                             self.indent += 1;
                         }
+                        self.push_decl_scope();
                         let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                         let mut arm_drops = Vec::new();
                         let mut has_tag_cond = false;
@@ -6590,6 +6954,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             MatchPattern::Ident(_) => {
                                 let mut bind_lines = Vec::new();
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -6609,6 +6974,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info)
                                 {
                                     if bname != "_" {
+                                        self.bind_var_decl(bname, arm.id);
                                         let cb = c_ident(bname);
                                         if is_ref {
                                             self.emit_line(&format!(
@@ -6694,6 +7060,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 emitted_unconditional = true;
                             }
                         }
+                        self.pop_decl_scope();
                         if has_tag_cond {
                             self.indent -= 1;
                             self.emit_line("}");
@@ -6724,6 +7091,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     .iter()
                     .any(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)));
                 for arm in arms {
+                    self.push_decl_scope();
                     let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                     match &arm.pattern {
                         MatchPattern::Wildcard => {
@@ -6739,6 +7107,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -6758,6 +7127,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             self.indent += 1;
                             if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info) {
                                 if bname != "_" {
+                                    self.bind_var_decl(bname, arm.id);
                                     let cb = c_ident(bname);
                                     if is_ref {
                                         self.emit_line(&format!(
@@ -6796,6 +7166,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     {
                         self.emit_drops(&drops);
                     }
+                    self.pop_decl_scope();
                     self.indent -= 1;
                     self.emit_line("} break;");
                 }
@@ -6819,12 +7190,14 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     self.flush_pre_stmts();
                     self.emit_line(&format!("if (!({})) break;", strip_outer_parens(&cond)));
                 }
+                self.push_decl_scope();
                 for s in body {
                     self.emit_stmt(s);
                 }
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 self.emit_line("}");
             }
@@ -6853,12 +7226,15 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     cty, variable, s_expr, end_tmp
                 ));
                 self.indent += 1;
+                self.push_decl_scope();
+                self.bind_var_decl(variable, stmt.id);
                 for s in body {
                     self.emit_stmt(s);
                 }
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 self.emit_line("}");
                 self.indent -= 1;
@@ -6906,12 +7282,15 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                         ));
                         self.indent += 1;
                         self.emit_line(&format!("(void){};", cvar));
+                        self.push_decl_scope();
+                        self.bind_var_decl(variable, stmt.id);
                         for s in body {
                             self.emit_stmt(s);
                         }
                         if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                             self.emit_drops(&drops);
                         }
+                        self.pop_decl_scope();
                         self.indent -= 1;
                         self.emit_line("}");
                         self.indent -= 1;
@@ -6941,12 +7320,15 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             idx_tmp
                         ));
                         self.emit_line(&format!("(void){};", cvar));
+                        self.push_decl_scope();
+                        self.bind_var_decl(variable, stmt.id);
                         for s in body {
                             self.emit_stmt(s);
                         }
                         if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                             self.emit_drops(&drops);
                         }
+                        self.pop_decl_scope();
                         self.indent -= 1;
                         self.emit_line("}");
                         self.indent -= 1;
@@ -6997,12 +7379,15 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             ));
                         }
                         self.emit_line(&format!("(void){};", cvar));
+                        self.push_decl_scope();
+                        self.bind_var_decl(variable, stmt.id);
                         for s in body {
                             self.emit_stmt(s);
                         }
                         if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                             self.emit_drops(&drops);
                         }
+                        self.pop_decl_scope();
                         self.indent -= 1;
                         self.emit_line("}");
                         if !is_place {
@@ -7101,12 +7486,14 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
             StmtKind::Unsafe(body) => {
                 self.emit_line("{");
                 self.indent += 1;
+                self.push_decl_scope();
                 for s in body {
                     self.emit_stmt(s);
                 }
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 self.emit_line("}");
             }
@@ -7193,6 +7580,48 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         }
     }
 
+    fn push_decl_scope(&mut self) {
+        self.current_decl_scopes.push(HashMap::new());
+    }
+
+    fn pop_decl_scope(&mut self) {
+        self.current_decl_scopes.pop();
+    }
+
+    fn bind_var_decl(&mut self, name: &str, decl_id: NodeId) {
+        if name == "_" {
+            return;
+        }
+        if let Some(scope) = self.current_decl_scopes.last_mut() {
+            scope.insert(name.to_string(), decl_id);
+        }
+    }
+
+    fn lookup_var_decl_id(&self, name: &str) -> Option<NodeId> {
+        for scope in self.current_decl_scopes.iter().rev() {
+            if let Some(&id) = scope.get(name) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn partial_moved_fields_for_decl(
+        &self,
+        decl_id: NodeId,
+        var_name: &str,
+    ) -> Option<&'a [(String, Type)]> {
+        self.drop_plan
+            .partial_moved_vars_by_decl
+            .get(&(decl_id, var_name.to_string()))
+            .map(Vec::as_slice)
+    }
+
+    fn partial_moved_fields_for_var(&self, var_name: &str) -> Option<&'a [(String, Type)]> {
+        let decl_id = self.lookup_var_decl_id(var_name)?;
+        self.partial_moved_fields_for_decl(decl_id, var_name)
+    }
+
     fn field_drop_flag(&self, var_name: &str, field_key: &str) -> String {
         let cname = c_ident(var_name);
         if self.current_sm_frame_vars.contains(var_name) {
@@ -7205,8 +7634,9 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
     fn emit_drop_flag_decls(&mut self, var_name: &str, cname: &str, ty: &Type) {
         if self.type_info.type_needs_drop(ty) {
             self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
-            if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name).cloned() {
-                for (field_key, _) in fields {
+            if let Some(fields) = self.partial_moved_fields_for_var(var_name) {
+                let fields: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+                for field_key in fields {
                     let flag = format!("__drop_{}_{}", cname, field_key);
                     self.emit_line(&format!("bool {0} = true; (void){0};", flag));
                 }
@@ -7216,8 +7646,9 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
 
     fn emit_drop_flag_resets(&mut self, var_name: &str, cname: &str) {
         self.emit_line(&format!("__drop_{} = true;", cname));
-        if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name).cloned() {
-            for (field_key, _) in fields {
+        if let Some(fields) = self.partial_moved_fields_for_var(var_name) {
+            let fields: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+            for field_key in fields {
                 self.emit_line(&format!("__drop_{}_{} = true;", cname, field_key));
             }
         }
@@ -7225,8 +7656,9 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
 
     fn emit_sm_drop_flag_resets(&mut self, var_name: &str, cname: &str) {
         self.emit_line(&format!("__sm->__drop_{} = true;", cname));
-        if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name).cloned() {
-            for (field_key, _) in fields {
+        if let Some(fields) = self.partial_moved_fields_for_var(var_name) {
+            let fields: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+            for field_key in fields {
                 self.emit_line(&format!("__sm->__drop_{}_{} = true;", cname, field_key));
             }
         }
@@ -7250,7 +7682,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         } else {
             cname.to_string()
         };
-        if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name) {
+        if let Some(fields) = self.partial_moved_fields_for_var(var_name) {
             let is_tuple = matches!(ty, Type::Tuple(_));
             let mut stmts = Vec::with_capacity(fields.len());
             for (field_key, field_ty) in fields {
@@ -7430,17 +7862,19 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 Literal::Null => "NULL".to_string(),
             },
             ExprKind::FormatString { parts } => {
+                let sb = self.next_tmp("fbuf");
                 let acc = self.next_tmp("fstr");
-                self.pre_stmts
-                    .push(format!("u_string_t {} = u_string_from(\"\");", acc));
+                self.pre_stmts.push(format!("u_strbuf_t {};", sb));
+                self.pre_stmts.push(format!("u_strbuf_init(&{});", sb));
                 for part in parts {
                     match part {
                         FormatPart::Literal(s) => {
                             if !s.is_empty() {
                                 self.pre_stmts.push(format!(
-                                    "u_string_append_cstr(&{}, \"{}\");",
-                                    acc,
-                                    escape_c_string(s)
+                                    "u_strbuf_append_bytes(&{}, \"{}\", {}u);",
+                                    sb,
+                                    escape_c_string(s),
+                                    s.len()
                                 ));
                             }
                         }
@@ -7452,10 +7886,12 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 .cloned()
                                 .unwrap_or(Type::I32);
                             let val = self.emit_expr(e);
-                            self.emit_format_expr_into_buf(&val, &ty, &acc, is_place_expr(e));
+                            self.emit_format_expr_into_buf(&val, &ty, &sb, is_place_expr(e));
                         }
                     }
                 }
+                self.pre_stmts
+                    .push(format!("u_string_t {} = u_strbuf_finish(&{});", acc, sb));
                 acc
             }
             ExprKind::SelfValue => "self".to_string(),
@@ -7753,10 +8189,12 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 }
                                 _ => false,
                             };
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             if matches!(arm.pattern, MatchPattern::Ident(_)) {
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -7839,6 +8277,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             ) {
                                 emitted_unconditional = true;
                             }
+                            self.pop_decl_scope();
                             if has_pat_cond {
                                 ind.truncate(ind.len() - 4);
                                 self.pre_stmts.push(format!("{}}}", ind));
@@ -7918,9 +8357,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 } else {
                                     self.pre_stmts.push("    {".to_string());
                                 }
+                                self.push_decl_scope();
                                 let mut arm_drops = Vec::new();
                                 let mut bind_lines = Vec::new();
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -7969,6 +8410,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                         }
                                     }
                                 }
+                                self.pop_decl_scope();
                                 if drop_owned_scr {
                                     self.pre_stmts
                                         .push(format!("        u_string_drop(&{});", mtmp));
@@ -8080,9 +8522,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 self.pre_stmts.push(format!("{}if ({}) {{", ind, cond));
                                 ind.push_str("    ");
                             }
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -8161,6 +8605,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             } else if is_catch_all {
                                 emitted_unconditional = true;
                             }
+                            self.pop_decl_scope();
                             if !is_catch_all {
                                 ind.truncate(ind.len() - 4);
                                 self.pre_stmts.push(format!("{}}}", ind));
@@ -8207,9 +8652,11 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                         } else {
                             self.pre_stmts.push(format!("    }} else if ({}) {{", cond));
                         }
+                        self.push_decl_scope();
                         let mut arm_drops = Vec::new();
                         let mut bind_lines = Vec::new();
                         self.emit_match_pattern_bindings(
+                            arm.id,
                             &arm.pattern,
                             &mtmp,
                             &scr_ty,
@@ -8254,6 +8701,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 }
                             }
                         }
+                        self.pop_decl_scope();
                         if is_catch_all {
                             self.pre_stmts.push("    }".to_string());
                         }
@@ -8334,6 +8782,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             self.pre_stmts.push(format!("{}if (!{}) {{", ind, matched));
                             ind.push_str("    ");
                         }
+                        self.push_decl_scope();
                         let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                         let mut arm_drops = Vec::new();
                         let mut has_tag_cond = false;
@@ -8345,6 +8794,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             MatchPattern::Ident(_) => {
                                 let mut bind_lines = Vec::new();
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -8365,6 +8815,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                 if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info)
                                 {
                                     if bname != "_" {
+                                        self.bind_var_decl(bname, arm.id);
                                         let cb = c_ident(bname);
                                         if is_ref {
                                             self.pre_stmts.push(format!(
@@ -8390,7 +8841,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                                     ind, cb
                                                 ));
                                                 if let Some(fields) =
-                                                    self.drop_plan.partial_moved_vars.get(bname)
+                                                    self.partial_moved_fields_for_decl(arm.id, bname)
                                                 {
                                                     for (field_key, _) in fields {
                                                         let flag =
@@ -8481,6 +8932,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                         ) {
                             emitted_unconditional = true;
                         }
+                        self.pop_decl_scope();
                         if has_tag_cond {
                             ind.truncate(ind.len() - 4);
                             self.pre_stmts.push(format!("{}}}", ind));
@@ -8512,6 +8964,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     .any(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)));
 
                 for arm in arms {
+                    self.push_decl_scope();
                     let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                     match &arm.pattern {
                         MatchPattern::Wildcard => {
@@ -8526,6 +8979,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -8545,6 +8999,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             self.pre_stmts.push(format!("        case {}: {{", tag));
                             if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info) {
                                 if bname != "_" {
+                                    self.bind_var_decl(bname, arm.id);
                                     let cb = c_ident(bname);
                                     if is_ref {
                                         self.pre_stmts.push(format!(
@@ -8568,7 +9023,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                                                 cb
                                             ));
                                             if let Some(fields) =
-                                                self.drop_plan.partial_moved_vars.get(bname)
+                                                self.partial_moved_fields_for_decl(arm.id, bname)
                                             {
                                                 for (field_key, _) in fields {
                                                     let flag =
@@ -8621,6 +9076,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                             }
                         }
                     }
+                    self.pop_decl_scope();
                     self.pre_stmts.push("        } break;".to_string());
                 }
                 if !has_wildcard {
@@ -8655,7 +9111,9 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 self.pre_stmts
                     .push(format!("if ({}) {{", strip_outer_parens(&cond_val)));
                 let saved_then = std::mem::take(&mut self.pre_stmts);
+                self.push_decl_scope();
                 let then_val = self.emit_expr(then_expr);
+                self.pop_decl_scope();
                 let inner_then = std::mem::replace(&mut self.pre_stmts, saved_then);
                 for line in inner_then {
                     self.pre_stmts.push(format!("    {}", line));
@@ -8667,7 +9125,9 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 }
                 self.pre_stmts.push("} else {".to_string());
                 let saved_else = std::mem::take(&mut self.pre_stmts);
+                self.push_decl_scope();
                 let else_val = self.emit_expr(else_expr);
+                self.pop_decl_scope();
                 let inner_else = std::mem::replace(&mut self.pre_stmts, saved_else);
                 for line in inner_else {
                     self.pre_stmts.push(format!("    {}", line));
@@ -8702,6 +9162,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 let saved_pre = std::mem::take(&mut self.pre_stmts);
                 self.indent = 1;
                 self.last_emitted_line = 0;
+                self.push_decl_scope();
                 for s in stmts {
                     self.emit_stmt(s);
                 }
@@ -8715,6 +9176,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(expr.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 let block_body = std::mem::replace(&mut self.out, saved_out);
                 self.indent = saved_indent;
                 self.pre_stmts = saved_pre;
@@ -9731,7 +10193,13 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
         }
     }
 
-    fn emit_let_tuple_pattern(&mut self, pats: &[TuplePattern], elem_tys: &[Type], src_expr: &str) {
+    fn emit_let_tuple_pattern(
+        &mut self,
+        pats: &[TuplePattern],
+        elem_tys: &[Type],
+        src_expr: &str,
+        decl_id: NodeId,
+    ) {
         for (i, (pat, elem_ty)) in pats.iter().zip(elem_tys.iter()).enumerate() {
             let field_expr = format!("{}.f{}", src_expr, i);
             match pat {
@@ -9742,6 +10210,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     }
                 }
                 TuplePattern::Ident { name, .. } => {
+                    self.bind_var_decl(name, decl_id);
                     let cname = c_ident(name);
                     if self.current_sm_frame_vars.contains(name) {
                         self.emit_line(&format!("__sm->{} = {};", cname, field_expr));
@@ -9765,7 +10234,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                         Type::Tuple(es) => es.clone(),
                         _ => vec![Type::I32; inner.len()],
                     };
-                    self.emit_let_tuple_pattern(inner, &inner_tys, &field_expr);
+                    self.emit_let_tuple_pattern(inner, &inner_tys, &field_expr, decl_id);
                 }
             }
         }
@@ -9808,6 +10277,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
 
     fn emit_match_pattern_bindings(
         &mut self,
+        arm_id: NodeId,
         pat: &MatchPattern,
         scrut_expr: &str,
         ty: &Type,
@@ -9819,13 +10289,14 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 if name == "_" {
                     return;
                 }
+                self.bind_var_decl(name, arm_id);
                 let cname = c_ident(name);
                 if self.type_info.type_needs_drop(ty) {
                     let clone_expr = self.emit_clone_from_ptr(&format!("&({})", scrut_expr), ty);
                     out.push(format!("{} = {};", self.param_to_c(&cname, ty), clone_expr));
                     out.push(format!("(void){};", cname));
                     out.push(format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
-                    if let Some(fields) = self.drop_plan.partial_moved_vars.get(name) {
+                    if let Some(fields) = self.partial_moved_fields_for_decl(arm_id, name) {
                         for (field_key, _) in fields {
                             let flag = format!("__drop_{}_{}", cname, field_key);
                             out.push(format!("bool {0} = true; (void){0};", flag));
@@ -9844,6 +10315,7 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                 };
                 for (i, (p, ety)) in pats.iter().zip(elem_tys.iter()).enumerate() {
                     self.emit_match_pattern_bindings(
+                        arm_id,
                         p,
                         &format!("{}.f{}", scrut_expr, i),
                         ety,
@@ -9879,69 +10351,47 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
     ) {
         match ty {
             Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
-                let piece = self.next_tmp("fp");
                 self.pre_stmts.push(format!(
-                    "u_string_t {} = u_int_to_string((int64_t)({}));",
-                    piece, expr_code
+                    "u_strbuf_append_i64(&{}, (int64_t)({}));",
+                    buf_var, expr_code
                 ));
-                self.pre_stmts
-                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
-                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
             }
             Type::U64 => {
-                let piece = self.next_tmp("fp");
                 self.pre_stmts.push(format!(
-                    "u_string_t {} = u_str_from_u64({});",
-                    piece, expr_code
+                    "u_strbuf_append_u64(&{}, {});",
+                    buf_var, expr_code
                 ));
-                self.pre_stmts
-                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
-                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
             }
             Type::U8 | Type::U16 | Type::U32 | Type::USize => {
-                let piece = self.next_tmp("fp");
                 self.pre_stmts.push(format!(
-                    "u_string_t {} = u_uint_to_string((uint64_t)({}));",
-                    piece, expr_code
+                    "u_strbuf_append_u64(&{}, (uint64_t)({}));",
+                    buf_var, expr_code
                 ));
-                self.pre_stmts
-                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
-                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
             }
             Type::Char => {
-                let piece = self.next_tmp("fp");
-                self.pre_stmts.push(format!(
-                    "u_string_t {} = u_str_from_char({});",
-                    piece, expr_code
-                ));
                 self.pre_stmts
-                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
-                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
+                    .push(format!("u_strbuf_append_char(&{}, {});", buf_var, expr_code));
             }
             Type::F32 | Type::F64 => {
-                let piece = self.next_tmp("fp");
                 self.pre_stmts.push(format!(
-                    "u_string_t {} = u_float_to_string((double)({}));",
-                    piece, expr_code
+                    "u_strbuf_append_f64(&{}, (double)({}));",
+                    buf_var, expr_code
                 ));
-                self.pre_stmts
-                    .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
-                self.pre_stmts.push(format!("u_string_drop(&{});", piece));
             }
             Type::Bool => {
                 self.pre_stmts.push(format!(
-                    "u_string_append_cstr(&{}, ({}) ? \"true\" : \"false\");",
+                    "u_strbuf_append_cstr(&{}, ({}) ? \"true\" : \"false\");",
                     buf_var, expr_code
                 ));
             }
             Type::Str => {
                 self.pre_stmts
-                    .push(format!("u_string_append_cstr(&{}, {});", buf_var, expr_code));
+                    .push(format!("u_strbuf_append_cstr(&{}, {});", buf_var, expr_code));
             }
             Type::OwnedStr => {
                 if is_place {
                     self.pre_stmts.push(format!(
-                        "u_string_append_str(&{}, &({}));",
+                        "u_strbuf_append_str(&{}, &({}));",
                         buf_var, expr_code
                     ));
                 } else {
@@ -9949,13 +10399,13 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     self.pre_stmts
                         .push(format!("u_string_t {} = {};", piece, expr_code));
                     self.pre_stmts
-                        .push(format!("u_string_append_str(&{}, &{});", buf_var, piece));
+                        .push(format!("u_strbuf_append_str(&{}, &{});", buf_var, piece));
                     self.pre_stmts.push(format!("u_string_drop(&{});", piece));
                 }
             }
             Type::Ref { inner, .. } if **inner == Type::OwnedStr => {
                 self.pre_stmts
-                    .push(format!("u_string_append_str(&{}, {});", buf_var, expr_code));
+                    .push(format!("u_strbuf_append_str(&{}, {});", buf_var, expr_code));
             }
             Type::Tuple(elems) => {
                 let (base, drop_tmp) = if is_place {
@@ -9972,21 +10422,21 @@ static inline U_MAYBE_UNUSED bool u_fs_write_bytes_raw(const u_string_t* path, c
                     (tmp, dt)
                 };
                 self.pre_stmts
-                    .push(format!("u_string_append_cstr(&{}, \"(\");", buf_var));
+                    .push(format!("u_strbuf_append_bytes(&{}, \"(\", 1u);", buf_var));
                 for (i, elem_ty) in elems.iter().enumerate() {
                     if i > 0 {
                         self.pre_stmts
-                            .push(format!("u_string_append_cstr(&{}, \", \");", buf_var));
+                            .push(format!("u_strbuf_append_bytes(&{}, \", \", 2u);", buf_var));
                     }
                     let field_expr = format!("({}).f{}", base, i);
                     self.emit_format_expr_into_buf(&field_expr, elem_ty, buf_var, true);
                 }
                 if elems.len() == 1 {
                     self.pre_stmts
-                        .push(format!("u_string_append_cstr(&{}, \",\");", buf_var));
+                        .push(format!("u_strbuf_append_bytes(&{}, \",\", 1u);", buf_var));
                 }
                 self.pre_stmts
-                    .push(format!("u_string_append_cstr(&{}, \")\");", buf_var));
+                    .push(format!("u_strbuf_append_bytes(&{}, \")\", 1u);", buf_var));
                 if let Some(tmp) = drop_tmp {
                     let dcall = self.emit_drop_call(&format!("&{}", tmp), ty);
                     self.pre_stmts.push(dcall);
@@ -12313,7 +12763,7 @@ mod tests {
         assert!(c_code.contains("static U_MAYBE_UNUSED const uint64_t MAX_TAG = UINT64_C(42);"));
         assert!(c_code.contains("uint64_t a = UINT64_C(10);"));
         assert!(c_code.contains("u_print_u64(d)"));
-        assert!(c_code.contains("u_str_from_u64(b)"));
+        assert!(c_code.contains("u_strbuf_append_u64(&") && c_code.contains(", b);"));
         assert!(c_code.contains("u_hash_u64"));
         assert!(c_code.contains("u_eq_u64"));
         assert!(c_code.contains("u_hm_u64_i32"));
@@ -12457,7 +12907,7 @@ mod tests {
             expr_fn
         );
         assert!(expr_fn.contains("bool __u_matched_"));
-        assert!(expr_fn.contains("u_string_from(\"\")")); // f-string pre_stmt emitted inside guard
+        assert!(expr_fn.contains("u_strbuf_init(&")); // f-string pre_stmt emitted inside guard
 
         let lit_fn = c_code
             .split("u_fn_lit_guard(")
@@ -12862,5 +13312,352 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
         assert_eq!(stdout, "410\n0\n1275\n10\n");
+    }
+
+    #[test]
+    fn test_codegen_perf_optimizations_emitted() {
+        let src = r#"
+            fn main() {
+                var v = vec_new<i32>();
+                v.push(1);
+                let _c = v.clone();
+                var m = hashmap_new<String, i32>();
+                m.insert(string_from("a"), 1);
+                let _mc = m.clone();
+                let _ks = m.keys();
+                let s = f"v={v[0]}, b={true}, ch={'x'}, p={3.5}";
+                print(s);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        assert!(c_code.contains("& (m->cap - 1"));
+        assert!(c_code.contains("& (new_cap - 1"));
+        assert!(c_code.contains("size_t tombs;"));
+        assert!(c_code.contains("m->tombs++;"));
+        assert!(c_code.contains("m->tombs--;"));
+        assert!(c_code.contains("m->tombs = 0;"));
+        assert!(c_code.contains("(m->len + m->tombs + 1) * 10 >= m->cap * 7"));
+        assert!(c_code.contains("u_realloc("));
+        assert!(c_code.contains("u__vec_oob_panic"));
+        assert!(c_code.contains("u_strbuf_t"));
+        assert!(c_code.contains("u_strbuf_init(&"));
+        assert!(c_code.contains("u_strbuf_finish(&"));
+        assert!(c_code.contains("u_string_from_len("));
+        assert!(!c_code.contains("u_vec_push_i32(&dst,"));
+        assert!(!c_code.contains("% m->cap"));
+        assert!(!c_code.contains("% new_cap"));
+
+        let parse_i64_fn = c_code
+            .split("u_str_parse_i64(")
+            .nth(1)
+            .unwrap()
+            .split("\nstatic inline")
+            .next()
+            .unwrap();
+        assert!(!parse_i64_fn.contains("u_str_trim("));
+        let parse_f64_fn = c_code
+            .split("u_str_parse_f64(")
+            .nth(1)
+            .unwrap()
+            .split("\nstatic inline")
+            .next()
+            .unwrap();
+        assert!(!parse_f64_fn.contains("u_str_trim("));
+    }
+
+    #[test]
+    fn test_codegen_perf_optimizations_c99_runtime_no_leaks() {
+        let cc = ["gcc", "clang", "cc"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        });
+        let Some(cc) = cc else {
+            return;
+        };
+
+        let src = r#"
+            fn main() {
+                var v = vec_new<i32>();
+                var i: i32 = 0;
+                while i < 40 {
+                    v.push(i);
+                    i = i + 1;
+                }
+                let vc = v.clone();
+                print(vc[39]);
+
+                var vs = vec_new<String>();
+                vs.push(string_from("alpha"));
+                vs.push(string_from("beta"));
+                let vsc = vs.clone();
+                print(string_len(&vsc[1]));
+
+                var m = hashmap_new<String, i32>();
+                var j: i32 = 0;
+                while j < 50 {
+                    let k = f"k_{j}";
+                    m.insert(k, j);
+                    let rk = f"k_{j}";
+                    let _ = m.remove(&rk);
+                    j = j + 1;
+                }
+                m.insert(string_from("keep1"), 11);
+                m.insert(string_from("keep2"), 22);
+                let mc = m.clone();
+                let k1 = string_from("keep1");
+                let k2 = string_from("keep2");
+                print(mc.get_or(&k1, -1) + mc.get_or(&k2, -1));
+                let ks = mc.keys();
+                print(ks.len());
+                let es = mc.entries();
+                print(es.len());
+
+                let empty = f"";
+                print(string_len(&empty));
+                let short = f"{v[10]}-{true}-{'Z'}-{2.5}";
+                print(short);
+                let long_s = f"012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789{short}-tail-{42}";
+                print(string_len(&long_s));
+                let inner = f"inner:{vc[5]}";
+                let nested = f"<{inner}>";
+                print(nested);
+
+                let pi_in = string_from("  -42\t\n");
+                print(str_parse_i64(&pi_in));
+                let pf_in = string_from("  3.5  ");
+                print(str_parse_f64(&pf_in));
+                let bad_in = string_from("12abc");
+                print(str_parse_i64(&bad_in));
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "u_codegen_perf_opts_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let c_path = tmp_dir.join("prog.c");
+        let bin_path = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+        std::fs::write(&c_path, &c_code).unwrap();
+
+        let cc_out = std::process::Command::new(cc)
+            .args([
+                "-std=c99",
+                "-O3",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DU_CHECK_LEAKS",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("failed to invoke C compiler");
+        if !cc_out.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            panic!(
+                "C compiler failed under -std=c99 -O3 -Wall -Wextra -Werror!\n--- STDERR ---\n{}\n--- C ---\n{}",
+                String::from_utf8_lossy(&cc_out.stderr),
+                c_code
+            );
+        }
+
+        let run_out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("failed to run test binary");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "binary exited with {:?}\nstderr: {}",
+            run_out.status.code(),
+            stderr
+        );
+        assert!(
+            !stderr.contains("U_LEAK_DETECTED"),
+            "heap leak detected:\n{}",
+            stderr
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout, "39\n4\n33\n2\n2\n0\n10-true-Z-2.5\n141\n<inner:5>\n-42\n3.5\n0\n");
+    }
+
+    #[test]
+    fn test_partial_move_tuple_and_scoped_var_names_c99_no_leaks() {
+        let src = r#"
+            struct Token {
+                lexeme: String,
+                line: i32,
+            }
+
+            struct NextTok {
+                ok: bool,
+                tok: Token,
+            }
+
+            struct OtherRes {
+                label: String,
+                count: i32,
+            }
+
+            fn make_tok_pair() -> (bool, Token) {
+                return (true, Token { lexeme: string_from("ident"), line: 1 });
+            }
+
+            fn make_next_tok() -> NextTok {
+                return NextTok { ok: true, tok: Token { lexeme: string_from("kw"), line: 2 } };
+            }
+
+            fn make_other_res() -> OtherRes {
+                return OtherRes { label: string_from("ok"), count: 7 };
+            }
+
+            fn move_from_tuple() -> String {
+                let res = make_tok_pair();
+                let tok = res.1;
+                if true {
+                    let res = make_other_res();
+                    print(res.count);
+                }
+                return tok.lexeme;
+            }
+
+            fn move_from_struct() -> String {
+                let res = make_next_tok();
+                let t = res.tok;
+                return t.lexeme;
+            }
+
+            fn unrelated_res_user() -> i32 {
+                let res = make_other_res();
+                return res.count;
+            }
+
+            fn main() {
+                let a = move_from_tuple();
+                let b = move_from_struct();
+                let c = unrelated_res_user();
+                print(a);
+                print(b);
+                print(c);
+            }
+        "#;
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let prog = Parser::new(tokens).parse().unwrap();
+        let tinfo = TypeChecker::new().check(&prog).unwrap();
+        let plan = OwnershipChecker::new(&tinfo).check(&prog).unwrap();
+        let c_code = CGenerator::new(&tinfo, &plan).generate(&prog);
+
+        // Tuple partial-move drop must use C tuple member `.f1`, never `.1` or `._1`.
+        assert!(
+            c_code.contains("&res.f1"),
+            "expected tuple partial-move drop on &res.f1:\n{}",
+            c_code
+        );
+        assert!(!c_code.contains("&res.1"));
+        assert!(!c_code.contains("&res._1"));
+
+        // `unrelated_res_user` must not inherit `__drop_res_1` or `__drop_res_tok` from other fns.
+        let unrelated_fn = c_code
+            .split("u_fn_unrelated_res_user(")
+            .nth(1)
+            .expect("missing u_fn_unrelated_res_user")
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        assert!(
+            !unrelated_fn.contains("__drop_res_1"),
+            "leaked __drop_res_1 into unrelated_res_user:\n{}",
+            unrelated_fn
+        );
+        assert!(
+            !unrelated_fn.contains("__drop_res_tok"),
+            "leaked __drop_res_tok into unrelated_res_user:\n{}",
+            unrelated_fn
+        );
+
+        let cc = ["gcc", "clang", "cc"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        });
+        let Some(cc) = cc else {
+            return;
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "u_partial_move_scoped_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let c_path = tmp_dir.join("prog.c");
+        let bin_path = tmp_dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+        std::fs::write(&c_path, &c_code).unwrap();
+
+        let cc_out = std::process::Command::new(cc)
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DU_CHECK_LEAKS",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("failed to invoke C compiler");
+        if !cc_out.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            panic!(
+                "C compiler failed under -std=c99 -O2 -Wall -Wextra -Werror!\n--- STDERR ---\n{}\n--- C ---\n{}",
+                String::from_utf8_lossy(&cc_out.stderr),
+                c_code
+            );
+        }
+
+        let run_out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("failed to run test binary");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "binary exited with {:?}\nstderr: {}",
+            run_out.status.code(),
+            stderr
+        );
+        assert!(
+            !stderr.contains("U_LEAK_DETECTED"),
+            "heap leak detected:\n{}",
+            stderr
+        );
+        let stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+        assert_eq!(stdout, "7\nident\nkw\n7\n");
     }
 }

@@ -1,0 +1,12 @@
+fn consume(s: String) {
+    print(s);
+}
+
+fn main() {
+    let s = string_from("outer");
+    var i: i32 = 0;
+    while i < 2 {
+        consume(s); // Error E0402: use of possibly-moved value 's'
+        i = i + 1;
+    }
+}

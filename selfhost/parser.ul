@@ -1,0 +1,4178 @@
+// selfhost/parser.ul — GC-free Arena-based recursive-descent parser for U-Lang.
+//
+// Design:
+// - Consumes tokens produced by `selfhost/lexer.ul` (`lex_all`).
+// - Allocates all AST nodes into `selfhost/ast.ul`'s flat `AstArena`.
+// - Matches Stage 0 (`compiler/src/parser.rs`) operator precedence, grammar rules,
+//   and diagnostic codes (`E0101`..`E0109`).
+// - Performs deterministic panic-mode error recovery without infinite loops.
+// - Library module (no `fn main()`).
+
+import "./lexer.ul";
+import "./ast.ul";
+
+/// A deterministic parser error with diagnostic code, message, and AST span.
+pub type ParseError {
+    code: String,
+    message: String,
+    span: AstSpan,
+}
+
+/// Output of `parse_source` / `parse_tokens`.
+pub type ParseResult {
+    arena: AstArena,
+    root_decls: Vec<usize>,
+    errors: Vec<ParseError>,
+}
+
+/// Temporary attribute metadata parsed from `#[...]` sequences before a declaration.
+type ParsedAttrs {
+    cfg_active: bool,
+    is_export: bool,
+    export_name: String,
+    has_export_name: bool,
+    is_no_mangle: bool,
+    is_repr_c: bool,
+    is_test: bool,
+    is_ignore: bool,
+    has_fn_attr: bool,
+    fn_attr_span: AstSpan,
+    has_fn_attr_span: bool,
+    repr_attr_span: AstSpan,
+    has_repr_attr_span: bool,
+}
+
+/// Return value of speculative generic suffix parsing (`<T, ...>` followed by `(`, `::`, or `{`).
+type GenericSuffixResult {
+    ok: bool,
+    follow: i32,
+    type_args: Vec<usize>,
+}
+
+/// Return value of parameter list parsing, including any tuple-param prologue statements.
+type ParamListResult {
+    params: RangeSlice,
+    prologue: Vec<usize>,
+}
+
+/// Mutable parser state. Token slice is passed by shared reference so format-string
+/// interpolations can recurse directly into the same `AstArena` with zero copying.
+pub type Parser {
+    pos: i64,
+    pending_gt: bool,
+    allow_struct_literal: bool,
+    suppress_errors: bool,
+    spec_failed: bool,
+    target_os: String,
+    target_arch: String,
+    target_pointer_width: String,
+    target_env: String,
+    arena: AstArena,
+    errors: Vec<ParseError>,
+}
+
+const FOLLOW_NONE: i32 = 0;
+const FOLLOW_CALL: i32 = 1;
+const FOLLOW_ENUM_INIT: i32 = 2;
+const FOLLOW_STRUCT_INIT: i32 = 3;
+
+#[cfg(target_os = "windows")]
+fn default_target_os() -> str {
+    return "windows";
+}
+
+#[cfg(target_os = "linux")]
+fn default_target_os() -> str {
+    return "linux";
+}
+
+#[cfg(target_os = "macos")]
+fn default_target_os() -> str {
+    return "macos";
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn default_target_os() -> str {
+    return "unix";
+}
+
+#[cfg(target_arch = "aarch64")]
+fn default_target_arch() -> str {
+    return "aarch64";
+}
+
+#[cfg(target_arch = "riscv64")]
+fn default_target_arch() -> str {
+    return "riscv64";
+}
+
+#[cfg(target_arch = "riscv32")]
+fn default_target_arch() -> str {
+    return "riscv32";
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_target_arch() -> str {
+    return "wasm32";
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "wasm32")))]
+fn default_target_arch() -> str {
+    return "x86_64";
+}
+
+#[cfg(target_pointer_width = "32")]
+fn default_target_pointer_width() -> str {
+    return "32";
+}
+
+#[cfg(target_pointer_width = "16")]
+fn default_target_pointer_width() -> str {
+    return "16";
+}
+
+#[cfg(not(any(target_pointer_width = "32", target_pointer_width = "16")))]
+fn default_target_pointer_width() -> str {
+    return "64";
+}
+
+fn infer_target_pointer_width(target_arch: &String) -> String {
+    if name_eq(target_arch, "x86")
+    || name_eq(target_arch, "riscv32")
+    || name_eq(target_arch, "wasm32")
+    {
+        return string_from("32");
+    }
+    if name_eq(target_arch, "avr") || name_eq(target_arch, "msp430") {
+        return string_from("16");
+    }
+    return string_from("64");
+}
+
+fn infer_target_env(target_os: &String) -> String {
+    if name_eq(target_os, "windows") {
+        return string_from("windows");
+    }
+    if name_eq(target_os, "linux") {
+        return string_from("linux");
+    }
+    if name_eq(target_os, "macos") {
+        return string_from("macos");
+    }
+    return string_from("");
+}
+
+/// Creates a new `Parser` initialized with explicit `#[cfg]` target metadata.
+pub fn parser_new_for_target(
+target_os: &String,
+target_arch: &String,
+target_pointer_width: &String,
+target_env: &String,
+) -> Parser {
+    return Parser {
+        pos: 0,
+        pending_gt: false,
+        allow_struct_literal: true,
+        suppress_errors: false,
+        spec_failed: false,
+        target_os: target_os.clone(),
+        target_arch: target_arch.clone(),
+        target_pointer_width: target_pointer_width.clone(),
+        target_env: target_env.clone(),
+        arena: ast_arena_new(),
+        errors: vec_new<ParseError>(),
+    };
+}
+
+/// Creates a new `Parser` initialized at token index 0 with an empty `AstArena`
+/// and host `#[cfg]` defaults.
+pub fn parser_new() -> Parser {
+    let os = string_from(default_target_os());
+    let arch = string_from(default_target_arch());
+    let ptr_w = string_from(default_target_pointer_width());
+    let env = infer_target_env(&os);
+    return parser_new_for_target(&os, &arch, &ptr_w, &env);
+}
+
+/// Converts a lexer `TokSpan` (`i64` fields) into an AST `AstSpan` (`usize` fields).
+fn span_from_tok(s: &TokSpan) -> AstSpan {
+    var st = s.start;
+    if st < 0 {
+        st = 0;
+    }
+    var en = s.end;
+    if en < 0 {
+        en = 0;
+    }
+    var ln = s.line;
+    if ln < 0 {
+        ln = 0;
+    }
+    var cl = s.col;
+    if cl < 0 {
+        cl = 0;
+    }
+    return ast_span_new(st as usize, en as usize, ln as usize, cl as usize);
+}
+
+/// Returns an empty `ParsedAttrs`.
+fn attrs_none() -> ParsedAttrs {
+    return ParsedAttrs {
+        cfg_active: true,
+        is_export: false,
+        export_name: string_from(""),
+        has_export_name: false,
+        is_no_mangle: false,
+        is_repr_c: false,
+        is_test: false,
+        is_ignore: false,
+        has_fn_attr: false,
+        fn_attr_span: ast_span_empty(),
+        has_fn_attr_span: false,
+        repr_attr_span: ast_span_empty(),
+        has_repr_attr_span: false,
+    };
+}
+
+/// Returns a numeric discriminant for a `TokKind` for fast O(1) comparison.
+fn tok_disc(k: &TokKind) -> i32 {
+    match k {
+        TokKind::Fn => { return 1; }
+        TokKind::Let => { return 2; }
+        TokKind::Var => { return 3; }
+        TokKind::Mut => { return 4; }
+        TokKind::If => { return 5; }
+        TokKind::Else => { return 6; }
+        TokKind::While => { return 7; }
+        TokKind::Loop => { return 8; }
+        TokKind::For => { return 9; }
+        TokKind::In => { return 10; }
+        TokKind::Return => { return 11; }
+        TokKind::Break => { return 12; }
+        TokKind::Continue => { return 13; }
+        TokKind::True => { return 14; }
+        TokKind::False => { return 15; }
+        TokKind::Null => { return 16; }
+        TokKind::Type => { return 17; }
+        TokKind::Struct => { return 18; }
+        TokKind::Enum => { return 19; }
+        TokKind::Match => { return 20; }
+        TokKind::Trait => { return 21; }
+        TokKind::Impl => { return 22; }
+        TokKind::Actor => { return 23; }
+        TokKind::Spawn => { return 24; }
+        TokKind::Async => { return 25; }
+        TokKind::Await => { return 26; }
+        TokKind::Extern => { return 27; }
+        TokKind::Unsafe => { return 28; }
+        TokKind::Ui => { return 29; }
+        TokKind::Import => { return 30; }
+        TokKind::Pub => { return 31; }
+        TokKind::Const => { return 32; }
+        TokKind::As => { return 33; }
+        TokKind::SelfValue => { return 34; }
+        TokKind::Ident(_) => { return 40; }
+        TokKind::Int(_) => { return 41; }
+        TokKind::Float(_) => { return 42; }
+        TokKind::Char(_) => { return 43; }
+        TokKind::Str(_) => { return 44; }
+        TokKind::FStr(_) => { return 45; }
+        TokKind::Plus => { return 50; }
+        TokKind::PlusEq => { return 51; }
+        TokKind::Minus => { return 52; }
+        TokKind::MinusEq => { return 53; }
+        TokKind::Star => { return 54; }
+        TokKind::StarEq => { return 55; }
+        TokKind::Slash => { return 56; }
+        TokKind::SlashEq => { return 57; }
+        TokKind::Percent => { return 58; }
+        TokKind::PercentEq => { return 59; }
+        TokKind::Eq => { return 60; }
+        TokKind::EqEq => { return 61; }
+        TokKind::Bang => { return 62; }
+        TokKind::BangEq => { return 63; }
+        TokKind::Lt => { return 64; }
+        TokKind::LtEq => { return 65; }
+        TokKind::Gt => { return 66; }
+        TokKind::GtEq => { return 67; }
+        TokKind::Amp => { return 68; }
+        TokKind::AmpAmp => { return 69; }
+        TokKind::Pipe => { return 70; }
+        TokKind::PipePipe => { return 71; }
+        TokKind::Caret => { return 72; }
+        TokKind::Tilde => { return 73; }
+        TokKind::Shl => { return 74; }
+        TokKind::Shr => { return 75; }
+        TokKind::Arrow => { return 76; }
+        TokKind::FatArrow => { return 77; }
+        TokKind::ColonColon => { return 78; }
+        TokKind::LParen => { return 80; }
+        TokKind::RParen => { return 81; }
+        TokKind::LBrace => { return 82; }
+        TokKind::RBrace => { return 83; }
+        TokKind::LBracket => { return 84; }
+        TokKind::RBracket => { return 85; }
+        TokKind::Comma => { return 86; }
+        TokKind::Colon => { return 87; }
+        TokKind::Semicolon => { return 88; }
+        TokKind::Dot => { return 89; }
+        TokKind::DotDot => { return 90; }
+        TokKind::Ellipsis => { return 91; }
+        TokKind::Question => { return 92; }
+        TokKind::Hash => { return 93; }
+        TokKind::Dollar => { return 94; }
+        TokKind::Eof => { return 99; }
+    }
+}
+
+// Token discriminant constants matching `tok_disc`.
+const TK_FN: i32 = 1;
+const TK_LET: i32 = 2;
+const TK_VAR: i32 = 3;
+const TK_MUT: i32 = 4;
+const TK_IF: i32 = 5;
+const TK_ELSE: i32 = 6;
+const TK_WHILE: i32 = 7;
+const TK_LOOP: i32 = 8;
+const TK_FOR: i32 = 9;
+const TK_IN: i32 = 10;
+const TK_RETURN: i32 = 11;
+const TK_BREAK: i32 = 12;
+const TK_CONTINUE: i32 = 13;
+const TK_TRUE: i32 = 14;
+const TK_FALSE: i32 = 15;
+const TK_NULL: i32 = 16;
+const TK_TYPE: i32 = 17;
+const TK_STRUCT: i32 = 18;
+const TK_ENUM: i32 = 19;
+const TK_MATCH: i32 = 20;
+const TK_TRAIT: i32 = 21;
+const TK_IMPL: i32 = 22;
+const TK_ACTOR: i32 = 23;
+const TK_SPAWN: i32 = 24;
+const TK_ASYNC: i32 = 25;
+const TK_AWAIT: i32 = 26;
+const TK_EXTERN: i32 = 27;
+const TK_UNSAFE: i32 = 28;
+const TK_UI: i32 = 29;
+const TK_IMPORT: i32 = 30;
+const TK_PUB: i32 = 31;
+const TK_CONST: i32 = 32;
+const TK_AS: i32 = 33;
+const TK_SELF: i32 = 34;
+const TK_IDENT: i32 = 40;
+const TK_INT: i32 = 41;
+const TK_FLOAT: i32 = 42;
+const TK_CHAR: i32 = 43;
+const TK_STR: i32 = 44;
+const TK_FSTR: i32 = 45;
+const TK_PLUS: i32 = 50;
+const TK_PLUS_EQ: i32 = 51;
+const TK_MINUS: i32 = 52;
+const TK_MINUS_EQ: i32 = 53;
+const TK_STAR: i32 = 54;
+const TK_STAR_EQ: i32 = 55;
+const TK_SLASH: i32 = 56;
+const TK_SLASH_EQ: i32 = 57;
+const TK_PERCENT: i32 = 58;
+const TK_PERCENT_EQ: i32 = 59;
+const TK_EQ: i32 = 60;
+const TK_EQ_EQ: i32 = 61;
+const TK_BANG: i32 = 62;
+const TK_BANG_EQ: i32 = 63;
+const TK_LT: i32 = 64;
+const TK_LT_EQ: i32 = 65;
+const TK_GT: i32 = 66;
+const TK_GT_EQ: i32 = 67;
+const TK_AMP: i32 = 68;
+const TK_AMP_AMP: i32 = 69;
+const TK_PIPE: i32 = 70;
+const TK_PIPE_PIPE: i32 = 71;
+const TK_CARET: i32 = 72;
+const TK_TILDE: i32 = 73;
+const TK_SHL: i32 = 74;
+const TK_SHR: i32 = 75;
+const TK_ARROW: i32 = 76;
+const TK_FAT_ARROW: i32 = 77;
+const TK_COLON_COLON: i32 = 78;
+const TK_LPAREN: i32 = 80;
+const TK_RPAREN: i32 = 81;
+const TK_LBRACE: i32 = 82;
+const TK_RBRACE: i32 = 83;
+const TK_LBRACKET: i32 = 84;
+const TK_RBRACKET: i32 = 85;
+const TK_COMMA: i32 = 86;
+const TK_COLON: i32 = 87;
+const TK_SEMI: i32 = 88;
+const TK_DOT: i32 = 89;
+const TK_DOT_DOT: i32 = 90;
+const TK_ELLIPSIS: i32 = 91;
+const TK_QUESTION: i32 = 92;
+const TK_HASH: i32 = 93;
+const TK_EOF: i32 = 99;
+
+/// Returns `true` if `s` consists solely of ASCII whitespace characters.
+fn is_all_ws(s: &String) -> bool {
+    let n = string_len(s);
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b != 32 && b != 9 && b != 13 && b != 10 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Returns `true` if `d` is a token that begins a top-level declaration.
+fn is_decl_start(d: i32) -> bool {
+    return d == TK_PUB
+    || d == TK_FN
+    || d == TK_ASYNC
+    || d == TK_TYPE
+    || d == TK_STRUCT
+    || d == TK_ENUM
+    || d == TK_TRAIT
+    || d == TK_IMPL
+    || d == TK_ACTOR
+    || d == TK_EXTERN
+    || d == TK_IMPORT
+    || d == TK_CONST
+    || d == TK_HASH
+    || d == TK_UI;
+}
+
+/// Returns `true` if `d` is a token that can cleanly begin a statement after recovery.
+fn is_stmt_sync_start(d: i32) -> bool {
+    return d == TK_LET
+    || d == TK_VAR
+    || d == TK_IF
+    || d == TK_MATCH
+    || d == TK_WHILE
+    || d == TK_LOOP
+    || d == TK_FOR
+    || d == TK_RETURN
+    || d == TK_BREAK
+    || d == TK_CONTINUE
+    || d == TK_UNSAFE;
+}
+
+/// Returns `true` if `name` equals the literal `lit`.
+fn name_eq(name: &String, lit: str) -> bool {
+    let tmp = string_from(lit);
+    return string_eq(name, &tmp);
+}
+
+/// Formats a `RangeSlice` of child AST nodes into a `Vec<usize>` clone in `arena`
+/// when cloning lvalue expressions for compound assignments (`+=`, `-=`, etc.).
+fn copy_binop(op: &BinOp) -> BinOp {
+    match op {
+        BinOp::Add => { return BinOp::Add; }
+        BinOp::Sub => { return BinOp::Sub; }
+        BinOp::Mul => { return BinOp::Mul; }
+        BinOp::Div => { return BinOp::Div; }
+        BinOp::Mod => { return BinOp::Mod; }
+        BinOp::BitAnd => { return BinOp::BitAnd; }
+        BinOp::BitOr => { return BinOp::BitOr; }
+        BinOp::BitXor => { return BinOp::BitXor; }
+        BinOp::Shl => { return BinOp::Shl; }
+        BinOp::Shr => { return BinOp::Shr; }
+        BinOp::Eq => { return BinOp::Eq; }
+        BinOp::Ne => { return BinOp::Ne; }
+        BinOp::Lt => { return BinOp::Lt; }
+        BinOp::Le => { return BinOp::Le; }
+        BinOp::Gt => { return BinOp::Gt; }
+        BinOp::Ge => { return BinOp::Ge; }
+        BinOp::And => { return BinOp::And; }
+        BinOp::Or => { return BinOp::Or; }
+    }
+}
+
+fn copy_unop(op: &UnOp) -> UnOp {
+    match op {
+        UnOp::Neg => { return UnOp::Neg; }
+        UnOp::Not => { return UnOp::Not; }
+        UnOp::BitNot => { return UnOp::BitNot; }
+        UnOp::Deref => { return UnOp::Deref; }
+    }
+}
+
+fn copy_literal(lit: &Literal) -> Literal {
+    match lit {
+        Literal::Int(v) => { return Literal::Int(*v); }
+        Literal::Float(v) => { return Literal::Float(*v); }
+        Literal::Bool(b) => { return Literal::Bool(*b); }
+        Literal::Char(c) => { return Literal::Char(*c); }
+        Literal::Str(s) => { return Literal::Str(s.clone()); }
+        Literal::Null => { return Literal::Null; }
+    }
+}
+
+/// Concatenates a `Vec<String>` using pairwise merging (used for `parser_dump`).
+fn join_strings(chunks: Vec<String>) -> String {
+    var cur = chunks;
+    if cur.len() == 0 {
+        return string_from("");
+    }
+    while cur.len() > 1 {
+        var next = vec_new<String>();
+        let n = cur.len();
+        var i: i64 = 0;
+        while i < n {
+            if i + 1 < n {
+                next.push(string_concat(&cur[i], &cur[i + 1]));
+                i = i + 2;
+            } else {
+                next.push(cur[i].clone());
+                i = i + 1;
+            }
+        }
+        cur = next;
+    }
+    return cur[0].clone();
+}
+
+impl Parser {
+    // ── Token Stream Primitives ──────────────────────────────────────────────
+
+    fn peek_nth_disc(&self, tokens: &Vec<Token>, offset: i64) -> i32 {
+        let idx = self.pos + offset;
+        if idx < 0 || idx >= tokens.len() {
+            return TK_EOF;
+        }
+        return tok_disc(&tokens[idx].kind);
+    }
+
+    fn peek_disc(&self, tokens: &Vec<Token>) -> i32 {
+        if self.pending_gt {
+            return TK_GT;
+        }
+        if self.pos >= tokens.len() {
+            return TK_EOF;
+        }
+        return tok_disc(&tokens[self.pos].kind);
+    }
+
+    fn prev_span(&self, tokens: &Vec<Token>) -> AstSpan {
+        if tokens.len() == 0 {
+            return ast_span_empty();
+        }
+        var idx = self.pos - 1;
+        if idx < 0 {
+            idx = 0;
+        }
+        if idx >= tokens.len() {
+            idx = tokens.len() - 1;
+        }
+        return span_from_tok(&tokens[idx].span);
+    }
+
+    fn cur_span(&self, tokens: &Vec<Token>) -> AstSpan {
+        if tokens.len() == 0 {
+            return ast_span_empty();
+        }
+        var idx = self.pos;
+        if idx < 0 {
+            idx = 0;
+        }
+        if idx >= tokens.len() {
+            idx = tokens.len() - 1;
+        }
+        return span_from_tok(&tokens[idx].span);
+    }
+
+    fn is_at_end(&self, tokens: &Vec<Token>) -> bool {
+        if self.pending_gt {
+            return false;
+        }
+        if self.pos >= tokens.len() {
+            return true;
+        }
+        return tok_disc(&tokens[self.pos].kind) == TK_EOF;
+    }
+
+    fn advance(&mut self, tokens: &Vec<Token>) -> AstSpan {
+        if self.pending_gt {
+            self.pending_gt = false;
+            return self.prev_span(tokens);
+        }
+        let sp = self.cur_span(tokens);
+        if !self.is_at_end(tokens) {
+            self.pos = self.pos + 1;
+        }
+        return sp;
+    }
+
+    fn check(&self, tokens: &Vec<Token>, expected: i32) -> bool {
+        return self.peek_disc(tokens) == expected;
+    }
+
+    fn match_tok(&mut self, tokens: &Vec<Token>, expected: i32) -> bool {
+        if self.pending_gt {
+            if expected == TK_GT {
+                self.pending_gt = false;
+                return true;
+            }
+            return false;
+        }
+        if self.check(tokens, expected) {
+            self.advance(tokens);
+            return true;
+        }
+        return false;
+    }
+
+    fn push_error(&mut self, code: str, message: String, span: AstSpan) {
+        if self.suppress_errors {
+            self.spec_failed = true;
+            return;
+        }
+        self.errors.push(ParseError {
+            code: string_from(code),
+            message: message,
+            span: span,
+        });
+    }
+
+    fn cur_kind_name(&self, tokens: &Vec<Token>) -> String {
+        if self.pending_gt {
+            return string_from("Gt");
+        }
+        if tokens.len() == 0 || self.pos >= tokens.len() {
+            return string_from("Eof");
+        }
+        return tok_kind_name(&tokens[self.pos].kind);
+    }
+
+    fn expect(&mut self, tokens: &Vec<Token>, expected: i32, msg: str) -> bool {
+        if self.pending_gt {
+            if expected == TK_GT {
+                self.pending_gt = false;
+                return true;
+            }
+            let sp = self.prev_span(tokens);
+            self.push_error("E0101", f"{msg}, got Gt", sp);
+            return false;
+        }
+        if self.check(tokens, expected) {
+            self.advance(tokens);
+            return true;
+        }
+        let got = self.cur_kind_name(tokens);
+        let sp = self.cur_span(tokens);
+        self.push_error("E0101", f"{msg}, got {got}", sp);
+        return false;
+    }
+
+    fn check_generic_gt(&self, tokens: &Vec<Token>) -> bool {
+        if self.pending_gt {
+            return true;
+        }
+        let d = self.peek_disc(tokens);
+        return d == TK_GT || d == TK_SHR;
+    }
+
+    fn match_generic_gt(&mut self, tokens: &Vec<Token>) -> bool {
+        if self.pending_gt {
+            self.pending_gt = false;
+            return true;
+        }
+        let d = self.peek_disc(tokens);
+        if d == TK_GT {
+            self.advance(tokens);
+            return true;
+        }
+        if d == TK_SHR {
+            self.advance(tokens);
+            self.pending_gt = true;
+            return true;
+        }
+        return false;
+    }
+
+    fn expect_generic_gt(&mut self, tokens: &Vec<Token>, msg: str) -> bool {
+        if self.match_generic_gt(tokens) {
+            return true;
+        }
+        let got = self.cur_kind_name(tokens);
+        let sp = self.cur_span(tokens);
+        self.push_error("E0101", f"{msg}, got {got}", sp);
+        return false;
+    }
+
+    fn peek_ident_is(&self, tokens: &Vec<Token>, lit: str) -> bool {
+        if self.pending_gt || self.pos >= tokens.len() {
+            return false;
+        }
+        match &tokens[self.pos].kind {
+            TokKind::Ident(s) => {
+                return name_eq(s, lit);
+            }
+            _ => {
+                return false;
+            }
+        }
+    }
+
+    fn expect_ident(&mut self, tokens: &Vec<Token>, msg: str) -> (bool, String) {
+        if !self.pending_gt && self.pos < tokens.len() {
+            var matched = false;
+            var out = string_from("");
+            match &tokens[self.pos].kind {
+                TokKind::Ident(s) => {
+                    out = s.clone();
+                    matched = true;
+                }
+                _ => {}
+            }
+            if matched {
+                self.advance(tokens);
+                return (true, out);
+            }
+        }
+        let got = self.cur_kind_name(tokens);
+        let sp = self.cur_span(tokens);
+        self.push_error("E0101", f"{msg}, got {got}", sp);
+        return (false, string_from(""));
+    }
+
+    fn expect_string(&mut self, tokens: &Vec<Token>, msg: str) -> (bool, String) {
+        if !self.pending_gt && self.pos < tokens.len() {
+            var matched = false;
+            var out = string_from("");
+            match &tokens[self.pos].kind {
+                TokKind::Str(s) => {
+                    out = s.clone();
+                    matched = true;
+                }
+                _ => {}
+            }
+            if matched {
+                self.advance(tokens);
+                return (true, out);
+            }
+        }
+        let got = self.cur_kind_name(tokens);
+        let sp = self.cur_span(tokens);
+        self.push_error("E0101", f"{msg}, got {got}", sp);
+        return (false, string_from(""));
+    }
+
+    /// Reads an integer literal token's value if the current token is `TokKind::Int`.
+    fn peek_int_val(&self, tokens: &Vec<Token>) -> (bool, i64) {
+        if self.pending_gt || self.pos >= tokens.len() {
+            return (false, 0);
+        }
+        match &tokens[self.pos].kind {
+            TokKind::Int(v) => { return (true, *v); }
+            _ => { return (false, 0); }
+        }
+    }
+
+    // ── Error Recovery ───────────────────────────────────────────────────────
+
+    fn sync_to_decl(&mut self, tokens: &Vec<Token>) {
+        self.pending_gt = false;
+        while !self.is_at_end(tokens) {
+            let d = self.peek_disc(tokens);
+            if d == TK_SEMI {
+                self.advance(tokens);
+                return;
+            }
+            if d == TK_RBRACE {
+                self.advance(tokens);
+                return;
+            }
+            if is_decl_start(d) {
+                return;
+            }
+            self.advance(tokens);
+        }
+    }
+
+    fn sync_to_stmt(&mut self, tokens: &Vec<Token>) {
+        self.pending_gt = false;
+        while !self.is_at_end(tokens) {
+            let d = self.peek_disc(tokens);
+            if d == TK_SEMI {
+                self.advance(tokens);
+                return;
+            }
+            if d == TK_RBRACE {
+                return;
+            }
+            if is_stmt_sync_start(d) || is_decl_start(d) {
+                return;
+            }
+            self.advance(tokens);
+        }
+    }
+
+    fn skip_balanced_braces(&mut self, tokens: &Vec<Token>) {
+        if !self.match_tok(tokens, TK_LBRACE) {
+            return;
+        }
+        var depth: i64 = 1;
+        while depth > 0 && !self.is_at_end(tokens) {
+            let d = self.peek_disc(tokens);
+            if d == TK_LBRACE {
+                depth = depth + 1;
+            } else if d == TK_RBRACE {
+                depth = depth - 1;
+            }
+            self.advance(tokens);
+        }
+    }
+
+    // ── Attributes ───────────────────────────────────────────────────────────
+
+    fn parse_cfg_expr(&mut self, tokens: &Vec<Token>) -> (bool, bool) {
+        let pred_res = self.expect_ident(tokens, "expected cfg predicate");
+        if !pred_res.0 {
+            return (false, false);
+        }
+        let pred = pred_res.1;
+        if name_eq(&pred, "feature") {
+            if !self.expect(tokens, TK_EQ, "expected '=' after cfg predicate") {
+                return (false, false);
+            }
+            let val_res = self.expect_string(tokens, "expected string value in cfg predicate");
+            return (val_res.0, false);
+        }
+        if name_eq(&pred, "target_os") {
+            if !self.expect(tokens, TK_EQ, "expected '=' after cfg predicate") {
+                return (false, false);
+            }
+            let val_res = self.expect_string(tokens, "expected string value in cfg predicate");
+            if !val_res.0 {
+                return (false, false);
+            }
+            let matched = if name_eq(&val_res.1, "unix") {
+                name_eq(&self.target_os, "linux")
+                || name_eq(&self.target_os, "macos")
+                || name_eq(&self.target_os, "unix")
+            } else {
+                string_eq(&self.target_os, &val_res.1)
+            };
+            return (true, matched);
+        }
+        if name_eq(&pred, "target_arch") {
+            if !self.expect(tokens, TK_EQ, "expected '=' after cfg predicate") {
+                return (false, false);
+            }
+            let val_res = self.expect_string(tokens, "expected string value in cfg predicate");
+            if !val_res.0 {
+                return (false, false);
+            }
+            return (true, string_eq(&self.target_arch, &val_res.1));
+        }
+        if name_eq(&pred, "target_pointer_width") {
+            if !self.expect(tokens, TK_EQ, "expected '=' after cfg predicate") {
+                return (false, false);
+            }
+            let val_res = self.expect_string(tokens, "expected string value in cfg predicate");
+            if !val_res.0 {
+                return (false, false);
+            }
+            return (true, string_eq(&self.target_pointer_width, &val_res.1));
+        }
+        if name_eq(&pred, "target_env") {
+            if !self.expect(tokens, TK_EQ, "expected '=' after cfg predicate") {
+                return (false, false);
+            }
+            let val_res = self.expect_string(tokens, "expected string value in cfg predicate");
+            if !val_res.0 {
+                return (false, false);
+            }
+            return (true, string_eq(&self.target_env, &val_res.1));
+        }
+        if name_eq(&pred, "not") {
+            if !self.expect(tokens, TK_LPAREN, "expected '(' after 'not' in cfg") {
+                return (false, false);
+            }
+            let inner = self.parse_cfg_expr(tokens);
+            if !inner.0 {
+                return (false, false);
+            }
+            let rp = self.expect(tokens, TK_RPAREN, "expected ')' after 'not(...)' in cfg");
+            return (rp, !inner.1);
+        }
+        if name_eq(&pred, "all") || name_eq(&pred, "any") {
+            let is_all = name_eq(&pred, "all");
+            var acc = is_all;
+            if !self.expect(tokens, TK_LPAREN, "expected '(' after cfg combinator") {
+                return (false, false);
+            }
+            while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                let before = self.pos;
+                let item = self.parse_cfg_expr(tokens);
+                if !item.0 {
+                    return (false, false);
+                }
+                if is_all {
+                    acc = acc && item.1;
+                } else {
+                    acc = acc || item.1;
+                }
+                if !self.match_tok(tokens, TK_COMMA) {
+                    break;
+                }
+                if self.check(tokens, TK_RPAREN) {
+                    break;
+                }
+                if self.pos == before {
+                    break;
+                }
+            }
+            let rp = self.expect(tokens, TK_RPAREN, "expected ')' after cfg combinator");
+            return (rp, acc);
+        }
+        let sp = self.prev_span(tokens);
+        self.push_error("E0101", f"unknown cfg predicate '{pred}'", sp);
+        return (false, false);
+    }
+
+    fn parse_attributes(&mut self, tokens: &Vec<Token>) -> ParsedAttrs {
+        var attrs = attrs_none();
+        while self.match_tok(tokens, TK_HASH) {
+            if !self.expect(tokens, TK_LBRACKET, "expected '[' after '#' in attribute") {
+                self.skip_to_rbracket(tokens);
+                continue;
+            }
+            let attr_span = self.cur_span(tokens);
+            let name_res = self.expect_ident(tokens, "expected attribute name after '#['");
+            if !name_res.0 {
+                self.skip_to_rbracket(tokens);
+                continue;
+            }
+            let attr_name = name_res.1;
+            if name_eq(&attr_name, "cfg") {
+                if self.expect(tokens, TK_LPAREN, "expected '(' after 'cfg'") {
+                    let cfg_res = self.parse_cfg_expr(tokens);
+                    if cfg_res.0 {
+                        attrs.cfg_active = attrs.cfg_active && cfg_res.1;
+                    }
+                    self.expect(tokens, TK_RPAREN, "expected ')' after cfg expression");
+                }
+            } else if name_eq(&attr_name, "export") {
+                if attrs.is_export {
+                    self.push_error("E0101", string_from("duplicate '#[export]' attribute"), ast_span_copy(&attr_span));
+                }
+                attrs.is_export = true;
+                attrs.has_fn_attr = true;
+                if !attrs.has_fn_attr_span {
+                    attrs.fn_attr_span = ast_span_copy(&attr_span);
+                    attrs.has_fn_attr_span = true;
+                }
+                if self.match_tok(tokens, TK_LPAREN) {
+                    let s_res = self.expect_string(tokens, "expected symbol name string inside 'export(...)'");
+                    if s_res.0 {
+                        attrs.export_name = s_res.1;
+                        attrs.has_export_name = true;
+                    }
+                    self.expect(tokens, TK_RPAREN, "expected ')' after export symbol name");
+                }
+            } else if name_eq(&attr_name, "no_mangle") {
+                attrs.is_no_mangle = true;
+                attrs.has_fn_attr = true;
+                if !attrs.has_fn_attr_span {
+                    attrs.fn_attr_span = attr_span;
+                    attrs.has_fn_attr_span = true;
+                }
+            } else if name_eq(&attr_name, "repr") {
+                if self.expect(tokens, TK_LPAREN, "expected '(' after 'repr'") {
+                    let arg_span = self.cur_span(tokens);
+                    let arg_res = self.expect_ident(tokens, "expected repr layout identifier (e.g. 'C')");
+                    if arg_res.0 {
+                        if !name_eq(&arg_res.1, "C") {
+                            self.push_error("E0101", f"unsupported repr '{arg_res.1}'; only 'C' is supported", arg_span);
+                        } else {
+                            attrs.is_repr_c = true;
+                            if !attrs.has_repr_attr_span {
+                                attrs.repr_attr_span = attr_span;
+                                attrs.has_repr_attr_span = true;
+                            }
+                        }
+                    }
+                    self.expect(tokens, TK_RPAREN, "expected ')' after repr argument");
+                }
+            } else if name_eq(&attr_name, "test") {
+                attrs.is_test = true;
+                attrs.has_fn_attr = true;
+                if !attrs.has_fn_attr_span {
+                    attrs.fn_attr_span = attr_span;
+                    attrs.has_fn_attr_span = true;
+                }
+            } else if name_eq(&attr_name, "ignore") {
+                attrs.is_ignore = true;
+                attrs.has_fn_attr = true;
+                if !attrs.has_fn_attr_span {
+                    attrs.fn_attr_span = attr_span;
+                    attrs.has_fn_attr_span = true;
+                }
+            } else if name_eq(&attr_name, "allow") {
+                if self.expect(tokens, TK_LPAREN, "expected '(' after 'allow'") {
+                    if self.check(tokens, TK_RPAREN) {
+                        let sp = self.cur_span(tokens);
+                        self.push_error("E0101", string_from("expected at least one lint code or name inside 'allow(...)'"), sp);
+                    } else {
+                        while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                            let d = self.peek_disc(tokens);
+                            if d == TK_IDENT || d == TK_STR {
+                                self.advance(tokens);
+                            } else {
+                                let got = self.cur_kind_name(tokens);
+                                let sp = self.cur_span(tokens);
+                                self.push_error("E0101", f"expected lint code or name inside 'allow(...)', got {got}", sp);
+                                break;
+                            }
+                            if !self.match_tok(tokens, TK_COMMA) {
+                                break;
+                            }
+                            if self.check(tokens, TK_RPAREN) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(tokens, TK_RPAREN, "expected ')' after 'allow(...)'");
+                }
+            } else {
+                // Store unknown attribute error cleanly and skip remainder up to `]`.
+                self.push_error("E0101", f"unsupported attribute '{attr_name}'", attr_span);
+                self.skip_to_rbracket(tokens);
+                continue;
+            }
+            if !self.expect(tokens, TK_RBRACKET, "expected ']' to close attribute") {
+                self.skip_to_rbracket(tokens);
+            }
+        }
+        return attrs;
+    }
+
+    fn skip_to_rbracket(&mut self, tokens: &Vec<Token>) {
+        while !self.is_at_end(tokens) {
+            if self.match_tok(tokens, TK_RBRACKET) {
+                return;
+            }
+            if is_decl_start(self.peek_disc(tokens)) {
+                return;
+            }
+            self.advance(tokens);
+        }
+    }
+
+    // ── Declarations ─────────────────────────────────────────────────────────
+
+    /// Parses all top-level declarations in `tokens` into `self.arena`, returning their IDs.
+    pub fn parse_program(&mut self, tokens: &Vec<Token>) -> Vec<usize> {
+        var decls = vec_new<usize>();
+        while !self.is_at_end(tokens) {
+            let before = self.pos;
+            let err_before = self.errors.len();
+            let attrs = self.parse_attributes(tokens);
+            let decl_id = self.parse_declaration(tokens, &attrs);
+            if has_node(decl_id) && attrs.cfg_active {
+                decls.push(decl_id);
+            }
+            if !has_node(decl_id) || self.errors.len() > err_before {
+                // Only sync if the failed declaration did not already advance past a clean item.
+                if !has_node(decl_id) {
+                    self.sync_to_decl(tokens);
+                }
+            }
+            if self.pos == before && !self.is_at_end(tokens) {
+                self.advance(tokens);
+            }
+        }
+        return decls;
+    }
+
+    fn parse_declaration(&mut self, tokens: &Vec<Token>, attrs: &ParsedAttrs) -> usize {
+        let is_pub = self.match_tok(tokens, TK_PUB);
+        let d = self.peek_disc(tokens);
+        let is_fn = d == TK_ASYNC || d == TK_FN;
+        let is_struct_or_enum = d == TK_TYPE || d == TK_STRUCT || d == TK_ENUM;
+        if attrs.has_fn_attr && !is_fn {
+            let sp = if attrs.has_fn_attr_span {
+                ast_span_copy(&attrs.fn_attr_span)
+            } else {
+                self.cur_span(tokens)
+            };
+            self.push_error(
+            "E0101",
+            string_from("attributes '#[export]', '#[no_mangle]', '#[test]', and '#[ignore]' are only allowed on functions"),
+            sp,
+            );
+        }
+        if attrs.is_repr_c && !is_struct_or_enum {
+            let sp = if attrs.has_repr_attr_span {
+                ast_span_copy(&attrs.repr_attr_span)
+            } else {
+                self.cur_span(tokens)
+            };
+            self.push_error(
+            "E0101",
+            string_from("attribute '#[repr(C)]' is only allowed on structs/types and enums"),
+            sp,
+            );
+        }
+        if d == TK_IMPORT {
+            return self.parse_import(tokens);
+        }
+        if d == TK_CONST {
+            return self.parse_const(tokens, is_pub);
+        }
+        if d == TK_ASYNC || d == TK_FN {
+            return self.parse_function(tokens, is_pub, attrs);
+        }
+        if d == TK_TYPE || d == TK_STRUCT {
+            return self.parse_struct(tokens, is_pub, attrs.is_repr_c);
+        }
+        if d == TK_ENUM {
+            return self.parse_enum(tokens, is_pub, attrs.is_repr_c);
+        }
+        if d == TK_TRAIT {
+            return self.parse_trait(tokens, is_pub);
+        }
+        if d == TK_IMPL {
+            return self.parse_impl(tokens);
+        }
+        if d == TK_ACTOR {
+            return self.parse_actor(tokens, is_pub);
+        }
+        if d == TK_EXTERN {
+            return self.parse_extern_block(tokens);
+        }
+        if d == TK_UI {
+            let sp = self.advance(tokens);
+            self.push_error("E0102", string_from("'ui' block declarations are not yet represented in selfhost AstArena"), sp);
+            self.expect_ident(tokens, "expected UI block name");
+            self.skip_balanced_braces(tokens);
+            return NO_NODE;
+        }
+        let got = self.cur_kind_name(tokens);
+        let sp = self.cur_span(tokens);
+        self.push_error("E0102", f"expected top-level declaration, got {got}", sp);
+        return NO_NODE;
+    }
+
+    fn parse_import(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_IMPORT, "expected 'import'") {
+            return NO_NODE;
+        }
+        var path = string_from("");
+        var is_std = false;
+        let d = self.peek_disc(tokens);
+        if d == TK_STR {
+            let s_res = self.expect_string(tokens, "expected module path string after 'import'");
+            path = s_res.1;
+            is_std = false;
+        } else if d == TK_IDENT {
+            let first_res = self.expect_ident(tokens, "expected module name after 'import'");
+            path = first_res.1;
+            let std_kw = string_from("std");
+            is_std = string_eq(&path, &std_kw);
+            while self.match_tok(tokens, TK_DOT) {
+                let seg_res = self.expect_ident(tokens, "expected module name after '.'");
+                if !seg_res.0 {
+                    break;
+                }
+                let dot_s = string_from(".");
+                let tmp = string_concat(&path, &dot_s);
+                path = string_concat(&tmp, &seg_res.1);
+            }
+        } else {
+            let got = self.cur_kind_name(tokens);
+            let sp = self.cur_span(tokens);
+            self.push_error("E0108", f"expected module path string or identifier after 'import', got {got}", sp);
+            return NO_NODE;
+        }
+        self.expect(tokens, TK_SEMI, "expected ';' after import declaration");
+        let end = self.prev_span(tokens);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Import(ImportDeclData { path: path, is_std: is_std }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_const(&mut self, tokens: &Vec<Token>, is_pub: bool) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_CONST, "expected 'const'") {
+            return NO_NODE;
+        }
+        let name_res = self.expect_ident(tokens, "expected constant name after 'const'");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        self.expect(tokens, TK_COLON, "expected ':' and type annotation on 'const'");
+        let ty = self.parse_type(tokens);
+        self.expect(tokens, TK_EQ, "expected '=' in 'const' declaration");
+        let value = self.parse_expression(tokens);
+        self.expect(tokens, TK_SEMI, "expected ';' after 'const' declaration");
+        let end = self.prev_span(tokens);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Const(ConstDeclData {
+            name: name_res.1,
+            ty: ty,
+            value: value,
+            is_pub: is_pub,
+            module_id: 0,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_type_param_list(&mut self, tokens: &Vec<Token>) -> RangeSlice {
+        if !self.match_tok(tokens, TK_LT) {
+            return range_slice_empty();
+        }
+        var tp_ids = vec_new<usize>();
+        while !self.check_generic_gt(tokens) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let tp_start = self.cur_span(tokens);
+            let tp_name_res = self.expect_ident(tokens, "expected generic type parameter name");
+            if !tp_name_res.0 {
+                break;
+            }
+            var bound_ids = vec_new<usize>();
+            var tp_end = self.prev_span(tokens);
+            if self.match_tok(tokens, TK_COLON) {
+                loop {
+                    let b_res = self.expect_ident(tokens, "expected trait bound name after ':' or '+'");
+                    if !b_res.0 {
+                        break;
+                    }
+                    let bid = alloc_string(&mut self.arena, b_res.1);
+                    bound_ids.push(bid);
+                    tp_end = self.prev_span(tokens);
+                    if !self.match_tok(tokens, TK_PLUS) {
+                        break;
+                    }
+                }
+            }
+            let bounds = push_idx_slice(&mut self.arena, &bound_ids);
+            let tp_id = alloc_type_param(
+            &mut self.arena,
+            TypeParamNode {
+                name: tp_name_res.1,
+                bounds: bounds,
+                span: ast_span_merge(&tp_start, &tp_end),
+            },
+            );
+            tp_ids.push(tp_id);
+            if !self.match_tok(tokens, TK_COMMA) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect_generic_gt(tokens, "expected '>' after generic type parameters");
+        return push_idx_slice(&mut self.arena, &tp_ids);
+    }
+
+    fn parse_optional_type_args(&mut self, tokens: &Vec<Token>) -> RangeSlice {
+        if !self.match_tok(tokens, TK_LT) {
+            return range_slice_empty();
+        }
+        var args = vec_new<usize>();
+        while !self.check_generic_gt(tokens) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let tid = self.parse_type(tokens);
+            if has_node(tid) {
+                args.push(tid);
+            }
+            if !self.match_tok(tokens, TK_COMMA) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect_generic_gt(tokens, "expected '>' after type arguments");
+        return push_idx_slice(&mut self.arena, &args);
+    }
+
+    fn parse_struct(&mut self, tokens: &Vec<Token>, is_pub: bool, is_repr_c: bool) -> usize {
+        let start = self.advance(tokens); // consume `type` or `struct`
+        let name_res = self.expect_ident(tokens, "expected struct/type name");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        let type_params = self.parse_type_param_list(tokens);
+        if !self.expect(tokens, TK_LBRACE, "expected '{' to start struct body") {
+            return NO_NODE;
+        }
+        var field_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let f_start = self.cur_span(tokens);
+            let f_name_res = self.expect_ident(tokens, "expected field name");
+            if !f_name_res.0 {
+                self.advance_to_comma_or_rbrace(tokens);
+                if self.pos == before {
+                    break;
+                }
+                continue;
+            }
+            self.expect(tokens, TK_COLON, "expected ':' after field name");
+            let ty = self.parse_type(tokens);
+            let f_end = self.prev_span(tokens);
+            let fid = alloc_field(
+            &mut self.arena,
+            FieldNode {
+                name: f_name_res.1,
+                ty: ty,
+                span: ast_span_merge(&f_start, &f_end),
+            },
+            );
+            field_ids.push(fid);
+            if !self.match_tok(tokens, TK_COMMA) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after struct fields");
+        let end = self.prev_span(tokens);
+        let fields = push_idx_slice(&mut self.arena, &field_ids);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Struct(StructDeclData {
+            name: name_res.1,
+            is_pub: is_pub,
+            is_repr_c: is_repr_c,
+            module_id: 0,
+            type_params: type_params,
+            fields: fields,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn advance_to_comma_or_rbrace(&mut self, tokens: &Vec<Token>) {
+        while !self.is_at_end(tokens) {
+            let d = self.peek_disc(tokens);
+            if d == TK_RBRACE {
+                return;
+            }
+            if d == TK_COMMA {
+                self.advance(tokens);
+                return;
+            }
+            self.advance(tokens);
+        }
+    }
+
+    fn parse_enum(&mut self, tokens: &Vec<Token>, is_pub: bool, is_repr_c: bool) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_ENUM, "expected 'enum'") {
+            return NO_NODE;
+        }
+        let name_res = self.expect_ident(tokens, "expected enum name");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        let type_params = self.parse_type_param_list(tokens);
+        if !self.expect(tokens, TK_LBRACE, "expected '{' to start enum body") {
+            return NO_NODE;
+        }
+        var var_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let v_start = self.cur_span(tokens);
+            let v_name_res = self.expect_ident(tokens, "expected enum variant name");
+            if !v_name_res.0 {
+                self.advance_to_comma_or_rbrace(tokens);
+                if self.pos == before {
+                    break;
+                }
+                continue;
+            }
+            var payload = NO_NODE;
+            if self.match_tok(tokens, TK_LPAREN) {
+                payload = self.parse_type(tokens);
+                self.expect(tokens, TK_RPAREN, "expected ')' after variant payload type");
+            }
+            let v_end = self.prev_span(tokens);
+            let vid = alloc_variant(
+            &mut self.arena,
+            VariantNode {
+                name: v_name_res.1,
+                payload: payload,
+                span: ast_span_merge(&v_start, &v_end),
+            },
+            );
+            var_ids.push(vid);
+            if !self.match_tok(tokens, TK_COMMA) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after enum variants");
+        let end = self.prev_span(tokens);
+        let variants = push_idx_slice(&mut self.arena, &var_ids);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Enum(EnumDeclData {
+            name: name_res.1,
+            is_pub: is_pub,
+            is_repr_c: is_repr_c,
+            module_id: 0,
+            type_params: type_params,
+            variants: variants,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_trait(&mut self, tokens: &Vec<Token>, is_pub: bool) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_TRAIT, "expected 'trait'") {
+            return NO_NODE;
+        }
+        let name_res = self.expect_ident(tokens, "expected trait name");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        if !self.expect(tokens, TK_LBRACE, "expected '{' after trait name") {
+            return NO_NODE;
+        }
+        var assoc_ids = vec_new<usize>();
+        var method_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            if self.match_tok(tokens, TK_TYPE) {
+                let a_res = self.expect_ident(tokens, "expected associated type name");
+                self.expect(tokens, TK_SEMI, "expected ';' after associated type declaration");
+                if a_res.0 {
+                    assoc_ids.push(alloc_string(&mut self.arena, a_res.1));
+                }
+                if self.pos == before {
+                    self.advance(tokens);
+                }
+                continue;
+            }
+            let m_start = self.cur_span(tokens);
+            if !self.expect(tokens, TK_FN, "expected 'fn' in trait") {
+                self.sync_to_stmt(tokens);
+                if self.pos == before {
+                    self.advance(tokens);
+                }
+                continue;
+            }
+            let m_name_res = self.expect_ident(tokens, "expected trait method name");
+            self.expect(tokens, TK_LPAREN, "expected '(' after method name");
+            let self_ty_name = string_from("Self");
+            let plist = self.parse_param_list(tokens, true, &self_ty_name);
+            self.expect(tokens, TK_RPAREN, "expected ')' after parameters");
+            var return_type = NO_NODE;
+            if self.match_tok(tokens, TK_ARROW) {
+                return_type = self.parse_type(tokens);
+            } else {
+                return_type = alloc_type(&mut self.arena, TypeKind::Void, self.prev_span(tokens));
+            }
+            var body = range_slice_empty();
+            var has_body = false;
+            if self.check(tokens, TK_LBRACE) {
+                let body_stmts = self.parse_block_with_prologue(tokens, &plist.prologue);
+                body = push_idx_slice(&mut self.arena, &body_stmts);
+                has_body = true;
+            } else {
+                self.expect(tokens, TK_SEMI, "expected ';' or '{' after trait method signature");
+            }
+            let m_end = self.prev_span(tokens);
+            let mid = alloc_trait_method(
+            &mut self.arena,
+            TraitMethodNode {
+                name: m_name_res.1,
+                params: range_slice_copy(&plist.params),
+                return_type: return_type,
+                body: body,
+                has_body: has_body,
+                span: ast_span_merge(&m_start, &m_end),
+            },
+            );
+            method_ids.push(mid);
+            if self.pos == before {
+                self.advance(tokens);
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after trait body");
+        let end = self.prev_span(tokens);
+        let assoc_types = push_idx_slice(&mut self.arena, &assoc_ids);
+        let methods = push_idx_slice(&mut self.arena, &method_ids);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Trait(TraitDeclData {
+            name: name_res.1,
+            is_pub: is_pub,
+            module_id: 0,
+            assoc_types: assoc_types,
+            methods: methods,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_impl(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_IMPL, "expected 'impl'") {
+            return NO_NODE;
+        }
+        let type_params = self.parse_type_param_list(tokens);
+        let first_res = self.expect_ident(tokens, "expected trait or type name after 'impl'");
+        if !first_res.0 {
+            return NO_NODE;
+        }
+        var trait_name = string_from("");
+        var has_trait_name = false;
+        var target_type = string_from("");
+        var target_type_args = range_slice_empty();
+        if self.match_tok(tokens, TK_FOR) {
+            trait_name = first_res.1;
+            has_trait_name = true;
+            let target_res = self.expect_ident(tokens, "expected target type name after 'for'");
+            target_type = target_res.1;
+            target_type_args = self.parse_optional_type_args(tokens);
+        } else {
+            target_type = first_res.1;
+            target_type_args = self.parse_optional_type_args(tokens);
+        }
+        if !self.expect(tokens, TK_LBRACE, "expected '{' to start impl block") {
+            return NO_NODE;
+        }
+        var assoc_ids = vec_new<usize>();
+        var method_ids = vec_new<usize>();
+        let no_attrs = attrs_none();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            if self.match_tok(tokens, TK_TYPE) {
+                let a_start = self.prev_span(tokens);
+                let a_res = self.expect_ident(tokens, "expected associated type name");
+                self.expect(tokens, TK_EQ, "expected '=' after associated type name");
+                let ty = self.parse_type(tokens);
+                self.expect(tokens, TK_SEMI, "expected ';' after associated type binding");
+                let a_end = self.prev_span(tokens);
+                if a_res.0 {
+                    let aid = alloc_assoc_binding(
+                    &mut self.arena,
+                    AssocTypeBinding {
+                        name: a_res.1,
+                        ty: ty,
+                        span: ast_span_merge(&a_start, &a_end),
+                    },
+                    );
+                    assoc_ids.push(aid);
+                }
+                if self.pos == before {
+                    self.advance(tokens);
+                }
+                continue;
+            }
+            let method_pub = self.match_tok(tokens, TK_PUB);
+            let m_id = self.parse_function_inner(tokens, true, &target_type, method_pub, &no_attrs);
+            if has_node(m_id) {
+                method_ids.push(m_id);
+            } else {
+                self.sync_to_decl(tokens);
+            }
+            if self.pos == before {
+                self.advance(tokens);
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after impl block");
+        let end = self.prev_span(tokens);
+        let assoc_types = push_idx_slice(&mut self.arena, &assoc_ids);
+        let methods = push_idx_slice(&mut self.arena, &method_ids);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Impl(ImplDeclData {
+            type_params: type_params,
+            trait_name: trait_name,
+            has_trait_name: has_trait_name,
+            target_type: target_type,
+            target_type_args: target_type_args,
+            assoc_types: assoc_types,
+            methods: methods,
+            module_id: 0,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_actor(&mut self, tokens: &Vec<Token>, is_pub: bool) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_ACTOR, "expected 'actor'") {
+            return NO_NODE;
+        }
+        let name_res = self.expect_ident(tokens, "expected actor name");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        let actor_name = name_res.1;
+        if !self.expect(tokens, TK_LBRACE, "expected '{' after actor name") {
+            return NO_NODE;
+        }
+        var state_ids = vec_new<usize>();
+        var method_ids = vec_new<usize>();
+        let no_attrs = attrs_none();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let d = self.peek_disc(tokens);
+            if d == TK_VAR || d == TK_LET {
+                let mutable = d == TK_VAR;
+                let v_start = self.advance(tokens);
+                let v_name_res = self.expect_ident(tokens, "expected actor state variable name");
+                var ty = NO_NODE;
+                if self.match_tok(tokens, TK_COLON) {
+                    ty = self.parse_type(tokens);
+                }
+                self.expect(tokens, TK_EQ, "expected '=' in actor state variable");
+                let init = self.parse_expression(tokens);
+                self.expect(tokens, TK_SEMI, "expected ';' after actor state variable");
+                let v_end = self.prev_span(tokens);
+                if v_name_res.0 {
+                    let sid = alloc_actor_state_var(
+                    &mut self.arena,
+                    ActorStateVarNode {
+                        name: v_name_res.1,
+                        mutable: mutable,
+                        ty: ty,
+                        init: init,
+                        span: ast_span_merge(&v_start, &v_end),
+                    },
+                    );
+                    state_ids.push(sid);
+                }
+            } else if d == TK_PUB || d == TK_FN {
+                let m_pub = self.match_tok(tokens, TK_PUB);
+                let m_id = self.parse_function_inner(tokens, true, &actor_name, m_pub, &no_attrs);
+                if has_node(m_id) {
+                    method_ids.push(m_id);
+                } else {
+                    self.sync_to_stmt(tokens);
+                }
+            } else {
+                let got = self.cur_kind_name(tokens);
+                let sp = self.cur_span(tokens);
+                self.push_error("E0103", f"expected state variable or method in actor '{actor_name}', got {got}", sp);
+                self.sync_to_stmt(tokens);
+            }
+            if self.pos == before {
+                self.advance(tokens);
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after actor body");
+        let end = self.prev_span(tokens);
+        let state_vars = push_idx_slice(&mut self.arena, &state_ids);
+        let methods = push_idx_slice(&mut self.arena, &method_ids);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Actor(ActorDeclData {
+            name: actor_name,
+            is_pub: is_pub,
+            module_id: 0,
+            state_vars: state_vars,
+            methods: methods,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_extern_block(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_EXTERN, "expected 'extern'") {
+            return NO_NODE;
+        }
+        var abi = string_from("C");
+        if self.check(tokens, TK_STR) {
+            let s_res = self.expect_string(tokens, "expected ABI string");
+            if s_res.0 {
+                abi = s_res.1;
+            }
+        }
+        if !self.expect(tokens, TK_LBRACE, "expected '{' to start extern block") {
+            return NO_NODE;
+        }
+        var fn_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let f_start = self.cur_span(tokens);
+            if !self.expect(tokens, TK_FN, "expected 'fn' in extern block") {
+                self.sync_to_stmt(tokens);
+                if self.pos == before {
+                    self.advance(tokens);
+                }
+                continue;
+            }
+            let f_name_res = self.expect_ident(tokens, "expected extern function name");
+            self.expect(tokens, TK_LPAREN, "expected '(' after extern function name");
+            var param_ids = vec_new<usize>();
+            var is_variadic = false;
+            if !self.check(tokens, TK_RPAREN) {
+                while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                    let p_before = self.pos;
+                    if self.match_tok(tokens, TK_ELLIPSIS) {
+                        is_variadic = true;
+                        break;
+                    }
+                    let p_start = self.cur_span(tokens);
+                    let p_name_res = self.expect_ident(tokens, "expected parameter name");
+                    if !p_name_res.0 {
+                        break;
+                    }
+                    self.expect(tokens, TK_COLON, "expected ':' after parameter name");
+                    let p_ty = self.parse_type(tokens);
+                    let p_end = self.prev_span(tokens);
+                    let pid = alloc_param(
+                    &mut self.arena,
+                    ParamNode {
+                        name: p_name_res.1,
+                        ty: p_ty,
+                        is_self: false,
+                        span: ast_span_merge(&p_start, &p_end),
+                    },
+                    );
+                    param_ids.push(pid);
+                    if !self.match_tok(tokens, TK_COMMA) {
+                        break;
+                    }
+                    if self.pos == p_before {
+                        break;
+                    }
+                }
+            }
+            self.expect(tokens, TK_RPAREN, "expected ')' after extern parameters");
+            var return_type = NO_NODE;
+            if self.match_tok(tokens, TK_ARROW) {
+                return_type = self.parse_type(tokens);
+            } else {
+                return_type = alloc_type(&mut self.arena, TypeKind::Void, self.prev_span(tokens));
+            }
+            self.expect(tokens, TK_SEMI, "expected ';' after extern function");
+            let f_end = self.prev_span(tokens);
+            let params = push_idx_slice(&mut self.arena, &param_ids);
+            let eid = alloc_extern_fn(
+            &mut self.arena,
+            ExternFnNode {
+                name: f_name_res.1,
+                params: params,
+                return_type: return_type,
+                is_variadic: is_variadic,
+                span: ast_span_merge(&f_start, &f_end),
+            },
+            );
+            fn_ids.push(eid);
+            if self.pos == before {
+                self.advance(tokens);
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after extern block");
+        let end = self.prev_span(tokens);
+        let functions = push_idx_slice(&mut self.arena, &fn_ids);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::ExternBlock(ExternBlockData { abi: abi, functions: functions }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_function(&mut self, tokens: &Vec<Token>, is_pub: bool, attrs: &ParsedAttrs) -> usize {
+        let no_self = string_from("");
+        return self.parse_function_inner(tokens, false, &no_self, is_pub, attrs);
+    }
+
+    fn parse_function_inner(
+    &mut self,
+    tokens: &Vec<Token>,
+    has_self_type: bool,
+    self_type: &String,
+    is_pub: bool,
+    attrs: &ParsedAttrs,
+    ) -> usize {
+        var is_async = false;
+        let start = self.cur_span(tokens);
+        if self.match_tok(tokens, TK_ASYNC) {
+            is_async = true;
+            if !self.expect(tokens, TK_FN, "expected 'fn' after 'async'") {
+                return NO_NODE;
+            }
+        } else {
+            if !self.expect(tokens, TK_FN, "expected 'fn'") {
+                return NO_NODE;
+            }
+        }
+        let name_res = self.expect_ident(tokens, "expected function name");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        let type_params = self.parse_type_param_list(tokens);
+        self.expect(tokens, TK_LPAREN, "expected '(' after function name");
+        let plist = self.parse_param_list(tokens, has_self_type, self_type);
+        self.expect(tokens, TK_RPAREN, "expected ')' after parameters");
+        var return_type = NO_NODE;
+        if self.match_tok(tokens, TK_ARROW) {
+            return_type = self.parse_type(tokens);
+        } else {
+            return_type = alloc_type(&mut self.arena, TypeKind::Void, self.prev_span(tokens));
+        }
+        let body_stmts = self.parse_block_with_prologue(tokens, &plist.prologue);
+        let end = self.prev_span(tokens);
+        let body = push_idx_slice(&mut self.arena, &body_stmts);
+        return alloc_decl(
+        &mut self.arena,
+        DeclKind::Function(FnDeclData {
+            name: name_res.1,
+            is_async: is_async,
+            is_pub: is_pub,
+            is_export: attrs.is_export,
+            export_name: attrs.export_name.clone(),
+            has_export_name: attrs.has_export_name,
+            is_no_mangle: attrs.is_no_mangle,
+            is_test: attrs.is_test,
+            is_ignore: attrs.is_ignore,
+            module_id: 0,
+            type_params: type_params,
+            params: range_slice_copy(&plist.params),
+            return_type: return_type,
+            body: body,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_param_list(
+    &mut self,
+    tokens: &Vec<Token>,
+    has_self_type: bool,
+    self_type: &String,
+    ) -> ParamListResult {
+        var param_ids = vec_new<usize>();
+        var prologue = vec_new<usize>();
+        if self.check(tokens, TK_RPAREN) {
+            return ParamListResult {
+                params: range_slice_empty(),
+                prologue: prologue,
+            };
+        }
+        while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let p_start = self.cur_span(tokens);
+            if self.match_tok(tokens, TK_AMP) {
+                let mutable = self.match_tok(tokens, TK_MUT);
+                if self.match_tok(tokens, TK_SELF) {
+                    if !has_self_type {
+                        self.push_error(
+                        "E0104",
+                        string_from("'self' parameter is only allowed inside impl, trait, or actor methods"),
+                        ast_span_copy(&p_start),
+                        );
+                    }
+                    let p_end = self.prev_span(tokens);
+                    let sp = ast_span_merge(&p_start, &p_end);
+                    let inner_ty = alloc_type(&mut self.arena, TypeKind::Named(self_type.clone()), ast_span_copy(&sp));
+                    let ref_ty = alloc_type(
+                    &mut self.arena,
+                    TypeKind::Ref(RefTypeData { mutable: mutable, inner: inner_ty }),
+                    ast_span_copy(&sp),
+                    );
+                    let pid = alloc_param(
+                    &mut self.arena,
+                    ParamNode {
+                        name: string_from("self"),
+                        ty: ref_ty,
+                        is_self: true,
+                        span: ast_span_copy(&sp),
+                    },
+                    );
+                    param_ids.push(pid);
+                } else {
+                    let sp = self.cur_span(tokens);
+                    self.push_error("E0104", string_from("expected 'self' after '&' in parameter list"), sp);
+                }
+            } else if self.match_tok(tokens, TK_SELF) {
+                if !has_self_type {
+                    self.push_error(
+                    "E0104",
+                    string_from("'self' parameter is only allowed inside impl, trait, or actor methods"),
+                    ast_span_copy(&p_start),
+                    );
+                }
+                var ty = NO_NODE;
+                if self.match_tok(tokens, TK_COLON) {
+                    ty = self.parse_type(tokens);
+                } else {
+                    let inner_ty = alloc_type(&mut self.arena, TypeKind::Named(self_type.clone()), ast_span_copy(&p_start));
+                    ty = alloc_type(
+                    &mut self.arena,
+                    TypeKind::Ref(RefTypeData { mutable: true, inner: inner_ty }),
+                    ast_span_copy(&p_start),
+                    );
+                }
+                let p_end = self.prev_span(tokens);
+                let pid = alloc_param(
+                &mut self.arena,
+                ParamNode {
+                    name: string_from("self"),
+                    ty: ty,
+                    is_self: true,
+                    span: ast_span_merge(&p_start, &p_end),
+                },
+                );
+                param_ids.push(pid);
+            } else if self.match_tok(tokens, TK_LPAREN) {
+                let pat = self.parse_tuple_pattern(tokens, false, ast_span_copy(&p_start));
+                self.expect(tokens, TK_COLON, "expected ':' after tuple parameter pattern");
+                let ty = self.parse_type(tokens);
+                let p_end = self.prev_span(tokens);
+                let sp = ast_span_merge(&p_start, &p_end);
+                let idx_num = param_ids.len();
+                let synth_name = f"__u_param_{idx_num}";
+                let pid = alloc_param(
+                &mut self.arena,
+                ParamNode {
+                    name: synth_name.clone(),
+                    ty: ty,
+                    is_self: false,
+                    span: ast_span_copy(&sp),
+                },
+                );
+                param_ids.push(pid);
+                let val_expr = alloc_expr(&mut self.arena, ExprKind::Ident(synth_name), ast_span_copy(&sp));
+                let stmt_id = alloc_stmt(
+                &mut self.arena,
+                StmtKind::LetTuple(LetTupleStmtData {
+                    pattern: pat,
+                    ty: ty,
+                    value: val_expr,
+                }),
+                ast_span_copy(&sp),
+                );
+                prologue.push(stmt_id);
+            } else {
+                let p_name_res = self.expect_ident(tokens, "expected parameter name");
+                if !p_name_res.0 {
+                    break;
+                }
+                self.expect(tokens, TK_COLON, "expected ':' after parameter name");
+                let ty = self.parse_type(tokens);
+                let p_end = self.prev_span(tokens);
+                let pid = alloc_param(
+                &mut self.arena,
+                ParamNode {
+                    name: p_name_res.1,
+                    ty: ty,
+                    is_self: false,
+                    span: ast_span_merge(&p_start, &p_end),
+                },
+                );
+                param_ids.push(pid);
+            }
+            if !self.match_tok(tokens, TK_COMMA) {
+                break;
+            }
+            if self.check(tokens, TK_RPAREN) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        let params = push_idx_slice(&mut self.arena, &param_ids);
+        return ParamListResult { params: params, prologue: prologue };
+    }
+
+    // ── Types ────────────────────────────────────────────────────────────────
+
+    fn parse_type(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if self.match_tok(tokens, TK_AMP) {
+            let mutable = self.match_tok(tokens, TK_MUT);
+            if self.peek_ident_is(tokens, "dyn") {
+                self.advance(tokens);
+                let trait_res = self.expect_ident(tokens, "expected trait name after 'dyn'");
+                let end = self.prev_span(tokens);
+                let sp = ast_span_merge(&start, &end);
+                let dyn_ty = alloc_type(&mut self.arena, TypeKind::DynTrait(trait_res.1), end);
+                return alloc_type(
+                &mut self.arena,
+                TypeKind::Ref(RefTypeData { mutable: mutable, inner: dyn_ty }),
+                sp,
+                );
+            }
+            let inner = self.parse_type(tokens);
+            let end = self.prev_span(tokens);
+            return alloc_type(
+            &mut self.arena,
+            TypeKind::Ref(RefTypeData { mutable: mutable, inner: inner }),
+            ast_span_merge(&start, &end),
+            );
+        }
+        if self.match_tok(tokens, TK_LPAREN) {
+            if self.match_tok(tokens, TK_RPAREN) {
+                let end = self.prev_span(tokens);
+                return alloc_type(&mut self.arena, TypeKind::Void, ast_span_merge(&start, &end));
+            }
+            let first = self.parse_type(tokens);
+            if self.match_tok(tokens, TK_COMMA) {
+                var elems = vec_new<usize>();
+                elems.push(first);
+                while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                    let before = self.pos;
+                    elems.push(self.parse_type(tokens));
+                    if !self.match_tok(tokens, TK_COMMA) {
+                        break;
+                    }
+                    if self.pos == before {
+                        break;
+                    }
+                }
+                self.expect(tokens, TK_RPAREN, "expected ')' after tuple type");
+                let end = self.prev_span(tokens);
+                let sl = push_idx_slice(&mut self.arena, &elems);
+                return alloc_type(&mut self.arena, TypeKind::Tuple(sl), ast_span_merge(&start, &end));
+            }
+            self.expect(tokens, TK_RPAREN, "expected ')' after grouped type");
+            return first;
+        }
+        if self.match_tok(tokens, TK_FN) {
+            self.expect(tokens, TK_LPAREN, "expected '(' in fn type");
+            var param_tys = vec_new<usize>();
+            if !self.check(tokens, TK_RPAREN) {
+                while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                    let before = self.pos;
+                    param_tys.push(self.parse_type(tokens));
+                    if !self.match_tok(tokens, TK_COMMA) {
+                        break;
+                    }
+                    if self.check(tokens, TK_RPAREN) {
+                        break;
+                    }
+                    if self.pos == before {
+                        break;
+                    }
+                }
+            }
+            self.expect(tokens, TK_RPAREN, "expected ')' in fn type");
+            var ret = NO_NODE;
+            if self.match_tok(tokens, TK_ARROW) {
+                ret = self.parse_type(tokens);
+            } else {
+                ret = alloc_type(&mut self.arena, TypeKind::Void, self.prev_span(tokens));
+            }
+            let end = self.prev_span(tokens);
+            let params_sl = push_idx_slice(&mut self.arena, &param_tys);
+            return alloc_type(
+            &mut self.arena,
+            TypeKind::Function(FnTypeData { params: params_sl, ret: ret }),
+            ast_span_merge(&start, &end),
+            );
+        }
+
+        let name_res = self.expect_ident(tokens, "expected type name");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        let name = name_res.1;
+        if name_eq(&name, "i8") {
+            return alloc_type(&mut self.arena, TypeKind::I8, start);
+        }
+        if name_eq(&name, "i16") {
+            return alloc_type(&mut self.arena, TypeKind::I16, start);
+        }
+        if name_eq(&name, "i32") || name_eq(&name, "int") {
+            return alloc_type(&mut self.arena, TypeKind::I32, start);
+        }
+        if name_eq(&name, "i64") {
+            return alloc_type(&mut self.arena, TypeKind::I64, start);
+        }
+        if name_eq(&name, "u8") {
+            return alloc_type(&mut self.arena, TypeKind::U8, start);
+        }
+        if name_eq(&name, "u16") {
+            return alloc_type(&mut self.arena, TypeKind::U16, start);
+        }
+        if name_eq(&name, "u32") {
+            return alloc_type(&mut self.arena, TypeKind::U32, start);
+        }
+        if name_eq(&name, "u64") {
+            return alloc_type(&mut self.arena, TypeKind::U64, start);
+        }
+        if name_eq(&name, "usize") {
+            return alloc_type(&mut self.arena, TypeKind::USize, start);
+        }
+        if name_eq(&name, "f32") {
+            return alloc_type(&mut self.arena, TypeKind::F32, start);
+        }
+        if name_eq(&name, "f64") || name_eq(&name, "float") {
+            return alloc_type(&mut self.arena, TypeKind::F64, start);
+        }
+        if name_eq(&name, "bool") {
+            return alloc_type(&mut self.arena, TypeKind::Bool, start);
+        }
+        if name_eq(&name, "char") {
+            return alloc_type(&mut self.arena, TypeKind::Char, start);
+        }
+        if name_eq(&name, "void") {
+            return alloc_type(&mut self.arena, TypeKind::Void, start);
+        }
+        if name_eq(&name, "str") {
+            return alloc_type(&mut self.arena, TypeKind::Str, start);
+        }
+        if name_eq(&name, "String") {
+            return alloc_type(&mut self.arena, TypeKind::OwnedStr, start);
+        }
+        if name_eq(&name, "ptr") {
+            return alloc_type(&mut self.arena, TypeKind::Ptr, start);
+        }
+        if name_eq(&name, "Box") {
+            self.expect(tokens, TK_LT, "expected '<' after 'Box'");
+            let inner = self.parse_type(tokens);
+            self.expect_generic_gt(tokens, "expected '>' after Box inner type");
+            let end = self.prev_span(tokens);
+            return alloc_type(&mut self.arena, TypeKind::BoxType(inner), ast_span_merge(&start, &end));
+        }
+        if name_eq(&name, "Vec") {
+            self.expect(tokens, TK_LT, "expected '<' after 'Vec'");
+            let inner = self.parse_type(tokens);
+            self.expect_generic_gt(tokens, "expected '>' after Vec element type");
+            let end = self.prev_span(tokens);
+            return alloc_type(&mut self.arena, TypeKind::VecType(inner), ast_span_merge(&start, &end));
+        }
+        if name_eq(&name, "HashMap") {
+            self.expect(tokens, TK_LT, "expected '<' after 'HashMap'");
+            let key_ty = self.parse_type(tokens);
+            self.expect(tokens, TK_COMMA, "expected ',' between HashMap key and value types");
+            let val_ty = self.parse_type(tokens);
+            self.expect_generic_gt(tokens, "expected '>' after HashMap value type");
+            let end = self.prev_span(tokens);
+            return alloc_type(&mut self.arena, TypeKind::HashMapType((key_ty, val_ty)), ast_span_merge(&start, &end));
+        }
+        if name_eq(&name, "Future") {
+            self.expect(tokens, TK_LT, "expected '<' after 'Future'");
+            let inner = self.parse_type(tokens);
+            self.expect_generic_gt(tokens, "expected '>' after Future inner type");
+            let end = self.prev_span(tokens);
+            return alloc_type(&mut self.arena, TypeKind::FutureType(inner), ast_span_merge(&start, &end));
+        }
+        if name_eq(&name, "dyn") && self.check(tokens, TK_IDENT) {
+            self.push_error(
+            "E0101",
+            string_from("trait object type 'dyn Trait' must be behind a reference ('&dyn Trait' or '&mut dyn Trait')"),
+            start,
+            );
+            return NO_NODE;
+        }
+        if string_len(&name) == 0 {
+            self.push_error("E0105", string_from("empty type name"), start);
+            return NO_NODE;
+        }
+        if self.match_tok(tokens, TK_COLON_COLON) {
+            let assoc_res = self.expect_ident(tokens, "expected associated type name after '::'");
+            let end = self.prev_span(tokens);
+            let combined = f"{name}::{assoc_res.1}";
+            return alloc_type(&mut self.arena, TypeKind::Named(combined), ast_span_merge(&start, &end));
+        }
+        if self.check(tokens, TK_LT) {
+            let args = self.parse_optional_type_args(tokens);
+            let end = self.prev_span(tokens);
+            return alloc_type(
+            &mut self.arena,
+            TypeKind::Generic(GenericTypeData { name: name, args: args }),
+            ast_span_merge(&start, &end),
+            );
+        }
+        return alloc_type(&mut self.arena, TypeKind::Named(name), start);
+    }
+
+    // ── Statements ───────────────────────────────────────────────────────────
+
+    fn parse_block(&mut self, tokens: &Vec<Token>) -> Vec<usize> {
+        let empty = vec_new<usize>();
+        return self.parse_block_with_prologue(tokens, &empty);
+    }
+
+    fn parse_block_with_prologue(&mut self, tokens: &Vec<Token>, prologue: &Vec<usize>) -> Vec<usize> {
+        var stmts = vec_new<usize>();
+        for p in prologue {
+            stmts.push(*p);
+        }
+        if !self.expect(tokens, TK_LBRACE, "expected '{'") {
+            return stmts;
+        }
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let sid = self.parse_statement(tokens);
+            if has_node(sid) {
+                stmts.push(sid);
+            } else {
+                self.sync_to_stmt(tokens);
+            }
+            if self.pos == before && !self.is_at_end(tokens) {
+                self.advance(tokens);
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}'");
+        return stmts;
+    }
+
+    fn parse_statement(&mut self, tokens: &Vec<Token>) -> usize {
+        let d = self.peek_disc(tokens);
+        if d == TK_LET || d == TK_VAR {
+            return self.parse_let_or_var(tokens);
+        }
+        if d == TK_IF {
+            return self.parse_if(tokens);
+        }
+        if d == TK_MATCH {
+            return self.parse_match_stmt(tokens);
+        }
+        if d == TK_WHILE {
+            return self.parse_while(tokens);
+        }
+        if d == TK_LOOP {
+            return self.parse_loop(tokens);
+        }
+        if d == TK_FOR {
+            return self.parse_for(tokens);
+        }
+        if d == TK_RETURN {
+            return self.parse_return(tokens);
+        }
+        if d == TK_BREAK {
+            let start = self.advance(tokens);
+            self.expect(tokens, TK_SEMI, "expected ';' after 'break'");
+            let end = self.prev_span(tokens);
+            return alloc_stmt(&mut self.arena, StmtKind::Break, ast_span_merge(&start, &end));
+        }
+        if d == TK_CONTINUE {
+            let start = self.advance(tokens);
+            self.expect(tokens, TK_SEMI, "expected ';' after 'continue'");
+            let end = self.prev_span(tokens);
+            return alloc_stmt(&mut self.arena, StmtKind::Continue, ast_span_merge(&start, &end));
+        }
+        if d == TK_UNSAFE {
+            let start = self.advance(tokens);
+            let body_vec = self.parse_block(tokens);
+            let end = self.prev_span(tokens);
+            let body = push_idx_slice(&mut self.arena, &body_vec);
+            return alloc_stmt(&mut self.arena, StmtKind::Unsafe(body), ast_span_merge(&start, &end));
+        }
+        return self.parse_expr_or_assign_stmt(tokens);
+    }
+
+    fn parse_tuple_pattern(&mut self, tokens: &Vec<Token>, outer_mut: bool, start: AstSpan) -> usize {
+        var elem_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let p_start = self.cur_span(tokens);
+            var elem_mut = outer_mut;
+            if self.match_tok(tokens, TK_MUT) {
+                elem_mut = true;
+            }
+            if self.match_tok(tokens, TK_LPAREN) {
+                let nested = self.parse_tuple_pattern(tokens, elem_mut, p_start);
+                elem_ids.push(nested);
+            } else {
+                let b_res = self.expect_ident(tokens, "expected binding name or '_' in tuple destructuring");
+                if !b_res.0 {
+                    break;
+                }
+                if name_eq(&b_res.1, "_") {
+                    elem_ids.push(alloc_pat(&mut self.arena, PatKind::Wildcard, p_start));
+                } else {
+                    elem_ids.push(alloc_pat(
+                    &mut self.arena,
+                    PatKind::Ident(IdentPatData { name: b_res.1, mutable: elem_mut }),
+                    p_start,
+                    ));
+                }
+            }
+            if !self.match_tok(tokens, TK_COMMA) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(tokens, TK_RPAREN, "expected ')' after tuple destructuring bindings");
+        let end = self.prev_span(tokens);
+        let elems = push_idx_slice(&mut self.arena, &elem_ids);
+        return alloc_pat(&mut self.arena, PatKind::Tuple(elems), ast_span_merge(&start, &end));
+    }
+
+    fn parse_let_or_var(&mut self, tokens: &Vec<Token>) -> usize {
+        var mutable = self.check(tokens, TK_VAR);
+        let start = self.advance(tokens);
+        if !mutable && self.match_tok(tokens, TK_MUT) {
+            mutable = true;
+        }
+        if self.match_tok(tokens, TK_LPAREN) {
+            let pat = self.parse_tuple_pattern(tokens, mutable, ast_span_copy(&start));
+            var ty = NO_NODE;
+            if self.match_tok(tokens, TK_COLON) {
+                ty = self.parse_type(tokens);
+            }
+            self.expect(tokens, TK_EQ, "expected '=' in tuple destructuring declaration");
+            let value = self.parse_expression(tokens);
+            self.expect(tokens, TK_SEMI, "expected ';' after tuple destructuring declaration");
+            let end = self.prev_span(tokens);
+            return alloc_stmt(
+            &mut self.arena,
+            StmtKind::LetTuple(LetTupleStmtData {
+                pattern: pat,
+                ty: ty,
+                value: value,
+            }),
+            ast_span_merge(&start, &end),
+            );
+        }
+        let name_res = self.expect_ident(tokens, "expected variable name");
+        if !name_res.0 {
+            return NO_NODE;
+        }
+        var ty = NO_NODE;
+        if self.match_tok(tokens, TK_COLON) {
+            ty = self.parse_type(tokens);
+        }
+        self.expect(tokens, TK_EQ, "expected '=' in variable declaration");
+        let value = self.parse_expression(tokens);
+        self.expect(tokens, TK_SEMI, "expected ';' after variable declaration");
+        let end = self.prev_span(tokens);
+        return alloc_stmt(
+        &mut self.arena,
+        StmtKind::Let(LetStmtData {
+            name: name_res.1,
+            mutable: mutable,
+            ty: ty,
+            value: value,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_if(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_IF, "expected 'if'") {
+            return NO_NODE;
+        }
+        if self.match_tok(tokens, TK_LET) {
+            let pat = self.parse_match_pattern(tokens);
+            self.expect(tokens, TK_EQ, "expected '=' after pattern in 'if let'");
+            let prev_sl = self.allow_struct_literal;
+            self.allow_struct_literal = false;
+            let expr = self.parse_expression(tokens);
+            self.allow_struct_literal = prev_sl;
+            let then_vec = self.parse_block(tokens);
+            var else_vec = vec_new<usize>();
+            var has_else = false;
+            if self.match_tok(tokens, TK_ELSE) {
+                has_else = true;
+                if self.check(tokens, TK_IF) {
+                    let nested = self.parse_if(tokens);
+                    if has_node(nested) {
+                        else_vec.push(nested);
+                    }
+                } else {
+                    else_vec = self.parse_block(tokens);
+                }
+            }
+            let end = self.prev_span(tokens);
+            let then_body = push_idx_slice(&mut self.arena, &then_vec);
+            let else_body = push_idx_slice(&mut self.arena, &else_vec);
+            return alloc_stmt(
+            &mut self.arena,
+            StmtKind::IfLet(IfLetStmtData {
+                pattern: pat,
+                expr: expr,
+                then_body: then_body,
+                else_body: else_body,
+                has_else: has_else,
+            }),
+            ast_span_merge(&start, &end),
+            );
+        }
+        let prev_sl = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let cond = self.parse_expression(tokens);
+        self.allow_struct_literal = prev_sl;
+        let then_vec = self.parse_block(tokens);
+        var else_vec = vec_new<usize>();
+        var has_else = false;
+        if self.match_tok(tokens, TK_ELSE) {
+            has_else = true;
+            if self.check(tokens, TK_IF) {
+                let nested = self.parse_if(tokens);
+                if has_node(nested) {
+                    else_vec.push(nested);
+                }
+            } else {
+                else_vec = self.parse_block(tokens);
+            }
+        }
+        let end = self.prev_span(tokens);
+        let then_body = push_idx_slice(&mut self.arena, &then_vec);
+        let else_body = push_idx_slice(&mut self.arena, &else_vec);
+        return alloc_stmt(
+        &mut self.arena,
+        StmtKind::If(IfStmtData {
+            cond: cond,
+            then_body: then_body,
+            else_body: else_body,
+            has_else: has_else,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_match_stmt(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_MATCH, "expected 'match'") {
+            return NO_NODE;
+        }
+        let prev_sl = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let scrutinee = self.parse_expression(tokens);
+        self.allow_struct_literal = prev_sl;
+        if !self.expect(tokens, TK_LBRACE, "expected '{' after match scrutinee") {
+            return NO_NODE;
+        }
+        var arm_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let arm_start = self.cur_span(tokens);
+            let pat = self.parse_match_pattern(tokens);
+            var guard = NO_NODE;
+            if self.match_tok(tokens, TK_IF) {
+                let prev_g = self.allow_struct_literal;
+                self.allow_struct_literal = false;
+                guard = self.parse_expression(tokens);
+                self.allow_struct_literal = prev_g;
+            }
+            self.expect(tokens, TK_FAT_ARROW, "expected '=>' after match pattern");
+            var body_vec = vec_new<usize>();
+            if self.check(tokens, TK_LBRACE) {
+                body_vec = self.parse_block(tokens);
+            } else {
+                let s = self.parse_statement(tokens);
+                if has_node(s) {
+                    body_vec.push(s);
+                }
+            }
+            self.match_tok(tokens, TK_COMMA);
+            let arm_end = self.prev_span(tokens);
+            let body = push_idx_slice(&mut self.arena, &body_vec);
+            let arm_id = alloc_match_arm(
+            &mut self.arena,
+            MatchArmNode {
+                pattern: pat,
+                guard: guard,
+                body: body,
+                value: NO_NODE,
+                is_expr: false,
+                span: ast_span_merge(&arm_start, &arm_end),
+            },
+            );
+            arm_ids.push(arm_id);
+            if self.pos == before && !self.is_at_end(tokens) {
+                self.advance(tokens);
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after match arms");
+        let end = self.prev_span(tokens);
+        let arms = push_idx_slice(&mut self.arena, &arm_ids);
+        return alloc_stmt(
+        &mut self.arena,
+        StmtKind::Match(MatchStmtData { scrutinee: scrutinee, arms: arms }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_match_pattern(&mut self, tokens: &Vec<Token>) -> usize {
+        return self.parse_match_pattern_inner(tokens, false);
+    }
+
+    fn parse_match_pattern_inner(&mut self, tokens: &Vec<Token>, in_tuple: bool) -> usize {
+        let start = self.cur_span(tokens);
+        let d = self.peek_disc(tokens);
+        if d == TK_LPAREN {
+            self.advance(tokens);
+            var elems = vec_new<usize>();
+            while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                let before = self.pos;
+                elems.push(self.parse_match_pattern_inner(tokens, true));
+                if !self.match_tok(tokens, TK_COMMA) {
+                    break;
+                }
+                if self.pos == before {
+                    break;
+                }
+            }
+            self.expect(tokens, TK_RPAREN, "expected ')' after tuple pattern");
+            let end = self.prev_span(tokens);
+            let sl = push_idx_slice(&mut self.arena, &elems);
+            return alloc_pat(&mut self.arena, PatKind::Tuple(sl), ast_span_merge(&start, &end));
+        }
+        if d == TK_INT {
+            let iv = self.peek_int_val(tokens);
+            self.advance(tokens);
+            return alloc_pat(&mut self.arena, PatKind::Literal(Literal::Int(iv.1)), start);
+        }
+        if d == TK_MINUS {
+            let m_span = self.advance(tokens);
+            if self.check(tokens, TK_INT) {
+                let iv = self.peek_int_val(tokens);
+                let n = iv.1;
+                self.advance(tokens);
+                let end = self.prev_span(tokens);
+                let neg: i64 = (0 as i64) - n;
+                return alloc_pat(
+                &mut self.arena,
+                PatKind::Literal(Literal::Int(neg)),
+                ast_span_merge(&m_span, &end),
+                );
+            }
+            let got = self.cur_kind_name(tokens);
+            let sp = self.cur_span(tokens);
+            self.push_error("E0101", f"expected integer literal after '-' in match pattern, got {got}", sp);
+            return NO_NODE;
+        }
+        if d == TK_TRUE {
+            self.advance(tokens);
+            return alloc_pat(&mut self.arena, PatKind::Literal(Literal::Bool(true)), start);
+        }
+        if d == TK_FALSE {
+            self.advance(tokens);
+            return alloc_pat(&mut self.arena, PatKind::Literal(Literal::Bool(false)), start);
+        }
+        if d == TK_CHAR {
+            var ch = '\0';
+            match &tokens[self.pos].kind {
+                TokKind::Char(c) => { ch = *c; }
+                _ => {}
+            }
+            self.advance(tokens);
+            return alloc_pat(&mut self.arena, PatKind::Literal(Literal::Char(ch)), start);
+        }
+        if d == TK_STR {
+            var s = string_from("");
+            match &tokens[self.pos].kind {
+                TokKind::Str(val) => { s = val.clone(); }
+                _ => {}
+            }
+            self.advance(tokens);
+            return alloc_pat(&mut self.arena, PatKind::Literal(Literal::Str(s)), start);
+        }
+        let first_res = self.expect_ident(tokens, "expected match pattern (literal, variant name, or '_')");
+        if !first_res.0 {
+            return NO_NODE;
+        }
+        let first = first_res.1;
+        if name_eq(&first, "_") {
+            return alloc_pat(&mut self.arena, PatKind::Wildcard, start);
+        }
+        let first_b = if string_len(&first) > 0 { str_byte_at(&first, 0) } else { 0 };
+        let is_upper = first_b >= 65 && first_b <= 90;
+        if !self.check(tokens, TK_COLON_COLON) && !self.check(tokens, TK_LPAREN) && (in_tuple || !is_upper) {
+            return alloc_pat(
+            &mut self.arena,
+            PatKind::Ident(IdentPatData { name: first, mutable: false }),
+            start,
+            );
+        }
+        var enum_name = string_from("");
+        var has_enum_name = false;
+        var variant_name = first;
+        if self.match_tok(tokens, TK_COLON_COLON) {
+            let v_res = self.expect_ident(tokens, "expected variant name after '::'");
+            enum_name = variant_name;
+            has_enum_name = true;
+            variant_name = v_res.1;
+        }
+        var binding = string_from("");
+        var has_binding = false;
+        if self.match_tok(tokens, TK_LPAREN) {
+            let b_res = self.expect_ident(tokens, "expected binding name inside variant pattern");
+            if b_res.0 {
+                binding = b_res.1;
+                has_binding = true;
+            }
+            self.expect(tokens, TK_RPAREN, "expected ')' after variant binding");
+        }
+        let end = self.prev_span(tokens);
+        return alloc_pat(
+        &mut self.arena,
+        PatKind::Variant(VariantPatData {
+            enum_name: enum_name,
+            has_enum_name: has_enum_name,
+            variant_name: variant_name,
+            binding: binding,
+            has_binding: has_binding,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_loop(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_LOOP, "expected 'loop'") {
+            return NO_NODE;
+        }
+        let body_vec = self.parse_block(tokens);
+        let end = self.prev_span(tokens);
+        let body = push_idx_slice(&mut self.arena, &body_vec);
+        return alloc_stmt(&mut self.arena, StmtKind::Loop(body), ast_span_merge(&start, &end));
+    }
+
+    fn parse_while(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_WHILE, "expected 'while'") {
+            return NO_NODE;
+        }
+        if self.match_tok(tokens, TK_LET) {
+            let pat = self.parse_match_pattern(tokens);
+            self.expect(tokens, TK_EQ, "expected '=' after pattern in 'while let'");
+            let prev_sl = self.allow_struct_literal;
+            self.allow_struct_literal = false;
+            let expr = self.parse_expression(tokens);
+            self.allow_struct_literal = prev_sl;
+            let body_vec = self.parse_block(tokens);
+            let end = self.prev_span(tokens);
+            let body = push_idx_slice(&mut self.arena, &body_vec);
+            return alloc_stmt(
+            &mut self.arena,
+            StmtKind::WhileLet(WhileLetStmtData {
+                pattern: pat,
+                expr: expr,
+                body: body,
+            }),
+            ast_span_merge(&start, &end),
+            );
+        }
+        let prev_sl = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let cond = self.parse_expression(tokens);
+        self.allow_struct_literal = prev_sl;
+        let body_vec = self.parse_block(tokens);
+        let end = self.prev_span(tokens);
+        let body = push_idx_slice(&mut self.arena, &body_vec);
+        return alloc_stmt(
+        &mut self.arena,
+        StmtKind::While(WhileStmtData { cond: cond, body: body }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_for(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_FOR, "expected 'for'") {
+            return NO_NODE;
+        }
+        let var_res = self.expect_ident(tokens, "expected loop variable name after 'for'");
+        if !var_res.0 {
+            return NO_NODE;
+        }
+        self.expect(tokens, TK_IN, "expected 'in' after loop variable");
+        let prev_sl = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let first_expr = self.parse_expression(tokens);
+        let is_range = self.match_tok(tokens, TK_DOT_DOT);
+        var range_end = NO_NODE;
+        if is_range {
+            range_end = self.parse_expression(tokens);
+        }
+        self.allow_struct_literal = prev_sl;
+        let body_vec = self.parse_block(tokens);
+        let end = self.prev_span(tokens);
+        let body = push_idx_slice(&mut self.arena, &body_vec);
+        let sp = ast_span_merge(&start, &end);
+
+        if is_range {
+            return alloc_stmt(
+            &mut self.arena,
+            StmtKind::ForRange(ForRangeStmtData {
+                variable: var_res.1,
+                start: first_expr,
+                end: range_end,
+                body: body,
+            }),
+            sp,
+            );
+        }
+
+        // Support `for i in range(a, b)` and `for i in 10` (0..10), matching Stage 0.
+        if has_node(first_expr) {
+            var is_range_call = false;
+            var call_arg0 = NO_NODE;
+            var call_arg1 = NO_NODE;
+            var is_int_lit = false;
+            var int_span = ast_span_empty();
+            let first_node = get_expr(&self.arena, first_expr);
+            match &first_node.kind {
+                ExprKind::Call(data) => {
+                    if name_eq(&data.callee, "range") && data.args.len == 2 {
+                        is_range_call = true;
+                        call_arg0 = get_idx(&self.arena, &data.args, 0);
+                        call_arg1 = get_idx(&self.arena, &data.args, 1);
+                    }
+                }
+                ExprKind::Lit(lit) => {
+                    match lit {
+                        Literal::Int(_) => {
+                            is_int_lit = true;
+                            int_span = ast_span_copy(&first_node.span);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if is_range_call {
+                return alloc_stmt(
+                &mut self.arena,
+                StmtKind::ForRange(ForRangeStmtData {
+                    variable: var_res.1,
+                    start: call_arg0,
+                    end: call_arg1,
+                    body: body,
+                }),
+                sp,
+                );
+            }
+            if is_int_lit {
+                let zero = alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Int(0)), int_span);
+                return alloc_stmt(
+                &mut self.arena,
+                StmtKind::ForRange(ForRangeStmtData {
+                    variable: var_res.1,
+                    start: zero,
+                    end: first_expr,
+                    body: body,
+                }),
+                sp,
+                );
+            }
+        }
+
+        return alloc_stmt(
+        &mut self.arena,
+        StmtKind::ForEach(ForEachStmtData {
+            variable: var_res.1,
+            iterable: first_expr,
+            body: body,
+        }),
+        sp,
+        );
+    }
+
+    fn parse_return(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_RETURN, "expected 'return'") {
+            return NO_NODE;
+        }
+        if self.match_tok(tokens, TK_SEMI) {
+            let end = self.prev_span(tokens);
+            return alloc_stmt(&mut self.arena, StmtKind::Return(NO_NODE), ast_span_merge(&start, &end));
+        }
+        let expr = self.parse_expression(tokens);
+        self.expect(tokens, TK_SEMI, "expected ';' after return value");
+        let end = self.prev_span(tokens);
+        return alloc_stmt(&mut self.arena, StmtKind::Return(expr), ast_span_merge(&start, &end));
+    }
+
+    fn match_compound_assign_op(&mut self, tokens: &Vec<Token>) -> (bool, BinOp) {
+        if self.match_tok(tokens, TK_PLUS_EQ) {
+            return (true, BinOp::Add);
+        }
+        if self.match_tok(tokens, TK_MINUS_EQ) {
+            return (true, BinOp::Sub);
+        }
+        if self.match_tok(tokens, TK_STAR_EQ) {
+            return (true, BinOp::Mul);
+        }
+        if self.match_tok(tokens, TK_SLASH_EQ) {
+            return (true, BinOp::Div);
+        }
+        if self.match_tok(tokens, TK_PERCENT_EQ) {
+            return (true, BinOp::Mod);
+        }
+        return (false, BinOp::Add);
+    }
+
+    fn clone_expr_node(&mut self, id: usize) -> usize {
+        if !has_node(id) {
+            return NO_NODE;
+        }
+        var sp = ast_span_empty();
+        var tag: i32 = 0;
+        var name = string_from("");
+        var child_a: usize = NO_NODE;
+        var child_b: usize = NO_NODE;
+        var un_op = UnOp::Neg;
+        var bin_op = BinOp::Add;
+        var lit = Literal::Null;
+        var tuple_ids = vec_new<usize>();
+        var t_idx: usize = 0;
+        let node = get_expr(&self.arena, id);
+        sp = ast_span_copy(&node.span);
+        match &node.kind {
+            ExprKind::Lit(l) => {
+                tag = 1;
+                lit = copy_literal(l);
+            }
+            ExprKind::Ident(s) => {
+                tag = 2;
+                name = s.clone();
+            }
+            ExprKind::SelfValue => {
+                tag = 3;
+            }
+            ExprKind::FieldAccess(data) => {
+                tag = 4;
+                child_a = data.receiver;
+                name = data.field.clone();
+            }
+            ExprKind::TupleIndex(data) => {
+                tag = 5;
+                child_a = data.receiver;
+                t_idx = data.index;
+            }
+            ExprKind::Index(data) => {
+                tag = 6;
+                child_a = data.target;
+                child_b = data.index;
+            }
+            ExprKind::Unary(data) => {
+                tag = 7;
+                un_op = copy_unop(&data.op);
+                child_a = data.operand;
+            }
+            ExprKind::Tuple(elems) => {
+                tag = 8;
+                var i: usize = 0;
+                while i < elems.len {
+                    tuple_ids.push(get_idx(&self.arena, elems, i));
+                    i = i + 1;
+                }
+            }
+            ExprKind::Binary(data) => {
+                tag = 9;
+                child_a = data.left;
+                bin_op = copy_binop(&data.op);
+                child_b = data.right;
+            }
+            _ => {
+                return id;
+            }
+        }
+        if tag == 1 {
+            return alloc_expr(&mut self.arena, ExprKind::Lit(lit), sp);
+        }
+        if tag == 2 {
+            return alloc_expr(&mut self.arena, ExprKind::Ident(name), sp);
+        }
+        if tag == 3 {
+            return alloc_expr(&mut self.arena, ExprKind::SelfValue, sp);
+        }
+        if tag == 4 {
+            let recv_c = self.clone_expr_node(child_a);
+            return alloc_expr(&mut self.arena, ExprKind::FieldAccess(FieldAccessData { receiver: recv_c, field: name }), sp);
+        }
+        if tag == 5 {
+            let recv_c = self.clone_expr_node(child_a);
+            return alloc_expr(&mut self.arena, ExprKind::TupleIndex(TupleIndexData { receiver: recv_c, index: t_idx }), sp);
+        }
+        if tag == 6 {
+            let t_c = self.clone_expr_node(child_a);
+            let i_c = self.clone_expr_node(child_b);
+            return alloc_expr(&mut self.arena, ExprKind::Index(IndexExprData { target: t_c, index: i_c }), sp);
+        }
+        if tag == 7 {
+            let o_c = self.clone_expr_node(child_a);
+            return alloc_expr(&mut self.arena, ExprKind::Unary(UnaryExprData { op: un_op, operand: o_c }), sp);
+        }
+        if tag == 8 {
+            var cloned = vec_new<usize>();
+            var i: i64 = 0;
+            while i < tuple_ids.len() {
+                cloned.push(self.clone_expr_node(tuple_ids[i]));
+                i = i + 1;
+            }
+            let sl = push_idx_slice(&mut self.arena, &cloned);
+            return alloc_expr(&mut self.arena, ExprKind::Tuple(sl), sp);
+        }
+        let l_c = self.clone_expr_node(child_a);
+        let r_c = self.clone_expr_node(child_b);
+        return alloc_expr(&mut self.arena, ExprKind::Binary(BinaryExprData { left: l_c, op: bin_op, right: r_c }), sp);
+    }
+
+    fn expr_span(&self, id: usize) -> AstSpan {
+        if !has_node(id) {
+            return ast_span_empty();
+        }
+        return ast_span_copy(&get_expr(&self.arena, id).span);
+    }
+
+    fn merge_expr_expr(&self, a: usize, b: usize) -> AstSpan {
+        let sa = self.expr_span(a);
+        let sb = self.expr_span(b);
+        return ast_span_merge(&sa, &sb);
+    }
+
+    fn merge_expr_span(&self, a: usize, sb: &AstSpan) -> AstSpan {
+        let sa = self.expr_span(a);
+        return ast_span_merge(&sa, sb);
+    }
+
+    fn merge_span_expr(&self, sa: &AstSpan, b: usize) -> AstSpan {
+        let sb = self.expr_span(b);
+        return ast_span_merge(sa, &sb);
+    }
+
+    fn parse_expr_or_assign_stmt(&mut self, tokens: &Vec<Token>) -> usize {
+        let expr = self.parse_expression(tokens);
+        if !has_node(expr) {
+            return NO_NODE;
+        }
+        let expr_sp = self.expr_span(expr);
+        if self.match_tok(tokens, TK_EQ) {
+            let value = self.parse_expression(tokens);
+            self.expect(tokens, TK_SEMI, "expected ';' after assignment");
+            let end = self.prev_span(tokens);
+            return alloc_stmt(
+            &mut self.arena,
+            StmtKind::Assign(AssignStmtData { target: expr, value: value }),
+            ast_span_merge(&expr_sp, &end),
+            );
+        }
+        let comp = self.match_compound_assign_op(tokens);
+        if comp.0 {
+            let rhs = self.parse_expression(tokens);
+            self.expect(tokens, TK_SEMI, "expected ';' after compound assignment");
+            let end = self.prev_span(tokens);
+            let sp = ast_span_merge(&expr_sp, &end);
+            let lhs_copy = self.clone_expr_node(expr);
+            let value = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: lhs_copy, op: copy_binop(&comp.1), right: rhs }),
+            ast_span_copy(&sp),
+            );
+            return alloc_stmt(
+            &mut self.arena,
+            StmtKind::Assign(AssignStmtData { target: expr, value: value }),
+            ast_span_copy(&sp),
+            );
+        }
+        self.expect(tokens, TK_SEMI, "expected ';' after expression");
+        let end = self.prev_span(tokens);
+        return alloc_stmt(&mut self.arena, StmtKind::Expr(expr), ast_span_merge(&expr_sp, &end));
+    }
+
+    // ── Expressions (exact Stage 0 precedence hierarchy) ─────────────────────
+
+    pub fn parse_expression(&mut self, tokens: &Vec<Token>) -> usize {
+        return self.parse_or(tokens);
+    }
+
+    fn parse_or(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_and(tokens);
+        while self.match_tok(tokens, TK_PIPE_PIPE) {
+            let right = self.parse_and(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: BinOp::Or, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_and(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_bitor(tokens);
+        while self.match_tok(tokens, TK_AMP_AMP) {
+            let right = self.parse_bitor(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: BinOp::And, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_bitor(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_bitxor(tokens);
+        while self.match_tok(tokens, TK_PIPE) {
+            let right = self.parse_bitxor(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: BinOp::BitOr, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_bitxor(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_bitand(tokens);
+        while self.match_tok(tokens, TK_CARET) {
+            let right = self.parse_bitand(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: BinOp::BitXor, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_bitand(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_equality(tokens);
+        while self.match_tok(tokens, TK_AMP) {
+            let right = self.parse_equality(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: BinOp::BitAnd, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_equality(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_comparison(tokens);
+        loop {
+            var op = BinOp::Eq;
+            if self.match_tok(tokens, TK_EQ_EQ) {
+                op = BinOp::Eq;
+            } else if self.match_tok(tokens, TK_BANG_EQ) {
+                op = BinOp::Ne;
+            } else {
+                break;
+            }
+            let right = self.parse_comparison(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: op, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_comparison(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_shift(tokens);
+        loop {
+            var op = BinOp::Lt;
+            if self.match_tok(tokens, TK_LT) {
+                op = BinOp::Lt;
+            } else if self.match_tok(tokens, TK_LT_EQ) {
+                op = BinOp::Le;
+            } else if self.match_tok(tokens, TK_GT) {
+                op = BinOp::Gt;
+            } else if self.match_tok(tokens, TK_GT_EQ) {
+                op = BinOp::Ge;
+            } else {
+                break;
+            }
+            let right = self.parse_shift(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: op, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_shift(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_term(tokens);
+        loop {
+            var op = BinOp::Shl;
+            if self.match_tok(tokens, TK_SHL) {
+                op = BinOp::Shl;
+            } else if self.match_tok(tokens, TK_SHR) {
+                op = BinOp::Shr;
+            } else {
+                break;
+            }
+            let right = self.parse_term(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: op, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_term(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_factor(tokens);
+        loop {
+            var op = BinOp::Add;
+            if self.match_tok(tokens, TK_PLUS) {
+                op = BinOp::Add;
+            } else if self.match_tok(tokens, TK_MINUS) {
+                op = BinOp::Sub;
+            } else {
+                break;
+            }
+            let right = self.parse_factor(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: op, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_factor(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_cast(tokens);
+        loop {
+            var op = BinOp::Mul;
+            if self.match_tok(tokens, TK_STAR) {
+                op = BinOp::Mul;
+            } else if self.match_tok(tokens, TK_SLASH) {
+                op = BinOp::Div;
+            } else if self.match_tok(tokens, TK_PERCENT) {
+                op = BinOp::Mod;
+            } else {
+                break;
+            }
+            let right = self.parse_cast(tokens);
+            let sp = self.merge_expr_expr(expr, right);
+            expr = alloc_expr(
+            &mut self.arena,
+            ExprKind::Binary(BinaryExprData { left: expr, op: op, right: right }),
+            sp,
+            );
+        }
+        return expr;
+    }
+
+    fn parse_cast(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_unary(tokens);
+        while self.match_tok(tokens, TK_AS) {
+            let ty = self.parse_type(tokens);
+            let end = self.prev_span(tokens);
+            let sp = self.merge_expr_span(expr, &end);
+            expr = alloc_expr(&mut self.arena, ExprKind::Cast(CastExprData { expr: expr, ty: ty }), sp);
+        }
+        return expr;
+    }
+
+    fn parse_unary(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if self.match_tok(tokens, TK_MINUS) {
+            let operand = self.parse_unary(tokens);
+            let sp = self.merge_span_expr(&start, operand);
+            return alloc_expr(&mut self.arena, ExprKind::Unary(UnaryExprData { op: UnOp::Neg, operand: operand }), sp);
+        }
+        if self.match_tok(tokens, TK_BANG) {
+            let operand = self.parse_unary(tokens);
+            let sp = self.merge_span_expr(&start, operand);
+            return alloc_expr(&mut self.arena, ExprKind::Unary(UnaryExprData { op: UnOp::Not, operand: operand }), sp);
+        }
+        if self.match_tok(tokens, TK_TILDE) {
+            let operand = self.parse_unary(tokens);
+            let sp = self.merge_span_expr(&start, operand);
+            return alloc_expr(&mut self.arena, ExprKind::Unary(UnaryExprData { op: UnOp::BitNot, operand: operand }), sp);
+        }
+        if self.match_tok(tokens, TK_STAR) {
+            let operand = self.parse_unary(tokens);
+            let sp = self.merge_span_expr(&start, operand);
+            return alloc_expr(&mut self.arena, ExprKind::Unary(UnaryExprData { op: UnOp::Deref, operand: operand }), sp);
+        }
+        if self.match_tok(tokens, TK_AWAIT) {
+            let operand = self.parse_unary(tokens);
+            let sp = self.merge_span_expr(&start, operand);
+            return alloc_expr(&mut self.arena, ExprKind::Await(operand), sp);
+        }
+        if self.match_tok(tokens, TK_AMP) {
+            let mutable = self.match_tok(tokens, TK_MUT);
+            let operand = self.parse_unary(tokens);
+            let sp = self.merge_span_expr(&start, operand);
+            return alloc_expr(
+            &mut self.arena,
+            ExprKind::Borrow(BorrowExprData { mutable: mutable, operand: operand }),
+            sp,
+            );
+        }
+        return self.parse_postfix(tokens);
+    }
+
+    fn parse_postfix(&mut self, tokens: &Vec<Token>) -> usize {
+        var expr = self.parse_primary(tokens);
+        loop {
+            if self.match_tok(tokens, TK_DOT) {
+                let iv = self.peek_int_val(tokens);
+                if iv.0 {
+                    let idx_sp = self.advance(tokens);
+                    let n = iv.1;
+                    if n < 0 {
+                        self.push_error("E0101", f"tuple index must be non-negative, got {n}", idx_sp);
+                        return NO_NODE;
+                    }
+                    let sp = self.merge_expr_span(expr, &idx_sp);
+                    expr = alloc_expr(
+                    &mut self.arena,
+                    ExprKind::TupleIndex(TupleIndexData { receiver: expr, index: n as usize }),
+                    sp,
+                    );
+                } else {
+                    let mem_res = self.expect_ident(tokens, "expected field, method name, or tuple index after '.'");
+                    if !mem_res.0 {
+                        break;
+                    }
+                    let member_sp = self.prev_span(tokens);
+                    if self.match_tok(tokens, TK_LPAREN) {
+                        let args = self.parse_arg_list(tokens);
+                        self.expect(tokens, TK_RPAREN, "expected ')' after method arguments");
+                        let end = self.prev_span(tokens);
+                        let sp = self.merge_expr_span(expr, &end);
+                        expr = alloc_expr(
+                        &mut self.arena,
+                        ExprKind::MethodCall(MethodCallData {
+                            receiver: expr,
+                            method: mem_res.1,
+                            args: args,
+                        }),
+                        sp,
+                        );
+                    } else {
+                        let sp = self.merge_expr_span(expr, &member_sp);
+                        expr = alloc_expr(
+                        &mut self.arena,
+                        ExprKind::FieldAccess(FieldAccessData { receiver: expr, field: mem_res.1 }),
+                        sp,
+                        );
+                    }
+                }
+            } else if self.match_tok(tokens, TK_LBRACKET) {
+                let prev_sl = self.allow_struct_literal;
+                self.allow_struct_literal = true;
+                let idx = self.parse_expression(tokens);
+                self.allow_struct_literal = prev_sl;
+                self.expect(tokens, TK_RBRACKET, "expected ']' after index expression");
+                let end = self.prev_span(tokens);
+                let sp = self.merge_expr_span(expr, &end);
+                expr = alloc_expr(
+                &mut self.arena,
+                ExprKind::Index(IndexExprData { target: expr, index: idx }),
+                sp,
+                );
+            } else if self.match_tok(tokens, TK_LPAREN) {
+                let args = self.parse_arg_list(tokens);
+                self.expect(tokens, TK_RPAREN, "expected ')' after call arguments");
+                let end = self.prev_span(tokens);
+                let sp = self.merge_expr_span(expr, &end);
+                expr = alloc_expr(
+                &mut self.arena,
+                ExprKind::CallExpr(CallValueData { callee: expr, args: args }),
+                sp,
+                );
+            } else if self.match_tok(tokens, TK_QUESTION) {
+                let q_sp = self.prev_span(tokens);
+                let sp = self.merge_expr_span(expr, &q_sp);
+                expr = alloc_expr(&mut self.arena, ExprKind::Try(expr), sp);
+            } else {
+                break;
+            }
+        }
+        return expr;
+    }
+
+    fn parse_primary(&mut self, tokens: &Vec<Token>) -> usize {
+        if self.pending_gt || self.pos >= tokens.len() {
+            let sp = self.cur_span(tokens);
+            self.push_error("E0107", string_from("unexpected end of input in expression"), sp);
+            return NO_NODE;
+        }
+        let tok_sp = self.cur_span(tokens);
+        let d = self.peek_disc(tokens);
+        if d == TK_INT {
+            var n: i64 = 0;
+            match &tokens[self.pos].kind {
+                TokKind::Int(v) => { n = *v; }
+                _ => {}
+            }
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Int(n)), tok_sp);
+        }
+        if d == TK_FLOAT {
+            var f: f64 = 0.0;
+            match &tokens[self.pos].kind {
+                TokKind::Float(v) => { f = *v; }
+                _ => {}
+            }
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Float(f)), tok_sp);
+        }
+        if d == TK_TRUE {
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Bool(true)), tok_sp);
+        }
+        if d == TK_FALSE {
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Bool(false)), tok_sp);
+        }
+        if d == TK_CHAR {
+            var c = '\0';
+            match &tokens[self.pos].kind {
+                TokKind::Char(v) => { c = *v; }
+                _ => {}
+            }
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Char(c)), tok_sp);
+        }
+        if d == TK_STR {
+            var s = string_from("");
+            match &tokens[self.pos].kind {
+                TokKind::Str(v) => { s = v.clone(); }
+                _ => {}
+            }
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Str(s)), tok_sp);
+        }
+        if d == TK_FSTR {
+            var raw = string_from("");
+            match &tokens[self.pos].kind {
+                TokKind::FStr(v) => { raw = v.clone(); }
+                _ => {}
+            }
+            self.advance(tokens);
+            return self.parse_format_string(&raw, &tok_sp);
+        }
+        if d == TK_NULL {
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Lit(Literal::Null), tok_sp);
+        }
+        if d == TK_SELF {
+            self.advance(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::SelfValue, tok_sp);
+        }
+        if d == TK_SPAWN {
+            self.advance(tokens);
+            let actor_res = self.expect_ident(tokens, "expected actor name after 'spawn'");
+            let end = self.prev_span(tokens);
+            return alloc_expr(&mut self.arena, ExprKind::Spawn(actor_res.1), ast_span_merge(&tok_sp, &end));
+        }
+        if d == TK_MATCH {
+            return self.parse_match_expr(tokens);
+        }
+        if d == TK_PIPE_PIPE {
+            let start = self.advance(tokens);
+            let empty_params = range_slice_empty();
+            return self.parse_closure_after_params(tokens, start, empty_params);
+        }
+        if d == TK_PIPE {
+            let start = self.advance(tokens);
+            var param_ids = vec_new<usize>();
+            if !self.check(tokens, TK_PIPE) {
+                while !self.check(tokens, TK_PIPE) && !self.is_at_end(tokens) {
+                    let before = self.pos;
+                    let p_start = self.cur_span(tokens);
+                    let p_name_res = self.expect_ident(tokens, "expected closure parameter name");
+                    if !p_name_res.0 {
+                        break;
+                    }
+                    self.expect(tokens, TK_COLON, "expected ':' and type annotation for closure parameter");
+                    let ty = self.parse_type(tokens);
+                    let p_end = self.prev_span(tokens);
+                    let pid = alloc_param(
+                    &mut self.arena,
+                    ParamNode {
+                        name: p_name_res.1,
+                        ty: ty,
+                        is_self: false,
+                        span: ast_span_merge(&p_start, &p_end),
+                    },
+                    );
+                    param_ids.push(pid);
+                    if !self.match_tok(tokens, TK_COMMA) {
+                        break;
+                    }
+                    if self.check(tokens, TK_PIPE) {
+                        break;
+                    }
+                    if self.pos == before {
+                        break;
+                    }
+                }
+            }
+            self.expect(tokens, TK_PIPE, "expected '|' after closure parameters");
+            let params_sl = push_idx_slice(&mut self.arena, &param_ids);
+            return self.parse_closure_after_params(tokens, start, params_sl);
+        }
+        if d == TK_IF {
+            return self.parse_if_expr(tokens);
+        }
+        if d == TK_LBRACE {
+            let open_sp = self.advance(tokens);
+            let prev_sl = self.allow_struct_literal;
+            self.allow_struct_literal = true;
+            let blk = self.parse_block_expr_inner(tokens, open_sp);
+            self.allow_struct_literal = prev_sl;
+            return blk;
+        }
+        if d == TK_LPAREN {
+            let start = self.advance(tokens);
+            let prev_sl = self.allow_struct_literal;
+            self.allow_struct_literal = true;
+            if self.check(tokens, TK_RPAREN) {
+                self.allow_struct_literal = prev_sl;
+                let rp = self.advance(tokens);
+                self.push_error("E0107", string_from("empty tuple '()' is not supported as a value expression"), ast_span_merge(&start, &rp));
+                return NO_NODE;
+            }
+            let first = self.parse_expression(tokens);
+            if self.match_tok(tokens, TK_COMMA) {
+                var elems = vec_new<usize>();
+                elems.push(first);
+                while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                    let before = self.pos;
+                    elems.push(self.parse_expression(tokens));
+                    if !self.match_tok(tokens, TK_COMMA) {
+                        break;
+                    }
+                    if self.pos == before {
+                        break;
+                    }
+                }
+                self.allow_struct_literal = prev_sl;
+                self.expect(tokens, TK_RPAREN, "expected ')' after tuple expression");
+                let end = self.prev_span(tokens);
+                let sl = push_idx_slice(&mut self.arena, &elems);
+                return alloc_expr(&mut self.arena, ExprKind::Tuple(sl), ast_span_merge(&start, &end));
+            }
+            self.allow_struct_literal = prev_sl;
+            self.expect(tokens, TK_RPAREN, "expected ')' after grouped expression");
+            return first;
+        }
+        if d == TK_IDENT {
+            var name = string_from("");
+            match &tokens[self.pos].kind {
+                TokKind::Ident(s) => { name = s.clone(); }
+                _ => {}
+            }
+            self.advance(tokens);
+
+            // Non-generic enum variant: `Enum::Variant` or `Enum::Variant(payload)`
+            if self.match_tok(tokens, TK_COLON_COLON) {
+                return self.parse_enum_init(tokens, name, range_slice_empty(), tok_sp);
+            }
+
+            // Speculative generic suffix: `Name<T>(...)`, `Name<T>::Variant`, or `Name<T> { ... }`
+            let gen = self.try_parse_generic_suffix(tokens);
+            if gen.ok {
+                let targs = push_idx_slice(&mut self.arena, &gen.type_args);
+                if gen.follow == FOLLOW_CALL {
+                    let args = self.parse_arg_list(tokens);
+                    self.expect(tokens, TK_RPAREN, "expected ')' after arguments");
+                    let end = self.prev_span(tokens);
+                    return alloc_expr(
+                    &mut self.arena,
+                    ExprKind::Call(CallExprData { callee: name, type_args: targs, args: args }),
+                    ast_span_merge(&tok_sp, &end),
+                    );
+                }
+                if gen.follow == FOLLOW_ENUM_INIT {
+                    return self.parse_enum_init(tokens, name, targs, tok_sp);
+                }
+                if gen.follow == FOLLOW_STRUCT_INIT {
+                    return self.parse_struct_init(tokens, name, targs, tok_sp);
+                }
+            }
+
+            // Function call: `name(...)`
+            if self.match_tok(tokens, TK_LPAREN) {
+                let args = self.parse_arg_list(tokens);
+                self.expect(tokens, TK_RPAREN, "expected ')' after arguments");
+                let end = self.prev_span(tokens);
+                return alloc_expr(
+                &mut self.arena,
+                ExprKind::Call(CallExprData { callee: name, type_args: range_slice_empty(), args: args }),
+                ast_span_merge(&tok_sp, &end),
+                );
+            }
+
+            // Struct literal: `TypeName { field: expr, ... }`
+            if self.allow_struct_literal && self.looks_like_struct_init(tokens) {
+                return self.parse_struct_init(tokens, name, range_slice_empty(), tok_sp);
+            }
+
+            return alloc_expr(&mut self.arena, ExprKind::Ident(name), tok_sp);
+        }
+
+        let got = self.cur_kind_name(tokens);
+        self.push_error("E0107", f"unexpected token in expression: {got}", tok_sp);
+        return NO_NODE;
+    }
+
+    fn parse_match_expr(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.advance(tokens);
+        let prev_sl = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let scrutinee = self.parse_expression(tokens);
+        self.allow_struct_literal = prev_sl;
+        if !self.expect(tokens, TK_LBRACE, "expected '{' after match scrutinee") {
+            return NO_NODE;
+        }
+        var arm_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let arm_start = self.cur_span(tokens);
+            let pat = self.parse_match_pattern(tokens);
+            var guard = NO_NODE;
+            if self.match_tok(tokens, TK_IF) {
+                let prev_g = self.allow_struct_literal;
+                self.allow_struct_literal = false;
+                guard = self.parse_expression(tokens);
+                self.allow_struct_literal = prev_g;
+            }
+            self.expect(tokens, TK_FAT_ARROW, "expected '=>' after match pattern");
+            let prev_arm = self.allow_struct_literal;
+            self.allow_struct_literal = true;
+            var val = NO_NODE;
+            if self.match_tok(tokens, TK_LBRACE) {
+                let open_sp = self.prev_span(tokens);
+                val = self.parse_block_expr_inner(tokens, open_sp);
+            } else {
+                val = self.parse_expression(tokens);
+            }
+            self.allow_struct_literal = prev_arm;
+            self.match_tok(tokens, TK_COMMA);
+            let arm_end = self.prev_span(tokens);
+            let arm_id = alloc_match_arm(
+            &mut self.arena,
+            MatchArmNode {
+                pattern: pat,
+                guard: guard,
+                body: range_slice_empty(),
+                value: val,
+                is_expr: true,
+                span: ast_span_merge(&arm_start, &arm_end),
+            },
+            );
+            arm_ids.push(arm_id);
+            if self.pos == before && !self.is_at_end(tokens) {
+                self.advance(tokens);
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after match expression");
+        let end = self.prev_span(tokens);
+        let arms = push_idx_slice(&mut self.arena, &arm_ids);
+        return alloc_expr(
+        &mut self.arena,
+        ExprKind::Match(MatchExprData { scrutinee: scrutinee, arms: arms }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_format_string(&mut self, raw: &String, span: &AstSpan) -> usize {
+        var part_ids = vec_new<usize>();
+        let n = string_len(raw);
+        var i: i64 = 0;
+        var lit_buf = string_from("");
+        while i < n {
+            let b = str_byte_at(raw, i);
+            if b == 123 {
+                // `{`
+                if i + 1 < n && str_byte_at(raw, i + 1) == 123 {
+                    let brace = string_from("{");
+                    lit_buf = string_concat(&lit_buf, &brace);
+                    i = i + 2;
+                } else {
+                    if string_len(&lit_buf) > 0 {
+                        let pid = alloc_fmt_part(
+                        &mut self.arena,
+                        FormatPartNode {
+                            is_expr: false,
+                            text: lit_buf,
+                            expr_id: NO_NODE,
+                            span: ast_span_copy(span),
+                        },
+                        );
+                        part_ids.push(pid);
+                        lit_buf = string_from("");
+                    }
+                    let expr_start = i + 1;
+                    i = i + 1;
+                    var depth: i64 = 1;
+                    var in_str = false;
+                    var escaped = false;
+                    while i < n {
+                        let cb = str_byte_at(raw, i);
+                        if in_str {
+                            if escaped {
+                                escaped = false;
+                            } else if cb == 92 {
+                                escaped = true;
+                            } else if cb == 34 {
+                                in_str = false;
+                            }
+                        } else {
+                            if cb == 34 {
+                                in_str = true;
+                            } else if cb == 123 {
+                                depth = depth + 1;
+                            } else if cb == 125 {
+                                depth = depth - 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        i = i + 1;
+                    }
+                    if depth != 0 {
+                        self.push_error("E0109", string_from("unclosed '{' in format string"), ast_span_copy(span));
+                        return NO_NODE;
+                    }
+                    let inner = str_slice(raw, expr_start, i);
+                    i = i + 1; // consume closing `}`
+                    if is_all_ws(&inner) {
+                        self.push_error("E0109", string_from("empty interpolation '{}' in format string"), ast_span_copy(span));
+                        return NO_NODE;
+                    }
+                    let sub_lex = lex_all(&inner);
+                    if sub_lex.errors.len() > 0 {
+                        let msg = &sub_lex.errors[0].message;
+                        self.push_error("E0109", f"invalid expression in format string: {msg}", ast_span_copy(span));
+                        return NO_NODE;
+                    }
+                    let saved_pos = self.pos;
+                    let saved_gt = self.pending_gt;
+                    let saved_sl = self.allow_struct_literal;
+                    let saved_sup = self.suppress_errors;
+                    let saved_fail = self.spec_failed;
+                    let err_before = self.errors.len();
+                    self.pos = 0;
+                    self.pending_gt = false;
+                    self.allow_struct_literal = true;
+                    self.suppress_errors = false;
+                    self.spec_failed = false;
+                    let sub_expr = self.parse_expression(&sub_lex.tokens);
+                    let sub_at_end = self.is_at_end(&sub_lex.tokens);
+                    let sub_extra = self.cur_kind_name(&sub_lex.tokens);
+                    let had_new_err = self.errors.len() > err_before;
+                    self.pos = saved_pos;
+                    self.pending_gt = saved_gt;
+                    self.allow_struct_literal = saved_sl;
+                    self.suppress_errors = saved_sup;
+                    self.spec_failed = saved_fail;
+                    if !has_node(sub_expr) || had_new_err {
+                        if !had_new_err {
+                            self.push_error("E0109", string_from("invalid expression in format string"), ast_span_copy(span));
+                        }
+                        return NO_NODE;
+                    }
+                    if !sub_at_end {
+                        self.push_error("E0109", f"unexpected token {sub_extra} in format string interpolation", ast_span_copy(span));
+                        return NO_NODE;
+                    }
+                    let pid = alloc_fmt_part(
+                    &mut self.arena,
+                    FormatPartNode {
+                        is_expr: true,
+                        text: string_from(""),
+                        expr_id: sub_expr,
+                        span: ast_span_copy(span),
+                    },
+                    );
+                    part_ids.push(pid);
+                }
+            } else if b == 125 {
+                // `}`
+                if i + 1 < n && str_byte_at(raw, i + 1) == 125 {
+                    let rbrace = string_from("}");
+                    lit_buf = string_concat(&lit_buf, &rbrace);
+                    i = i + 2;
+                } else {
+                    self.push_error("E0109", string_from("unmatched '}' in format string"), ast_span_copy(span));
+                    return NO_NODE;
+                }
+            } else {
+                // Copy maximal literal run up to next `{` or `}`
+                let run_start = i;
+                while i < n {
+                    let rb = str_byte_at(raw, i);
+                    if rb == 123 || rb == 125 {
+                        break;
+                    }
+                    i = i + 1;
+                }
+                let seg = str_slice(raw, run_start, i);
+                lit_buf = string_concat(&lit_buf, &seg);
+            }
+        }
+        if string_len(&lit_buf) > 0 {
+            let pid = alloc_fmt_part(
+            &mut self.arena,
+            FormatPartNode {
+                is_expr: false,
+                text: lit_buf,
+                expr_id: NO_NODE,
+                span: ast_span_copy(span),
+            },
+            );
+            part_ids.push(pid);
+        }
+        let parts = push_idx_slice(&mut self.arena, &part_ids);
+        return alloc_expr(&mut self.arena, ExprKind::FormatString(parts), ast_span_copy(span));
+    }
+
+    fn parse_closure_after_params(&mut self, tokens: &Vec<Token>, start: AstSpan, params: RangeSlice) -> usize {
+        var ret_ty = NO_NODE;
+        if self.match_tok(tokens, TK_ARROW) {
+            ret_ty = self.parse_type(tokens);
+        }
+        var body = NO_NODE;
+        if self.match_tok(tokens, TK_LBRACE) {
+            let open_sp = self.prev_span(tokens);
+            let prev_sl = self.allow_struct_literal;
+            self.allow_struct_literal = true;
+            body = self.parse_block_expr_inner(tokens, open_sp);
+            self.allow_struct_literal = prev_sl;
+        } else {
+            body = self.parse_expression(tokens);
+        }
+        let end = self.prev_span(tokens);
+        return alloc_expr(
+        &mut self.arena,
+        ExprKind::Closure(ClosureExprData {
+            params: params,
+            return_type: ret_ty,
+            body: body,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_if_expr(&mut self, tokens: &Vec<Token>) -> usize {
+        let start = self.cur_span(tokens);
+        if !self.expect(tokens, TK_IF, "expected 'if'") {
+            return NO_NODE;
+        }
+        let prev_sl = self.allow_struct_literal;
+        self.allow_struct_literal = false;
+        let cond = self.parse_expression(tokens);
+        self.allow_struct_literal = prev_sl;
+        if !self.expect(tokens, TK_LBRACE, "expected '{' after 'if' expression condition") {
+            return NO_NODE;
+        }
+        let then_open = self.prev_span(tokens);
+        let prev_inner = self.allow_struct_literal;
+        self.allow_struct_literal = true;
+        let then_expr = self.parse_block_expr_inner(tokens, then_open);
+        self.expect(tokens, TK_ELSE, "expected 'else' in 'if' expression");
+        var else_expr = NO_NODE;
+        if self.check(tokens, TK_IF) {
+            else_expr = self.parse_if_expr(tokens);
+        } else if self.expect(tokens, TK_LBRACE, "expected '{' after 'else' in 'if' expression") {
+            let else_open = self.prev_span(tokens);
+            else_expr = self.parse_block_expr_inner(tokens, else_open);
+        }
+        self.allow_struct_literal = prev_inner;
+        let end = self.prev_span(tokens);
+        return alloc_expr(
+        &mut self.arena,
+        ExprKind::If(IfExprData {
+            cond: cond,
+            then_expr: then_expr,
+            else_expr: else_expr,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_block_expr_inner(&mut self, tokens: &Vec<Token>, open_span: AstSpan) -> usize {
+        var stmts = vec_new<usize>();
+        loop {
+            if self.check(tokens, TK_RBRACE) || self.is_at_end(tokens) {
+                let sp = self.cur_span(tokens);
+                self.push_error("E0107", string_from("expected tail expression at end of block expression"), sp);
+                return NO_NODE;
+            }
+            let before = self.pos;
+            let d = self.peek_disc(tokens);
+            if d == TK_LET
+            || d == TK_VAR
+            || d == TK_WHILE
+            || d == TK_LOOP
+            || d == TK_FOR
+            || d == TK_RETURN
+            || d == TK_BREAK
+            || d == TK_CONTINUE
+            || d == TK_UNSAFE
+            {
+                let sid = self.parse_statement(tokens);
+                if has_node(sid) {
+                    stmts.push(sid);
+                } else {
+                    self.sync_to_stmt(tokens);
+                }
+            } else if d == TK_IF || d == TK_MATCH {
+                let saved_pos = self.pos;
+                let saved_gt = self.pending_gt;
+                let saved_sl = self.allow_struct_literal;
+                let saved_sup = self.suppress_errors;
+                let saved_fail = self.spec_failed;
+                self.suppress_errors = true;
+                self.spec_failed = false;
+                let try_expr = self.parse_expression(tokens);
+                let ok_expr = has_node(try_expr) && !self.spec_failed;
+                self.suppress_errors = saved_sup;
+                self.spec_failed = saved_fail;
+                if ok_expr {
+                    let had_semi = self.match_tok(tokens, TK_SEMI);
+                    if self.check(tokens, TK_RBRACE) {
+                        let rb = self.advance(tokens);
+                        if stmts.len() == 0 {
+                            return try_expr;
+                        }
+                        let st_sl = push_idx_slice(&mut self.arena, &stmts);
+                        return alloc_expr(
+                        &mut self.arena,
+                        ExprKind::Block(BlockExprData { stmts: st_sl, tail: try_expr }),
+                        ast_span_merge(&open_span, &rb),
+                        );
+                    }
+                    if had_semi {
+                        let end = self.prev_span(tokens);
+                        let sid = alloc_stmt(
+                        &mut self.arena,
+                        StmtKind::Expr(try_expr),
+                        self.merge_expr_span(try_expr, &end),
+                        );
+                        stmts.push(sid);
+                        if self.pos == before && !self.is_at_end(tokens) {
+                            self.advance(tokens);
+                        }
+                        continue;
+                    }
+                }
+                self.pos = saved_pos;
+                self.pending_gt = saved_gt;
+                self.allow_struct_literal = saved_sl;
+                let sid = self.parse_statement(tokens);
+                if has_node(sid) {
+                    stmts.push(sid);
+                } else {
+                    self.sync_to_stmt(tokens);
+                }
+            } else {
+                let expr = self.parse_expression(tokens);
+                if !has_node(expr) {
+                    self.sync_to_stmt(tokens);
+                } else if self.match_tok(tokens, TK_EQ) {
+                    let value = self.parse_expression(tokens);
+                    self.expect(tokens, TK_SEMI, "expected ';' after assignment");
+                    let end = self.prev_span(tokens);
+                    let sid = alloc_stmt(
+                    &mut self.arena,
+                    StmtKind::Assign(AssignStmtData { target: expr, value: value }),
+                    self.merge_expr_span(expr, &end),
+                    );
+                    stmts.push(sid);
+                } else {
+                    let comp = self.match_compound_assign_op(tokens);
+                    if comp.0 {
+                        let rhs = self.parse_expression(tokens);
+                        self.expect(tokens, TK_SEMI, "expected ';' after compound assignment");
+                        let end = self.prev_span(tokens);
+                        let sp = self.merge_expr_span(expr, &end);
+                        let lhs_copy = self.clone_expr_node(expr);
+                        let value = alloc_expr(
+                        &mut self.arena,
+                        ExprKind::Binary(BinaryExprData { left: lhs_copy, op: copy_binop(&comp.1), right: rhs }),
+                        ast_span_copy(&sp),
+                        );
+                        let sid = alloc_stmt(
+                        &mut self.arena,
+                        StmtKind::Assign(AssignStmtData { target: expr, value: value }),
+                        ast_span_copy(&sp),
+                        );
+                        stmts.push(sid);
+                    } else if self.match_tok(tokens, TK_SEMI) {
+                        let semi_sp = self.prev_span(tokens);
+                        if self.check(tokens, TK_RBRACE) {
+                            let rb = self.advance(tokens);
+                            if stmts.len() == 0 {
+                                return expr;
+                            }
+                            let st_sl = push_idx_slice(&mut self.arena, &stmts);
+                            return alloc_expr(
+                            &mut self.arena,
+                            ExprKind::Block(BlockExprData { stmts: st_sl, tail: expr }),
+                            ast_span_merge(&open_span, &rb),
+                            );
+                        }
+                        let sid = alloc_stmt(
+                        &mut self.arena,
+                        StmtKind::Expr(expr),
+                        self.merge_expr_span(expr, &semi_sp),
+                        );
+                        stmts.push(sid);
+                    } else {
+                        self.expect(tokens, TK_RBRACE, "expected '}' or ';' in block expression");
+                        let rb = self.prev_span(tokens);
+                        if stmts.len() == 0 {
+                            return expr;
+                        }
+                        let st_sl = push_idx_slice(&mut self.arena, &stmts);
+                        return alloc_expr(
+                        &mut self.arena,
+                        ExprKind::Block(BlockExprData { stmts: st_sl, tail: expr }),
+                        ast_span_merge(&open_span, &rb),
+                        );
+                    }
+                }
+            }
+            if self.pos == before && !self.is_at_end(tokens) {
+                self.advance(tokens);
+            }
+        }
+        return NO_NODE;
+    }
+
+    fn parse_enum_init(&mut self, tokens: &Vec<Token>, enum_name: String, type_args: RangeSlice, start: AstSpan) -> usize {
+        let v_res = self.expect_ident(tokens, "expected enum variant name after '::'");
+        if !v_res.0 {
+            return NO_NODE;
+        }
+        var payload = NO_NODE;
+        if self.match_tok(tokens, TK_LPAREN) {
+            let prev_sl = self.allow_struct_literal;
+            self.allow_struct_literal = true;
+            payload = self.parse_expression(tokens);
+            self.allow_struct_literal = prev_sl;
+            self.expect(tokens, TK_RPAREN, "expected ')' after enum payload");
+        }
+        let end = self.prev_span(tokens);
+        return alloc_expr(
+        &mut self.arena,
+        ExprKind::EnumInit(EnumInitData {
+            enum_name: enum_name,
+            type_args: type_args,
+            variant_name: v_res.1,
+            payload: payload,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn parse_struct_init(&mut self, tokens: &Vec<Token>, name: String, type_args: RangeSlice, start: AstSpan) -> usize {
+        if !self.expect(tokens, TK_LBRACE, "expected '{'") {
+            return NO_NODE;
+        }
+        var fi_ids = vec_new<usize>();
+        while !self.check(tokens, TK_RBRACE) && !self.is_at_end(tokens) {
+            let before = self.pos;
+            let f_start = self.cur_span(tokens);
+            let f_res = self.expect_ident(tokens, "expected field name in struct literal");
+            if !f_res.0 {
+                self.advance_to_comma_or_rbrace(tokens);
+                if self.pos == before {
+                    break;
+                }
+                continue;
+            }
+            self.expect(tokens, TK_COLON, "expected ':' after field name");
+            let f_val = self.parse_expression(tokens);
+            let f_end = self.prev_span(tokens);
+            let fid = alloc_field_init(
+            &mut self.arena,
+            FieldInitNode {
+                name: f_res.1,
+                value: f_val,
+                span: ast_span_merge(&f_start, &f_end),
+            },
+            );
+            fi_ids.push(fid);
+            if !self.match_tok(tokens, TK_COMMA) {
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(tokens, TK_RBRACE, "expected '}' after struct literal");
+        let end = self.prev_span(tokens);
+        let fields = push_idx_slice(&mut self.arena, &fi_ids);
+        return alloc_expr(
+        &mut self.arena,
+        ExprKind::StructInit(StructInitData {
+            name: name,
+            type_args: type_args,
+            fields: fields,
+        }),
+        ast_span_merge(&start, &end),
+        );
+    }
+
+    fn try_parse_generic_suffix(&mut self, tokens: &Vec<Token>) -> GenericSuffixResult {
+        if !self.check(tokens, TK_LT) {
+            return GenericSuffixResult { ok: false, follow: FOLLOW_NONE, type_args: vec_new<usize>() };
+        }
+        let saved_pos = self.pos;
+        let saved_gt = self.pending_gt;
+        let saved_sup = self.suppress_errors;
+        let saved_fail = self.spec_failed;
+        self.suppress_errors = true;
+        self.spec_failed = false;
+        self.advance(tokens); // consume `<`
+        var type_args = vec_new<usize>();
+        loop {
+            let before = self.pos;
+            let ty = self.parse_type(tokens);
+            if !has_node(ty) || self.spec_failed {
+                self.pos = saved_pos;
+                self.pending_gt = saved_gt;
+                self.suppress_errors = saved_sup;
+                self.spec_failed = saved_fail;
+                return GenericSuffixResult { ok: false, follow: FOLLOW_NONE, type_args: vec_new<usize>() };
+            }
+            type_args.push(ty);
+            if self.match_tok(tokens, TK_COMMA) {
+                if self.pos == before {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        let gt_ok = self.match_generic_gt(tokens);
+        self.suppress_errors = saved_sup;
+        self.spec_failed = saved_fail;
+        if !gt_ok {
+            self.pos = saved_pos;
+            self.pending_gt = saved_gt;
+            return GenericSuffixResult { ok: false, follow: FOLLOW_NONE, type_args: vec_new<usize>() };
+        }
+        if self.match_tok(tokens, TK_LPAREN) {
+            return GenericSuffixResult { ok: true, follow: FOLLOW_CALL, type_args: type_args };
+        }
+        if self.match_tok(tokens, TK_COLON_COLON) {
+            return GenericSuffixResult { ok: true, follow: FOLLOW_ENUM_INIT, type_args: type_args };
+        }
+        if self.allow_struct_literal && self.looks_like_struct_init(tokens) {
+            return GenericSuffixResult { ok: true, follow: FOLLOW_STRUCT_INIT, type_args: type_args };
+        }
+        self.pos = saved_pos;
+        self.pending_gt = saved_gt;
+        return GenericSuffixResult { ok: false, follow: FOLLOW_NONE, type_args: vec_new<usize>() };
+    }
+
+    fn looks_like_struct_init(&self, tokens: &Vec<Token>) -> bool {
+        if !self.check(tokens, TK_LBRACE) {
+            return false;
+        }
+        let d1 = self.peek_nth_disc(tokens, 1);
+        if d1 == TK_RBRACE {
+            return true;
+        }
+        if d1 == TK_IDENT {
+            return self.peek_nth_disc(tokens, 2) == TK_COLON;
+        }
+        return false;
+    }
+
+    fn parse_arg_list(&mut self, tokens: &Vec<Token>) -> RangeSlice {
+        let prev_sl = self.allow_struct_literal;
+        self.allow_struct_literal = true;
+        var args = vec_new<usize>();
+        if !self.check(tokens, TK_RPAREN) {
+            while !self.check(tokens, TK_RPAREN) && !self.is_at_end(tokens) {
+                let before = self.pos;
+                let aid = self.parse_expression(tokens);
+                if has_node(aid) {
+                    args.push(aid);
+                }
+                if !self.match_tok(tokens, TK_COMMA) {
+                    break;
+                }
+                if self.check(tokens, TK_RPAREN) {
+                    break;
+                }
+                if self.pos == before {
+                    break;
+                }
+            }
+        }
+        self.allow_struct_literal = prev_sl;
+        return push_idx_slice(&mut self.arena, &args);
+    }
+}
+
+/// Parses a pre-lexed token stream into a `ParseResult`.
+pub fn parse_tokens(tokens: &Vec<Token>) -> ParseResult {
+    var parser = parser_new();
+    let root_decls = parser.parse_program(tokens);
+    return ParseResult {
+        arena: parser.arena,
+        root_decls: root_decls,
+        errors: parser.errors,
+    };
+}
+
+/// Lexes and parses `src` into a `ParseResult` using explicit `target_os` and `target_arch`.
+pub fn parse_source_for_target(src: &String, target_os: &String, target_arch: &String) -> ParseResult {
+    let lex_res = lex_all(src);
+    let ptr_w = infer_target_pointer_width(target_arch);
+    let env = infer_target_env(target_os);
+    var parser = parser_new_for_target(target_os, target_arch, &ptr_w, &env);
+    for err in &lex_res.errors {
+        parser.errors.push(ParseError {
+            code: err.code.clone(),
+            message: err.message.clone(),
+            span: span_from_tok(&err.span),
+        });
+    }
+    let root_decls = parser.parse_program(&lex_res.tokens);
+    return ParseResult {
+        arena: parser.arena,
+        root_decls: root_decls,
+        errors: parser.errors,
+    };
+}
+
+/// Lexes and parses `src` into a `ParseResult`.
+pub fn parse_source(src: &String) -> ParseResult {
+    let os = string_from(default_target_os());
+    let arch = string_from(default_target_arch());
+    return parse_source_for_target(src, &os, &arch);
+}
+
+/// Deterministically formats a `ParseResult` (all root declarations plus any errors).
+pub fn parser_dump(result: &ParseResult) -> String {
+    var lines = vec_new<String>();
+    for decl_id in &result.root_decls {
+        let d = ast_dump_decl(&result.arena, *decl_id);
+        lines.push(f"{d}\n");
+    }
+    for err in &result.errors {
+        let line_n = err.span.line;
+        let col_n = err.span.column;
+        lines.push(f"ERR {err.code} {line_n}:{col_n} {err.message}\n");
+    }
+    return join_strings(lines);
+}

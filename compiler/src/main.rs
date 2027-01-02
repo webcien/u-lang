@@ -214,6 +214,10 @@ enum Commands {
         #[arg(long)]
         no_default_features: bool,
 
+        /// Emit the lexer token stream for the input file and exit
+        #[arg(long)]
+        emit_tokens: bool,
+
         #[command(flatten)]
         output_format: OutputFormatArgs,
     },
@@ -349,9 +353,9 @@ enum Commands {
         subcommand: KeystoreCommands,
     },
 
-    /// Package an app for a distribution target (`android-apk`, `android-aab`, `web`, `windows`, `linux`, `macos`, `ios-sim`, or `ios`)
+    /// Package an app for a distribution target (`android-apk`, `android-aab`, `harmonyos-hap`, `web`, `windows`, `linux`, `macos`, `ios-sim`, or `ios`)
     Package {
-        /// Target package format (`android-apk`, `android-aab`, `web`, `windows`, `linux`, `macos`, `ios-sim`, or `ios`)
+        /// Target package format (`android-apk`, `android-aab`, `harmonyos-hap`, `web`, `windows`, `linux`, `macos`, `ios-sim`, or `ios`)
         #[arg(long)]
         target: String,
 
@@ -494,6 +498,26 @@ enum Commands {
         /// Plugin directory containing `ul-plugin.toml` or direct manifest path (repeatable)
         #[arg(long = "plugin")]
         plugins: Vec<PathBuf>,
+
+        /// Stage project and cross-compile native libs without running HAP assembly/signing (`harmonyos-hap`)
+        #[arg(long)]
+        stage_only: bool,
+
+        /// Target OpenHarmony API version (`harmonyos-hap`; defaults to `ul.toml` `[app.harmonyos].api_version` or `24`)
+        #[arg(long)]
+        api_version: Option<u32>,
+
+        /// Application signing certificate file `.cer` (`harmonyos-hap` local signing)
+        #[arg(long)]
+        cert: Option<PathBuf>,
+
+        /// Signed Provision Profile file `.p7b` (`harmonyos-hap` local signing)
+        #[arg(long)]
+        profile: Option<PathBuf>,
+
+        /// Environment variable containing the key password (`harmonyos-hap`; defaults to store password env var)
+        #[arg(long)]
+        key_pass_env: Option<String>,
     },
 
     /// Start a local development server with live reload (`--target web`)
@@ -558,17 +582,25 @@ enum Commands {
 
     /// Deploy a packaged app to a target device or emulator
     Deploy {
-        /// Deployment target (`android`)
+        /// Deployment target (`android` or `harmonyos`)
         #[arg(long)]
         target: String,
 
-        /// Path to the `.apk` file to install and launch
+        /// Path to the `.apk` file to install and launch (used by `--target android`)
         #[arg(long)]
-        apk: PathBuf,
+        apk: Option<PathBuf>,
 
-        /// Application / package identifier to launch after install
+        /// Path to the `.hap` file to install and launch (used by `--target harmonyos`)
+        #[arg(long)]
+        hap: Option<PathBuf>,
+
+        /// Application / package identifier (`bundleName` for HarmonyOS) to launch after install
         #[arg(long)]
         package_id: Option<String>,
+
+        /// Entry ability name to launch after install (used by `--target harmonyos`; default: `EntryAbility`)
+        #[arg(long)]
+        ability: Option<String>,
     },
 }
 
@@ -836,10 +868,11 @@ fn main() -> ExitCode {
             file,
             features,
             no_default_features,
+            emit_tokens,
             output_format,
-        } => output_format
-            .is_json()
-            .and_then(|json_mode| cmd_check(&file, &features, no_default_features, json_mode)),
+        } => output_format.is_json().and_then(|json_mode| {
+            cmd_check(&file, &features, no_default_features, emit_tokens, json_mode)
+        }),
         Commands::Fmt {
             file,
             write,
@@ -927,6 +960,11 @@ fn main() -> ExitCode {
             permissions,
             features,
             plugins,
+            stage_only,
+            api_version,
+            cert,
+            profile,
+            key_pass_env,
         } => cmd_package(
             &target,
             app_dir.as_deref(),
@@ -964,6 +1002,11 @@ fn main() -> ExitCode {
             &permissions,
             &features,
             &plugins,
+            stage_only,
+            api_version,
+            cert.as_deref(),
+            profile.as_deref(),
+            key_pass_env.as_deref(),
         ),
         Commands::Dev {
             target,
@@ -991,8 +1034,16 @@ fn main() -> ExitCode {
         Commands::Deploy {
             target,
             apk,
+            hap,
             package_id,
-        } => cmd_deploy(&target, &apk, package_id.as_deref()),
+            ability,
+        } => cmd_deploy(
+            &target,
+            apk.as_deref(),
+            hap.as_deref(),
+            package_id.as_deref(),
+            ability.as_deref(),
+        ),
     };
 
     match result {
@@ -1426,15 +1477,92 @@ fn run_build_script(
     Ok(())
 }
 
+fn format_token_text(token: &u_compiler::lexer::Token) -> String {
+    let kind = u_compiler::lexer::token_kind_label(&token.kind);
+    let prefix = format!(
+        "{}:{} {}..{} {}",
+        token.span.line, token.span.column, token.span.start, token.span.end, kind
+    );
+    match &token.kind {
+        u_compiler::lexer::TokenKind::Ident(s) => format!("{}({})", prefix, s),
+        u_compiler::lexer::TokenKind::Int(v) => format!("{}({})", prefix, v),
+        u_compiler::lexer::TokenKind::Float(v) => format!("{}({})", prefix, v),
+        u_compiler::lexer::TokenKind::Char(c) => format!("{}({:?})", prefix, c),
+        u_compiler::lexer::TokenKind::Str(s) => format!("{}({:?})", prefix, s),
+        u_compiler::lexer::TokenKind::FStr(s) => format!("{}(f{:?})", prefix, s),
+        _ => prefix,
+    }
+}
+
 fn cmd_check(
     file: &Path,
     cli_features: &[String],
     no_default_features: bool,
+    emit_tokens: bool,
     json_mode: bool,
 ) -> Result<ExitCode, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("failed to read '{}': {}", file.display(), e))?;
     let display = file.display().to_string();
+
+    if emit_tokens {
+        match u_compiler::lexer::Lexer::new(&source).tokenize() {
+            Ok(tokens) => {
+                if json_mode {
+                    let tokens_json: Vec<serde_json::Value> = tokens
+                        .iter()
+                        .map(|tok| {
+                            serde_json::json!({
+                                "kind": u_compiler::lexer::token_kind_label(&tok.kind),
+                                "lexeme_or_value": u_compiler::lexer::token_value_json(&tok.kind),
+                                "span": {
+                                    "start": tok.span.start,
+                                    "end": tok.span.end,
+                                    "line": tok.span.line,
+                                    "column": tok.span.column,
+                                }
+                            })
+                        })
+                        .collect();
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "success": true,
+                        "command": "check",
+                        "file": display,
+                        "error_count": 0,
+                        "warning_count": 0,
+                        "tokens": tokens_json,
+                        "diagnostics": []
+                    });
+                    print_json(&payload)?;
+                } else {
+                    for tok in &tokens {
+                        println!("{}", format_token_text(tok));
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(diag) => {
+                if json_mode {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "success": false,
+                        "command": "check",
+                        "file": display,
+                        "error_count": 1,
+                        "warning_count": 0,
+                        "tokens": [],
+                        "diagnostics": [diag]
+                    });
+                    print_json(&payload)?;
+                } else {
+                    eprint!("{}", diag.format_with_source(&display, Some(&source)));
+                }
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+    }
+
     let ctx = resolve_project_context(file, cli_features, no_default_features, None)?;
     let options = CompileOptions {
         enabled_features: ctx.enabled_features,
@@ -3513,6 +3641,11 @@ fn cmd_package(
     cli_permissions: &[String],
     cli_features: &[String],
     cli_plugins: &[PathBuf],
+    stage_only: bool,
+    api_version: Option<u32>,
+    cert: Option<&Path>,
+    profile: Option<&Path>,
+    key_pass_env: Option<&str>,
 ) -> Result<ExitCode, String> {
     let app_dir = app_dir
         .map(PathBuf::from)
@@ -3520,6 +3653,84 @@ fn cmd_package(
 
     match target {
         "android-apk" | "android-aab" => {}
+        "harmonyos-hap" | "harmonyos" => {
+            let manifest = load_manifest_if_present(&app_dir);
+            let harmony_config = manifest
+                .as_ref()
+                .and_then(|m| m.app.as_ref())
+                .and_then(|a| a.harmonyos.clone());
+            let meta = resolve_desktop_meta(&app_dir, entry, package_id)?;
+            let out_dir = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| app_dir.join("dist-harmonyos"));
+            let parsed_abis = if cli_abis.is_empty() {
+                vec![u_compiler::packager::harmonyos::HarmonyAbi::Arm64V8a]
+            } else {
+                cli_abis
+                    .iter()
+                    .map(|a| u_compiler::packager::harmonyos::HarmonyAbi::parse(a))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let signing = match (keystore, cert, profile) {
+                (Some(ks), Some(cer), Some(prof)) => {
+                    Some(u_compiler::packager::harmonyos::HarmonySigningOptions {
+                        keystore_file: ks.to_path_buf(),
+                        cert_file: cer.to_path_buf(),
+                        profile_file: prof.to_path_buf(),
+                        key_alias: alias.unwrap_or("ul-app").to_string(),
+                        store_pass_env: pass_env
+                            .unwrap_or(u_compiler::packager::harmonyos::DEFAULT_STORE_PASS_ENV)
+                            .to_string(),
+                        key_pass_env: key_pass_env.map(str::to_string),
+                        sign_alg: u_compiler::packager::harmonyos::DEFAULT_SIGN_ALG.to_string(),
+                        sign_code: true,
+                    })
+                }
+                (None, None, None) => None,
+                _ => {
+                    return Err(
+                        "HarmonyOS local signing requires all of --keystore, --cert, and --profile."
+                            .to_string(),
+                    );
+                }
+            };
+            let version_code = u_compiler::packager::harmonyos::DEFAULT_VERSION_CODE;
+            let opts = u_compiler::packager::harmonyos::HarmonyOptions {
+                entry: meta.entry_path,
+                app_dir,
+                out_dir,
+                app_name: meta.app_name,
+                bundle_name: package_id.map(str::to_string),
+                version: meta.version,
+                version_code,
+                api_version,
+                abis: parsed_abis,
+                optimize: !no_opt,
+                release,
+                stage_only,
+                harmony_config,
+                signing,
+            };
+            let res = u_compiler::packager::harmonyos::package_harmonyos(&opts)?;
+            println!(
+                "Packaged HarmonyOS project: {} (bundle: {}, API {}, {} native lib(s), signed: {})",
+                res.staging_dir.display(),
+                res.bundle_name,
+                res.api_version,
+                res.native_libs.len(),
+                res.signed
+            );
+            for lib in &res.native_libs {
+                println!("native lib: {}", lib.display());
+            }
+            if let Some(ref hap) = res.signed_hap_path.as_ref().or(res.hap_path.as_ref()) {
+                println!("HAP: {}", hap.display());
+            }
+            for note in &res.notes {
+                println!("note: {}", note);
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         "macos" | "ios-sim" | "ios" => {
             let meta = resolve_desktop_meta(&app_dir, entry, package_id)?;
             let apple_target = u_compiler::packager::apple::AppleTarget::parse(target)?;
@@ -3663,7 +3874,7 @@ fn cmd_package(
         }
         other => {
             return Err(format!(
-                "unsupported package target '{}' (expected 'android-apk', 'android-aab', 'web', 'windows', 'linux', 'macos', 'ios-sim', or 'ios')",
+                "unsupported package target '{}' (expected 'android-apk', 'android-aab', 'harmonyos-hap', 'web', 'windows', 'linux', 'macos', 'ios-sim', or 'ios')",
                 other
             ));
         }
@@ -4057,20 +4268,45 @@ fn cmd_studio(dir: Option<&Path>, port: u16, no_open: bool) -> Result<ExitCode, 
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_deploy(target: &str, apk: &Path, package_id: Option<&str>) -> Result<ExitCode, String> {
+fn cmd_deploy(
+    target: &str,
+    apk: Option<&Path>,
+    hap: Option<&Path>,
+    package_id: Option<&str>,
+    ability: Option<&str>,
+) -> Result<ExitCode, String> {
     match target {
-        "android" => {}
-        other => {
-            return Err(format!(
-                "unsupported deploy target '{}' (expected 'android')",
-                other
-            ));
+        "android" => {
+            let apk_path = apk.ok_or_else(|| {
+                "Missing required --apk <path> for --target android.".to_string()
+            })?;
+            u_compiler::packager::android::deploy_android_apk(apk_path, package_id)?;
+            println!("Deployed: {}", apk_path.display());
+            Ok(ExitCode::SUCCESS)
         }
+        "harmonyos" | "harmonyos-hap" => {
+            let hap_path = hap.or(apk).ok_or_else(|| {
+                "Missing required --hap <path> for --target harmonyos.".to_string()
+            })?;
+            let bundle_name = package_id.ok_or_else(|| {
+                "Missing required --package-id <bundleName> for --target harmonyos.".to_string()
+            })?;
+            let res =
+                u_compiler::packager::harmonyos::deploy_harmonyos(hap_path, bundle_name, ability)?;
+            println!(
+                "Deployed HarmonyOS HAP: {} ({}/{})",
+                res.hap_path.display(),
+                res.bundle_name,
+                res.ability_name
+            );
+            println!("logs: {}", res.hilog_hint);
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!(
+            "unsupported deploy target '{}' (expected 'android' or 'harmonyos')",
+            other
+        )),
     }
-
-    u_compiler::packager::android::deploy_android_apk(apk, package_id)?;
-    println!("Deployed: {}", apk.display());
-    Ok(ExitCode::SUCCESS)
 }
 
 fn create_temp_build_dir() -> Result<PathBuf, String> {
@@ -4321,6 +4557,15 @@ fn invoke_c_compiler(
         CToolchain::NativeCc(cc) => (cc.as_path(), Vec::new()),
     };
 
+    let is_msvc = matches!(
+        &toolchain,
+        CToolchain::NativeCc(cc)
+            if cc
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("cl"))
+                .unwrap_or(false)
+    );
     let opt_flag = format!("-O{}", opt_level.min(3));
     let mut flags = vec![
         "-std=c99".to_string(),
@@ -4328,6 +4573,14 @@ fn invoke_c_compiler(
         "-Wall".to_string(),
         "-Wextra".to_string(),
     ];
+    if !is_msvc {
+        // Prevent implicit FMA contraction (e.g. zig cc -O3 defaults to -ffp-contract=fast)
+        // so floating-point results match IEEE-754 rounding across backends.
+        flags.push("-ffp-contract=off".to_string());
+    }
+    if !debug_info && !check_leaks && opt_level >= 2 {
+        flags.push("-DNDEBUG".to_string());
+    }
     if let Some(c) = cpu {
         flags.push(cpu_flag_for_toolchain(c, is_zig)?);
     }

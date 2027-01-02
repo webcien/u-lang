@@ -37,7 +37,7 @@ See [docs/CHEATSHEET.md](docs/CHEATSHEET.md) for the full single-page reference.
 | Path | Contents |
 |---|---|
 | `compiler/` | `u` package (`u_compiler` lib & `ul` CLI: lexer, parser, macros, type/ownership/concurrency/embedded checkers, monomorphizer, C99/WASM/GUI/LLVM backends, package manager, AI assistant, Studio backend, and `compiler/src/packager/`). |
-| `stdlib/` | The 14 standard library `.ul` modules (`std.*`). |
+| `stdlib/` | The 22 standard library `.ul` modules (`std.*`). |
 | `runtime/` | C runtime support: `actor_runtime.{h,c}`, `mobile_entry.c`, and `runtime/gui/` (Win32, X11, Cocoa, headless). |
 | `lsp/` | `u-lsp` Language Server Protocol binary. |
 | `dap/` | `u-dap` Debug Adapter Protocol binary. |

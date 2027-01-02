@@ -766,6 +766,112 @@ fn is_ident_continue(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Returns the canonical variant label for a [`TokenKind`].
+pub fn token_kind_label(kind: &TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Fn => "Fn",
+        TokenKind::Let => "Let",
+        TokenKind::Var => "Var",
+        TokenKind::Mut => "Mut",
+        TokenKind::If => "If",
+        TokenKind::Else => "Else",
+        TokenKind::While => "While",
+        TokenKind::Loop => "Loop",
+        TokenKind::For => "For",
+        TokenKind::In => "In",
+        TokenKind::Return => "Return",
+        TokenKind::Break => "Break",
+        TokenKind::Continue => "Continue",
+        TokenKind::True => "True",
+        TokenKind::False => "False",
+        TokenKind::Null => "Null",
+        TokenKind::Type => "Type",
+        TokenKind::Struct => "Struct",
+        TokenKind::Enum => "Enum",
+        TokenKind::Match => "Match",
+        TokenKind::Trait => "Trait",
+        TokenKind::Impl => "Impl",
+        TokenKind::Actor => "Actor",
+        TokenKind::Spawn => "Spawn",
+        TokenKind::Async => "Async",
+        TokenKind::Await => "Await",
+        TokenKind::Extern => "Extern",
+        TokenKind::Unsafe => "Unsafe",
+        TokenKind::Ui => "Ui",
+        TokenKind::Import => "Import",
+        TokenKind::Pub => "Pub",
+        TokenKind::Const => "Const",
+        TokenKind::As => "As",
+        TokenKind::SelfValue => "SelfValue",
+        TokenKind::Ident(_) => "Ident",
+        TokenKind::Int(_) => "Int",
+        TokenKind::Float(_) => "Float",
+        TokenKind::Char(_) => "Char",
+        TokenKind::Str(_) => "Str",
+        TokenKind::FStr(_) => "FStr",
+        TokenKind::Plus => "Plus",
+        TokenKind::PlusEq => "PlusEq",
+        TokenKind::Minus => "Minus",
+        TokenKind::MinusEq => "MinusEq",
+        TokenKind::Star => "Star",
+        TokenKind::StarEq => "StarEq",
+        TokenKind::Slash => "Slash",
+        TokenKind::SlashEq => "SlashEq",
+        TokenKind::Percent => "Percent",
+        TokenKind::PercentEq => "PercentEq",
+        TokenKind::Eq => "Eq",
+        TokenKind::EqEq => "EqEq",
+        TokenKind::Bang => "Bang",
+        TokenKind::BangEq => "BangEq",
+        TokenKind::Lt => "Lt",
+        TokenKind::LtEq => "LtEq",
+        TokenKind::Gt => "Gt",
+        TokenKind::GtEq => "GtEq",
+        TokenKind::Amp => "Amp",
+        TokenKind::AmpAmp => "AmpAmp",
+        TokenKind::Pipe => "Pipe",
+        TokenKind::PipePipe => "PipePipe",
+        TokenKind::Caret => "Caret",
+        TokenKind::Tilde => "Tilde",
+        TokenKind::Shl => "Shl",
+        TokenKind::Shr => "Shr",
+        TokenKind::Arrow => "Arrow",
+        TokenKind::FatArrow => "FatArrow",
+        TokenKind::ColonColon => "ColonColon",
+        TokenKind::LParen => "LParen",
+        TokenKind::RParen => "RParen",
+        TokenKind::LBrace => "LBrace",
+        TokenKind::RBrace => "RBrace",
+        TokenKind::LBracket => "LBracket",
+        TokenKind::RBracket => "RBracket",
+        TokenKind::Comma => "Comma",
+        TokenKind::Colon => "Colon",
+        TokenKind::Semicolon => "Semicolon",
+        TokenKind::Dot => "Dot",
+        TokenKind::DotDot => "DotDot",
+        TokenKind::Ellipsis => "Ellipsis",
+        TokenKind::Question => "Question",
+        TokenKind::Hash => "Hash",
+        TokenKind::Dollar => "Dollar",
+        TokenKind::Eof => "Eof",
+    }
+}
+
+/// Returns the JSON representation of a token's payload (`null` for tokens without payload).
+pub fn token_value_json(kind: &TokenKind) -> serde_json::Value {
+    match kind {
+        TokenKind::Ident(s) | TokenKind::Str(s) | TokenKind::FStr(s) => {
+            serde_json::Value::String(s.clone())
+        }
+        TokenKind::Int(v) => serde_json::json!(v),
+        TokenKind::Float(v) => serde_json::Number::from_f64(*v)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(v.to_string())),
+        TokenKind::Char(c) => serde_json::Value::String(c.to_string()),
+        _ => serde_json::Value::Null,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

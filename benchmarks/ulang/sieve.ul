@@ -1,0 +1,38 @@
+// sieve.ul — Sieve of Eratosthenes up to N = 5,000,000
+// Checksum: count of primes <= N (348513)
+
+fn main() {
+    let n: i64 = 5000000;
+    var is_prime = vec_new<u8>();
+    var i: i64 = 0;
+    while i <= n {
+        is_prime.push(1 as u8);
+        i = i + 1;
+    }
+
+    is_prime[0] = 0 as u8;
+    is_prime[1] = 0 as u8;
+
+    var p: i64 = 2;
+    while p * p <= n {
+        if is_prime[p] != (0 as u8) {
+            var m: i64 = p * p;
+            while m <= n {
+                is_prime[m] = 0 as u8;
+                m = m + p;
+            }
+        }
+        p = p + 1;
+    }
+
+    var count: i64 = 0;
+    var j: i64 = 2;
+    while j <= n {
+        if is_prime[j] != (0 as u8) {
+            count = count + 1;
+        }
+        j = j + 1;
+    }
+
+    print(count);
+}

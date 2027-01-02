@@ -1,0 +1,23 @@
+# Artefactos de compilación local y etapas de bootstrap
+target/
+stage1/
+stage2/
+stage3/
+
+# Binarios y objetos temporales
+*.exe
+*.o
+*.obj
+*.out
+*.pdb
+ulc1
+ulc2
+ulc3
+
+# Salida C99 / LLVM IR generada temporalmente
+*.c
+*.ll
+
+# Archivos temporales
+*.tmp
+*.bak

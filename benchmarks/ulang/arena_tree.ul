@@ -1,0 +1,55 @@
+// arena_tree.ul — Index-based Arena binary tree build, recursive sum, and clear
+// Depth 16 (131,071 nodes/tree), 20 rounds
+
+pub type Node {
+    left: i32,
+    right: i32,
+    val: i32,
+}
+
+fn build_tree(nodes: &mut Vec<Node>, depth: i32, seed: i32) -> i32 {
+    let idx: i32 = nodes.len() as i32;
+    let val: i32 = (seed + depth) & 1023;
+    nodes.push(Node { left: -1, right: -1, val: val });
+
+    if depth > 0 {
+        let left_seed: i32 = (seed * 2 + 1) & 65535;
+        let right_seed: i32 = (seed * 2 + 2) & 65535;
+        let left: i32 = build_tree(&mut *nodes, depth - 1, left_seed);
+        let right: i32 = build_tree(&mut *nodes, depth - 1, right_seed);
+        nodes[idx as i64] = Node { left: left, right: right, val: val };
+    }
+
+    return idx;
+}
+
+fn sum_tree(nodes: &Vec<Node>, idx: i32) -> i64 {
+    let node = &nodes[idx as i64];
+    let left: i32 = node.left;
+    let right: i32 = node.right;
+    var total: i64 = node.val as i64;
+    if left != -1 {
+        total = total + sum_tree(nodes, left);
+    }
+    if right != -1 {
+        total = total + sum_tree(nodes, right);
+    }
+    return total;
+}
+
+fn main() {
+    let depth: i32 = 16;
+    let rounds: i32 = 20;
+    var nodes = vec_new<Node>();
+    var total: i64 = 0;
+
+    var r: i32 = 0;
+    while r < rounds {
+        nodes.clear();
+        let root: i32 = build_tree(&mut nodes, depth, r + 1);
+        total = total + sum_tree(&nodes, root);
+        r = r + 1;
+    }
+
+    print(total);
+}

@@ -1,0 +1,226 @@
+// selfhost/test_optimizer.ul — Constant folding, safety guard, branch preservation,
+// determinism, and smoke tests for selfhost/optimizer.ul
+
+import "./optimizer.ul";
+import std.core;
+import std.fs;
+import std.result;
+
+/// Parses a single expression wrapped inside `fn __e() { let _ = <expr>; }`,
+/// runs `opt_optimize_parsed`, and returns `(ParseResult, expr_id, OptStats)`.
+fn opt_expr_only(expr_src: str) -> (ParseResult, usize, OptStats) {
+    let wrapped = f"fn __e() {{ let _ = {expr_src}; }}";
+    var pr = parse_source(&wrapped);
+    let stats = opt_optimize_parsed(&mut pr);
+    var expr_id = NO_NODE;
+    if pr.root_decls.len() > 0 {
+        let d = get_decl(&pr.arena, pr.root_decls[0]);
+        match &d.kind {
+            DeclKind::Function(fd) => {
+                if fd.body.len > 0 {
+                    let s0_id = get_idx(&pr.arena, &fd.body, 0);
+                    let s0 = get_stmt(&pr.arena, s0_id);
+                    match &s0.kind {
+                        StmtKind::Let(ld) => {
+                            expr_id = ld.value;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return (pr, expr_id, stats);
+}
+
+fn assert_expr_folds_to(expr_src: str, expected: str, msg: str) {
+    let res = opt_expr_only(expr_src);
+    let pr = &res.0;
+    assert_eq_i64(pr.errors.len(), 0, msg);
+    let got = ast_dump_expr(&pr.arena, res.1);
+    let exp = string_from(expected);
+    assert_eq_str(&got, &exp, msg);
+}
+
+fn test_opt_integer_folding() {
+    assert_expr_folds_to("1 + 2", "(int 3)", "int add");
+    assert_expr_folds_to("1 - 5", "(int -4)", "int signed sub");
+    assert_expr_folds_to("(2 + 3) * 4", "(int 20)", "nested int add/mul");
+    assert_expr_folds_to("20 / 4", "(int 5)", "int div");
+    assert_expr_folds_to("23 % 5", "(int 3)", "int mod");
+    assert_expr_folds_to("10 - (2 + 3) * 2", "(int 0)", "nested precedence fold");
+
+    let r = opt_expr_only("(2 + 3) * 4");
+    assert_eq_i64(r.2.binary_folds, 2, "two binary folds for (2+3)*4");
+    assert_eq_i64(r.2.unary_folds, 0, "zero unary folds for (2+3)*4");
+    assert_eq_i64(r.2.total_folds, 2, "total folds matches binary + unary");
+}
+
+fn test_opt_float_bool_char_and_comparisons() {
+    assert_expr_folds_to("1.5 + 2.5", "(float 4)", "float add");
+    assert_expr_folds_to("5.0 - 2.0", "(float 3)", "float sub");
+    assert_expr_folds_to("2.0 * 3.0", "(float 6)", "float mul");
+    assert_expr_folds_to("9.0 / 3.0", "(float 3)", "float div");
+    assert_expr_folds_to("1.5 < 2.5", "(bool true)", "float lt");
+    assert_expr_folds_to("2.5 == 2.5", "(bool true)", "float eq");
+    assert_expr_folds_to("2.5 != 2.5", "(bool false)", "float ne");
+
+    assert_expr_folds_to("true && false", "(bool false)", "bool and");
+    assert_expr_folds_to("true || false", "(bool true)", "bool or");
+    assert_expr_folds_to("true == false", "(bool false)", "bool eq");
+    assert_expr_folds_to("true != false", "(bool true)", "bool ne");
+
+    assert_expr_folds_to("3 == 3", "(bool true)", "int eq");
+    assert_expr_folds_to("3 != 4", "(bool true)", "int ne");
+    assert_expr_folds_to("3 < 4", "(bool true)", "int lt");
+    assert_expr_folds_to("4 <= 4", "(bool true)", "int le");
+    assert_expr_folds_to("5 > 2", "(bool true)", "int gt");
+    assert_expr_folds_to("5 >= 6", "(bool false)", "int ge");
+
+    assert_expr_folds_to("'a' < 'b'", "(bool true)", "char lt");
+    assert_expr_folds_to("'x' == 'x'", "(bool true)", "char eq");
+    assert_expr_folds_to("'x' != 'y'", "(bool true)", "char ne");
+}
+
+fn test_opt_bitwise_and_unary() {
+    assert_expr_folds_to("6 & 3", "(int 2)", "bitwise and");
+    assert_expr_folds_to("6 | 3", "(int 7)", "bitwise or");
+    assert_expr_folds_to("6 ^ 3", "(int 5)", "bitwise xor");
+    assert_expr_folds_to("1 << 4", "(int 16)", "shift left");
+    assert_expr_folds_to("32 >> 2", "(int 8)", "shift right");
+
+    assert_expr_folds_to("-42", "(int -42)", "unary neg int");
+    assert_expr_folds_to("--42", "(int 42)", "double unary neg int");
+    assert_expr_folds_to("-1.5", "(float -1.5)", "unary neg float");
+    assert_expr_folds_to("!true", "(bool false)", "unary not true");
+    assert_expr_folds_to("!!false", "(bool false)", "double unary not");
+    assert_expr_folds_to("~0", "(int -1)", "unary bitnot 0");
+    assert_expr_folds_to("(-2) * (-3)", "(int 6)", "unary neg folded before binary mul");
+
+    let r = opt_expr_only("(-2) * (-3)");
+    assert_eq_i64(r.2.unary_folds, 2, "two unary folds");
+    assert_eq_i64(r.2.binary_folds, 1, "one binary fold");
+    assert_eq_i64(r.2.total_folds, 3, "three total folds");
+}
+
+fn test_opt_safety_guards() {
+    assert_expr_folds_to("1 / 0", "(bin / (int 1) (int 0))", "div by zero preserved");
+    assert_expr_folds_to("1 % 0", "(bin % (int 1) (int 0))", "mod by zero preserved");
+    assert_expr_folds_to("1.0 / 0.0", "(bin / (float 1) (float 0))", "float div by zero preserved");
+    assert_expr_folds_to("1 << 64", "(bin << (int 1) (int 64))", "shl out of range preserved");
+    assert_expr_folds_to("1 >> 64", "(bin >> (int 1) (int 64))", "shr out of range preserved");
+    assert_expr_folds_to("1 << -1", "(bin << (int 1) (int -1))", "negative shl preserved");
+    assert_expr_folds_to("1 >> -1", "(bin >> (int 1) (int -1))", "negative shr preserved");
+    assert_expr_folds_to(
+    "9223372036854775807 + 1",
+    "(bin + (int 9223372036854775807) (int 1))",
+    "i64 max add overflow preserved",
+    );
+    assert_expr_folds_to(
+    "(-9223372036854775807 - 1) / -1",
+    "(bin / (int -9223372036854775808) (int -1))",
+    "i64 min div -1 preserved",
+    );
+    assert_expr_folds_to(
+    "(-9223372036854775807 - 1) % -1",
+    "(bin % (int -9223372036854775808) (int -1))",
+    "i64 min mod -1 preserved",
+    );
+    assert_expr_folds_to(
+    "-(-9223372036854775807 - 1)",
+    "(un - (int -9223372036854775808))",
+    "i64 min negation preserved",
+    );
+
+    let r1 = opt_expr_only("1 / 0");
+    assert_eq_i64(r1.2.total_folds, 0, "div by zero produces 0 folds");
+    let r2 = opt_expr_only("1 % 0");
+    assert_eq_i64(r2.2.total_folds, 0, "mod by zero produces 0 folds");
+    let r3 = opt_expr_only("1 << 64");
+    assert_eq_i64(r3.2.total_folds, 0, "shift by 64 produces 0 folds");
+}
+
+fn test_opt_preserves_branches_and_walks_decls() {
+    let src = string_from("const C: i32 = 2 + 3 * 4;\ntype Boxed { v: i32 }\nimpl Boxed {\n    pub fn calc(&self) -> i32 {\n        if true { return 1 + 2; } else { return 3 + 4; }\n    }\n}\nactor Counter {\n    var n: i32 = 10 - 3;\n    fn bump(&mut self) {\n        self.n = self.n + (2 << 2);\n    }\n}\nfn main() {\n    if true { print(1 + 2); } else { print(3 + 4); }\n    let x = if 1 < 2 { 5 * 2 } else { 6 * 3 };\n    print(x);\n}\n");
+    var pr = parse_source(&src);
+    assert_eq_i64(pr.errors.len(), 0, "parse succeeds");
+    let stats = opt_optimize_parsed(&mut pr);
+    assert_true(stats.binary_folds >= 9, "folds inside const, impl, actor state/method, and main");
+    assert_eq_i64(stats.total_folds, stats.binary_folds + stats.unary_folds, "total matches sum");
+
+    let dump = parser_dump(&pr);
+    let m_const = string_from("(const C : i32 (int 14))");
+    assert_true(str_contains(&dump, &m_const), "const initializer folded");
+    let m_if_stmt = string_from("(if (bool true) (then (expr (call print (int 3)))) (else (expr (call print (int 7)))))");
+    assert_true(str_contains(&dump, &m_if_stmt), "if-true statement preserves both branches while folded");
+    let m_if_expr = string_from("(if (bool true) (int 10) (int 18))");
+    assert_true(str_contains(&dump, &m_if_expr), "if expression preserves both branches while folded");
+
+    // Verify impl method body was folded and preserved both branches
+    let impl_decl = get_decl(&pr.arena, pr.root_decls[2]);
+    match &impl_decl.kind {
+        DeclKind::Impl(id) => {
+            let m_id = get_idx(&pr.arena, &id.methods, 0);
+            let m_dump = ast_dump_decl(&pr.arena, m_id);
+            let m_if_true = string_from("(if (bool true) (then (return (int 3))) (else (return (int 7))))");
+            assert_true(str_contains(&m_dump, &m_if_true), "impl method if-true branch and else branch preserved while folded");
+        }
+        _ => {
+            assert_true(false, "expected impl declaration at index 2");
+        }
+    }
+
+    // Verify actor state variable initializer and method body were folded
+    let actor_decl = get_decl(&pr.arena, pr.root_decls[3]);
+    match &actor_decl.kind {
+        DeclKind::Actor(ad) => {
+            let sv_id = get_idx(&pr.arena, &ad.state_vars, 0);
+            let sv = get_actor_state_var(&pr.arena, sv_id);
+            let sv_dump = ast_dump_expr(&pr.arena, sv.init);
+            let sv_exp = string_from("(int 7)");
+            assert_eq_str(&sv_dump, &sv_exp, "actor state var init folded");
+
+            let m_id = get_idx(&pr.arena, &ad.methods, 0);
+            let m_dump = ast_dump_decl(&pr.arena, m_id);
+            let m_exp = string_from("(int 8)");
+            assert_true(str_contains(&m_dump, &m_exp), "actor method body folded");
+        }
+        _ => {
+            assert_true(false, "expected actor declaration at index 3");
+        }
+    }
+}
+
+fn test_opt_determinism_and_arithmetic_smoke() {
+    let src = string_from("const K: i32 = (1 + 2) * (3 + 4);\nfn f(a: i32) -> i32 {\n    if !false && (2 < 5) { return a + (10 - 3); } else { return a + (1 << 3); }\n}\n");
+    var p1 = parse_source(&src);
+    var p2 = parse_source(&src);
+    let s1 = opt_optimize_parsed(&mut p1);
+    let s2 = opt_optimize_parsed(&mut p2);
+    assert_eq_i64(s1.binary_folds, s2.binary_folds, "deterministic binary_folds");
+    assert_eq_i64(s1.unary_folds, s2.unary_folds, "deterministic unary_folds");
+    assert_eq_i64(s1.total_folds, s2.total_folds, "deterministic total_folds");
+
+    let d1 = parser_dump(&p1);
+    let d2 = parser_dump(&p2);
+    assert_eq_str(&d1, &d2, "deterministic parser_dump after optimization");
+
+    let path = string_from("examples/arithmetic.ul");
+    let content_res = read_to_string(&path);
+    match content_res {
+        Result::Ok(file_src) => {
+            var fpr = parse_source(&file_src);
+            assert_eq_i64(fpr.errors.len(), 0, "examples/arithmetic.ul parses cleanly");
+            let before = parser_dump(&fpr);
+            let fstats = opt_optimize_parsed(&mut fpr);
+            let after = parser_dump(&fpr);
+            assert_eq_i64(fstats.total_folds, 0, "examples/arithmetic.ul has no foldable binary/unary literal ops");
+            assert_eq_str(&before, &after, "examples/arithmetic.ul AST unchanged by optimizer");
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL examples/arithmetic.ul: {err}");
+            assert_true(false, "read examples/arithmetic.ul");
+        }
+    }
+}

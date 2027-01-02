@@ -1,0 +1,9 @@
+fn hold_both(a: &mut String, b: &String) {
+    print(b);
+    print(a);
+}
+
+fn main() {
+    var s = string_from("hello");
+    hold_both(&mut s, &s); // Error E0403: cannot borrow 's' as immutable while mutably borrowed
+}

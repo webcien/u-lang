@@ -1,0 +1,84 @@
+// Standalone stdlib tests for std.net (loopback only, no external network)
+
+import std.core;
+import std.net;
+import std.result;
+
+fn test_net_tcp_loopback_roundtrip() {
+    let host = string_from("127.0.0.1");
+    match tcp_listen(&host, 0) {
+        Result::Ok(listener) => {
+            let port = listener.local_port();
+            assert_true(port > 0, "listener bound ephemeral port");
+
+            match tcp_connect(&host, port) {
+                Result::Ok(client) => {
+                    let t_c = client.set_timeout_ms(2000);
+                    assert_true(t_c.is_ok(), "client set_timeout_ms");
+
+                    let payload = string_from("ping");
+                    match client.write_str(&payload) {
+                        Result::Ok(written) => { assert_eq_i64(written, 4, "tcp wrote 4 bytes"); }
+                        Result::Err(_) => { assert_true(false, "tcp write_str failed"); }
+                    }
+
+                    match listener.accept() {
+                        Result::Ok(server) => {
+                            let t_s = server.set_timeout_ms(2000);
+                            assert_true(t_s.is_ok(), "server set_timeout_ms");
+
+                            match server.read_str(64) {
+                                Result::Ok(got) => { assert_eq_str(&got, &payload, "tcp loopback payload"); }
+                                Result::Err(_) => { assert_true(false, "tcp read_str failed"); }
+                            }
+                            server.close();
+                        }
+                        Result::Err(_) => { assert_true(false, "tcp accept failed"); }
+                    }
+                    client.close();
+                }
+                Result::Err(_) => { assert_true(false, "tcp_connect loopback failed"); }
+            }
+            listener.close();
+        }
+        Result::Err(_) => { assert_true(false, "tcp_listen loopback failed"); }
+    }
+}
+
+fn test_net_udp_loopback_roundtrip() {
+    let host = string_from("127.0.0.1");
+    match udp_bind(&host, 0) {
+        Result::Ok(receiver) => {
+            let rx_port = receiver.local_port();
+            assert_true(rx_port > 0, "udp receiver bound ephemeral port");
+            let t_rx = receiver.set_timeout_ms(2000);
+            assert_true(t_rx.is_ok(), "udp receiver set_timeout_ms");
+
+            match udp_bind(&host, 0) {
+                Result::Ok(sender) => {
+                    let msg = string_from("udp-ok");
+                    match sender.send_to(&host, rx_port, &msg) {
+                        Result::Ok(sent) => { assert_eq_i64(sent, 6, "udp sent 6 bytes"); }
+                        Result::Err(_) => { assert_true(false, "udp send_to failed"); }
+                    }
+                    match receiver.recv_from(64) {
+                        Result::Ok(got) => { assert_eq_str(&got, &msg, "udp loopback payload"); }
+                        Result::Err(_) => { assert_true(false, "udp recv_from failed"); }
+                    }
+                    sender.close();
+                }
+                Result::Err(_) => { assert_true(false, "udp sender bind failed"); }
+            }
+            receiver.close();
+        }
+        Result::Err(_) => { assert_true(false, "udp receiver bind failed"); }
+    }
+}
+
+fn test_net_invalid_endpoint_errors() {
+    let bad_ip = string_from("999.999.999.999");
+    let r_tcp = tcp_listen(&bad_ip, 0);
+    let r_udp = udp_bind(&bad_ip, 0);
+    assert_true(r_tcp.is_err(), "tcp_listen rejects invalid IP");
+    assert_true(r_udp.is_err(), "udp_bind rejects invalid IP");
+}

@@ -1,0 +1,9 @@
+fn main() {
+    var items = vec_new<String>();
+    items.push(string_from("a"));
+    items.push(string_from("b"));
+    for x in &items {
+        print(x);
+        items.push(string_from("c"));
+    }
+}

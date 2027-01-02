@@ -1,0 +1,29 @@
+// Standalone stdlib tests for std.io (non-interactive) and std.process
+
+import std.core;
+import std.io;
+import std.process;
+
+fn test_io_output_helpers() {
+    let msg = string_from("stderr smoke");
+    let key = string_from("status");
+    let val = string_from("ok");
+    eprintln(&msg);
+    eprint_kv(&key, &val);
+    print_divider(0);
+    print_divider(4);
+}
+
+fn test_process_args() {
+    let count = arg_count();
+    let argv = args();
+    assert_true(count >= 1, "arg_count includes program name");
+    assert_eq_i64(argv.len(), count, "args().len() matches arg_count()");
+    assert_true(string_len(&argv[0]) > 0, "argv[0] is non-empty");
+}
+
+fn test_process_run_command_exit_status() {
+    // `exit 0` is handled identically by sh (POSIX) and cmd.exe (Windows).
+    let ok_cmd = string_from("exit 0");
+    assert_eq_i32(run_command(&ok_cmd), 0, "exit 0 returns status 0");
+}

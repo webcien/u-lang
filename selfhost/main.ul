@@ -1,0 +1,710 @@
+// selfhost/main.ul — Stage-1 standalone compiler CLI driver (`ulc`).
+//
+// GC-free, deterministic driver wiring the self-hosted pipeline:
+//   lexer -> parser -> type_checker -> ownership_checker -> optimizer -> codegen_c -> gcc
+//
+// Commands:
+//   ulc --version | -V
+//   ulc --help | -h
+//   ulc check <file.ul>
+//   ulc emit-c <file.ul> [-o <out.c>] [--no-opt]
+//   ulc build <file.ul> -o <out_bin> [--release] [--check-leaks] [--keep-c] [--no-opt]
+//   ulc run <file.ul> [--release] [--check-leaks] [--no-opt]
+
+import "./lexer.ul";
+import "./ast.ul";
+import "./parser.ul";
+import "./type_checker.ul";
+import "./ownership_checker.ul";
+import "./optimizer.ul";
+import "./codegen_c.ul";
+import "./module_loader.ul";
+import std.env;
+import std.fs;
+import std.io;
+import std.process;
+import std.result;
+import std.str;
+
+const VERSION_STR: str = "ulc 0.1.0 (selfhost stage1)";
+
+// ── CLI Option State ─────────────────────────────────────────────────────────
+
+type CliOptions {
+    has_input: bool,
+    input_path: String,
+    has_output: bool,
+    output_path: String,
+    release: bool,
+    check_leaks: bool,
+    keep_c: bool,
+    no_opt: bool,
+}
+
+fn cli_options_new() -> CliOptions {
+    return CliOptions {
+        has_input: false,
+        input_path: string_from(""),
+        has_output: false,
+        output_path: string_from(""),
+        release: false,
+        check_leaks: false,
+        keep_c: false,
+        no_opt: false,
+    };
+}
+
+// ── Usage & Diagnostics ──────────────────────────────────────────────────────
+
+fn print_usage_stdout() {
+    print("Usage:");
+    print("  ulc --version | -V");
+    print("  ulc --help | -h");
+    print("  ulc check <file.ul>");
+    print("  ulc emit-c <file.ul> [-o <out.c>] [--no-opt]");
+    print("  ulc build <file.ul> -o <out_bin> [--release] [--check-leaks] [--keep-c] [--no-opt]");
+    print("  ulc run <file.ul> [--release] [--check-leaks] [--no-opt]");
+}
+
+fn print_usage_stderr() {
+    let l0 = string_from("Usage:");
+    let l1 = string_from("  ulc --version | -V");
+    let l2 = string_from("  ulc --help | -h");
+    let l3 = string_from("  ulc check <file.ul>");
+    let l4 = string_from("  ulc emit-c <file.ul> [-o <out.c>] [--no-opt]");
+    let l5 = string_from("  ulc build <file.ul> -o <out_bin> [--release] [--check-leaks] [--keep-c] [--no-opt]");
+    let l6 = string_from("  ulc run <file.ul> [--release] [--check-leaks] [--no-opt]");
+    eprintln(&l0);
+    eprintln(&l1);
+    eprintln(&l2);
+    eprintln(&l3);
+    eprintln(&l4);
+    eprintln(&l5);
+    eprintln(&l6);
+}
+
+fn err_msg(msg: &String) -> i32 {
+    let line = f"error: {msg}";
+    eprintln(&line);
+    return 1;
+}
+
+fn print_diag(path: &String, line_n: usize, col_n: usize, code: &String, message: &String) {
+    let line = f"{path}:{line_n}:{col_n}: error[{code}]: {message}";
+    eprintln(&line);
+}
+
+// ── Platform & Shell Quoting Helpers ─────────────────────────────────────────
+
+fn is_windows_host() -> bool {
+    let os_key = string_from("OS");
+    let os_val = env_var_or(&os_key, string_from(""));
+    let win_tag = string_from("Windows_NT");
+    if string_eq(&os_val, &win_tag) {
+        return true;
+    }
+    let windir_key = string_from("WINDIR");
+    return has_env_var(&windir_key);
+}
+
+fn is_safe_arg_byte(b: i32, windows: bool) -> bool {
+    // '0'..'9'
+    if b >= 48 && b <= 57 {
+        return true;
+    }
+    // 'A'..'Z'
+    if b >= 65 && b <= 90 {
+        return true;
+    }
+    // 'a'..'z'
+    if b >= 97 && b <= 122 {
+        return true;
+    }
+    // '.', '_', '-', '/', ':', '+', '@', '=', ','
+    if b == 46 || b == 95 || b == 45 || b == 47 || b == 58 || b == 43 || b == 64 || b == 61 || b == 44 {
+        return true;
+    }
+    // '\\' is safe in Windows paths; on POSIX it is a shell escape character.
+    if windows && b == 92 {
+        return true;
+    }
+    return false;
+}
+
+fn needs_quoting(s: &String, windows: bool) -> bool {
+    let n = string_len(s);
+    if n == 0 {
+        return true;
+    }
+    var i: i64 = 0;
+    while i < n {
+        if !is_safe_arg_byte(str_byte_at(s, i), windows) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn quote_arg_windows(s: &String) -> String {
+    if !needs_quoting(s, true) {
+        return str_slice(s, 0, string_len(s));
+    }
+    let dq = string_from("\"");
+    let bs = string_from("\\");
+    let n = string_len(s);
+    var out = string_from("\"");
+    var pending_bs: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b == 92 {
+            // '\\'
+            pending_bs = pending_bs + 1;
+        } else if b == 34 {
+            // '"' — double preceding backslashes and escape the quote.
+            var j: i64 = 0;
+            while j < pending_bs * 2 + 1 {
+                out = string_concat(&out, &bs);
+                j = j + 1;
+            }
+            out = string_concat(&out, &dq);
+            pending_bs = 0;
+        } else {
+            var j: i64 = 0;
+            while j < pending_bs {
+                out = string_concat(&out, &bs);
+                j = j + 1;
+            }
+            pending_bs = 0;
+            let ch = str_slice(s, i, i + 1);
+            out = string_concat(&out, &ch);
+        }
+        i = i + 1;
+    }
+    // Double any trailing backslashes before the closing quote.
+    var k: i64 = 0;
+    while k < pending_bs * 2 {
+        out = string_concat(&out, &bs);
+        k = k + 1;
+    }
+    out = string_concat(&out, &dq);
+    return out;
+}
+
+fn quote_arg_posix(s: &String) -> String {
+    if !needs_quoting(s, false) {
+        return str_slice(s, 0, string_len(s));
+    }
+    let sq = string_from("'");
+    let esc = string_from("'\\''");
+    let replaced = str_replace_all(s, &sq, &esc);
+    let prefix = string_concat(&sq, &replaced);
+    return string_concat(&prefix, &sq);
+}
+
+fn quote_shell_arg(s: &String, windows: bool) -> String {
+    if windows {
+        return quote_arg_windows(s);
+    }
+    return quote_arg_posix(s);
+}
+
+fn has_path_sep(s: &String) -> bool {
+    let n = string_len(s);
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b == 47 || b == 92 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn format_run_cmd(exe_path: &String, windows: bool) -> String {
+    if windows {
+        let quoted = quote_arg_windows(exe_path);
+        // cmd.exe /c strips leading and trailing quotes if the entire command is quoted.
+        if string_len(&quoted) > 0 && str_byte_at(&quoted, 0) == 34 {
+            let dq = string_from("\"");
+            let inner = string_concat(&dq, &quoted);
+            return string_concat(&inner, &dq);
+        }
+        return quoted;
+    }
+    if has_path_sep(exe_path) {
+        return quote_arg_posix(exe_path);
+    }
+    let dot_slash = string_from("./");
+    let rel = string_concat(&dot_slash, exe_path);
+    return quote_arg_posix(&rel);
+}
+
+fn normalize_exit_status(status: i32, windows: bool) -> i32 {
+    if status == 0 {
+        return 0;
+    }
+    if status < 0 {
+        return 1;
+    }
+    if !windows && status >= 256 {
+        let code = status / 256;
+        if code != 0 {
+            return code;
+        }
+        return 1;
+    }
+    return status;
+}
+
+fn cleanup_temp(path: &String) {
+    if file_exists(path) {
+        let _ = remove_file(path);
+    }
+}
+
+fn strip_single_trailing_lf(s: &String) -> String {
+    let n = string_len(s);
+    if n > 0 && str_byte_at(s, n - 1) == 10 {
+        return str_slice(s, 0, n - 1);
+    }
+    return str_slice(s, 0, n);
+}
+
+fn resolve_actor_runtime_c() -> String {
+    let p1 = string_from("runtime/actor_runtime.c");
+    if file_exists(&p1) {
+        return p1;
+    }
+    let p2 = string_from("../runtime/actor_runtime.c");
+    if file_exists(&p2) {
+        return p2;
+    }
+    return string_from("");
+}
+
+fn dir_of_path(path: &String) -> String {
+    let n = string_len(path);
+    var i: i64 = n;
+    while i > 0 {
+        i = i - 1;
+        let b = str_byte_at(path, i);
+        if b == 47 || b == 92 {
+            if i == 0 {
+                return str_slice(path, 0, 1);
+            }
+            return str_slice(path, 0, i);
+        }
+    }
+    return string_from(".");
+}
+
+fn build_gcc_command(
+c_path: &String,
+out_bin: &String,
+release: bool,
+check_leaks: bool,
+windows: bool,
+link_winsock: bool,
+actor_runtime_c: &String,
+) -> String {
+    var cmd = string_from("gcc -std=c99");
+    let opt = if release { string_from(" -O3") } else { string_from(" -O2") };
+    cmd = string_concat(&cmd, &opt);
+    let base_flags = string_from(" -ffp-contract=off -Wall -Wextra -Werror");
+    cmd = string_concat(&cmd, &base_flags);
+    if check_leaks {
+        let leak_flag = string_from(" -DU_CHECK_LEAKS");
+        cmd = string_concat(&cmd, &leak_flag);
+    } else if release {
+        let ndebug_flag = string_from(" -DNDEBUG");
+        cmd = string_concat(&cmd, &ndebug_flag);
+    }
+    let qc = quote_shell_arg(c_path, windows);
+    let qo = quote_shell_arg(out_bin, windows);
+    let sep = string_from(" ");
+    let o_flag = string_from(" -o ");
+    cmd = string_concat(&cmd, &sep);
+    cmd = string_concat(&cmd, &qc);
+    cmd = string_concat(&cmd, &o_flag);
+    cmd = string_concat(&cmd, &qo);
+    if string_len(actor_runtime_c) > 0 {
+        let actor_dir = dir_of_path(actor_runtime_c);
+        let q_dir = quote_shell_arg(&actor_dir, windows);
+        let q_actor = quote_shell_arg(actor_runtime_c, windows);
+        let i_flag = string_from(" -I ");
+        let pthread_flag = string_from(" -pthread");
+        cmd = string_concat(&cmd, &i_flag);
+        cmd = string_concat(&cmd, &q_dir);
+        cmd = string_concat(&cmd, &sep);
+        cmd = string_concat(&cmd, &q_actor);
+        cmd = string_concat(&cmd, &pthread_flag);
+    }
+    if windows && link_winsock {
+        let ws = string_from(" -lws2_32");
+        cmd = string_concat(&cmd, &ws);
+    }
+    return cmd;
+}
+
+// ── Compilation Pipeline ─────────────────────────────────────────────────────
+
+type ParseOutcome {
+    ok: bool,
+    parsed: ParseResult,
+}
+
+type EmitOutcome {
+    ok: bool,
+    c_code: String,
+}
+
+fn empty_parse_result() -> ParseResult {
+    return ParseResult {
+        arena: ast_arena_new(),
+        root_decls: vec_new<usize>(),
+        errors: vec_new<ParseError>(),
+    };
+}
+
+fn load_and_parse(path: &String) -> ParseOutcome {
+    let ml = ml_load_file(path);
+    if ml.errors.len() > 0 {
+        for err in &ml.errors {
+            print_diag(path, err.span.line, err.span.column, &err.code, &err.message);
+        }
+        return ParseOutcome { ok: false, parsed: ml.parsed };
+    }
+    if ml.parsed.errors.len() > 0 {
+        for err in &ml.parsed.errors {
+            print_diag(path, err.span.line, err.span.column, &err.code, &err.message);
+        }
+        return ParseOutcome { ok: false, parsed: ml.parsed };
+    }
+    return ParseOutcome { ok: true, parsed: ml.parsed };
+}
+
+fn check_parsed(path: &String, parsed: &ParseResult) -> bool {
+    let tc = tc_check_parsed(parsed);
+    if tc.errors.len() > 0 {
+        for err in &tc.errors {
+            print_diag(path, err.span.line, err.span.column, &err.code, &err.message);
+        }
+        return false;
+    }
+    let own = own_check_parsed(parsed);
+    if own.errors.len() > 0 {
+        for err in &own.errors {
+            print_diag(path, err.span.line, err.span.column, &err.code, &err.message);
+        }
+        return false;
+    }
+    return true;
+}
+
+fn check_and_emit(path: &String, no_opt: bool) -> EmitOutcome {
+    var outcome = load_and_parse(path);
+    if !outcome.ok {
+        return EmitOutcome { ok: false, c_code: string_from("") };
+    }
+    if !check_parsed(path, &outcome.parsed) {
+        return EmitOutcome { ok: false, c_code: string_from("") };
+    }
+    if !no_opt {
+        let _ = opt_optimize_parsed(&mut outcome.parsed);
+    }
+    let emitted = emit_c_parsed(&outcome.parsed);
+    if emitted.errors.len() > 0 {
+        for err in &emitted.errors {
+            print_diag(path, err.span.line, err.span.column, &err.code, &err.message);
+        }
+        return EmitOutcome { ok: false, c_code: string_from("") };
+    }
+    return EmitOutcome { ok: true, c_code: emitted.c_code };
+}
+
+fn compile_file_to_binary(
+input_path: &String,
+out_bin: &String,
+tmp_c: &String,
+release: bool,
+check_leaks: bool,
+keep_c: bool,
+no_opt: bool,
+windows: bool,
+) -> i32 {
+    let emit_out = check_and_emit(input_path, no_opt);
+    if !emit_out.ok {
+        return 1;
+    }
+    let w_res = write_string(tmp_c, &emit_out.c_code);
+    match w_res {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            return err_msg(&err);
+        }
+    }
+    let ws_needle = string_from("#include <winsock2.h>");
+    let link_winsock = str_find(&emit_out.c_code, &ws_needle) >= 0;
+    let actor_needle = string_from("#include \"actor_runtime.h\"");
+    let link_actor = str_find(&emit_out.c_code, &actor_needle) >= 0;
+    var actor_runtime_c = string_from("");
+    if link_actor {
+        actor_runtime_c = resolve_actor_runtime_c();
+        if string_len(&actor_runtime_c) == 0 {
+            if !keep_c {
+                cleanup_temp(tmp_c);
+            }
+            let m = string_from("actor runtime source 'runtime/actor_runtime.c' not found");
+            return err_msg(&m);
+        }
+    }
+    let cc_cmd = build_gcc_command(tmp_c, out_bin, release, check_leaks, windows, link_winsock, &actor_runtime_c);
+    let raw_status = run_command(&cc_cmd);
+    let status = normalize_exit_status(raw_status, windows);
+    if !keep_c {
+        cleanup_temp(tmp_c);
+    }
+    return status;
+}
+
+// ── Command Argument Parsing ─────────────────────────────────────────────────
+
+fn is_flag_arg(s: &String) -> bool {
+    return string_len(s) > 0 && str_byte_at(s, 0) == 45;
+}
+
+fn parse_cmd_args(
+args: &Vec<String>,
+allow_output: bool,
+allow_release: bool,
+allow_check_leaks: bool,
+allow_keep_c: bool,
+allow_no_opt: bool,
+out_opts: &mut CliOptions,
+) -> bool {
+    let flag_o = string_from("-o");
+    let flag_release = string_from("--release");
+    let flag_leaks = string_from("--check-leaks");
+    let flag_keep_c = string_from("--keep-c");
+    let flag_no_opt = string_from("--no-opt");
+    let n = args.len();
+    var i: i64 = 2;
+    while i < n {
+        let arg = &args[i];
+        if string_eq(arg, &flag_o) && allow_output {
+            if out_opts.has_output {
+                let m = string_from("duplicate option '-o'");
+                let _ = err_msg(&m);
+                return false;
+            }
+            if i + 1 >= n {
+                let m = string_from("missing output path after '-o'");
+                let _ = err_msg(&m);
+                return false;
+            }
+            i = i + 1;
+            out_opts.output_path = str_slice(&args[i], 0, string_len(&args[i]));
+            out_opts.has_output = true;
+        } else if string_eq(arg, &flag_release) && allow_release {
+            out_opts.release = true;
+        } else if string_eq(arg, &flag_leaks) && allow_check_leaks {
+            out_opts.check_leaks = true;
+        } else if string_eq(arg, &flag_keep_c) && allow_keep_c {
+            out_opts.keep_c = true;
+        } else if string_eq(arg, &flag_no_opt) && allow_no_opt {
+            out_opts.no_opt = true;
+        } else if is_flag_arg(arg) {
+            let m = f"unknown flag '{arg}'";
+            let _ = err_msg(&m);
+            return false;
+        } else {
+            if out_opts.has_input {
+                let m = f"unexpected argument '{arg}'";
+                let _ = err_msg(&m);
+                return false;
+            }
+            out_opts.input_path = str_slice(arg, 0, string_len(arg));
+            out_opts.has_input = true;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ── Command Handlers ─────────────────────────────────────────────────────────
+
+fn cmd_check(args: &Vec<String>) -> i32 {
+    var opts = cli_options_new();
+    if !parse_cmd_args(args, false, false, false, false, false, &mut opts) {
+        return 1;
+    }
+    if !opts.has_input {
+        let m = string_from("missing input file for 'check'");
+        return err_msg(&m);
+    }
+    let outcome = load_and_parse(&opts.input_path);
+    if !outcome.ok {
+        return 1;
+    }
+    if !check_parsed(&opts.input_path, &outcome.parsed) {
+        return 1;
+    }
+    return 0;
+}
+
+fn cmd_emit_c(args: &Vec<String>) -> i32 {
+    var opts = cli_options_new();
+    if !parse_cmd_args(args, true, false, false, false, true, &mut opts) {
+        return 1;
+    }
+    if !opts.has_input {
+        let m = string_from("missing input file for 'emit-c'");
+        return err_msg(&m);
+    }
+    let emit_out = check_and_emit(&opts.input_path, opts.no_opt);
+    if !emit_out.ok {
+        return 1;
+    }
+    if opts.has_output {
+        let w_res = write_string(&opts.output_path, &emit_out.c_code);
+        match w_res {
+            Result::Ok(_) => {
+                return 0;
+            }
+            Result::Err(err) => {
+                return err_msg(&err);
+            }
+        }
+    }
+    let to_print = strip_single_trailing_lf(&emit_out.c_code);
+    print(&to_print);
+    return 0;
+}
+
+fn cmd_build(args: &Vec<String>) -> i32 {
+    var opts = cli_options_new();
+    if !parse_cmd_args(args, true, true, true, true, true, &mut opts) {
+        return 1;
+    }
+    if !opts.has_input {
+        let m = string_from("missing input file for 'build'");
+        return err_msg(&m);
+    }
+    if !opts.has_output {
+        let m = string_from("missing required '-o <out_bin>' for 'build'");
+        return err_msg(&m);
+    }
+    let windows = is_windows_host();
+    let suffix = string_from(".ulc_tmp.c");
+    let tmp_c = string_concat(&opts.output_path, &suffix);
+    return compile_file_to_binary(
+    &opts.input_path,
+    &opts.output_path,
+    &tmp_c,
+    opts.release,
+    opts.check_leaks,
+    opts.keep_c,
+    opts.no_opt,
+    windows,
+    );
+}
+
+fn cmd_run(args: &Vec<String>) -> i32 {
+    var opts = cli_options_new();
+    if !parse_cmd_args(args, false, true, true, false, true, &mut opts) {
+        return 1;
+    }
+    if !opts.has_input {
+        let m = string_from("missing input file for 'run'");
+        return err_msg(&m);
+    }
+    let windows = is_windows_host();
+    let c_suffix = string_from(".ulc_tmp.c");
+    let tmp_c = string_concat(&opts.input_path, &c_suffix);
+    let exe_suffix = if windows {
+        string_from(".ulc_tmp.exe")
+    } else {
+        string_from(".ulc_tmp.bin")
+    };
+    let tmp_exe = string_concat(&opts.input_path, &exe_suffix);
+    let cc_status = compile_file_to_binary(
+    &opts.input_path,
+    &tmp_exe,
+    &tmp_c,
+    opts.release,
+    opts.check_leaks,
+    false,
+    opts.no_opt,
+    windows,
+    );
+    if cc_status != 0 {
+        cleanup_temp(&tmp_exe);
+        return cc_status;
+    }
+    let run_cmd = format_run_cmd(&tmp_exe, windows);
+    let raw_status = run_command(&run_cmd);
+    let status = normalize_exit_status(raw_status, windows);
+    cleanup_temp(&tmp_exe);
+    return status;
+}
+
+fn run_cli() -> i32 {
+    let argv = args();
+    if argv.len() <= 1 {
+        print_usage_stderr();
+        return 1;
+    }
+    let cmd = &argv[1];
+    let flag_version = string_from("--version");
+    let flag_v = string_from("-V");
+    let flag_help = string_from("--help");
+    let flag_h = string_from("-h");
+    let kw_check = string_from("check");
+    let kw_emit_c = string_from("emit-c");
+    let kw_build = string_from("build");
+    let kw_run = string_from("run");
+
+    if string_eq(cmd, &flag_version) || string_eq(cmd, &flag_v) {
+        if argv.len() > 2 {
+            let extra = &argv[2];
+            let m = f"unexpected argument '{extra}'";
+            return err_msg(&m);
+        }
+        print(VERSION_STR);
+        return 0;
+    }
+    if string_eq(cmd, &flag_help) || string_eq(cmd, &flag_h) {
+        if argv.len() > 2 {
+            let extra = &argv[2];
+            let m = f"unexpected argument '{extra}'";
+            return err_msg(&m);
+        }
+        print_usage_stdout();
+        return 0;
+    }
+    if string_eq(cmd, &kw_check) {
+        return cmd_check(&argv);
+    }
+    if string_eq(cmd, &kw_emit_c) {
+        return cmd_emit_c(&argv);
+    }
+    if string_eq(cmd, &kw_build) {
+        return cmd_build(&argv);
+    }
+    if string_eq(cmd, &kw_run) {
+        return cmd_run(&argv);
+    }
+
+    let m = f"unknown command '{cmd}' (run 'ulc --help' for usage)";
+    return err_msg(&m);
+}
+
+fn main() {
+    let code = run_cli();
+    if code != 0 {
+        exit_process(code);
+    }
+}

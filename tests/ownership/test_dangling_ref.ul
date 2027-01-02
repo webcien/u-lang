@@ -1,0 +1,9 @@
+fn dangling() -> &String {
+    let local = string_from("temp");
+    return &local; // Error E0407: cannot return reference to local variable
+}
+
+fn main() {
+    let r = dangling();
+    print(r);
+}

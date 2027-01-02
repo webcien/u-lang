@@ -76,6 +76,7 @@ pub struct WasmCGenerator<'a> {
     current_actor_state: HashSet<String>,
     current_fn_return: Type,
     current_is_main: bool,
+    current_decl_scopes: Vec<HashMap<String, NodeId>>,
     exported_fn_names: HashMap<String, String>,
 }
 
@@ -110,6 +111,7 @@ impl<'a> WasmCGenerator<'a> {
             current_actor_state: HashSet::new(),
             current_fn_return: Type::Void,
             current_is_main: false,
+            current_decl_scopes: Vec::new(),
             exported_fn_names: HashMap::new(),
         }
     }
@@ -389,6 +391,11 @@ U_UNUSED static inline bool u_cstr_eq(const char* a, const char* b) {
         } else {
             "__attribute__((export_name(\"u_heap_reset\")))\n"
         };
+        let export_check_leaks = if is_bare_metal {
+            ""
+        } else {
+            "__attribute__((export_name(\"u_check_leaks\")))\n"
+        };
 
         if heap_bytes == 0 {
             self.out.push_str(&format!(
@@ -417,6 +424,29 @@ typedef struct u_blk {{
     struct u_blk* next;
 }} u_blk_t;
 
+#ifdef U_CHECK_LEAKS
+#define U_BLK_MAGIC_LIVE ((int32_t)0x554C4D45)
+#define U_BLK_MAGIC_FREE ((int32_t)0x46524545)
+static int64_t u__live_allocs = 0;
+static int64_t u__live_bytes = 0;
+static uint64_t u__total_allocs = 0u;
+static uint64_t u__total_frees = 0u;
+static int64_t u__peak_live_allocs = 0;
+static int64_t u__peak_live_bytes = 0;
+static inline void u__record_alloc(size_t sz) {{
+    u__live_allocs++;
+    u__total_allocs++;
+    u__live_bytes += (int64_t)sz;
+    if (u__live_allocs > u__peak_live_allocs) u__peak_live_allocs = u__live_allocs;
+    if (u__live_bytes > u__peak_live_bytes) u__peak_live_bytes = u__live_bytes;
+}}
+static inline void u__record_free(size_t sz) {{
+    u__live_allocs--;
+    u__total_frees++;
+    u__live_bytes -= (int64_t)sz;
+}}
+#endif
+
 static uint8_t u_wasm_heap[U_HEAP_SIZE] __attribute__((aligned(8)));
 static u_blk_t* u_heap_head = NULL;
 
@@ -428,7 +458,11 @@ static inline void u_heap_init(void) {{
     u_heap_head = (u_blk_t*)u_wasm_heap;
     u_heap_head->size = sizeof(u_wasm_heap) - sizeof(u_blk_t);
     u_heap_head->free = 1;
+#ifdef U_CHECK_LEAKS
+    u_heap_head->_pad = U_BLK_MAGIC_FREE;
+#else
     u_heap_head->_pad = 0;
+#endif
     u_heap_head->next = NULL;
 }}
 
@@ -451,12 +485,20 @@ static inline void u_heap_init(void) {{
                 u_blk_t* rem = (u_blk_t*)((uint8_t*)(blk + 1) + aligned);
                 rem->size = blk->size - aligned - sizeof(u_blk_t);
                 rem->free = 1;
+#ifdef U_CHECK_LEAKS
+                rem->_pad = U_BLK_MAGIC_FREE;
+#else
                 rem->_pad = 0;
+#endif
                 rem->next = blk->next;
                 blk->size = aligned;
                 blk->next = rem;
             }}
             blk->free = 0;
+#ifdef U_CHECK_LEAKS
+            blk->_pad = U_BLK_MAGIC_LIVE;
+            u__record_alloc(blk->size);
+#endif
             return (void*)(blk + 1);
         }}
         tail = blk;
@@ -476,7 +518,11 @@ static inline void u_heap_init(void) {{
                 u_blk_t* grown = (u_blk_t*)(uintptr_t)((size_t)prev * 65536u);
                 grown->size = grow_bytes - sizeof(u_blk_t);
                 grown->free = 1;
+#ifdef U_CHECK_LEAKS
+                grown->_pad = U_BLK_MAGIC_FREE;
+#else
                 grown->_pad = 0;
+#endif
                 grown->next = NULL;
                 if (tail != NULL) {{
                     tail->next = grown;
@@ -487,12 +533,20 @@ static inline void u_heap_init(void) {{
                     u_blk_t* rem = (u_blk_t*)((uint8_t*)(grown + 1) + aligned);
                     rem->size = grown->size - aligned - sizeof(u_blk_t);
                     rem->free = 1;
+#ifdef U_CHECK_LEAKS
+                    rem->_pad = U_BLK_MAGIC_FREE;
+#else
                     rem->_pad = 0;
+#endif
                     rem->next = NULL;
                     grown->size = aligned;
                     grown->next = rem;
                 }}
                 grown->free = 0;
+#ifdef U_CHECK_LEAKS
+                grown->_pad = U_BLK_MAGIC_LIVE;
+                u__record_alloc(grown->size);
+#endif
                 return (void*)(grown + 1);
             }}
         }}
@@ -505,7 +559,23 @@ static inline void u_heap_init(void) {{
     if (p == NULL) {{
         return;
     }}
+#ifdef U_CHECK_LEAKS
+    if ((((uintptr_t)p) & (uintptr_t)7u) != 0u) {{
+        static const char u__align_msg[] = "[U_CHECK_LEAKS] U_LEAK_DETECTED: misaligned pointer in u_dealloc\n";
+        U_HOST_LOG(u__align_msg, (uint32_t)(sizeof(u__align_msg) - 1u));
+        U_TRAP();
+    }}
+#endif
     u_blk_t* hdr = ((u_blk_t*)p) - 1;
+#ifdef U_CHECK_LEAKS
+    if (hdr->free || hdr->_pad != U_BLK_MAGIC_LIVE) {{
+        static const char u__df_msg[] = "[U_CHECK_LEAKS] U_LEAK_DETECTED: double or invalid free in u_dealloc\n";
+        U_HOST_LOG(u__df_msg, (uint32_t)(sizeof(u__df_msg) - 1u));
+        U_TRAP();
+    }}
+    hdr->_pad = U_BLK_MAGIC_FREE;
+    u__record_free(hdr->size);
+#endif
     hdr->free = 1;
     u_blk_t* blk = u_heap_head;
     while (blk != NULL && blk->next != NULL) {{
@@ -520,6 +590,14 @@ static inline void u_heap_init(void) {{
 }}
 
 {export_heap_reset}void u_heap_reset(void) {{
+#ifdef U_CHECK_LEAKS
+    u__live_allocs = 0;
+    u__live_bytes = 0;
+    u__total_allocs = 0u;
+    u__total_frees = 0u;
+    u__peak_live_allocs = 0;
+    u__peak_live_bytes = 0;
+#endif
     u_heap_init();
 }}
 
@@ -613,7 +691,47 @@ U_UNUSED static inline void u_print_u64(uint64_t v) {
     U_HOST_LOG(buf, (uint32_t)len);
 }
 
-U_UNUSED static inline size_t u_char_to_utf8(uint32_t c, char out[5]) {
+"#,
+        );
+
+        if heap_bytes > 0 {
+            self.out.push_str(&format!(
+                r#"#ifdef U_CHECK_LEAKS
+{export_check_leaks}U_UNUSED int32_t u_check_leaks(void) {{
+    if (u__live_allocs != 0 || u__live_bytes != 0 || u__total_allocs != u__total_frees) {{
+        u_print_str("[U_CHECK_LEAKS] U_LEAK_DETECTED: ");
+        u_print_i64(u__live_allocs);
+        u_print_str(" live allocation(s), ");
+        u_print_i64(u__live_bytes);
+        u_print_str(" live byte(s) not freed (total allocs=");
+        u_print_u64(u__total_allocs);
+        u_print_str(", frees=");
+        u_print_u64(u__total_frees);
+        u_print_str(", peak_allocs=");
+        u_print_i64(u__peak_live_allocs);
+        u_print_str(", peak_bytes=");
+        u_print_i64(u__peak_live_bytes);
+        u_print_str(")\n");
+        return 99;
+    }}
+    return 0;
+}}
+#ifdef __wasi__
+__attribute__((destructor))
+static void u__check_leaks_dtor(void) {{
+    if (u_check_leaks() != 0) {{
+        U_TRAP();
+    }}
+}}
+#endif
+#endif
+
+"#
+            ));
+        }
+
+        self.out.push_str(
+            r#"U_UNUSED static inline size_t u_char_to_utf8(uint32_t c, char out[5]) {
     if (c <= 0x7Fu) {
         out[0] = (char)c;
         out[1] = '\0';
@@ -2743,6 +2861,19 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 c_params.join(", ")
             ));
             self.indent += 1;
+            let saved_is_main = self.current_is_main;
+            let saved_fn_return = self.current_fn_return.clone();
+            let saved_actor_state = std::mem::take(&mut self.current_actor_state);
+            let saved_decl_scopes = std::mem::take(&mut self.current_decl_scopes);
+            self.current_is_main = false;
+            self.current_fn_return = cinfo.return_type.clone();
+            self.push_decl_scope();
+            for (cap_name, _) in &cinfo.captures {
+                self.bind_var_decl(cap_name, cl_expr.id);
+            }
+            for p in &cinfo.params {
+                self.bind_var_decl(&p.name, cl_expr.id);
+            }
             if !cinfo.captures.is_empty() {
                 self.emit_line(&format!("u_env_{} __env;", cl_expr.id));
                 self.emit_line(&format!(
@@ -2769,12 +2900,6 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 }
             }
 
-            let saved_is_main = self.current_is_main;
-            let saved_fn_return = self.current_fn_return.clone();
-            let saved_actor_state = std::mem::take(&mut self.current_actor_state);
-            self.current_is_main = false;
-            self.current_fn_return = cinfo.return_type.clone();
-
             let val = self.emit_expr(body);
             self.flush_pre_stmts();
             let drops = self
@@ -2799,6 +2924,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 self.emit_line(&format!("return {};", rtmp));
             }
 
+            self.current_decl_scopes = saved_decl_scopes;
             self.current_is_main = saved_is_main;
             self.current_fn_return = saved_fn_return;
             self.current_actor_state = saved_actor_state;
@@ -2901,6 +3027,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
         let sig = self.fn_signature(f, owner, is_actor);
         self.emit_line(&format!("{} {{", sig));
         self.indent += 1;
+        self.push_decl_scope();
 
         if is_actor || f.params.iter().any(|p| p.is_self) {
             self.emit_line("(void)self;");
@@ -2908,6 +3035,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
 
         for p in &f.params {
             if !p.is_self {
+                self.bind_var_decl(&p.name, f.id);
                 let cname = c_ident(&p.name);
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&p.ty) {
@@ -2924,6 +3052,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
             self.emit_drops(&drops);
         }
 
+        self.pop_decl_scope();
         if self.current_is_main && f.return_type == Type::Void {
             self.emit_line("return 0;");
         }
@@ -2947,6 +3076,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 let cname = c_ident(name);
                 let rhs = self.emit_expr(value);
                 self.flush_pre_stmts();
+                self.bind_var_decl(name, stmt.id);
                 self.emit_line(&format!("{} = {};", self.param_to_c(&cname, &ty), rhs));
                 self.emit_line(&format!("(void){};", cname));
                 if self.type_info.type_needs_drop(&ty) {
@@ -2980,7 +3110,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 self.flush_pre_stmts();
                 self.emit_line(&format!("{} = {};", self.param_to_c(&tmp, &tup_ty), rhs));
                 self.emit_line(&format!("(void){};", tmp));
-                self.emit_let_tuple_pattern(bindings, &elem_tys, &tmp);
+                self.emit_let_tuple_pattern(bindings, &elem_tys, &tmp, stmt.id);
             }
             StmtKind::Assign { target, value } => {
                 if let Some((var_name, var_ty)) =
@@ -3066,9 +3196,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         let partial_field_flag = match &target.kind {
                             ExprKind::FieldAccess { receiver, field } => {
                                 if let ExprKind::Ident(var_name) = &receiver.kind {
-                                    self.drop_plan
-                                        .partial_moved_vars
-                                        .get(var_name)
+                                    self.partial_moved_fields_for_var(var_name)
                                         .filter(|fs| fs.iter().any(|(k, _)| k == field))
                                         .map(|_| self.field_drop_flag(var_name, field))
                                 } else {
@@ -3078,9 +3206,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             ExprKind::TupleIndex { receiver, index } => {
                                 if let ExprKind::Ident(var_name) = &receiver.kind {
                                     let idx_key = index.to_string();
-                                    self.drop_plan
-                                        .partial_moved_vars
-                                        .get(var_name)
+                                    self.partial_moved_fields_for_var(var_name)
                                         .filter(|fs| fs.iter().any(|(k, _)| *k == idx_key))
                                         .map(|_| self.field_drop_flag(var_name, &idx_key))
                                 } else {
@@ -3128,16 +3254,19 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 self.flush_pre_stmts();
                 self.emit_line(&format!("if ({}) {{", cond));
                 self.indent += 1;
+                self.push_decl_scope();
                 for s in then_branch {
                     self.emit_stmt(s);
                 }
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 if let Some(eb) = else_branch {
                     self.emit_line("} else {");
                     self.indent += 1;
+                    self.push_decl_scope();
                     for s in eb {
                         self.emit_stmt(s);
                     }
@@ -3146,6 +3275,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     {
                         self.emit_drops(&drops);
                     }
+                    self.pop_decl_scope();
                     self.indent -= 1;
                 }
                 self.emit_line("}");
@@ -3175,12 +3305,20 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         self.emit_line(&format!("bool {} = false;", matched));
                         let mut has_unguarded_wildcard = false;
                         for arm in arms {
+                            if matches!(
+                                arm.pattern,
+                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_)
+                            ) {
+                                continue;
+                            }
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             let cond = match &arm.pattern {
                                 MatchPattern::Wildcard => "true".to_string(),
                                 MatchPattern::Ident(_) => {
                                     self.emit_match_pattern_bindings(
+                                        arm.id,
                                         &arm.pattern,
                                         &mtmp,
                                         &scr_ty,
@@ -3193,7 +3331,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     let raw = emit_literal_match_cond_wasm(&mtmp, &scr_ty, lit);
                                     strip_outer_parens(&raw).to_string()
                                 }
-                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => continue,
+                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => {
+                                    unreachable!()
+                                }
                             };
                             if cond == "true" {
                                 self.emit_line(&format!("if (!{}) {{", matched));
@@ -3247,6 +3387,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 }
                                 self.emit_arm_pattern_drops(&arm_drops, &block_drops);
                             }
+                            self.pop_decl_scope();
                             self.indent -= 1;
                             self.emit_line("}");
                             if cond == "true" && arm.guard.is_none() {
@@ -3297,9 +3438,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     self.emit_line("{");
                                 }
                                 self.indent += 1;
+                                self.push_decl_scope();
                                 let mut arm_drops = Vec::new();
                                 let mut bind_lines = Vec::new();
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -3325,6 +3468,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 if drop_owned_scr {
                                     self.emit_line(&format!("u_string_drop(&{});", mtmp));
                                 }
+                                self.pop_decl_scope();
                                 self.indent -= 1;
                                 self.emit_line("}");
                                 emitted_else = true;
@@ -3400,9 +3544,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 self.emit_line(&format!("if (!{} && ({})) {{", matched, cond));
                             }
                             self.indent += 1;
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -3457,6 +3603,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 }
                                 self.emit_arm_pattern_drops(&arm_drops, &block_drops);
                             }
+                            self.pop_decl_scope();
                             self.indent -= 1;
                             self.emit_line("}");
                             if is_catch_all && arm.guard.is_none() {
@@ -3494,9 +3641,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             self.emit_line(&format!("}} else if ({}) {{", cond));
                         }
                         self.indent += 1;
+                        self.push_decl_scope();
                         let mut arm_drops = Vec::new();
                         let mut bind_lines = Vec::new();
                         self.emit_match_pattern_bindings(
+                            arm.id,
                             &arm.pattern,
                             &mtmp,
                             &scr_ty,
@@ -3519,6 +3668,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             self.emit_drops(&block_drops);
                         }
                         self.emit_arm_pattern_drops(&arm_drops, &block_drops);
+                        self.pop_decl_scope();
                         if is_catch_all {
                             self.indent -= 1;
                             self.emit_line("}");
@@ -3573,6 +3723,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     self.emit_line(&format!("bool {} = false;", matched));
                     let mut has_unguarded_wildcard = false;
                     for arm in arms {
+                        if matches!(arm.pattern, MatchPattern::Literal(_) | MatchPattern::Tuple(_))
+                        {
+                            continue;
+                        }
+                        self.push_decl_scope();
                         let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                         let mut arm_drops = Vec::new();
                         let mut bind_lines = Vec::new();
@@ -3588,6 +3743,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 self.emit_line(&format!("if (!{}) {{", matched));
                                 is_catch_all = true;
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -3605,6 +3761,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info)
                                 {
                                     if bname != "_" {
+                                        self.bind_var_decl(bname, arm.id);
                                         let cb = c_ident(bname);
                                         if is_ref {
                                             bind_lines.push(format!(
@@ -3628,7 +3785,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                                     cb
                                                 ));
                                                 if let Some(fields) =
-                                                    self.drop_plan.partial_moved_vars.get(bname)
+                                                    self.partial_moved_fields_for_decl(arm.id, bname)
                                                 {
                                                     for (field_key, _) in fields {
                                                         let flag =
@@ -3648,7 +3805,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     drop_mtmp_on_match = true;
                                 }
                             }
-                            MatchPattern::Literal(_) | MatchPattern::Tuple(_) => continue,
+                            MatchPattern::Literal(_) | MatchPattern::Tuple(_) => unreachable!(),
                         }
                         self.indent += 1;
                         for line in bind_lines {
@@ -3697,6 +3854,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             }
                             self.emit_arm_pattern_drops(&arm_drops, &block_drops);
                         }
+                        self.pop_decl_scope();
                         self.indent -= 1;
                         self.emit_line("}");
                         if is_catch_all && arm.guard.is_none() {
@@ -3728,6 +3886,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     .iter()
                     .any(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)));
                 for arm in arms {
+                    self.push_decl_scope();
                     let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                     match &arm.pattern {
                         MatchPattern::Wildcard => {
@@ -3743,6 +3902,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -3762,6 +3922,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             self.indent += 1;
                             if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info) {
                                 if bname != "_" {
+                                    self.bind_var_decl(bname, arm.id);
                                     let cb = c_ident(bname);
                                     if is_ref {
                                         self.emit_line(&format!(
@@ -3800,6 +3961,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     {
                         self.emit_drops(&drops);
                     }
+                    self.pop_decl_scope();
                     self.indent -= 1;
                     self.emit_line("} break;");
                 }
@@ -3825,12 +3987,14 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     self.flush_pre_stmts();
                     self.emit_line(&format!("if (!({})) break;", cond));
                 }
+                self.push_decl_scope();
                 for s in body {
                     self.emit_stmt(s);
                 }
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 self.emit_line("}");
             }
@@ -3860,6 +4024,8 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     cty, cvar, s_expr, end_tmp
                 ));
                 self.indent += 1;
+                self.push_decl_scope();
+                self.bind_var_decl(variable, stmt.id);
                 self.emit_line(&format!("(void){};", cvar));
                 for s in body {
                     self.emit_stmt(s);
@@ -3867,6 +4033,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 self.emit_line("}");
                 self.indent -= 1;
@@ -3913,6 +4080,8 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             cty, cvar, end_tmp
                         ));
                         self.indent += 1;
+                        self.push_decl_scope();
+                        self.bind_var_decl(variable, stmt.id);
                         self.emit_line(&format!("(void){};", cvar));
                         for s in body {
                             self.emit_stmt(s);
@@ -3922,6 +4091,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         {
                             self.emit_drops(&drops);
                         }
+                        self.pop_decl_scope();
                         self.indent -= 1;
                         self.emit_line("}");
                         self.indent -= 1;
@@ -3944,6 +4114,8 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             idx_tmp, it_tmp
                         ));
                         self.indent += 1;
+                        self.push_decl_scope();
+                        self.bind_var_decl(variable, stmt.id);
                         self.emit_line(&format!(
                             "{} = &({}->data[{}]);",
                             self.param_to_c(&cvar, &item_ty),
@@ -3959,6 +4131,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         {
                             self.emit_drops(&drops);
                         }
+                        self.pop_decl_scope();
                         self.indent -= 1;
                         self.emit_line("}");
                         self.indent -= 1;
@@ -3984,6 +4157,8 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 idx_tmp, it_tmp
                             ));
                             self.indent += 1;
+                            self.push_decl_scope();
+                            self.bind_var_decl(variable, stmt.id);
                             self.emit_line(&format!(
                                 "{} = {}->data[{}];",
                                 self.param_to_c(&cvar, &item_ty),
@@ -4001,6 +4176,8 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 idx_tmp, it_tmp
                             ));
                             self.indent += 1;
+                            self.push_decl_scope();
+                            self.bind_var_decl(variable, stmt.id);
                             self.emit_line(&format!(
                                 "{} = {}.data[{}];",
                                 self.param_to_c(&cvar, &item_ty),
@@ -4017,6 +4194,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         {
                             self.emit_drops(&drops);
                         }
+                        self.pop_decl_scope();
                         self.indent -= 1;
                         self.emit_line("}");
                         if !is_place {
@@ -4096,12 +4274,14 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
             StmtKind::Unsafe(body) => {
                 self.emit_line("{");
                 self.indent += 1;
+                self.push_decl_scope();
                 for s in body {
                     self.emit_stmt(s);
                 }
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(stmt.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 self.indent -= 1;
                 self.emit_line("}");
             }
@@ -4185,6 +4365,48 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
         }
     }
 
+    fn push_decl_scope(&mut self) {
+        self.current_decl_scopes.push(HashMap::new());
+    }
+
+    fn pop_decl_scope(&mut self) {
+        self.current_decl_scopes.pop();
+    }
+
+    fn bind_var_decl(&mut self, name: &str, decl_id: NodeId) {
+        if name == "_" {
+            return;
+        }
+        if let Some(scope) = self.current_decl_scopes.last_mut() {
+            scope.insert(name.to_string(), decl_id);
+        }
+    }
+
+    fn lookup_var_decl_id(&self, name: &str) -> Option<NodeId> {
+        for scope in self.current_decl_scopes.iter().rev() {
+            if let Some(&id) = scope.get(name) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn partial_moved_fields_for_decl(
+        &self,
+        decl_id: NodeId,
+        var_name: &str,
+    ) -> Option<&'a [(String, Type)]> {
+        self.drop_plan
+            .partial_moved_vars_by_decl
+            .get(&(decl_id, var_name.to_string()))
+            .map(Vec::as_slice)
+    }
+
+    fn partial_moved_fields_for_var(&self, var_name: &str) -> Option<&'a [(String, Type)]> {
+        let decl_id = self.lookup_var_decl_id(var_name)?;
+        self.partial_moved_fields_for_decl(decl_id, var_name)
+    }
+
     fn field_drop_flag(&self, var_name: &str, field_key: &str) -> String {
         format!("__drop_{}_{}", c_ident(var_name), field_key)
     }
@@ -4192,8 +4414,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
     fn emit_drop_flag_decls(&mut self, var_name: &str, cname: &str, ty: &Type) {
         if self.type_info.type_needs_drop(ty) {
             self.emit_line(&format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
-            if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name).cloned() {
-                for (field_key, _) in fields {
+            if let Some(fields) = self.partial_moved_fields_for_var(var_name) {
+                let fields: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+                for field_key in fields {
                     let flag = format!("__drop_{}_{}", cname, field_key);
                     self.emit_line(&format!("bool {0} = true; (void){0};", flag));
                 }
@@ -4203,8 +4426,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
 
     fn emit_drop_flag_resets(&mut self, var_name: &str, cname: &str) {
         self.emit_line(&format!("__drop_{} = true;", cname));
-        if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name).cloned() {
-            for (field_key, _) in fields {
+        if let Some(fields) = self.partial_moved_fields_for_var(var_name) {
+            let fields: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+            for field_key in fields {
                 self.emit_line(&format!("__drop_{}_{} = true;", cname, field_key));
             }
         }
@@ -4217,7 +4441,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
         ty: &Type,
         reset_flag: bool,
     ) -> Vec<String> {
-        if let Some(fields) = self.drop_plan.partial_moved_vars.get(var_name) {
+        if let Some(fields) = self.partial_moved_fields_for_var(var_name) {
             let is_tuple = matches!(ty, Type::Tuple(_));
             let mut stmts = Vec::with_capacity(fields.len());
             for (field_key, field_ty) in fields {
@@ -4621,12 +4845,20 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         let matched = self.next_tmp("matched");
                         self.pre_stmts.push(format!("    bool {} = false;", matched));
                         for arm in arms {
+                            if matches!(
+                                arm.pattern,
+                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_)
+                            ) {
+                                continue;
+                            }
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             let cond = match &arm.pattern {
                                 MatchPattern::Wildcard => "true".to_string(),
                                 MatchPattern::Ident(_) => {
                                     self.emit_match_pattern_bindings(
+                                        arm.id,
                                         &arm.pattern,
                                         &mtmp,
                                         &scr_ty,
@@ -4639,7 +4871,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     let raw = emit_literal_match_cond_wasm(&mtmp, &scr_ty, lit);
                                     strip_outer_parens(&raw).to_string()
                                 }
-                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => continue,
+                                MatchPattern::Variant { .. } | MatchPattern::Tuple(_) => {
+                                    unreachable!()
+                                }
                             };
                             if cond == "true" {
                                 self.pre_stmts.push(format!("    if (!{}) {{", matched));
@@ -4755,6 +4989,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     }
                                 }
                             }
+                            self.pop_decl_scope();
                             self.pre_stmts.push("    }".to_string());
                             if cond == "true" && arm.guard.is_none() {
                                 break;
@@ -4831,9 +5066,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 } else {
                                     self.pre_stmts.push("    {".to_string());
                                 }
+                                self.push_decl_scope();
                                 let mut arm_drops = Vec::new();
                                 let mut bind_lines = Vec::new();
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -4886,6 +5123,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     self.pre_stmts
                                         .push(format!("        u_string_drop(&{});", mtmp));
                                 }
+                                self.pop_decl_scope();
                                 self.pre_stmts.push("    }".to_string());
                                 emitted_else = true;
                             }
@@ -4986,9 +5224,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 self.pre_stmts
                                     .push(format!("    if (!{} && ({})) {{", matched, cond));
                             }
+                            self.push_decl_scope();
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -5103,6 +5343,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     }
                                 }
                             }
+                            self.pop_decl_scope();
                             self.pre_stmts.push("    }".to_string());
                             if is_catch_all && arm.guard.is_none() {
                                 break;
@@ -5146,9 +5387,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         } else {
                             self.pre_stmts.push(format!("    }} else if ({}) {{", cond));
                         }
+                        self.push_decl_scope();
                         let mut arm_drops = Vec::new();
                         let mut bind_lines = Vec::new();
                         self.emit_match_pattern_bindings(
+                            arm.id,
                             &arm.pattern,
                             &mtmp,
                             &scr_ty,
@@ -5193,6 +5436,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 }
                             }
                         }
+                        self.pop_decl_scope();
                         if is_catch_all {
                             self.pre_stmts.push("    }".to_string());
                         }
@@ -5258,6 +5502,11 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     let matched = self.next_tmp("matched");
                     self.pre_stmts.push(format!("    bool {} = false;", matched));
                     for arm in arms {
+                        if matches!(arm.pattern, MatchPattern::Literal(_) | MatchPattern::Tuple(_))
+                        {
+                            continue;
+                        }
+                        self.push_decl_scope();
                         let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                         let mut arm_drops = Vec::new();
                         let mut bind_lines = Vec::new();
@@ -5273,6 +5522,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 self.pre_stmts.push(format!("    if (!{}) {{", matched));
                                 is_catch_all = true;
                                 self.emit_match_pattern_bindings(
+                                    arm.id,
                                     &arm.pattern,
                                     &mtmp,
                                     &scr_ty,
@@ -5290,6 +5540,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info)
                                 {
                                     if bname != "_" {
+                                        self.bind_var_decl(bname, arm.id);
                                         let cb = c_ident(bname);
                                         if is_ref {
                                             bind_lines.push(format!(
@@ -5313,7 +5564,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                                     cb
                                                 ));
                                                 if let Some(fields) =
-                                                    self.drop_plan.partial_moved_vars.get(bname)
+                                                    self.partial_moved_fields_for_decl(arm.id, bname)
                                                 {
                                                     for (field_key, _) in fields {
                                                         let flag =
@@ -5333,7 +5584,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                     drop_mtmp_on_match = true;
                                 }
                             }
-                            MatchPattern::Literal(_) | MatchPattern::Tuple(_) => continue,
+                            MatchPattern::Literal(_) | MatchPattern::Tuple(_) => unreachable!(),
                         }
                         for line in bind_lines {
                             self.pre_stmts.push(format!("        {}", line));
@@ -5437,6 +5688,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                 }
                             }
                         }
+                        self.pop_decl_scope();
                         self.pre_stmts.push("    }".to_string());
                         if is_catch_all && arm.guard.is_none() {
                             break;
@@ -5465,6 +5717,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     .any(|a| matches!(a.pattern, MatchPattern::Wildcard | MatchPattern::Ident(_)));
 
                 for arm in arms {
+                    self.push_decl_scope();
                     let arm_info = self.type_info.match_arm_info.get(&arm.id).cloned();
                     match &arm.pattern {
                         MatchPattern::Wildcard => {
@@ -5479,6 +5732,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             let mut arm_drops = Vec::new();
                             let mut bind_lines = Vec::new();
                             self.emit_match_pattern_bindings(
+                                arm.id,
                                 &arm.pattern,
                                 &mtmp,
                                 &scr_ty,
@@ -5498,6 +5752,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             self.pre_stmts.push(format!("        case {}: {{", tag));
                             if let (Some(bname), Some((_, _, Some(bty)))) = (binding, &arm_info) {
                                 if bname != "_" {
+                                    self.bind_var_decl(bname, arm.id);
                                     let cb = c_ident(bname);
                                     if is_ref {
                                         self.pre_stmts.push(format!(
@@ -5521,7 +5776,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                                                 cb
                                             ));
                                             if let Some(fields) =
-                                                self.drop_plan.partial_moved_vars.get(bname)
+                                                self.partial_moved_fields_for_decl(arm.id, bname)
                                             {
                                                 for (field_key, _) in fields {
                                                     let flag =
@@ -5574,6 +5829,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                             }
                         }
                     }
+                    self.pop_decl_scope();
                     self.pre_stmts.push("        } break;".to_string());
                 }
                 if !has_wildcard {
@@ -5610,7 +5866,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 }
                 self.pre_stmts.push(format!("if ({}) {{", cond_val));
                 let saved_then = std::mem::take(&mut self.pre_stmts);
+                self.push_decl_scope();
                 let then_val = self.emit_expr(then_expr);
+                self.pop_decl_scope();
                 let inner_then = std::mem::replace(&mut self.pre_stmts, saved_then);
                 for line in inner_then {
                     self.pre_stmts.push(format!("    {}", line));
@@ -5622,7 +5880,9 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 }
                 self.pre_stmts.push("} else {".to_string());
                 let saved_else = std::mem::take(&mut self.pre_stmts);
+                self.push_decl_scope();
                 let else_val = self.emit_expr(else_expr);
+                self.pop_decl_scope();
                 let inner_else = std::mem::replace(&mut self.pre_stmts, saved_else);
                 for line in inner_else {
                     self.pre_stmts.push(format!("    {}", line));
@@ -5656,6 +5916,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 let saved_indent = self.indent;
                 let saved_pre = std::mem::take(&mut self.pre_stmts);
                 self.indent = 1;
+                self.push_decl_scope();
                 for s in stmts {
                     self.emit_stmt(s);
                 }
@@ -5669,6 +5930,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 if let Some(drops) = self.drop_plan.block_exit_drops.get(&(expr.id, 0)).cloned() {
                     self.emit_drops(&drops);
                 }
+                self.pop_decl_scope();
                 let block_body = std::mem::replace(&mut self.out, saved_out);
                 self.indent = saved_indent;
                 self.pre_stmts = saved_pre;
@@ -6286,7 +6548,13 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
         }
     }
 
-    fn emit_let_tuple_pattern(&mut self, pats: &[TuplePattern], elem_tys: &[Type], src_expr: &str) {
+    fn emit_let_tuple_pattern(
+        &mut self,
+        pats: &[TuplePattern],
+        elem_tys: &[Type],
+        src_expr: &str,
+        decl_id: NodeId,
+    ) {
         for (i, (pat, elem_ty)) in pats.iter().zip(elem_tys.iter()).enumerate() {
             let field_expr = format!("{}.f{}", src_expr, i);
             match pat {
@@ -6297,6 +6565,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                     }
                 }
                 TuplePattern::Ident { name, .. } => {
+                    self.bind_var_decl(name, decl_id);
                     let cname = c_ident(name);
                     self.emit_line(&format!(
                         "{} = {};",
@@ -6313,7 +6582,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                         Type::Tuple(es) => es.clone(),
                         _ => vec![Type::I32; inner.len()],
                     };
-                    self.emit_let_tuple_pattern(inner, &inner_tys, &field_expr);
+                    self.emit_let_tuple_pattern(inner, &inner_tys, &field_expr, decl_id);
                 }
             }
         }
@@ -6356,6 +6625,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
 
     fn emit_match_pattern_bindings(
         &mut self,
+        arm_id: NodeId,
         pat: &MatchPattern,
         scrut_expr: &str,
         ty: &Type,
@@ -6367,13 +6637,14 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 if name == "_" {
                     return;
                 }
+                self.bind_var_decl(name, arm_id);
                 let cname = c_ident(name);
                 if self.type_info.type_needs_drop(ty) {
                     let clone_expr = self.emit_clone_from_ptr(&format!("&({})", scrut_expr), ty);
                     out.push(format!("{} = {};", self.param_to_c(&cname, ty), clone_expr));
                     out.push(format!("(void){};", cname));
                     out.push(format!("bool __drop_{0} = true; (void)__drop_{0};", cname));
-                    if let Some(fields) = self.drop_plan.partial_moved_vars.get(name) {
+                    if let Some(fields) = self.partial_moved_fields_for_decl(arm_id, name) {
                         for (field_key, _) in fields {
                             let flag = format!("__drop_{}_{}", cname, field_key);
                             out.push(format!("bool {0} = true; (void){0};", flag));
@@ -6392,6 +6663,7 @@ U_UNUSED static inline bool u_eq_ptr(void* const* a, void* const* b) {
                 };
                 for (i, (p, ety)) in pats.iter().zip(elem_tys.iter()).enumerate() {
                     self.emit_match_pattern_bindings(
+                        arm_id,
                         p,
                         &format!("{}.f{}", scrut_expr, i),
                         ety,
@@ -7787,5 +8059,111 @@ mod tests {
         let u_body = fn_body("unguarded_enum");
         assert!(u_body.contains("switch ("));
         assert!(!u_body.contains("__u_matched_"));
+    }
+
+    #[test]
+    fn test_partial_move_tuple_and_scoped_var_names() {
+        let c = compile_wasm_c(
+            r#"
+            struct Token {
+                lexeme: String,
+                line: i32,
+            }
+
+            struct NextTok {
+                ok: bool,
+                tok: Token,
+            }
+
+            struct OtherRes {
+                label: String,
+                count: i32,
+            }
+
+            fn make_tok_pair() -> (bool, Token) {
+                return (true, Token { lexeme: string_from("ident"), line: 1 });
+            }
+
+            fn make_next_tok() -> NextTok {
+                return NextTok { ok: true, tok: Token { lexeme: string_from("kw"), line: 2 } };
+            }
+
+            fn make_other_res() -> OtherRes {
+                return OtherRes { label: string_from("ok"), count: 7 };
+            }
+
+            fn move_from_tuple() -> String {
+                let res = make_tok_pair();
+                let tok = res.1;
+                if true {
+                    let res = make_other_res();
+                    print(res.count);
+                }
+                return tok.lexeme;
+            }
+
+            fn move_from_struct() -> String {
+                let res = make_next_tok();
+                let t = res.tok;
+                return t.lexeme;
+            }
+
+            fn unrelated_res_user() -> i32 {
+                let res = make_other_res();
+                return res.count;
+            }
+
+            fn main() {
+                let a = move_from_tuple();
+                let b = move_from_struct();
+                let c = unrelated_res_user();
+                print(a);
+                print(b);
+                print(c);
+            }
+            "#,
+        );
+        assert_freestanding_no_libc(&c);
+
+        // Tuple partial-move drop must use C tuple member `.f1`, never `.1` or `._1`.
+        assert!(
+            c.contains("&res.f1"),
+            "expected tuple partial-move drop on &res.f1:\n{}",
+            c
+        );
+        assert!(!c.contains("&res.1"));
+        assert!(!c.contains("&res._1"));
+
+        let fn_body = |name: &str| -> &str {
+            let prefix = format!("u_fn_{}(", name);
+            let (start, _) = c
+                .match_indices(&prefix)
+                .find(|(idx, _)| {
+                    let after = &c[*idx..];
+                    after
+                        .find('\n')
+                        .map(|nl| after[..nl].ends_with(") {"))
+                        .unwrap_or(false)
+                })
+                .unwrap_or_else(|| panic!("missing definition for {name}"));
+            let end = c[start..]
+                .find("\n}\n")
+                .map(|i| start + i + 2)
+                .unwrap_or(c.len());
+            &c[start..end]
+        };
+
+        // `unrelated_res_user` must not inherit `__drop_res_1` or `__drop_res_tok` from other fns.
+        let unrelated_fn = fn_body("unrelated_res_user");
+        assert!(
+            !unrelated_fn.contains("__drop_res_1"),
+            "leaked __drop_res_1 into unrelated_res_user:\n{}",
+            unrelated_fn
+        );
+        assert!(
+            !unrelated_fn.contains("__drop_res_tok"),
+            "leaked __drop_res_tok into unrelated_res_user:\n{}",
+            unrelated_fn
+        );
     }
 }

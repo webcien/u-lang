@@ -1,5 +1,9 @@
-fn main() {
+fn test_basic_ownership() {
     let x = 42;
     let y = x;
-    return 0;
+    print(y);
+}
+
+fn main() {
+    test_basic_ownership();
 }

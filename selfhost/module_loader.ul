@@ -1,0 +1,1385 @@
+// selfhost/module_loader.ul — Deterministic, GC-free multi-module import loader for U-Lang.
+//
+// Resolves relative file imports (`import "./foo.ul";`), dotted local imports,
+// and standard library imports (`import std.fs;`) recursively in DFS post-order
+// with canonical path deduplication, cycle detection (`E0012`), and full
+// index/RangeSlice offset remapping across all 18 pools of `AstArena`.
+//
+// Library module (no `fn main()`).
+
+import "./lexer.ul";
+import "./ast.ul";
+import "./parser.ul";
+import std.core;
+import std.env;
+import std.fs;
+import std.result;
+
+/// Output of `ml_load_file` / `ml_load_with_stdlib`.
+pub type MlResult {
+    parsed: ParseResult,
+    loaded_files: Vec<String>,
+    errors: Vec<ParseError>,
+}
+
+/// Snapshot of base pool lengths in the destination `AstArena` before merging a module.
+type MlOffsets {
+    exprs: usize,
+    stmts: usize,
+    decls: usize,
+    types: usize,
+    patterns: usize,
+    indices: usize,
+    params: usize,
+    type_params: usize,
+    fields: usize,
+    field_inits: usize,
+    variants: usize,
+    match_arms: usize,
+    fmt_parts: usize,
+    trait_methods: usize,
+    assoc_bindings: usize,
+    extern_fns: usize,
+    actor_state_vars: usize,
+    strings: usize,
+}
+
+/// Internal loader state accumulated deterministically in DFS post-order.
+type MlState {
+    stdlib_dir: String,
+    merged: AstArena,
+    root_decls: Vec<usize>,
+    loaded_files: Vec<String>,
+    visited_keys: Vec<String>,
+    in_stack: Vec<String>,
+    errors: Vec<ParseError>,
+    next_module_id: usize,
+}
+
+/// Extracted import metadata used to avoid holding arena borrows across recursion.
+type MlImportItem {
+    is_import: bool,
+    path: String,
+    is_std: bool,
+    span: AstSpan,
+}
+
+// ── String & Path Helpers ────────────────────────────────────────────────────
+
+fn ml_is_sep(b: i32) -> bool {
+    return b == 47 || b == 92;
+}
+
+fn ml_is_ascii_alpha(b: i32) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn ml_is_drive_prefix(p: &String) -> bool {
+    let n = string_len(p);
+    if n < 2 {
+        return false;
+    }
+    return ml_is_ascii_alpha(str_byte_at(p, 0)) && str_byte_at(p, 1) == 58;
+}
+
+fn ml_starts_with_lit(s: &String, prefix: str) -> bool {
+    let p = string_from(prefix);
+    let np = string_len(&p);
+    let ns = string_len(s);
+    if ns < np {
+        return false;
+    }
+    var i: i64 = 0;
+    while i < np {
+        if str_byte_at(s, i) != str_byte_at(&p, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ml_ends_with_lit(s: &String, suffix: str) -> bool {
+    let suf = string_from(suffix);
+    let n_suf = string_len(&suf);
+    let ns = string_len(s);
+    if ns < n_suf {
+        return false;
+    }
+    let start = ns - n_suf;
+    var i: i64 = 0;
+    while i < n_suf {
+        if str_byte_at(s, start + i) != str_byte_at(&suf, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ml_contains_str(items: &Vec<String>, needle: &String) -> bool {
+    var i: i64 = 0;
+    let n = items.len();
+    while i < n {
+        if string_eq(&items[i], needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ml_replace_char(s: &String, from_b: i32, to_lit: str) -> String {
+    let n = string_len(s);
+    let rep = string_from(to_lit);
+    var out = string_from("");
+    var run_start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if str_byte_at(s, i) == from_b {
+            if i > run_start {
+                let seg = str_slice(s, run_start, i);
+                out = string_concat(&out, &seg);
+            }
+            out = string_concat(&out, &rep);
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if n > run_start {
+        let tail = str_slice(s, run_start, n);
+        out = string_concat(&out, &tail);
+    }
+    return out;
+}
+
+/// Normalizes a filesystem path to forward slashes and collapses `.` and `..` segments
+/// so equivalent references such as `./a.ul` and `a.ul` share one canonical key.
+fn ml_normalize_path(raw: &String) -> String {
+    let slashed = ml_replace_char(raw, 92, "/");
+    let n = string_len(&slashed);
+    if n == 0 {
+        return string_from(".");
+    }
+
+    var prefix = string_from("");
+    var is_abs = false;
+    var idx: i64 = 0;
+    if ml_is_drive_prefix(&slashed) {
+        if n >= 3 && str_byte_at(&slashed, 2) == 47 {
+            prefix = str_slice(&slashed, 0, 3);
+            is_abs = true;
+            idx = 3;
+        } else {
+            prefix = str_slice(&slashed, 0, 2);
+            idx = 2;
+        }
+    } else if str_byte_at(&slashed, 0) == 47 {
+        prefix = string_from("/");
+        is_abs = true;
+        idx = 1;
+    }
+
+    let dot = string_from(".");
+    let dotdot = string_from("..");
+    var parts = vec_new<String>();
+
+    while idx < n {
+        while idx < n && str_byte_at(&slashed, idx) == 47 {
+            idx = idx + 1;
+        }
+        if idx >= n {
+            break;
+        }
+        let seg_start = idx;
+        while idx < n && str_byte_at(&slashed, idx) != 47 {
+            idx = idx + 1;
+        }
+        let seg = str_slice(&slashed, seg_start, idx);
+        if string_eq(&seg, &dot) {
+            continue;
+        }
+        if string_eq(&seg, &dotdot) {
+            let plen = parts.len();
+            if plen > 0 && !string_eq(&parts[plen - 1], &dotdot) {
+                parts.pop();
+            } else if !is_abs {
+                parts.push(dotdot.clone());
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+
+    let count = parts.len();
+    if count == 0 {
+        if string_len(&prefix) > 0 {
+            return prefix;
+        }
+        return string_from(".");
+    }
+
+    let sep = string_from("/");
+    var out = prefix;
+    var j: i64 = 0;
+    while j < count {
+        if j > 0 {
+            out = string_concat(&out, &sep);
+        }
+        out = string_concat(&out, &parts[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+/// Auto-infers the `stdlib` directory relative to cwd or ancestors of `entry_path`.
+fn ml_infer_stdlib_dir(entry_path: &String) -> String {
+    let stdlib_name = string_from("stdlib");
+    if is_dir(&stdlib_name) {
+        return stdlib_name;
+    }
+    let norm = ml_normalize_path(entry_path);
+    var cur = path_parent(&norm);
+    var depth: i64 = 0;
+    while depth < 6 && string_len(&cur) > 0 {
+        let joined = path_join(&cur, &stdlib_name);
+        let cand = ml_normalize_path(&joined);
+        if is_dir(&cand) {
+            return cand;
+        }
+        let parent = path_parent(&cur);
+        if string_eq(&parent, &cur) {
+            break;
+        }
+        cur = parent;
+        depth = depth + 1;
+    }
+    let up_stdlib = string_from("../stdlib");
+    if is_dir(&up_stdlib) {
+        return up_stdlib;
+    }
+    return stdlib_name;
+}
+
+/// Resolves an import declaration path relative to `current_dir` or `stdlib_dir`.
+fn ml_resolve_import(imp_path: &String, is_std: bool, current_dir: &String, stdlib_dir: &String) -> String {
+    let ul_ext = string_from(".ul");
+    if is_std {
+        var rel = str_slice(imp_path, 0, string_len(imp_path));
+        if ml_starts_with_lit(imp_path, "std.") {
+            rel = str_slice(imp_path, 4, string_len(imp_path));
+        }
+        let slashed = ml_replace_char(&rel, 46, "/");
+        let filename = string_concat(&slashed, &ul_ext);
+        let joined = path_join(stdlib_dir, &filename);
+        return ml_normalize_path(&joined);
+    }
+
+    if ml_ends_with_lit(imp_path, ".ul") {
+        if path_is_abs(imp_path) {
+            return ml_normalize_path(imp_path);
+        }
+        let joined = path_join(current_dir, imp_path);
+        return ml_normalize_path(&joined);
+    }
+
+    let slashed = ml_replace_char(imp_path, 46, "/");
+    let rel = string_concat(&slashed, &ul_ext);
+    let local_joined = path_join(current_dir, &rel);
+    let local_cand = ml_normalize_path(&local_joined);
+    if file_exists(&local_cand) {
+        return local_cand;
+    }
+    let std_joined = path_join(stdlib_dir, &rel);
+    let std_cand = ml_normalize_path(&std_joined);
+    if file_exists(&std_cand) {
+        return std_cand;
+    }
+    return local_cand;
+}
+
+// ── Value Copy & Offset Remapping Helpers ────────────────────────────────────
+
+fn ml_remap_id(id: usize, offset: usize) -> usize {
+    if id == NO_NODE {
+        return NO_NODE;
+    }
+    return id + offset;
+}
+
+fn ml_copy_binop(op: &BinOp) -> BinOp {
+    match op {
+        BinOp::Add => { return BinOp::Add; }
+        BinOp::Sub => { return BinOp::Sub; }
+        BinOp::Mul => { return BinOp::Mul; }
+        BinOp::Div => { return BinOp::Div; }
+        BinOp::Mod => { return BinOp::Mod; }
+        BinOp::BitAnd => { return BinOp::BitAnd; }
+        BinOp::BitOr => { return BinOp::BitOr; }
+        BinOp::BitXor => { return BinOp::BitXor; }
+        BinOp::Shl => { return BinOp::Shl; }
+        BinOp::Shr => { return BinOp::Shr; }
+        BinOp::Eq => { return BinOp::Eq; }
+        BinOp::Ne => { return BinOp::Ne; }
+        BinOp::Lt => { return BinOp::Lt; }
+        BinOp::Le => { return BinOp::Le; }
+        BinOp::Gt => { return BinOp::Gt; }
+        BinOp::Ge => { return BinOp::Ge; }
+        BinOp::And => { return BinOp::And; }
+        BinOp::Or => { return BinOp::Or; }
+    }
+}
+
+fn ml_copy_unop(op: &UnOp) -> UnOp {
+    match op {
+        UnOp::Neg => { return UnOp::Neg; }
+        UnOp::Not => { return UnOp::Not; }
+        UnOp::BitNot => { return UnOp::BitNot; }
+        UnOp::Deref => { return UnOp::Deref; }
+    }
+}
+
+fn ml_copy_literal(lit: &Literal) -> Literal {
+    match lit {
+        Literal::Int(v) => { return Literal::Int(*v); }
+        Literal::Float(v) => { return Literal::Float(*v); }
+        Literal::Bool(b) => { return Literal::Bool(*b); }
+        Literal::Char(c) => { return Literal::Char(*c); }
+        Literal::Str(s) => { return Literal::Str(s.clone()); }
+        Literal::Null => { return Literal::Null; }
+    }
+}
+
+fn ml_capture_offsets(dst: &AstArena) -> MlOffsets {
+    return MlOffsets {
+        exprs: dst.exprs.len() as usize,
+        stmts: dst.stmts.len() as usize,
+        decls: dst.decls.len() as usize,
+        types: dst.types.len() as usize,
+        patterns: dst.patterns.len() as usize,
+        indices: dst.indices.len() as usize,
+        params: dst.params.len() as usize,
+        type_params: dst.type_params.len() as usize,
+        fields: dst.fields.len() as usize,
+        field_inits: dst.field_inits.len() as usize,
+        variants: dst.variants.len() as usize,
+        match_arms: dst.match_arms.len() as usize,
+        fmt_parts: dst.fmt_parts.len() as usize,
+        trait_methods: dst.trait_methods.len() as usize,
+        assoc_bindings: dst.assoc_bindings.len() as usize,
+        extern_fns: dst.extern_fns.len() as usize,
+        actor_state_vars: dst.actor_state_vars.len() as usize,
+        strings: dst.strings.len() as usize,
+    };
+}
+
+/// Remaps a `RangeSlice` into `dst.indices` and rewrites every element inside that
+/// window with `elem_off`, preserving `NO_NODE`.
+fn ml_patch_indices(
+dst: &mut AstArena,
+src: &AstArena,
+slice: &RangeSlice,
+idx_off: usize,
+elem_off: usize,
+) -> RangeSlice {
+    if slice.len == 0 {
+        return range_slice_empty();
+    }
+    let new_start = idx_off + slice.start;
+    var k: usize = 0;
+    while k < slice.len {
+        let raw = src.indices[(slice.start + k) as i64];
+        dst.indices[(new_start + k) as i64] = ml_remap_id(raw, elem_off);
+        k = k + 1;
+    }
+    return range_slice_new(new_start, slice.len);
+}
+
+fn ml_remap_type_kind(
+dst: &mut AstArena,
+src: &AstArena,
+kind: &TypeKind,
+off: &MlOffsets,
+) -> TypeKind {
+    match kind {
+        TypeKind::I8 => { return TypeKind::I8; }
+        TypeKind::I16 => { return TypeKind::I16; }
+        TypeKind::I32 => { return TypeKind::I32; }
+        TypeKind::I64 => { return TypeKind::I64; }
+        TypeKind::U8 => { return TypeKind::U8; }
+        TypeKind::U16 => { return TypeKind::U16; }
+        TypeKind::U32 => { return TypeKind::U32; }
+        TypeKind::U64 => { return TypeKind::U64; }
+        TypeKind::USize => { return TypeKind::USize; }
+        TypeKind::F32 => { return TypeKind::F32; }
+        TypeKind::F64 => { return TypeKind::F64; }
+        TypeKind::Bool => { return TypeKind::Bool; }
+        TypeKind::Char => { return TypeKind::Char; }
+        TypeKind::Void => { return TypeKind::Void; }
+        TypeKind::Str => { return TypeKind::Str; }
+        TypeKind::OwnedStr => { return TypeKind::OwnedStr; }
+        TypeKind::Ptr => { return TypeKind::Ptr; }
+        TypeKind::BoxType(inner) => {
+            return TypeKind::BoxType(ml_remap_id(*inner, off.types));
+        }
+        TypeKind::VecType(inner) => {
+            return TypeKind::VecType(ml_remap_id(*inner, off.types));
+        }
+        TypeKind::HashMapType(pair) => {
+            return TypeKind::HashMapType((
+            ml_remap_id(pair.0, off.types),
+            ml_remap_id(pair.1, off.types),
+            ));
+        }
+        TypeKind::FutureType(inner) => {
+            return TypeKind::FutureType(ml_remap_id(*inner, off.types));
+        }
+        TypeKind::Ref(data) => {
+            return TypeKind::Ref(RefTypeData {
+                mutable: data.mutable,
+                inner: ml_remap_id(data.inner, off.types),
+            });
+        }
+        TypeKind::Named(name) => {
+            return TypeKind::Named(name.clone());
+        }
+        TypeKind::Generic(data) => {
+            let args = ml_patch_indices(&mut *dst, src, &data.args, off.indices, off.types);
+            return TypeKind::Generic(GenericTypeData {
+                name: data.name.clone(),
+                args: args,
+            });
+        }
+        TypeKind::ActorRef(name) => {
+            return TypeKind::ActorRef(name.clone());
+        }
+        TypeKind::Function(data) => {
+            let params = ml_patch_indices(&mut *dst, src, &data.params, off.indices, off.types);
+            return TypeKind::Function(FnTypeData {
+                params: params,
+                ret: ml_remap_id(data.ret, off.types),
+            });
+        }
+        TypeKind::Tuple(elems) => {
+            let remapped = ml_patch_indices(&mut *dst, src, elems, off.indices, off.types);
+            return TypeKind::Tuple(remapped);
+        }
+        TypeKind::DynTrait(name) => {
+            return TypeKind::DynTrait(name.clone());
+        }
+    }
+}
+
+fn ml_remap_pat_kind(
+dst: &mut AstArena,
+src: &AstArena,
+kind: &PatKind,
+off: &MlOffsets,
+) -> PatKind {
+    match kind {
+        PatKind::Wildcard => { return PatKind::Wildcard; }
+        PatKind::Ident(data) => {
+            return PatKind::Ident(IdentPatData {
+                name: data.name.clone(),
+                mutable: data.mutable,
+            });
+        }
+        PatKind::Literal(lit) => {
+            return PatKind::Literal(ml_copy_literal(lit));
+        }
+        PatKind::Variant(data) => {
+            return PatKind::Variant(VariantPatData {
+                enum_name: data.enum_name.clone(),
+                has_enum_name: data.has_enum_name,
+                variant_name: data.variant_name.clone(),
+                binding: data.binding.clone(),
+                has_binding: data.has_binding,
+            });
+        }
+        PatKind::Tuple(elems) => {
+            let remapped = ml_patch_indices(&mut *dst, src, elems, off.indices, off.patterns);
+            return PatKind::Tuple(remapped);
+        }
+    }
+}
+
+fn ml_remap_expr_kind(
+dst: &mut AstArena,
+src: &AstArena,
+kind: &ExprKind,
+off: &MlOffsets,
+) -> ExprKind {
+    match kind {
+        ExprKind::Lit(lit) => {
+            return ExprKind::Lit(ml_copy_literal(lit));
+        }
+        ExprKind::FormatString(parts) => {
+            let remapped = ml_patch_indices(&mut *dst, src, parts, off.indices, off.fmt_parts);
+            return ExprKind::FormatString(remapped);
+        }
+        ExprKind::Ident(name) => {
+            return ExprKind::Ident(name.clone());
+        }
+        ExprKind::SelfValue => {
+            return ExprKind::SelfValue;
+        }
+        ExprKind::StructInit(data) => {
+            let type_args = ml_patch_indices(&mut *dst, src, &data.type_args, off.indices, off.types);
+            let fields = ml_patch_indices(&mut *dst, src, &data.fields, off.indices, off.field_inits);
+            return ExprKind::StructInit(StructInitData {
+                name: data.name.clone(),
+                type_args: type_args,
+                fields: fields,
+            });
+        }
+        ExprKind::EnumInit(data) => {
+            let type_args = ml_patch_indices(&mut *dst, src, &data.type_args, off.indices, off.types);
+            return ExprKind::EnumInit(EnumInitData {
+                enum_name: data.enum_name.clone(),
+                type_args: type_args,
+                variant_name: data.variant_name.clone(),
+                payload: ml_remap_id(data.payload, off.exprs),
+            });
+        }
+        ExprKind::Binary(data) => {
+            return ExprKind::Binary(BinaryExprData {
+                left: ml_remap_id(data.left, off.exprs),
+                op: ml_copy_binop(&data.op),
+                right: ml_remap_id(data.right, off.exprs),
+            });
+        }
+        ExprKind::Unary(data) => {
+            return ExprKind::Unary(UnaryExprData {
+                op: ml_copy_unop(&data.op),
+                operand: ml_remap_id(data.operand, off.exprs),
+            });
+        }
+        ExprKind::Borrow(data) => {
+            return ExprKind::Borrow(BorrowExprData {
+                mutable: data.mutable,
+                operand: ml_remap_id(data.operand, off.exprs),
+            });
+        }
+        ExprKind::Call(data) => {
+            let type_args = ml_patch_indices(&mut *dst, src, &data.type_args, off.indices, off.types);
+            let args = ml_patch_indices(&mut *dst, src, &data.args, off.indices, off.exprs);
+            return ExprKind::Call(CallExprData {
+                callee: data.callee.clone(),
+                type_args: type_args,
+                args: args,
+            });
+        }
+        ExprKind::CallExpr(data) => {
+            let args = ml_patch_indices(&mut *dst, src, &data.args, off.indices, off.exprs);
+            return ExprKind::CallExpr(CallValueData {
+                callee: ml_remap_id(data.callee, off.exprs),
+                args: args,
+            });
+        }
+        ExprKind::Closure(data) => {
+            let params = ml_patch_indices(&mut *dst, src, &data.params, off.indices, off.params);
+            return ExprKind::Closure(ClosureExprData {
+                params: params,
+                return_type: ml_remap_id(data.return_type, off.types),
+                body: ml_remap_id(data.body, off.exprs),
+            });
+        }
+        ExprKind::MethodCall(data) => {
+            let args = ml_patch_indices(&mut *dst, src, &data.args, off.indices, off.exprs);
+            return ExprKind::MethodCall(MethodCallData {
+                receiver: ml_remap_id(data.receiver, off.exprs),
+                method: data.method.clone(),
+                args: args,
+            });
+        }
+        ExprKind::FieldAccess(data) => {
+            return ExprKind::FieldAccess(FieldAccessData {
+                receiver: ml_remap_id(data.receiver, off.exprs),
+                field: data.field.clone(),
+            });
+        }
+        ExprKind::Tuple(elems) => {
+            let remapped = ml_patch_indices(&mut *dst, src, elems, off.indices, off.exprs);
+            return ExprKind::Tuple(remapped);
+        }
+        ExprKind::TupleIndex(data) => {
+            return ExprKind::TupleIndex(TupleIndexData {
+                receiver: ml_remap_id(data.receiver, off.exprs),
+                index: data.index,
+            });
+        }
+        ExprKind::Index(data) => {
+            return ExprKind::Index(IndexExprData {
+                target: ml_remap_id(data.target, off.exprs),
+                index: ml_remap_id(data.index, off.exprs),
+            });
+        }
+        ExprKind::Spawn(actor_name) => {
+            return ExprKind::Spawn(actor_name.clone());
+        }
+        ExprKind::Await(inner) => {
+            return ExprKind::Await(ml_remap_id(*inner, off.exprs));
+        }
+        ExprKind::Try(inner) => {
+            return ExprKind::Try(ml_remap_id(*inner, off.exprs));
+        }
+        ExprKind::Cast(data) => {
+            return ExprKind::Cast(CastExprData {
+                expr: ml_remap_id(data.expr, off.exprs),
+                ty: ml_remap_id(data.ty, off.types),
+            });
+        }
+        ExprKind::Match(data) => {
+            let arms = ml_patch_indices(&mut *dst, src, &data.arms, off.indices, off.match_arms);
+            return ExprKind::Match(MatchExprData {
+                scrutinee: ml_remap_id(data.scrutinee, off.exprs),
+                arms: arms,
+            });
+        }
+        ExprKind::If(data) => {
+            return ExprKind::If(IfExprData {
+                cond: ml_remap_id(data.cond, off.exprs),
+                then_expr: ml_remap_id(data.then_expr, off.exprs),
+                else_expr: ml_remap_id(data.else_expr, off.exprs),
+            });
+        }
+        ExprKind::Block(data) => {
+            let stmts = ml_patch_indices(&mut *dst, src, &data.stmts, off.indices, off.stmts);
+            return ExprKind::Block(BlockExprData {
+                stmts: stmts,
+                tail: ml_remap_id(data.tail, off.exprs),
+            });
+        }
+    }
+}
+
+fn ml_remap_stmt_kind(
+dst: &mut AstArena,
+src: &AstArena,
+kind: &StmtKind,
+off: &MlOffsets,
+) -> StmtKind {
+    match kind {
+        StmtKind::Let(data) => {
+            return StmtKind::Let(LetStmtData {
+                name: data.name.clone(),
+                mutable: data.mutable,
+                ty: ml_remap_id(data.ty, off.types),
+                value: ml_remap_id(data.value, off.exprs),
+            });
+        }
+        StmtKind::LetTuple(data) => {
+            return StmtKind::LetTuple(LetTupleStmtData {
+                pattern: ml_remap_id(data.pattern, off.patterns),
+                ty: ml_remap_id(data.ty, off.types),
+                value: ml_remap_id(data.value, off.exprs),
+            });
+        }
+        StmtKind::Assign(data) => {
+            return StmtKind::Assign(AssignStmtData {
+                target: ml_remap_id(data.target, off.exprs),
+                value: ml_remap_id(data.value, off.exprs),
+            });
+        }
+        StmtKind::If(data) => {
+            let then_body = ml_patch_indices(&mut *dst, src, &data.then_body, off.indices, off.stmts);
+            let else_body = ml_patch_indices(&mut *dst, src, &data.else_body, off.indices, off.stmts);
+            return StmtKind::If(IfStmtData {
+                cond: ml_remap_id(data.cond, off.exprs),
+                then_body: then_body,
+                else_body: else_body,
+                has_else: data.has_else,
+            });
+        }
+        StmtKind::IfLet(data) => {
+            let then_body = ml_patch_indices(&mut *dst, src, &data.then_body, off.indices, off.stmts);
+            let else_body = ml_patch_indices(&mut *dst, src, &data.else_body, off.indices, off.stmts);
+            return StmtKind::IfLet(IfLetStmtData {
+                pattern: ml_remap_id(data.pattern, off.patterns),
+                expr: ml_remap_id(data.expr, off.exprs),
+                then_body: then_body,
+                else_body: else_body,
+                has_else: data.has_else,
+            });
+        }
+        StmtKind::Match(data) => {
+            let arms = ml_patch_indices(&mut *dst, src, &data.arms, off.indices, off.match_arms);
+            return StmtKind::Match(MatchStmtData {
+                scrutinee: ml_remap_id(data.scrutinee, off.exprs),
+                arms: arms,
+            });
+        }
+        StmtKind::While(data) => {
+            let body = ml_patch_indices(&mut *dst, src, &data.body, off.indices, off.stmts);
+            return StmtKind::While(WhileStmtData {
+                cond: ml_remap_id(data.cond, off.exprs),
+                body: body,
+            });
+        }
+        StmtKind::WhileLet(data) => {
+            let body = ml_patch_indices(&mut *dst, src, &data.body, off.indices, off.stmts);
+            return StmtKind::WhileLet(WhileLetStmtData {
+                pattern: ml_remap_id(data.pattern, off.patterns),
+                expr: ml_remap_id(data.expr, off.exprs),
+                body: body,
+            });
+        }
+        StmtKind::Loop(body) => {
+            let remapped = ml_patch_indices(&mut *dst, src, body, off.indices, off.stmts);
+            return StmtKind::Loop(remapped);
+        }
+        StmtKind::ForRange(data) => {
+            let body = ml_patch_indices(&mut *dst, src, &data.body, off.indices, off.stmts);
+            return StmtKind::ForRange(ForRangeStmtData {
+                variable: data.variable.clone(),
+                start: ml_remap_id(data.start, off.exprs),
+                end: ml_remap_id(data.end, off.exprs),
+                body: body,
+            });
+        }
+        StmtKind::ForEach(data) => {
+            let body = ml_patch_indices(&mut *dst, src, &data.body, off.indices, off.stmts);
+            return StmtKind::ForEach(ForEachStmtData {
+                variable: data.variable.clone(),
+                iterable: ml_remap_id(data.iterable, off.exprs),
+                body: body,
+            });
+        }
+        StmtKind::Return(val) => {
+            return StmtKind::Return(ml_remap_id(*val, off.exprs));
+        }
+        StmtKind::Break => {
+            return StmtKind::Break;
+        }
+        StmtKind::Continue => {
+            return StmtKind::Continue;
+        }
+        StmtKind::Unsafe(body) => {
+            let remapped = ml_patch_indices(&mut *dst, src, body, off.indices, off.stmts);
+            return StmtKind::Unsafe(remapped);
+        }
+        StmtKind::Expr(expr_id) => {
+            return StmtKind::Expr(ml_remap_id(*expr_id, off.exprs));
+        }
+    }
+}
+
+fn ml_remap_decl_kind(
+dst: &mut AstArena,
+src: &AstArena,
+kind: &DeclKind,
+off: &MlOffsets,
+module_id: usize,
+) -> DeclKind {
+    match kind {
+        DeclKind::Import(data) => {
+            return DeclKind::Import(ImportDeclData {
+                path: data.path.clone(),
+                is_std: data.is_std,
+            });
+        }
+        DeclKind::Const(data) => {
+            return DeclKind::Const(ConstDeclData {
+                name: data.name.clone(),
+                ty: ml_remap_id(data.ty, off.types),
+                value: ml_remap_id(data.value, off.exprs),
+                is_pub: data.is_pub,
+                module_id: module_id,
+            });
+        }
+        DeclKind::Function(data) => {
+            let type_params = ml_patch_indices(&mut *dst, src, &data.type_params, off.indices, off.type_params);
+            let params = ml_patch_indices(&mut *dst, src, &data.params, off.indices, off.params);
+            let body = ml_patch_indices(&mut *dst, src, &data.body, off.indices, off.stmts);
+            return DeclKind::Function(FnDeclData {
+                name: data.name.clone(),
+                is_async: data.is_async,
+                is_pub: data.is_pub,
+                is_export: data.is_export,
+                export_name: data.export_name.clone(),
+                has_export_name: data.has_export_name,
+                is_no_mangle: data.is_no_mangle,
+                is_test: data.is_test,
+                is_ignore: data.is_ignore,
+                module_id: module_id,
+                type_params: type_params,
+                params: params,
+                return_type: ml_remap_id(data.return_type, off.types),
+                body: body,
+            });
+        }
+        DeclKind::Struct(data) => {
+            let type_params = ml_patch_indices(&mut *dst, src, &data.type_params, off.indices, off.type_params);
+            let fields = ml_patch_indices(&mut *dst, src, &data.fields, off.indices, off.fields);
+            return DeclKind::Struct(StructDeclData {
+                name: data.name.clone(),
+                is_pub: data.is_pub,
+                is_repr_c: data.is_repr_c,
+                module_id: module_id,
+                type_params: type_params,
+                fields: fields,
+            });
+        }
+        DeclKind::Enum(data) => {
+            let type_params = ml_patch_indices(&mut *dst, src, &data.type_params, off.indices, off.type_params);
+            let variants = ml_patch_indices(&mut *dst, src, &data.variants, off.indices, off.variants);
+            return DeclKind::Enum(EnumDeclData {
+                name: data.name.clone(),
+                is_pub: data.is_pub,
+                is_repr_c: data.is_repr_c,
+                module_id: module_id,
+                type_params: type_params,
+                variants: variants,
+            });
+        }
+        DeclKind::Trait(data) => {
+            let assoc_types = ml_patch_indices(&mut *dst, src, &data.assoc_types, off.indices, off.strings);
+            let methods = ml_patch_indices(&mut *dst, src, &data.methods, off.indices, off.trait_methods);
+            return DeclKind::Trait(TraitDeclData {
+                name: data.name.clone(),
+                is_pub: data.is_pub,
+                module_id: module_id,
+                assoc_types: assoc_types,
+                methods: methods,
+            });
+        }
+        DeclKind::Impl(data) => {
+            let type_params = ml_patch_indices(&mut *dst, src, &data.type_params, off.indices, off.type_params);
+            let target_type_args = ml_patch_indices(&mut *dst, src, &data.target_type_args, off.indices, off.types);
+            let assoc_types = ml_patch_indices(&mut *dst, src, &data.assoc_types, off.indices, off.assoc_bindings);
+            let methods = ml_patch_indices(&mut *dst, src, &data.methods, off.indices, off.decls);
+            return DeclKind::Impl(ImplDeclData {
+                type_params: type_params,
+                trait_name: data.trait_name.clone(),
+                has_trait_name: data.has_trait_name,
+                target_type: data.target_type.clone(),
+                target_type_args: target_type_args,
+                assoc_types: assoc_types,
+                methods: methods,
+                module_id: module_id,
+            });
+        }
+        DeclKind::Actor(data) => {
+            let state_vars = ml_patch_indices(&mut *dst, src, &data.state_vars, off.indices, off.actor_state_vars);
+            let methods = ml_patch_indices(&mut *dst, src, &data.methods, off.indices, off.decls);
+            return DeclKind::Actor(ActorDeclData {
+                name: data.name.clone(),
+                is_pub: data.is_pub,
+                module_id: module_id,
+                state_vars: state_vars,
+                methods: methods,
+            });
+        }
+        DeclKind::ExternBlock(data) => {
+            let functions = ml_patch_indices(&mut *dst, src, &data.functions, off.indices, off.extern_fns);
+            return DeclKind::ExternBlock(ExternBlockData {
+                abi: data.abi.clone(),
+                functions: functions,
+            });
+        }
+    }
+}
+
+/// Merges every pool of `src` into `dst` with exact index and `RangeSlice` remapping,
+/// stamping `module_id` on top-level and member declarations, and returns the `decls`
+/// base offset for remapping `root_decls`.
+fn ml_merge_arena(dst: &mut AstArena, src: &AstArena, module_id: usize) -> usize {
+    let off = ml_capture_offsets(&*dst);
+
+    // 1. Reserve verbatim copy of `src.indices` so `ml_patch_indices` can write by slot.
+    var i: i64 = 0;
+    let n_idx = src.indices.len();
+    while i < n_idx {
+        dst.indices.push(src.indices[i]);
+        i = i + 1;
+    }
+
+    // 2. Copy interned strings pool.
+    i = 0;
+    let n_str = src.strings.len();
+    while i < n_str {
+        dst.strings.push(src.strings[i].clone());
+        i = i + 1;
+    }
+
+    // 3. Copy & remap auxiliary pools.
+    i = 0;
+    let n_params = src.params.len();
+    while i < n_params {
+        let p = &src.params[i];
+        dst.params.push(ParamNode {
+            name: p.name.clone(),
+            ty: ml_remap_id(p.ty, off.types),
+            is_self: p.is_self,
+            span: ast_span_copy(&p.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_tparams = src.type_params.len();
+    while i < n_tparams {
+        let tp = &src.type_params[i];
+        let bounds = ml_patch_indices(&mut *dst, src, &tp.bounds, off.indices, off.strings);
+        dst.type_params.push(TypeParamNode {
+            name: tp.name.clone(),
+            bounds: bounds,
+            span: ast_span_copy(&tp.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_fields = src.fields.len();
+    while i < n_fields {
+        let f = &src.fields[i];
+        dst.fields.push(FieldNode {
+            name: f.name.clone(),
+            ty: ml_remap_id(f.ty, off.types),
+            span: ast_span_copy(&f.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_finits = src.field_inits.len();
+    while i < n_finits {
+        let fi = &src.field_inits[i];
+        dst.field_inits.push(FieldInitNode {
+            name: fi.name.clone(),
+            value: ml_remap_id(fi.value, off.exprs),
+            span: ast_span_copy(&fi.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_vars = src.variants.len();
+    while i < n_vars {
+        let v = &src.variants[i];
+        dst.variants.push(VariantNode {
+            name: v.name.clone(),
+            payload: ml_remap_id(v.payload, off.types),
+            span: ast_span_copy(&v.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_arms = src.match_arms.len();
+    while i < n_arms {
+        let arm = &src.match_arms[i];
+        let body = ml_patch_indices(&mut *dst, src, &arm.body, off.indices, off.stmts);
+        dst.match_arms.push(MatchArmNode {
+            pattern: ml_remap_id(arm.pattern, off.patterns),
+            guard: ml_remap_id(arm.guard, off.exprs),
+            body: body,
+            value: ml_remap_id(arm.value, off.exprs),
+            is_expr: arm.is_expr,
+            span: ast_span_copy(&arm.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_fmt = src.fmt_parts.len();
+    while i < n_fmt {
+        let fp = &src.fmt_parts[i];
+        let eid = if fp.is_expr {
+            ml_remap_id(fp.expr_id, off.exprs)
+        } else {
+            NO_NODE
+        };
+        dst.fmt_parts.push(FormatPartNode {
+            is_expr: fp.is_expr,
+            text: fp.text.clone(),
+            expr_id: eid,
+            span: ast_span_copy(&fp.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_tmethods = src.trait_methods.len();
+    while i < n_tmethods {
+        let tm = &src.trait_methods[i];
+        let params = ml_patch_indices(&mut *dst, src, &tm.params, off.indices, off.params);
+        let body = ml_patch_indices(&mut *dst, src, &tm.body, off.indices, off.stmts);
+        dst.trait_methods.push(TraitMethodNode {
+            name: tm.name.clone(),
+            params: params,
+            return_type: ml_remap_id(tm.return_type, off.types),
+            body: body,
+            has_body: tm.has_body,
+            span: ast_span_copy(&tm.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_assoc = src.assoc_bindings.len();
+    while i < n_assoc {
+        let ab = &src.assoc_bindings[i];
+        dst.assoc_bindings.push(AssocTypeBinding {
+            name: ab.name.clone(),
+            ty: ml_remap_id(ab.ty, off.types),
+            span: ast_span_copy(&ab.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_ext = src.extern_fns.len();
+    while i < n_ext {
+        let ef = &src.extern_fns[i];
+        let params = ml_patch_indices(&mut *dst, src, &ef.params, off.indices, off.params);
+        dst.extern_fns.push(ExternFnNode {
+            name: ef.name.clone(),
+            params: params,
+            return_type: ml_remap_id(ef.return_type, off.types),
+            is_variadic: ef.is_variadic,
+            span: ast_span_copy(&ef.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_sv = src.actor_state_vars.len();
+    while i < n_sv {
+        let sv = &src.actor_state_vars[i];
+        dst.actor_state_vars.push(ActorStateVarNode {
+            name: sv.name.clone(),
+            mutable: sv.mutable,
+            ty: ml_remap_id(sv.ty, off.types),
+            init: ml_remap_id(sv.init, off.exprs),
+            span: ast_span_copy(&sv.span),
+        });
+        i = i + 1;
+    }
+
+    // 4. Copy & remap core node pools.
+    i = 0;
+    let n_types = src.types.len();
+    while i < n_types {
+        let tn = &src.types[i];
+        let kind = ml_remap_type_kind(&mut *dst, src, &tn.kind, &off);
+        dst.types.push(TypeNode {
+            kind: kind,
+            span: ast_span_copy(&tn.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_pats = src.patterns.len();
+    while i < n_pats {
+        let pn = &src.patterns[i];
+        let kind = ml_remap_pat_kind(&mut *dst, src, &pn.kind, &off);
+        dst.patterns.push(PatNode {
+            kind: kind,
+            span: ast_span_copy(&pn.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_exprs = src.exprs.len();
+    while i < n_exprs {
+        let en = &src.exprs[i];
+        let kind = ml_remap_expr_kind(&mut *dst, src, &en.kind, &off);
+        dst.exprs.push(ExprNode {
+            kind: kind,
+            span: ast_span_copy(&en.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_stmts = src.stmts.len();
+    while i < n_stmts {
+        let sn = &src.stmts[i];
+        let kind = ml_remap_stmt_kind(&mut *dst, src, &sn.kind, &off);
+        dst.stmts.push(StmtNode {
+            kind: kind,
+            span: ast_span_copy(&sn.span),
+        });
+        i = i + 1;
+    }
+
+    i = 0;
+    let n_decls = src.decls.len();
+    while i < n_decls {
+        let dn = &src.decls[i];
+        let kind = ml_remap_decl_kind(&mut *dst, src, &dn.kind, &off, module_id);
+        dst.decls.push(DeclNode {
+            kind: kind,
+            span: ast_span_copy(&dn.span),
+        });
+        i = i + 1;
+    }
+
+    return off.decls;
+}
+
+// ── Recursive DFS Post-Order Loader ──────────────────────────────────────────
+
+fn ml_extract_imports(parsed: &ParseResult) -> Vec<MlImportItem> {
+    var out = vec_new<MlImportItem>();
+    var i: i64 = 0;
+    let n = parsed.root_decls.len();
+    while i < n {
+        let decl_id = parsed.root_decls[i];
+        if has_node(decl_id) && (decl_id as i64) < parsed.arena.decls.len() {
+            let dn = get_decl(&parsed.arena, decl_id);
+            match &dn.kind {
+                DeclKind::Import(imp) => {
+                    out.push(MlImportItem {
+                        is_import: true,
+                        path: imp.path.clone(),
+                        is_std: imp.is_std,
+                        span: ast_span_copy(&dn.span),
+                    });
+                }
+                _ => {
+                    out.push(MlImportItem {
+                        is_import: false,
+                        path: string_from(""),
+                        is_std: false,
+                        span: ast_span_empty(),
+                    });
+                }
+            }
+        } else {
+            out.push(MlImportItem {
+                is_import: false,
+                path: string_from(""),
+                is_std: false,
+                span: ast_span_empty(),
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ml_push_error(state: &mut MlState, code: str, message: String, span: AstSpan) {
+    state.errors.push(ParseError {
+        code: string_from(code),
+        message: message,
+        span: span,
+    });
+}
+
+fn ml_detect_target_os() -> String {
+    let os_key = string_from("OS");
+    let os_val = env_var_or(&os_key, string_from(""));
+    if ml_starts_with_lit(&os_val, "Windows") || ml_starts_with_lit(&os_val, "windows") {
+        return string_from("windows");
+    }
+    let ostype_key = string_from("OSTYPE");
+    let ostype_val = env_var_or(&ostype_key, string_from(""));
+    if ml_starts_with_lit(&ostype_val, "darwin") {
+        return string_from("macos");
+    }
+    if ml_starts_with_lit(&ostype_val, "linux") {
+        return string_from("linux");
+    }
+    return string_from("");
+}
+
+fn ml_detect_target_arch() -> String {
+    let arch_key = string_from("PROCESSOR_ARCHITECTURE");
+    let arch_val = env_var_or(&arch_key, string_from(""));
+    if ml_starts_with_lit(&arch_val, "AMD64")
+    || ml_starts_with_lit(&arch_val, "amd64")
+    || ml_starts_with_lit(&arch_val, "x86_64")
+    || ml_starts_with_lit(&arch_val, "X86_64")
+    {
+        return string_from("x86_64");
+    }
+    if ml_starts_with_lit(&arch_val, "ARM64")
+    || ml_starts_with_lit(&arch_val, "arm64")
+    || ml_starts_with_lit(&arch_val, "aarch64")
+    || ml_starts_with_lit(&arch_val, "AARCH64")
+    {
+        return string_from("aarch64");
+    }
+    if ml_starts_with_lit(&arch_val, "x86") || ml_starts_with_lit(&arch_val, "X86") {
+        return string_from("x86");
+    }
+    return string_from("");
+}
+
+fn ml_parse_source_host(src: &String) -> ParseResult {
+    let os = ml_detect_target_os();
+    let arch = ml_detect_target_arch();
+    if string_len(&os) > 0 && string_len(&arch) > 0 {
+        return parse_source_for_target(src, &os, &arch);
+    }
+    return parse_source(src);
+}
+
+fn ml_visit_file(
+state: &mut MlState,
+path: &String,
+is_entry: bool,
+display_path: &String,
+imp_span: &AstSpan,
+) {
+    let canon = ml_normalize_path(path);
+    if ml_contains_str(&state.visited_keys, &canon) {
+        return;
+    }
+    if ml_contains_str(&state.in_stack, &canon) {
+        ml_push_error(
+        &mut *state,
+        "E0012",
+        f"circular import detected for '{display_path}' ({canon})",
+        ast_span_copy(imp_span),
+        );
+        return;
+    }
+
+    if !file_exists(&canon) {
+        let code = if is_entry { "E0010" } else { "E0011" };
+        let msg = if is_entry {
+            f"failed to open '{display_path}' ({canon})"
+        } else {
+            f"imported module '{display_path}' not found ({canon})"
+        };
+        ml_push_error(&mut *state, code, msg, ast_span_copy(imp_span));
+        return;
+    }
+
+    state.in_stack.push(canon.clone());
+
+    let read_res = read_to_string(&canon);
+    var src = string_from("");
+    var read_ok = false;
+    var read_err = string_from("");
+    match read_res {
+        Result::Ok(content) => {
+            src = content;
+            read_ok = true;
+        }
+        Result::Err(err) => {
+            read_err = err;
+        }
+    }
+    if !read_ok {
+        state.in_stack.pop();
+        let code = if is_entry { "E0010" } else { "E0011" };
+        ml_push_error(
+        &mut *state,
+        code,
+        f"failed to read '{display_path}': {read_err}",
+        ast_span_copy(imp_span),
+        );
+        return;
+    }
+
+    let parsed = ml_parse_source_host(&src);
+    var ei: i64 = 0;
+    let ne = parsed.errors.len();
+    while ei < ne {
+        let perr = &parsed.errors[ei];
+        state.errors.push(ParseError {
+            code: perr.code.clone(),
+            message: f"{canon}: {perr.message}",
+            span: ast_span_copy(&perr.span),
+        });
+        ei = ei + 1;
+    }
+
+    let cur_dir = path_parent(&canon);
+    let imports = ml_extract_imports(&parsed);
+    var ii: i64 = 0;
+    let ni = imports.len();
+    while ii < ni {
+        if imports[ii].is_import {
+            let child_path = ml_resolve_import(
+            &imports[ii].path,
+            imports[ii].is_std,
+            &cur_dir,
+            &state.stdlib_dir,
+            );
+            let child_disp = imports[ii].path.clone();
+            let child_span = ast_span_copy(&imports[ii].span);
+            ml_visit_file(&mut *state, &child_path, false, &child_disp, &child_span);
+        }
+        ii = ii + 1;
+    }
+
+    var module_id: usize = 0;
+    if !is_entry {
+        module_id = state.next_module_id;
+        state.next_module_id = state.next_module_id + 1;
+    }
+
+    let decl_off = ml_merge_arena(&mut state.merged, &parsed.arena, module_id);
+    var di: i64 = 0;
+    let nd = parsed.root_decls.len();
+    while di < nd {
+        if !imports[di].is_import {
+            let raw_id = parsed.root_decls[di];
+            if has_node(raw_id) {
+                state.root_decls.push(ml_remap_id(raw_id, decl_off));
+            }
+        }
+        di = di + 1;
+    }
+
+    state.in_stack.pop();
+    state.visited_keys.push(canon.clone());
+    state.loaded_files.push(canon);
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+
+/// Loads `entry_path` and all transitive imports using an explicit `stdlib_dir`.
+/// Returns merged declarations in deterministic DFS post-order with `Import`
+/// declarations stripped from `parsed.root_decls`.
+pub fn ml_load_with_stdlib(entry_path: &String, stdlib_dir: &String) -> MlResult {
+    var state = MlState {
+        stdlib_dir: ml_normalize_path(stdlib_dir),
+        merged: ast_arena_new(),
+        root_decls: vec_new<usize>(),
+        loaded_files: vec_new<String>(),
+        visited_keys: vec_new<String>(),
+        in_stack: vec_new<String>(),
+        errors: vec_new<ParseError>(),
+        next_module_id: 1,
+    };
+    let empty_span = ast_span_empty();
+    ml_visit_file(&mut state, entry_path, true, entry_path, &empty_span);
+
+    var errs_for_parsed = vec_new<ParseError>();
+    var i: i64 = 0;
+    let n = state.errors.len();
+    while i < n {
+        let e = &state.errors[i];
+        errs_for_parsed.push(ParseError {
+            code: e.code.clone(),
+            message: e.message.clone(),
+            span: ast_span_copy(&e.span),
+        });
+        i = i + 1;
+    }
+
+    return MlResult {
+        parsed: ParseResult {
+            arena: state.merged,
+            root_decls: state.root_decls,
+            errors: errs_for_parsed,
+        },
+        loaded_files: state.loaded_files,
+        errors: state.errors,
+    };
+}
+
+/// Loads `entry_path` and all transitive imports, auto-inferring the `stdlib`
+/// directory relative to the working directory or ancestors of `entry_path`.
+pub fn ml_load_file(entry_path: &String) -> MlResult {
+    let stdlib_dir = ml_infer_stdlib_dir(entry_path);
+    return ml_load_with_stdlib(entry_path, &stdlib_dir);
+}

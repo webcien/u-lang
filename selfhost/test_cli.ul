@@ -1,0 +1,101 @@
+// selfhost/test_cli.ul — Smoke & determinism tests for the Stage-1 compiler pipeline
+// wired by `selfhost/main.ul` (`parse_source` -> `tc_check_parsed` -> `own_check_parsed` -> `opt_optimize_parsed` -> `emit_c_parsed`).
+
+import "./lexer.ul";
+import "./ast.ul";
+import "./parser.ul";
+import "./type_checker.ul";
+import "./ownership_checker.ul";
+import "./optimizer.ul";
+import "./codegen_c.ul";
+import std.core;
+import std.str;
+
+fn run_pipeline_emit_with_opt(src: &String, no_opt: bool) -> EmitCResult {
+    var parsed = parse_source(src);
+    if parsed.errors.len() > 0 {
+        var errs = vec_new<EmitCError>();
+        for pe in &parsed.errors {
+            errs.push(EmitCError {
+                code: pe.code.clone(),
+                message: pe.message.clone(),
+                span: ast_span_copy(&pe.span),
+            });
+        }
+        return EmitCResult { c_code: string_from(""), errors: errs };
+    }
+    let tc = tc_check_parsed(&parsed);
+    if tc.errors.len() > 0 {
+        var errs = vec_new<EmitCError>();
+        for te in &tc.errors {
+            errs.push(EmitCError {
+                code: te.code.clone(),
+                message: te.message.clone(),
+                span: ast_span_copy(&te.span),
+            });
+        }
+        return EmitCResult { c_code: string_from(""), errors: errs };
+    }
+    let own = own_check_parsed(&parsed);
+    if own.errors.len() > 0 {
+        var errs = vec_new<EmitCError>();
+        for oe in &own.errors {
+            errs.push(EmitCError {
+                code: oe.code.clone(),
+                message: oe.message.clone(),
+                span: ast_span_copy(&oe.span),
+            });
+        }
+        return EmitCResult { c_code: string_from(""), errors: errs };
+    }
+    if !no_opt {
+        let _ = opt_optimize_parsed(&mut parsed);
+    }
+    return emit_c_parsed(&parsed);
+}
+
+fn run_pipeline_emit(src: &String) -> EmitCResult {
+    return run_pipeline_emit_with_opt(src, false);
+}
+
+fn test_cli_pipeline_deterministic() {
+    let src = string_from("fn add(a: i32, b: i32) -> i32 { return a + b; }\nfn main() { print(add(2, 3)); }\n");
+    let r1 = run_pipeline_emit(&src);
+    let r2 = run_pipeline_emit(&src);
+    assert_eq_i64(r1.errors.len(), 0, "pipeline r1 errors");
+    assert_eq_i64(r2.errors.len(), 0, "pipeline r2 errors");
+    assert_true(string_len(&r1.c_code) > 0, "pipeline emitted C");
+    assert_eq_str(&r1.c_code, &r2.c_code, "pipeline deterministic C output");
+}
+
+fn test_cli_pipeline_rejects_parse_error() {
+    let src = string_from("fn main( {");
+    let r = run_pipeline_emit(&src);
+    assert_true(r.errors.len() > 0, "parse error rejected");
+}
+
+fn test_cli_pipeline_rejects_type_error() {
+    let src = string_from("fn main() { let x: i32 = true; }");
+    let r = run_pipeline_emit(&src);
+    assert_true(r.errors.len() > 0, "type error rejected");
+}
+
+fn test_cli_pipeline_rejects_ownership_error() {
+    let src = string_from("fn consume(s: String) { print(&s); }\nfn main() { let s = string_from(\"hi\"); consume(s); consume(s); }\n");
+    let r = run_pipeline_emit(&src);
+    assert_true(r.errors.len() > 0, "ownership error rejected");
+}
+
+fn test_cli_pipeline_optimizer_and_no_opt() {
+    let src = string_from("fn main() { let x = 2 + 3 * 4; print(x); }\n");
+    let opt_res = run_pipeline_emit_with_opt(&src, false);
+    let raw_res = run_pipeline_emit_with_opt(&src, true);
+    assert_eq_i64(opt_res.errors.len(), 0, "opt pipeline errors");
+    assert_eq_i64(raw_res.errors.len(), 0, "no-opt pipeline errors");
+    let folded_pat = string_from("= 14");
+    let unfolded_pat = string_from("u_wrap_mul_i32((int32_t)(3), (int32_t)(4))");
+    assert_true(str_contains(&opt_res.c_code, &folded_pat), "optimizer folded 2 + 3 * 4 to 14");
+    assert_true(!str_contains(&opt_res.c_code, &unfolded_pat), "optimizer removed mul(3, 4)");
+    assert_true(!str_contains(&raw_res.c_code, &folded_pat), "no-opt skipped folding to 14");
+    assert_true(str_contains(&raw_res.c_code, &unfolded_pat), "no-opt preserved mul(3, 4)");
+}

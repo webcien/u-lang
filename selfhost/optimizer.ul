@@ -1,0 +1,858 @@
+// selfhost/optimizer.ul — Semantics-preserving AST optimizer for U-Lang's self-hosted compiler.
+//
+// Design:
+// - Mirrors Stage 0 (`compiler/src/optimizer.rs`): checked constant folding on
+//   literal `Binary` and `Unary` expressions.
+// - Updates expressions in place inside `ParseResult.arena` via `set_expr`,
+//   preserving node IDs, spans, and exact branch semantics (never discards live branches).
+// - Uses strictly checked arithmetic: skips division/modulo by zero,
+//   `i64::MIN / -1`, `i64::MIN % -1`, `i64::MIN` negation, signed add/sub/mul
+//   overflow, and shift counts outside `0..64`.
+// - Walks all declarations (`Const`, `Function`, `Impl`, `Actor`), statements,
+//   and expressions deterministically in index order.
+// - Library module (no `fn main()`), 100% GC-free, 100% deterministic.
+
+import "./lexer.ul";
+import "./ast.ul";
+import "./parser.ul";
+
+const OPT_I64_MAX: i64 = 9223372036854775807;
+
+const OPT_LIT_NONE: i32 = 0;
+const OPT_LIT_INT: i32 = 1;
+const OPT_LIT_FLOAT: i32 = 2;
+const OPT_LIT_BOOL: i32 = 3;
+const OPT_LIT_CHAR: i32 = 4;
+
+/// Folding counters returned by `opt_optimize_parsed`.
+pub type OptStats {
+    binary_folds: i64,
+    unary_folds: i64,
+    total_folds: i64,
+}
+
+/// Copy-only snapshot of a foldable scalar literal.
+type OptScalarLit {
+    kind: i32,
+    int_val: i64,
+    float_val: f64,
+    bool_val: bool,
+    char_val: char,
+}
+
+/// Result of attempting to fold a binary or unary expression.
+enum OptFoldResult {
+    Unchanged,
+    Folded(Literal),
+}
+
+fn opt_i64_min() -> i64 {
+    return (0 - OPT_I64_MAX) - 1;
+}
+
+fn opt_stats_new() -> OptStats {
+    return OptStats {
+        binary_folds: 0,
+        unary_folds: 0,
+        total_folds: 0,
+    };
+}
+
+fn opt_binop_code(op: &BinOp) -> i32 {
+    match op {
+        BinOp::Add => { return 1; }
+        BinOp::Sub => { return 2; }
+        BinOp::Mul => { return 3; }
+        BinOp::Div => { return 4; }
+        BinOp::Mod => { return 5; }
+        BinOp::BitAnd => { return 6; }
+        BinOp::BitOr => { return 7; }
+        BinOp::BitXor => { return 8; }
+        BinOp::Shl => { return 9; }
+        BinOp::Shr => { return 10; }
+        BinOp::Eq => { return 11; }
+        BinOp::Ne => { return 12; }
+        BinOp::Lt => { return 13; }
+        BinOp::Le => { return 14; }
+        BinOp::Gt => { return 15; }
+        BinOp::Ge => { return 16; }
+        BinOp::And => { return 17; }
+        BinOp::Or => { return 18; }
+    }
+}
+
+fn opt_unop_code(op: &UnOp) -> i32 {
+    match op {
+        UnOp::Neg => { return 1; }
+        UnOp::Not => { return 2; }
+        UnOp::BitNot => { return 3; }
+        UnOp::Deref => { return 4; }
+    }
+}
+
+fn opt_scalar_none() -> OptScalarLit {
+    return OptScalarLit {
+        kind: OPT_LIT_NONE,
+        int_val: 0,
+        float_val: 0.0,
+        bool_val: false,
+        char_val: ' ',
+    };
+}
+
+fn opt_extract_scalar(a: &AstArena, id: usize) -> OptScalarLit {
+    if !has_node(id) {
+        return opt_scalar_none();
+    }
+    let node = get_expr(&*a, id);
+    match &node.kind {
+        ExprKind::Lit(lit) => {
+            match lit {
+                Literal::Int(n) => {
+                    return OptScalarLit {
+                        kind: OPT_LIT_INT,
+                        int_val: *n,
+                        float_val: 0.0,
+                        bool_val: false,
+                        char_val: ' ',
+                    };
+                }
+                Literal::Float(f) => {
+                    return OptScalarLit {
+                        kind: OPT_LIT_FLOAT,
+                        int_val: 0,
+                        float_val: *f,
+                        bool_val: false,
+                        char_val: ' ',
+                    };
+                }
+                Literal::Bool(b) => {
+                    return OptScalarLit {
+                        kind: OPT_LIT_BOOL,
+                        int_val: 0,
+                        float_val: 0.0,
+                        bool_val: *b,
+                        char_val: ' ',
+                    };
+                }
+                Literal::Char(c) => {
+                    return OptScalarLit {
+                        kind: OPT_LIT_CHAR,
+                        int_val: 0,
+                        float_val: 0.0,
+                        bool_val: false,
+                        char_val: *c,
+                    };
+                }
+                _ => { return opt_scalar_none(); }
+            }
+        }
+        _ => { return opt_scalar_none(); }
+    }
+}
+
+fn opt_fold_int_binary(l: i64, op_code: i32, r: i64) -> OptFoldResult {
+    let i64_min = opt_i64_min();
+    if op_code == 1 {
+        // Add
+        if (r > 0 && l > OPT_I64_MAX - r) || (r < 0 && l < i64_min - r) {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Int(l + r));
+    }
+    if op_code == 2 {
+        // Sub
+        if (r < 0 && l > OPT_I64_MAX + r) || (r > 0 && l < i64_min + r) {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Int(l - r));
+    }
+    if op_code == 3 {
+        // Mul
+        if l == 0 || r == 0 {
+            return OptFoldResult::Folded(Literal::Int(0));
+        }
+        if (l == i64_min && r == -1) || (r == i64_min && l == -1) {
+            return OptFoldResult::Unchanged;
+        }
+        if l == -1 {
+            return OptFoldResult::Folded(Literal::Int(-r));
+        }
+        if r == -1 {
+            return OptFoldResult::Folded(Literal::Int(-l));
+        }
+        if l > 0 && r > 0 && l > OPT_I64_MAX / r {
+            return OptFoldResult::Unchanged;
+        }
+        if l > 0 && r < 0 && r < i64_min / l {
+            return OptFoldResult::Unchanged;
+        }
+        if l < 0 && r > 0 && l < i64_min / r {
+            return OptFoldResult::Unchanged;
+        }
+        if l < 0 && r < 0 && l < OPT_I64_MAX / r {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Int(l * r));
+    }
+    if op_code == 4 {
+        // Div
+        if r == 0 || (l == i64_min && r == -1) {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Int(l / r));
+    }
+    if op_code == 5 {
+        // Mod
+        if r == 0 || (l == i64_min && r == -1) {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Int(l % r));
+    }
+    if op_code == 6 {
+        // BitAnd
+        return OptFoldResult::Folded(Literal::Int(l & r));
+    }
+    if op_code == 7 {
+        // BitOr
+        return OptFoldResult::Folded(Literal::Int(l | r));
+    }
+    if op_code == 8 {
+        // BitXor
+        return OptFoldResult::Folded(Literal::Int(l ^ r));
+    }
+    if op_code == 9 {
+        // Shl (reject out-of-range shift counts)
+        if r < 0 || r >= 64 {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Int(l << r));
+    }
+    if op_code == 10 {
+        // Shr (reject out-of-range shift counts)
+        if r < 0 || r >= 64 {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Int(l >> r));
+    }
+    if op_code == 11 {
+        return OptFoldResult::Folded(Literal::Bool(l == r));
+    }
+    if op_code == 12 {
+        return OptFoldResult::Folded(Literal::Bool(l != r));
+    }
+    if op_code == 13 {
+        return OptFoldResult::Folded(Literal::Bool(l < r));
+    }
+    if op_code == 14 {
+        return OptFoldResult::Folded(Literal::Bool(l <= r));
+    }
+    if op_code == 15 {
+        return OptFoldResult::Folded(Literal::Bool(l > r));
+    }
+    if op_code == 16 {
+        return OptFoldResult::Folded(Literal::Bool(l >= r));
+    }
+    return OptFoldResult::Unchanged;
+}
+
+fn opt_fold_float_binary(l: f64, op_code: i32, r: f64) -> OptFoldResult {
+    if op_code == 1 {
+        return OptFoldResult::Folded(Literal::Float(l + r));
+    }
+    if op_code == 2 {
+        return OptFoldResult::Folded(Literal::Float(l - r));
+    }
+    if op_code == 3 {
+        return OptFoldResult::Folded(Literal::Float(l * r));
+    }
+    if op_code == 4 {
+        if r == 0.0 {
+            return OptFoldResult::Unchanged;
+        }
+        return OptFoldResult::Folded(Literal::Float(l / r));
+    }
+    if op_code == 11 {
+        return OptFoldResult::Folded(Literal::Bool(l == r));
+    }
+    if op_code == 12 {
+        return OptFoldResult::Folded(Literal::Bool(l != r));
+    }
+    if op_code == 13 {
+        return OptFoldResult::Folded(Literal::Bool(l < r));
+    }
+    if op_code == 14 {
+        return OptFoldResult::Folded(Literal::Bool(l <= r));
+    }
+    if op_code == 15 {
+        return OptFoldResult::Folded(Literal::Bool(l > r));
+    }
+    if op_code == 16 {
+        return OptFoldResult::Folded(Literal::Bool(l >= r));
+    }
+    return OptFoldResult::Unchanged;
+}
+
+fn opt_fold_bool_binary(l: bool, op_code: i32, r: bool) -> OptFoldResult {
+    if op_code == 17 {
+        return OptFoldResult::Folded(Literal::Bool(l && r));
+    }
+    if op_code == 18 {
+        return OptFoldResult::Folded(Literal::Bool(l || r));
+    }
+    if op_code == 11 {
+        return OptFoldResult::Folded(Literal::Bool(l == r));
+    }
+    if op_code == 12 {
+        return OptFoldResult::Folded(Literal::Bool(l != r));
+    }
+    return OptFoldResult::Unchanged;
+}
+
+fn opt_fold_char_binary(l: char, op_code: i32, r: char) -> OptFoldResult {
+    if op_code == 11 {
+        return OptFoldResult::Folded(Literal::Bool(l == r));
+    }
+    if op_code == 12 {
+        return OptFoldResult::Folded(Literal::Bool(l != r));
+    }
+    if op_code == 13 {
+        return OptFoldResult::Folded(Literal::Bool(l < r));
+    }
+    if op_code == 14 {
+        return OptFoldResult::Folded(Literal::Bool(l <= r));
+    }
+    if op_code == 15 {
+        return OptFoldResult::Folded(Literal::Bool(l > r));
+    }
+    if op_code == 16 {
+        return OptFoldResult::Folded(Literal::Bool(l >= r));
+    }
+    return OptFoldResult::Unchanged;
+}
+
+fn opt_try_fold_binary(a: &AstArena, left_id: usize, op_code: i32, right_id: usize) -> OptFoldResult {
+    let l = opt_extract_scalar(a, left_id);
+    let r = opt_extract_scalar(a, right_id);
+    if l.kind != r.kind || l.kind == OPT_LIT_NONE {
+        return OptFoldResult::Unchanged;
+    }
+    if l.kind == OPT_LIT_INT {
+        return opt_fold_int_binary(l.int_val, op_code, r.int_val);
+    }
+    if l.kind == OPT_LIT_FLOAT {
+        return opt_fold_float_binary(l.float_val, op_code, r.float_val);
+    }
+    if l.kind == OPT_LIT_BOOL {
+        return opt_fold_bool_binary(l.bool_val, op_code, r.bool_val);
+    }
+    if l.kind == OPT_LIT_CHAR {
+        return opt_fold_char_binary(l.char_val, op_code, r.char_val);
+    }
+    return OptFoldResult::Unchanged;
+}
+
+fn opt_try_fold_unary(a: &AstArena, op_code: i32, operand_id: usize) -> OptFoldResult {
+    let o = opt_extract_scalar(a, operand_id);
+    if op_code == 1 {
+        // Neg
+        if o.kind == OPT_LIT_INT {
+            if o.int_val == opt_i64_min() {
+                return OptFoldResult::Unchanged;
+            }
+            return OptFoldResult::Folded(Literal::Int(-o.int_val));
+        }
+        if o.kind == OPT_LIT_FLOAT {
+            return OptFoldResult::Folded(Literal::Float(-o.float_val));
+        }
+        return OptFoldResult::Unchanged;
+    }
+    if op_code == 2 {
+        // Not
+        if o.kind == OPT_LIT_BOOL {
+            return OptFoldResult::Folded(Literal::Bool(!o.bool_val));
+        }
+        return OptFoldResult::Unchanged;
+    }
+    if op_code == 3 {
+        // BitNot
+        if o.kind == OPT_LIT_INT {
+            return OptFoldResult::Folded(Literal::Int(~o.int_val));
+        }
+        return OptFoldResult::Unchanged;
+    }
+    return OptFoldResult::Unchanged;
+}
+
+fn opt_expr_slice(a: &mut AstArena, stats: &mut OptStats, slice: &RangeSlice) {
+    let count = slice.len;
+    var i: usize = 0;
+    while i < count {
+        let eid = get_idx(&*a, slice, i);
+        opt_expr(&mut *a, &mut *stats, eid);
+        i = i + 1;
+    }
+}
+
+fn opt_match_arms(a: &mut AstArena, stats: &mut OptStats, arms: &RangeSlice, is_expr_match: bool) {
+    let count = arms.len;
+    var i: usize = 0;
+    while i < count {
+        let arm_id = get_idx(&*a, arms, i);
+        var guard_id: usize = NO_NODE;
+        var value_id: usize = NO_NODE;
+        var body_slice = range_slice_empty();
+        let arm = get_match_arm(&*a, arm_id);
+        guard_id = arm.guard;
+        value_id = arm.value;
+        body_slice = range_slice_copy(&arm.body);
+        if has_node(guard_id) {
+            opt_expr(&mut *a, &mut *stats, guard_id);
+        }
+        if is_expr_match {
+            if has_node(value_id) {
+                opt_expr(&mut *a, &mut *stats, value_id);
+            }
+        } else {
+            opt_stmts(&mut *a, &mut *stats, &body_slice);
+        }
+        i = i + 1;
+    }
+}
+
+fn opt_expr(a: &mut AstArena, stats: &mut OptStats, id: usize) {
+    if !has_node(id) {
+        return;
+    }
+    var tag: i32 = 0;
+    var e1: usize = NO_NODE;
+    var e2: usize = NO_NODE;
+    var e3: usize = NO_NODE;
+    var slice1 = range_slice_empty();
+    var op_code: i32 = 0;
+    var span = ast_span_empty();
+
+    let node = get_expr(&*a, id);
+    span = ast_span_copy(&node.span);
+    match &node.kind {
+        ExprKind::Lit(_) => { tag = 0; }
+        ExprKind::Ident(_) => { tag = 0; }
+        ExprKind::SelfValue => { tag = 0; }
+        ExprKind::Spawn(_) => { tag = 0; }
+        ExprKind::FormatString(parts) => {
+            tag = 1;
+            slice1 = range_slice_copy(parts);
+        }
+        ExprKind::StructInit(data) => {
+            tag = 2;
+            slice1 = range_slice_copy(&data.fields);
+        }
+        ExprKind::EnumInit(data) => {
+            tag = 3;
+            e1 = data.payload;
+        }
+        ExprKind::Binary(data) => {
+            tag = 4;
+            e1 = data.left;
+            e2 = data.right;
+            op_code = opt_binop_code(&data.op);
+        }
+        ExprKind::Unary(data) => {
+            tag = 5;
+            e1 = data.operand;
+            op_code = opt_unop_code(&data.op);
+        }
+        ExprKind::Borrow(data) => {
+            tag = 3;
+            e1 = data.operand;
+        }
+        ExprKind::Await(inner) => {
+            tag = 3;
+            e1 = *inner;
+        }
+        ExprKind::Try(inner) => {
+            tag = 3;
+            e1 = *inner;
+        }
+        ExprKind::Cast(data) => {
+            tag = 3;
+            e1 = data.expr;
+        }
+        ExprKind::Closure(data) => {
+            tag = 3;
+            e1 = data.body;
+        }
+        ExprKind::FieldAccess(data) => {
+            tag = 3;
+            e1 = data.receiver;
+        }
+        ExprKind::TupleIndex(data) => {
+            tag = 3;
+            e1 = data.receiver;
+        }
+        ExprKind::Call(data) => {
+            tag = 6;
+            slice1 = range_slice_copy(&data.args);
+        }
+        ExprKind::Tuple(elems) => {
+            tag = 6;
+            slice1 = range_slice_copy(elems);
+        }
+        ExprKind::CallExpr(data) => {
+            tag = 7;
+            e1 = data.callee;
+            slice1 = range_slice_copy(&data.args);
+        }
+        ExprKind::MethodCall(data) => {
+            tag = 7;
+            e1 = data.receiver;
+            slice1 = range_slice_copy(&data.args);
+        }
+        ExprKind::Index(data) => {
+            tag = 8;
+            e1 = data.target;
+            e2 = data.index;
+        }
+        ExprKind::Match(data) => {
+            tag = 9;
+            e1 = data.scrutinee;
+            slice1 = range_slice_copy(&data.arms);
+        }
+        ExprKind::If(data) => {
+            tag = 10;
+            e1 = data.cond;
+            e2 = data.then_expr;
+            e3 = data.else_expr;
+        }
+        ExprKind::Block(data) => {
+            tag = 11;
+            slice1 = range_slice_copy(&data.stmts);
+            e1 = data.tail;
+        }
+    }
+
+    if tag == 0 {
+        return;
+    }
+    if tag == 1 {
+        // FormatString
+        let count = slice1.len;
+        var i: usize = 0;
+        while i < count {
+            let pid = get_idx(&*a, &slice1, i);
+            var expr_id: usize = NO_NODE;
+            let part = get_fmt_part(&*a, pid);
+            if part.is_expr {
+                expr_id = part.expr_id;
+            }
+            if has_node(expr_id) {
+                opt_expr(&mut *a, &mut *stats, expr_id);
+            }
+            i = i + 1;
+        }
+        return;
+    }
+    if tag == 2 {
+        // StructInit fields
+        let count = slice1.len;
+        var i: usize = 0;
+        while i < count {
+            let fid = get_idx(&*a, &slice1, i);
+            let fi = get_field_init(&*a, fid);
+            let val_id = fi.value;
+            opt_expr(&mut *a, &mut *stats, val_id);
+            i = i + 1;
+        }
+        return;
+    }
+    if tag == 3 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        return;
+    }
+    if tag == 4 {
+        // Binary: fold bottom-up
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_expr(&mut *a, &mut *stats, e2);
+        let folded = opt_try_fold_binary(&*a, e1, op_code, e2);
+        match folded {
+            OptFoldResult::Folded(lit) => {
+                set_expr(&mut *a, id, ExprNode { kind: ExprKind::Lit(lit), span: span });
+                stats.binary_folds = stats.binary_folds + 1;
+                stats.total_folds = stats.total_folds + 1;
+            }
+            OptFoldResult::Unchanged => {}
+        }
+        return;
+    }
+    if tag == 5 {
+        // Unary: fold bottom-up
+        opt_expr(&mut *a, &mut *stats, e1);
+        let folded = opt_try_fold_unary(&*a, op_code, e1);
+        match folded {
+            OptFoldResult::Folded(lit) => {
+                set_expr(&mut *a, id, ExprNode { kind: ExprKind::Lit(lit), span: span });
+                stats.unary_folds = stats.unary_folds + 1;
+                stats.total_folds = stats.total_folds + 1;
+            }
+            OptFoldResult::Unchanged => {}
+        }
+        return;
+    }
+    if tag == 6 {
+        opt_expr_slice(&mut *a, &mut *stats, &slice1);
+        return;
+    }
+    if tag == 7 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_expr_slice(&mut *a, &mut *stats, &slice1);
+        return;
+    }
+    if tag == 8 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_expr(&mut *a, &mut *stats, e2);
+        return;
+    }
+    if tag == 9 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_match_arms(&mut *a, &mut *stats, &slice1, true);
+        return;
+    }
+    if tag == 10 {
+        // Preserve all branches of `if` expression
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_expr(&mut *a, &mut *stats, e2);
+        opt_expr(&mut *a, &mut *stats, e3);
+        return;
+    }
+    if tag == 11 {
+        opt_stmts(&mut *a, &mut *stats, &slice1);
+        opt_expr(&mut *a, &mut *stats, e1);
+        return;
+    }
+}
+
+fn opt_stmts(a: &mut AstArena, stats: &mut OptStats, stmts: &RangeSlice) {
+    let count = stmts.len;
+    var i: usize = 0;
+    while i < count {
+        let sid = get_idx(&*a, stmts, i);
+        opt_stmt(&mut *a, &mut *stats, sid);
+        i = i + 1;
+    }
+}
+
+fn opt_stmt(a: &mut AstArena, stats: &mut OptStats, id: usize) {
+    if !has_node(id) {
+        return;
+    }
+    var tag: i32 = 0;
+    var e1: usize = NO_NODE;
+    var e2: usize = NO_NODE;
+    var body1 = range_slice_empty();
+    var body2 = range_slice_empty();
+    var has_b2 = false;
+
+    let node = get_stmt(&*a, id);
+    match &node.kind {
+        StmtKind::Break => { tag = 0; }
+        StmtKind::Continue => { tag = 0; }
+        StmtKind::Let(data) => {
+            tag = 1;
+            e1 = data.value;
+        }
+        StmtKind::LetTuple(data) => {
+            tag = 1;
+            e1 = data.value;
+        }
+        StmtKind::Return(val) => {
+            tag = 1;
+            e1 = *val;
+        }
+        StmtKind::Expr(expr_id) => {
+            tag = 1;
+            e1 = *expr_id;
+        }
+        StmtKind::Assign(data) => {
+            tag = 2;
+            e1 = data.target;
+            e2 = data.value;
+        }
+        StmtKind::If(data) => {
+            // Preserve exact branch semantics (never discard live branches)
+            tag = 3;
+            e1 = data.cond;
+            body1 = range_slice_copy(&data.then_body);
+            body2 = range_slice_copy(&data.else_body);
+            has_b2 = data.has_else;
+        }
+        StmtKind::IfLet(data) => {
+            tag = 3;
+            e1 = data.expr;
+            body1 = range_slice_copy(&data.then_body);
+            body2 = range_slice_copy(&data.else_body);
+            has_b2 = data.has_else;
+        }
+        StmtKind::Match(data) => {
+            tag = 4;
+            e1 = data.scrutinee;
+            body1 = range_slice_copy(&data.arms);
+        }
+        StmtKind::While(data) => {
+            tag = 5;
+            e1 = data.cond;
+            body1 = range_slice_copy(&data.body);
+        }
+        StmtKind::WhileLet(data) => {
+            tag = 5;
+            e1 = data.expr;
+            body1 = range_slice_copy(&data.body);
+        }
+        StmtKind::ForEach(data) => {
+            tag = 5;
+            e1 = data.iterable;
+            body1 = range_slice_copy(&data.body);
+        }
+        StmtKind::Loop(body) => {
+            tag = 6;
+            body1 = range_slice_copy(body);
+        }
+        StmtKind::Unsafe(body) => {
+            tag = 6;
+            body1 = range_slice_copy(body);
+        }
+        StmtKind::ForRange(data) => {
+            tag = 7;
+            e1 = data.start;
+            e2 = data.end;
+            body1 = range_slice_copy(&data.body);
+        }
+    }
+
+    if tag == 0 {
+        return;
+    }
+    if tag == 1 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        return;
+    }
+    if tag == 2 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_expr(&mut *a, &mut *stats, e2);
+        return;
+    }
+    if tag == 3 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_stmts(&mut *a, &mut *stats, &body1);
+        if has_b2 {
+            opt_stmts(&mut *a, &mut *stats, &body2);
+        }
+        return;
+    }
+    if tag == 4 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_match_arms(&mut *a, &mut *stats, &body1, false);
+        return;
+    }
+    if tag == 5 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_stmts(&mut *a, &mut *stats, &body1);
+        return;
+    }
+    if tag == 6 {
+        opt_stmts(&mut *a, &mut *stats, &body1);
+        return;
+    }
+    if tag == 7 {
+        opt_expr(&mut *a, &mut *stats, e1);
+        opt_expr(&mut *a, &mut *stats, e2);
+        opt_stmts(&mut *a, &mut *stats, &body1);
+        return;
+    }
+}
+
+fn opt_decl(a: &mut AstArena, stats: &mut OptStats, id: usize) {
+    if !has_node(id) {
+        return;
+    }
+    var tag: i32 = 0;
+    var expr_id: usize = NO_NODE;
+    var slice1 = range_slice_empty();
+    var slice2 = range_slice_empty();
+
+    let node = get_decl(&*a, id);
+    match &node.kind {
+        DeclKind::Const(data) => {
+            tag = 1;
+            expr_id = data.value;
+        }
+        DeclKind::Function(data) => {
+            tag = 2;
+            slice1 = range_slice_copy(&data.body);
+        }
+        DeclKind::Impl(data) => {
+            tag = 3;
+            slice1 = range_slice_copy(&data.methods);
+        }
+        DeclKind::Actor(data) => {
+            tag = 4;
+            slice1 = range_slice_copy(&data.state_vars);
+            slice2 = range_slice_copy(&data.methods);
+        }
+        _ => { tag = 0; }
+    }
+
+    if tag == 0 {
+        return;
+    }
+    if tag == 1 {
+        opt_expr(&mut *a, &mut *stats, expr_id);
+        return;
+    }
+    if tag == 2 {
+        opt_stmts(&mut *a, &mut *stats, &slice1);
+        return;
+    }
+    if tag == 3 {
+        let count = slice1.len;
+        var i: usize = 0;
+        while i < count {
+            let mid = get_idx(&*a, &slice1, i);
+            opt_decl(&mut *a, &mut *stats, mid);
+            i = i + 1;
+        }
+        return;
+    }
+    if tag == 4 {
+        let sv_count = slice1.len;
+        var i: usize = 0;
+        while i < sv_count {
+            let sv_id = get_idx(&*a, &slice1, i);
+            let sv = get_actor_state_var(&*a, sv_id);
+            let init_id = sv.init;
+            opt_expr(&mut *a, &mut *stats, init_id);
+            i = i + 1;
+        }
+        let m_count = slice2.len;
+        var j: usize = 0;
+        while j < m_count {
+            let mid = get_idx(&*a, &slice2, j);
+            opt_decl(&mut *a, &mut *stats, mid);
+            j = j + 1;
+        }
+        return;
+    }
+}
+
+/// Runs checked constant folding over all declarations in `parsed`, updating
+/// expressions in place inside `parsed.arena` and returning deterministic fold statistics.
+pub fn opt_optimize_parsed(parsed: &mut ParseResult) -> OptStats {
+    var stats = opt_stats_new();
+    let count = parsed.root_decls.len();
+    var i: i64 = 0;
+    while i < count {
+        let decl_id = parsed.root_decls[i];
+        opt_decl(&mut parsed.arena, &mut stats, decl_id);
+        i = i + 1;
+    }
+    return stats;
+}

@@ -1,0 +1,146 @@
+// arena_demo.ul — Minimal generic Arena<T> prototype (no-GC pattern)
+//
+// Demonstrates the official U-Lang Arena/Index pattern for trees, ASTs, and graphs:
+// - Contiguous `Vec<T>` storage owned by a single `Arena<T>`
+// - Lightweight `Copy` index handles (`usize`) referencing arena entries
+// - In-place mutation and recursive evaluation of an arithmetic AST with zero cycles
+// - Deterministic LIFO cleanup verified under `ul test` (`-DU_CHECK_LEAKS`)
+
+import std.core;
+
+/// Contiguous typed arena storing values of type `T` indexed by `usize`.
+/// `usize` is used as a `Copy` node handle because user-defined structs are `Move` in U-Lang.
+pub type Arena<T> {
+    items: Vec<T>,
+}
+
+/// Creates a new empty `Arena<T>`.
+pub fn arena_new<T>() -> Arena<T> {
+    return Arena<T> { items: vec_new<T>() };
+}
+
+impl<T> Arena<T> {
+    /// Stores `value` in the arena and returns its stable `usize` handle.
+    pub fn alloc(&mut self, value: T) -> usize {
+        let id = self.items.len() as usize;
+        self.items.push(value);
+        return id;
+    }
+
+    /// Returns the number of allocated entries in the arena.
+    pub fn len(&self) -> i64 {
+        return self.items.len();
+    }
+
+    /// Returns `true` if the arena holds no entries.
+    pub fn is_empty(&self) -> bool {
+        return self.items.len() == 0;
+    }
+
+    /// Returns a shared reference to the entry identified by `id`.
+    pub fn get(&self, id: usize) -> &T {
+        return &self.items[id as i64];
+    }
+
+    /// Replaces the entry identified by `id` with `value`, dropping the previous value.
+    /// (Uses index assignment rather than returning `&mut self.items[i]`, which triggers E0308.)
+    pub fn set(&mut self, id: usize, value: T) {
+        self.items[id as i64] = value;
+    }
+
+    /// Drops all entries stored in the arena. Previously returned handles become invalid.
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// Arithmetic expression AST node referencing child nodes via arena handles.
+pub enum Expr {
+    Lit(i64),
+    Add((usize, usize)),
+    Sub((usize, usize)),
+    Mul((usize, usize)),
+}
+
+/// Recursively evaluates the expression rooted at `id` inside `arena`.
+fn eval_expr(arena: &Arena<Expr>, id: usize) -> i64 {
+    let node = arena.get(id);
+    match node {
+        Expr::Lit(v) => { return *v; }
+        Expr::Add(pair) => { return eval_expr(arena, pair.0) + eval_expr(arena, pair.1); }
+        Expr::Sub(pair) => { return eval_expr(arena, pair.0) - eval_expr(arena, pair.1); }
+        Expr::Mul(pair) => { return eval_expr(arena, pair.0) * eval_expr(arena, pair.1); }
+    }
+}
+
+/// Builds `(2 + 3) * (10 - 4)` in `arena` and returns the root handle.
+fn build_sample_ast(arena: &mut Arena<Expr>) -> usize {
+    let n2 = arena.alloc(Expr::Lit(2));
+    let n3 = arena.alloc(Expr::Lit(3));
+    let n10 = arena.alloc(Expr::Lit(10));
+    let n4 = arena.alloc(Expr::Lit(4));
+    let sum = arena.alloc(Expr::Add((n2, n3)));
+    let diff = arena.alloc(Expr::Sub((n10, n4)));
+    return arena.alloc(Expr::Mul((sum, diff)));
+}
+
+fn test_arena_ast_eval_and_mutate() {
+    var arena = arena_new<Expr>();
+    assert_true(arena.is_empty(), "new arena starts empty");
+
+    let n2 = arena.alloc(Expr::Lit(2));
+    let n3 = arena.alloc(Expr::Lit(3));
+    let n10 = arena.alloc(Expr::Lit(10));
+    let n4 = arena.alloc(Expr::Lit(4));
+    let sum = arena.alloc(Expr::Add((n2, n3)));
+    let diff = arena.alloc(Expr::Sub((n10, n4)));
+    let root = arena.alloc(Expr::Mul((sum, diff)));
+
+    assert_eq_i64(arena.len(), 7, "arena stores 7 AST nodes");
+    assert_eq_i64(eval_expr(&arena, root), 30, "(2 + 3) * (10 - 4) == 30");
+
+    // Mutate leaf node n4 in place: (2 + 3) * (10 - 2) == 40
+    arena.set(n4, Expr::Lit(2));
+    assert_eq_i64(eval_expr(&arena, root), 40, "(2 + 3) * (10 - 2) == 40");
+
+    arena.clear();
+    assert_true(arena.is_empty(), "cleared arena is empty");
+}
+
+fn test_arena_generic_owned_strings() {
+    var strings = arena_new<String>();
+    let a = strings.alloc(string_from("lexer"));
+    let b = strings.alloc(string_from("parser"));
+    let c = strings.alloc(string_from("codegen"));
+
+    let exp_a = string_from("lexer");
+    let exp_b = string_from("parser");
+    let exp_c = string_from("codegen");
+    assert_eq_i64(strings.len(), 3, "string arena length");
+    assert_true(string_eq(strings.get(a), &exp_a), "entry a");
+    assert_true(string_eq(strings.get(b), &exp_b), "entry b");
+    assert_true(string_eq(strings.get(c), &exp_c), "entry c");
+
+    // Overwrite owned String entry (previous value is dropped deterministically)
+    let exp_b2 = string_from("type_checker");
+    strings.set(b, string_from("type_checker"));
+    assert_true(string_eq(strings.get(b), &exp_b2), "mutated entry b");
+}
+
+fn test_arena_generic_copy_values() {
+    var nums = arena_new<i32>();
+    let h0 = nums.alloc(10);
+    let h1 = nums.alloc(20);
+    let updated = *nums.get(h0) + 5;
+    nums.set(h0, updated);
+
+    assert_eq_i32(*nums.get(h0), 15, "mutated through set");
+    assert_eq_i32(*nums.get(h1), 20, "untouched sibling handle");
+}
+
+fn main() {
+    var ast = arena_new<Expr>();
+    let root = build_sample_ast(&mut ast);
+    let value = eval_expr(&ast, root);
+    print(f"arena_demo: nodes={ast.len()}, result={value}");
+}

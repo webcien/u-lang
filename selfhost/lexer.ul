@@ -1,0 +1,1294 @@
+// selfhost/lexer.ul — GC-free U-Lang lexer matching Stage 0 (compiler/src/lexer.rs)
+
+/// Byte span and 1-based line/column start location of a token or error.
+pub type TokSpan {
+    start: i64,
+    end: i64,
+    line: i64,
+    col: i64,
+}
+
+/// Token kinds matching Stage 0 `compiler/src/lexer.rs::TokenKind`.
+pub enum TokKind {
+    // Keywords
+    Fn,
+    Let,
+    Var,
+    Mut,
+    If,
+    Else,
+    While,
+    Loop,
+    For,
+    In,
+    Return,
+    Break,
+    Continue,
+    True,
+    False,
+    Null,
+    Type,
+    Struct,
+    Enum,
+    Match,
+    Trait,
+    Impl,
+    Actor,
+    Spawn,
+    Async,
+    Await,
+    Extern,
+    Unsafe,
+    Ui,
+    Import,
+    Pub,
+    Const,
+    As,
+    SelfValue,
+
+    // Literals & identifiers
+    Ident(String),
+    Int(i64),
+    Float(f64),
+    Char(char),
+    Str(String),
+    FStr(String),
+
+    // Operators
+    Plus,
+    PlusEq,
+    Minus,
+    MinusEq,
+    Star,
+    StarEq,
+    Slash,
+    SlashEq,
+    Percent,
+    PercentEq,
+    Eq,
+    EqEq,
+    Bang,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Amp,
+    AmpAmp,
+    Pipe,
+    PipePipe,
+    Caret,
+    Tilde,
+    Shl,
+    Shr,
+    Arrow,
+    FatArrow,
+    ColonColon,
+
+    // Delimiters & punctuation
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semicolon,
+    Dot,
+    DotDot,
+    Ellipsis,
+    Question,
+    Hash,
+    Dollar,
+
+    Eof,
+}
+
+/// A single lexed token with its kind and source span.
+pub type Token {
+    kind: TokKind,
+    span: TokSpan,
+}
+
+/// A deterministic lexer error with Stage 0 diagnostic code and span.
+pub type LexError {
+    code: String,
+    message: String,
+    span: TokSpan,
+}
+
+/// Output of `lex_all`: token stream (always terminated by `Eof`) and recorded errors.
+pub type LexResult {
+    tokens: Vec<Token>,
+    errors: Vec<LexError>,
+}
+
+/// Owned, GC-free byte-safe UTF-8 lexer state.
+pub type Lexer {
+    src: String,
+    len: i64,
+    pos: i64,
+    line: i64,
+    col: i64,
+    after_dot: bool,
+    errors: Vec<LexError>,
+}
+
+/// Creates a new `TokSpan`.
+pub fn tok_span_new(start: i64, end: i64, line: i64, col: i64) -> TokSpan {
+    return TokSpan { start: start, end: end, line: line, col: col };
+}
+
+/// Creates a new `Lexer` positioned at byte 0, line 1, column 1.
+pub fn lexer_new(src: &String) -> Lexer {
+    return Lexer {
+        src: src.clone(),
+        len: string_len(src),
+        pos: 0,
+        line: 1,
+        col: 1,
+        after_dot: false,
+        errors: vec_new<LexError>(),
+    };
+}
+
+/// Returns `true` if `b` is an ASCII decimal digit (`0`..`9`).
+fn is_ascii_digit(b: i32) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+/// Returns `true` if `b` is an ASCII hexadecimal digit.
+fn is_ascii_hexdigit(b: i32) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
+}
+
+/// Returns the numeric value (`0`..`15`) of an ASCII hex digit, or `-1` if invalid.
+fn hex_digit_val(b: i32) -> i64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48) as i64;
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 55) as i64;
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 87) as i64;
+    }
+    return -1;
+}
+
+/// Returns `true` if `b` can start an identifier (`A-Z`, `a-z`, `_`).
+fn is_ident_start_byte(b: i32) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+/// Returns `true` if `b` can continue an identifier (`A-Z`, `a-z`, `0-9`, `_`).
+fn is_ident_cont_byte(b: i32) -> bool {
+    return is_ident_start_byte(b) || is_ascii_digit(b);
+}
+
+/// Returns `true` if `b` is ASCII whitespace handled between tokens.
+fn is_ws_byte(b: i32) -> bool {
+    return b == 32 || b == 9 || b == 13 || b == 10;
+}
+
+/// Returns `true` if `cp` is a valid Unicode scalar value.
+fn is_valid_scalar(cp: i64) -> bool {
+    if cp < 0 || cp > 0x10FFFF {
+        return false;
+    }
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        return false;
+    }
+    return true;
+}
+
+/// Decodes a UTF-8 character starting at `pos` in `s` of length `total_len`.
+/// Returns `(codepoint, byte_len)`. Invalid sequences advance 1 byte and yield U+FFFD.
+fn decode_utf8_at(s: &String, pos: i64, total_len: i64) -> (i64, i64) {
+    let b0 = str_byte_at(s, pos);
+    if b0 < 0 {
+        return (-1, 0);
+    }
+    if b0 <= 0x7F {
+        return (b0 as i64, 1);
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF && total_len - pos >= 2 {
+        let b1 = str_byte_at(s, pos + 1);
+        if (b1 & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x1F) as i64) << 6) | ((b1 & 0x3F) as i64);
+            return (cp, 2);
+        }
+    } else if b0 >= 0xE0 && b0 <= 0xEF && total_len - pos >= 3 {
+        let b1 = str_byte_at(s, pos + 1);
+        let b2 = str_byte_at(s, pos + 2);
+        let ok_cont = (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80;
+        let ok_overlong = b0 != 0xE0 || b1 >= 0xA0;
+        let ok_surrogate = b0 != 0xED || b1 < 0xA0;
+        if ok_cont && ok_overlong && ok_surrogate {
+            let cp = (((b0 & 0x0F) as i64) << 12) | (((b1 & 0x3F) as i64) << 6) | ((b2 & 0x3F) as i64);
+            return (cp, 3);
+        }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && total_len - pos >= 4 {
+        let b1 = str_byte_at(s, pos + 1);
+        let b2 = str_byte_at(s, pos + 2);
+        let b3 = str_byte_at(s, pos + 3);
+        let ok_cont = (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80;
+        let ok_overlong = b0 != 0xF0 || b1 >= 0x90;
+        let ok_range = b0 != 0xF4 || b1 < 0x90;
+        if ok_cont && ok_overlong && ok_range {
+            let cp = (((b0 & 0x07) as i64) << 18) | (((b1 & 0x3F) as i64) << 12) | (((b2 & 0x3F) as i64) << 6) | ((b3 & 0x3F) as i64);
+            return (cp, 4);
+        }
+    }
+    return (0xFFFD, 1);
+}
+
+/// Returns `true` if `k` is a `TokKind::Dot` token.
+fn is_dot_kind(k: &TokKind) -> bool {
+    match k {
+        TokKind::Dot => { return true; }
+        _ => { return false; }
+    }
+}
+
+/// Matches a raw identifier string against all Stage 0 keywords (length-bucketed).
+fn keyword_or_ident(text: String) -> TokKind {
+    let n = string_len(&text);
+    if n == 2 {
+        let kw_fn = string_from("fn");
+        if string_eq(&text, &kw_fn) { return TokKind::Fn; }
+        let kw_if = string_from("if");
+        if string_eq(&text, &kw_if) { return TokKind::If; }
+        let kw_in = string_from("in");
+        if string_eq(&text, &kw_in) { return TokKind::In; }
+        let kw_ui = string_from("ui");
+        if string_eq(&text, &kw_ui) { return TokKind::Ui; }
+        let kw_as = string_from("as");
+        if string_eq(&text, &kw_as) { return TokKind::As; }
+        return TokKind::Ident(text);
+    }
+    if n == 3 {
+        let kw_let = string_from("let");
+        if string_eq(&text, &kw_let) { return TokKind::Let; }
+        let kw_var = string_from("var");
+        if string_eq(&text, &kw_var) { return TokKind::Var; }
+        let kw_mut = string_from("mut");
+        if string_eq(&text, &kw_mut) { return TokKind::Mut; }
+        let kw_for = string_from("for");
+        if string_eq(&text, &kw_for) { return TokKind::For; }
+        let kw_nil = string_from("nil");
+        if string_eq(&text, &kw_nil) { return TokKind::Null; }
+        let kw_pub = string_from("pub");
+        if string_eq(&text, &kw_pub) { return TokKind::Pub; }
+        return TokKind::Ident(text);
+    }
+    if n == 4 {
+        let kw_else = string_from("else");
+        if string_eq(&text, &kw_else) { return TokKind::Else; }
+        let kw_loop = string_from("loop");
+        if string_eq(&text, &kw_loop) { return TokKind::Loop; }
+        let kw_true = string_from("true");
+        if string_eq(&text, &kw_true) { return TokKind::True; }
+        let kw_null = string_from("null");
+        if string_eq(&text, &kw_null) { return TokKind::Null; }
+        let kw_type = string_from("type");
+        if string_eq(&text, &kw_type) { return TokKind::Type; }
+        let kw_enum = string_from("enum");
+        if string_eq(&text, &kw_enum) { return TokKind::Enum; }
+        let kw_impl = string_from("impl");
+        if string_eq(&text, &kw_impl) { return TokKind::Impl; }
+        let kw_self = string_from("self");
+        if string_eq(&text, &kw_self) { return TokKind::SelfValue; }
+        return TokKind::Ident(text);
+    }
+    if n == 5 {
+        let kw_while = string_from("while");
+        if string_eq(&text, &kw_while) { return TokKind::While; }
+        let kw_break = string_from("break");
+        if string_eq(&text, &kw_break) { return TokKind::Break; }
+        let kw_false = string_from("false");
+        if string_eq(&text, &kw_false) { return TokKind::False; }
+        let kw_match = string_from("match");
+        if string_eq(&text, &kw_match) { return TokKind::Match; }
+        let kw_trait = string_from("trait");
+        if string_eq(&text, &kw_trait) { return TokKind::Trait; }
+        let kw_actor = string_from("actor");
+        if string_eq(&text, &kw_actor) { return TokKind::Actor; }
+        let kw_spawn = string_from("spawn");
+        if string_eq(&text, &kw_spawn) { return TokKind::Spawn; }
+        let kw_async = string_from("async");
+        if string_eq(&text, &kw_async) { return TokKind::Async; }
+        let kw_await = string_from("await");
+        if string_eq(&text, &kw_await) { return TokKind::Await; }
+        let kw_const = string_from("const");
+        if string_eq(&text, &kw_const) { return TokKind::Const; }
+        return TokKind::Ident(text);
+    }
+    if n == 6 {
+        let kw_return = string_from("return");
+        if string_eq(&text, &kw_return) { return TokKind::Return; }
+        let kw_struct = string_from("struct");
+        if string_eq(&text, &kw_struct) { return TokKind::Struct; }
+        let kw_extern = string_from("extern");
+        if string_eq(&text, &kw_extern) { return TokKind::Extern; }
+        let kw_unsafe = string_from("unsafe");
+        if string_eq(&text, &kw_unsafe) { return TokKind::Unsafe; }
+        let kw_import = string_from("import");
+        if string_eq(&text, &kw_import) { return TokKind::Import; }
+        return TokKind::Ident(text);
+    }
+    if n == 8 {
+        let kw_continue = string_from("continue");
+        if string_eq(&text, &kw_continue) { return TokKind::Continue; }
+        return TokKind::Ident(text);
+    }
+    return TokKind::Ident(text);
+}
+
+/// Concatenates a `Vec<String>` in O(N log N) using pairwise merging.
+fn join_chunks(chunks: Vec<String>) -> String {
+    var cur = chunks;
+    if cur.len() == 0 {
+        return string_from("");
+    }
+    while cur.len() > 1 {
+        var next = vec_new<String>();
+        let n = cur.len();
+        var i: i64 = 0;
+        while i < n {
+            if i + 1 < n {
+                let merged = string_concat(&cur[i], &cur[i + 1]);
+                next.push(merged);
+                i = i + 2;
+            } else {
+                next.push(cur[i].clone());
+                i = i + 1;
+            }
+        }
+        cur = next;
+    }
+    return cur[0].clone();
+}
+
+/// Escapes control characters, quotes, and backslashes for deterministic dump output.
+fn escape_for_dump(s: &String) -> String {
+    let n = string_len(s);
+    var chunks = vec_new<String>();
+    var run_start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        var esc = string_from("");
+        var hit = false;
+        if b == 10 {
+            esc = string_from("\\n");
+            hit = true;
+        } else if b == 13 {
+            esc = string_from("\\r");
+            hit = true;
+        } else if b == 9 {
+            esc = string_from("\\t");
+            hit = true;
+        } else if b == 0 {
+            esc = string_from("\\0");
+            hit = true;
+        } else if b == 92 {
+            esc = string_from("\\\\");
+            hit = true;
+        } else if b == 34 {
+            esc = string_from("\\\"");
+            hit = true;
+        }
+        if hit {
+            if i > run_start {
+                chunks.push(str_slice(s, run_start, i));
+            }
+            chunks.push(esc);
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if run_start < n {
+        chunks.push(str_slice(s, run_start, n));
+    }
+    return join_chunks(chunks);
+}
+
+/// Formats a single `char` for deterministic dump output.
+fn format_char_for_dump(c: char) -> String {
+    let cp = (c as u32) as i64;
+    if cp == 10 { return string_from("\\n"); }
+    if cp == 13 { return string_from("\\r"); }
+    if cp == 9 { return string_from("\\t"); }
+    if cp == 0 { return string_from("\\0"); }
+    if cp == 92 { return string_from("\\\\"); }
+    if cp == 39 { return string_from("\\'"); }
+    return f"{c}";
+}
+
+/// Returns a new `String` with all ASCII `_` bytes removed from `s`.
+fn strip_underscores(s: &String) -> String {
+    let n = string_len(s);
+    var chunks = vec_new<String>();
+    var run_start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if str_byte_at(s, i) == 95 {
+            if i > run_start {
+                chunks.push(str_slice(s, run_start, i));
+            }
+            run_start = i + 1;
+        }
+        i = i + 1;
+    }
+    if run_start == 0 {
+        return s.clone();
+    }
+    if run_start < n {
+        chunks.push(str_slice(s, run_start, n));
+    }
+    return join_chunks(chunks);
+}
+
+/// Parses unsigned integer digits in `src[start..end]` with `radix` (2, 10, or 16), skipping `_`.
+/// Returns `(value, status)`: status `0` = ok, `1` = empty (no digits), `2` = i64 overflow.
+fn parse_int_slice(src: &String, start: i64, end: i64, radix: i64) -> (i64, i32) {
+    let max_i64: i64 = 9223372036854775807;
+    var val: i64 = 0;
+    var count: i64 = 0;
+    var i = start;
+    while i < end {
+        let b = str_byte_at(src, i);
+        if b != 95 {
+            let d = hex_digit_val(b);
+            if d < 0 || d >= radix {
+                return (0, 2);
+            }
+            if val > (max_i64 - d) / radix {
+                return (0, 2);
+            }
+            val = val * radix + d;
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    if count == 0 {
+        return (0, 1);
+    }
+    return (val, 0);
+}
+
+impl Lexer {
+    /// Returns `true` if the lexer has reached EOF.
+    fn is_at_end(&self) -> bool {
+        return self.pos >= self.len;
+    }
+
+    /// Returns the raw byte at `self.pos`, or `-1` at EOF.
+    fn peek_byte(&self) -> i32 {
+        if self.pos >= self.len {
+            return -1;
+        }
+        return str_byte_at(&self.src, self.pos);
+    }
+
+    /// Returns the raw byte at `self.pos + 1`, or `-1` if out of bounds.
+    fn peek_second_byte(&self) -> i32 {
+        if self.pos + 1 >= self.len {
+            return -1;
+        }
+        return str_byte_at(&self.src, self.pos + 1);
+    }
+
+    /// Advances by one ASCII byte (caller guarantees `self.pos < self.len` and byte <= 0x7F).
+    fn advance_ascii(&mut self) -> i32 {
+        let b = str_byte_at(&self.src, self.pos);
+        self.pos = self.pos + 1;
+        if b == 10 {
+            self.line = self.line + 1;
+            self.col = 1;
+        } else {
+            self.col = self.col + 1;
+        }
+        return b;
+    }
+
+    /// Advances by one UTF-8 scalar value and returns its codepoint (`-1` at EOF).
+    fn advance_char(&mut self) -> i64 {
+        if self.pos >= self.len {
+            return -1;
+        }
+        let decoded = decode_utf8_at(&self.src, self.pos, self.len);
+        let cp = decoded.0;
+        let blen = decoded.1;
+        if blen <= 0 {
+            return -1;
+        }
+        self.pos = self.pos + blen;
+        if cp == 10 {
+            self.line = self.line + 1;
+            self.col = 1;
+        } else {
+            self.col = self.col + 1;
+        }
+        return cp;
+    }
+
+    /// Consumes the current byte if it equals ASCII `expected`.
+    fn match_byte(&mut self, expected: i32) -> bool {
+        if self.peek_byte() == expected {
+            self.advance_ascii();
+            return true;
+        }
+        return false;
+    }
+
+    /// Records a lexer error in `self.errors`.
+    fn push_error(&mut self, code: str, msg: String, start: i64, end: i64, line: i64, col: i64) {
+        self.errors.push(LexError {
+            code: string_from(code),
+            message: msg,
+            span: tok_span_new(start, end, line, col),
+        });
+    }
+
+    /// Skips whitespace, `//` (including `///`) line comments, and nested `/* ... */` block comments.
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            let b = self.peek_byte();
+            if is_ws_byte(b) {
+                self.advance_ascii();
+            } else if b == 47 && self.peek_second_byte() == 47 {
+                // Single-line comment (also covers `///` doc comments)
+                self.advance_ascii();
+                self.advance_ascii();
+                while !self.is_at_end() {
+                    if self.peek_byte() == 10 {
+                        break;
+                    }
+                    self.advance_char();
+                }
+            } else if b == 47 && self.peek_second_byte() == 42 {
+                // Nested block comment
+                let start_pos = self.pos;
+                let start_line = self.line;
+                let start_col = self.col;
+                self.advance_ascii();
+                self.advance_ascii();
+                var depth: i64 = 1;
+                while depth > 0 {
+                    if self.is_at_end() {
+                        let msg = string_from("unterminated block comment");
+                        self.push_error("E0002", msg, start_pos, self.pos, start_line, start_col);
+                        return;
+                    }
+                    let c0 = self.peek_byte();
+                    let c1 = self.peek_second_byte();
+                    if c0 == 47 && c1 == 42 {
+                        self.advance_ascii();
+                        self.advance_ascii();
+                        depth = depth + 1;
+                    } else if c0 == 42 && c1 == 47 {
+                        self.advance_ascii();
+                        self.advance_ascii();
+                        depth = depth - 1;
+                    } else {
+                        self.advance_char();
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Lexes a character literal after the opening `'`.
+    fn lex_char(&mut self, start_pos: i64, start_line: i64, start_col: i64) -> TokKind {
+        var cp: i64 = 0;
+        let b = self.peek_byte();
+        if b < 0 || b == 10 {
+            self.push_error("E0101", string_from("unterminated character literal"), start_pos, self.pos, start_line, start_col);
+            return TokKind::Char('\0');
+        }
+        if b == 39 {
+            self.advance_ascii();
+            self.push_error("E0101", string_from("empty character literal ''"), start_pos, self.pos, start_line, start_col);
+            return TokKind::Char('\0');
+        }
+        if b == 92 {
+            self.advance_ascii();
+            let esc = self.advance_char();
+            if esc < 0 {
+                self.push_error("E0101", string_from("unterminated character literal after backslash"), start_pos, self.pos, start_line, start_col);
+                return TokKind::Char('\0');
+            }
+            if esc == 110 {
+                cp = 10;
+            } else if esc == 114 {
+                cp = 13;
+            } else if esc == 116 {
+                cp = 9;
+            } else if esc == 48 {
+                cp = 0;
+            } else if esc == 92 {
+                cp = 92;
+            } else if esc == 39 {
+                cp = 39;
+            } else if esc == 34 {
+                cp = 34;
+            } else if esc == 117 {
+                if !self.match_byte(123) {
+                    self.push_error("E0101", string_from("expected '{' after '\\u' in character literal"), start_pos, self.pos, start_line, start_col);
+                    self.consume_bad_char_tail();
+                    return TokKind::Char('\0');
+                }
+                let hex_start = self.pos;
+                while !self.is_at_end() {
+                    let hc = self.peek_byte();
+                    if hc == 125 || hc == 39 || hc == 10 {
+                        break;
+                    }
+                    self.advance_char();
+                }
+                let hex_end = self.pos;
+                if !self.match_byte(125) {
+                    self.push_error("E0101", string_from("unterminated unicode escape in character literal; expected '}'"), start_pos, self.pos, start_line, start_col);
+                    self.consume_bad_char_tail();
+                    return TokKind::Char('\0');
+                }
+                let hex = str_slice(&self.src, hex_start, hex_end);
+                if hex_start == hex_end {
+                    let msg = f"invalid unicode escape '\\u{{{hex}}}' in character literal";
+                    self.push_error("E0101", msg, start_pos, self.pos, start_line, start_col);
+                    self.consume_bad_char_tail();
+                    return TokKind::Char('\0');
+                }
+                var parsed: i64 = 0;
+                var ok_hex = true;
+                var hi = hex_start;
+                while hi < hex_end {
+                    let hb = str_byte_at(&self.src, hi);
+                    let hv = hex_digit_val(hb);
+                    if hv < 0 {
+                        ok_hex = false;
+                        break;
+                    }
+                    if parsed <= 0x10FFFF {
+                        parsed = parsed * 16 + hv;
+                    }
+                    hi = hi + 1;
+                }
+                if !ok_hex {
+                    let msg = f"invalid unicode escape '\\u{{{hex}}}' in character literal";
+                    self.push_error("E0101", msg, start_pos, self.pos, start_line, start_col);
+                    self.consume_bad_char_tail();
+                    return TokKind::Char('\0');
+                }
+                if !is_valid_scalar(parsed) {
+                    let msg = f"invalid unicode scalar value '\\u{{{hex}}}' in character literal";
+                    self.push_error("E0101", msg, start_pos, self.pos, start_line, start_col);
+                    self.consume_bad_char_tail();
+                    return TokKind::Char('\0');
+                }
+                cp = parsed;
+            } else {
+                let esc_ch = (esc as u32) as char;
+                let msg = f"invalid escape sequence '\\{esc_ch}' in character literal";
+                self.push_error("E0101", msg, start_pos, self.pos, start_line, start_col);
+                self.consume_bad_char_tail();
+                return TokKind::Char('\0');
+            }
+        } else {
+            cp = self.advance_char();
+        }
+
+        let next_b = self.peek_byte();
+        if next_b == 39 {
+            self.advance_ascii();
+            return TokKind::Char((cp as u32) as char);
+        }
+        if next_b < 0 || next_b == 10 {
+            self.push_error("E0101", string_from("unterminated character literal"), start_pos, self.pos, start_line, start_col);
+            return TokKind::Char('\0');
+        }
+        // Multiple characters in literal
+        while !self.is_at_end() {
+            let tb = self.peek_byte();
+            if tb == 10 {
+                break;
+            }
+            self.advance_char();
+            if tb == 39 {
+                break;
+            }
+        }
+        self.push_error("E0101", string_from("character literal may only contain a single Unicode scalar value"), start_pos, self.pos, start_line, start_col);
+        return TokKind::Char('\0');
+    }
+
+    /// Consumes trailing characters of an erroneous char literal up to `'` or `\n`.
+    fn consume_bad_char_tail(&mut self) {
+        while !self.is_at_end() {
+            let tb = self.peek_byte();
+            if tb == 10 {
+                break;
+            }
+            self.advance_char();
+            if tb == 39 {
+                break;
+            }
+        }
+    }
+
+    /// Lexes a string or f-string body after the opening `"` using slice chunking.
+    fn lex_string_body(&mut self, start_pos: i64, start_line: i64, start_col: i64) -> String {
+        var chunks = vec_new<String>();
+        var run_start = self.pos;
+        while !self.is_at_end() {
+            let b = self.peek_byte();
+            if b == 34 {
+                let end_before_quote = self.pos;
+                self.advance_ascii();
+                if chunks.len() == 0 {
+                    return str_slice(&self.src, run_start, end_before_quote);
+                }
+                if end_before_quote > run_start {
+                    chunks.push(str_slice(&self.src, run_start, end_before_quote));
+                }
+                return join_chunks(chunks);
+            }
+            if b == 92 {
+                if self.pos > run_start {
+                    chunks.push(str_slice(&self.src, run_start, self.pos));
+                }
+                self.advance_ascii();
+                let esc = self.advance_char();
+                if esc < 0 {
+                    self.push_error("E0003", string_from("unterminated string literal after backslash"), start_pos, self.pos, start_line, start_col);
+                    return join_chunks(chunks);
+                }
+                if esc == 110 {
+                    chunks.push(string_from("\n"));
+                } else if esc == 114 {
+                    chunks.push(string_from("\r"));
+                } else if esc == 116 {
+                    chunks.push(string_from("\t"));
+                } else if esc == 48 {
+                    let nul_ch = '\0';
+                    chunks.push(f"{nul_ch}");
+                } else if esc == 92 {
+                    chunks.push(string_from("\\"));
+                } else if esc == 34 {
+                    chunks.push(string_from("\""));
+                } else {
+                    let esc_ch = (esc as u32) as char;
+                    let msg = f"invalid escape sequence '\\{esc_ch}'";
+                    self.push_error("E0004", msg, start_pos, self.pos, start_line, start_col);
+                }
+                run_start = self.pos;
+            } else if b == 10 {
+                if self.pos > run_start {
+                    chunks.push(str_slice(&self.src, run_start, self.pos));
+                }
+                self.push_error("E0003", string_from("unterminated string literal"), start_pos, self.pos, start_line, start_col);
+                return join_chunks(chunks);
+            } else {
+                self.advance_char();
+            }
+        }
+        if self.pos > run_start {
+            chunks.push(str_slice(&self.src, run_start, self.pos));
+        }
+        self.push_error("E0003", string_from("unterminated string literal"), start_pos, self.pos, start_line, start_col);
+        return join_chunks(chunks);
+    }
+
+    /// Lexes an integer (decimal, `0x` hex, `0b` binary) or float literal (including scientific notation).
+    fn lex_number(&mut self, start_pos: i64, start_line: i64, start_col: i64, first_byte: i32) -> TokKind {
+        if first_byte == 48 {
+            let next_b = self.peek_byte();
+            if next_b == 120 || next_b == 88 {
+                self.advance_ascii();
+                let digits_start = self.pos;
+                while !self.is_at_end() {
+                    let db = self.peek_byte();
+                    if is_ascii_hexdigit(db) || db == 95 {
+                        self.advance_ascii();
+                    } else {
+                        break;
+                    }
+                }
+                let parsed = parse_int_slice(&self.src, digits_start, self.pos, 16);
+                if parsed.1 == 1 {
+                    self.push_error("E0005", string_from("expected hexadecimal digits after '0x'"), start_pos, self.pos, start_line, start_col);
+                    return TokKind::Int(0);
+                }
+                if parsed.1 == 2 {
+                    let raw = str_slice(&self.src, digits_start, self.pos);
+                    let cleaned = strip_underscores(&raw);
+                    let msg = f"hexadecimal integer literal out of range: 0x{cleaned}";
+                    self.push_error("E0005", msg, start_pos, self.pos, start_line, start_col);
+                    return TokKind::Int(0);
+                }
+                return TokKind::Int(parsed.0);
+            }
+            if next_b == 98 || next_b == 66 {
+                self.advance_ascii();
+                let digits_start = self.pos;
+                while !self.is_at_end() {
+                    let db = self.peek_byte();
+                    if db == 48 || db == 49 || db == 95 {
+                        self.advance_ascii();
+                    } else {
+                        break;
+                    }
+                }
+                let parsed = parse_int_slice(&self.src, digits_start, self.pos, 2);
+                if parsed.1 == 1 {
+                    self.push_error("E0005", string_from("expected binary digits after '0b'"), start_pos, self.pos, start_line, start_col);
+                    return TokKind::Int(0);
+                }
+                if parsed.1 == 2 {
+                    let raw = str_slice(&self.src, digits_start, self.pos);
+                    let cleaned = strip_underscores(&raw);
+                    let msg = f"binary integer literal out of range: 0b{cleaned}";
+                    self.push_error("E0005", msg, start_pos, self.pos, start_line, start_col);
+                    return TokKind::Int(0);
+                }
+                return TokKind::Int(parsed.0);
+            }
+        }
+
+        while !self.is_at_end() {
+            let db = self.peek_byte();
+            if is_ascii_digit(db) || db == 95 {
+                self.advance_ascii();
+            } else {
+                break;
+            }
+        }
+
+        // Decimal point only when not after `.` and followed by a digit
+        var is_float = false;
+        if !self.after_dot && self.peek_byte() == 46 && is_ascii_digit(self.peek_second_byte()) {
+            is_float = true;
+            self.advance_ascii();
+            while !self.is_at_end() {
+                let db = self.peek_byte();
+                if is_ascii_digit(db) || db == 95 {
+                    self.advance_ascii();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Scientific notation exponent (e.g., `1.0e-15`, `2.5e3`, `1E+6`, `1e5`)
+        if !self.after_dot && (self.peek_byte() == 101 || self.peek_byte() == 69) {
+            is_float = true;
+            self.advance_ascii();
+            let sb = self.peek_byte();
+            if sb == 43 || sb == 45 {
+                self.advance_ascii();
+            }
+            let exp_start = self.pos;
+            var has_digit = false;
+            while !self.is_at_end() {
+                let db = self.peek_byte();
+                if is_ascii_digit(db) || db == 95 {
+                    if is_ascii_digit(db) {
+                        has_digit = true;
+                    }
+                    self.advance_ascii();
+                } else {
+                    break;
+                }
+            }
+            if !has_digit {
+                self.push_error("E0001", string_from("expected at least one digit in floating-point exponent"), start_pos, self.pos, start_line, start_col);
+                return TokKind::Float(0.0);
+            }
+            let _ = exp_start;
+        }
+
+        if is_float {
+            let raw = str_slice(&self.src, start_pos, self.pos);
+            let cleaned = strip_underscores(&raw);
+            let val = str_parse_f64(&cleaned);
+            if !io_last_ok() {
+                let msg = f"invalid floating-point literal '{cleaned}'";
+                self.push_error("E0005", msg, start_pos, self.pos, start_line, start_col);
+                return TokKind::Float(0.0);
+            }
+            return TokKind::Float(val);
+        }
+
+        let parsed = parse_int_slice(&self.src, start_pos, self.pos, 10);
+        if parsed.1 != 0 {
+            let raw = str_slice(&self.src, start_pos, self.pos);
+            let cleaned = strip_underscores(&raw);
+            let msg = f"integer literal out of 64-bit range: '{cleaned}'";
+            self.push_error("E0005", msg, start_pos, self.pos, start_line, start_col);
+            return TokKind::Int(0);
+        }
+        return TokKind::Int(parsed.0);
+    }
+
+    /// Lexes an identifier or keyword starting at `start_pos`.
+    fn lex_ident(&mut self, start_pos: i64) -> TokKind {
+        while !self.is_at_end() {
+            if is_ident_cont_byte(self.peek_byte()) {
+                self.advance_ascii();
+            } else {
+                break;
+            }
+        }
+        let text = str_slice(&self.src, start_pos, self.pos);
+        return keyword_or_ident(text);
+    }
+
+    /// Lexes the next token directly into `out_tokens` (caller skips whitespace/comments and checks EOF first).
+    fn next_token_into(&mut self, out_tokens: &mut Vec<Token>) {
+        let start_pos = self.pos;
+        let start_line = self.line;
+        let start_col = self.col;
+
+        let cp = self.advance_char();
+        let ch = cp as i32;
+
+        var kind = TokKind::Eof;
+        if ch == 40 {
+            kind = TokKind::LParen;
+        } else if ch == 41 {
+            kind = TokKind::RParen;
+        } else if ch == 123 {
+            kind = TokKind::LBrace;
+        } else if ch == 125 {
+            kind = TokKind::RBrace;
+        } else if ch == 91 {
+            kind = TokKind::LBracket;
+        } else if ch == 93 {
+            kind = TokKind::RBracket;
+        } else if ch == 44 {
+            kind = TokKind::Comma;
+        } else if ch == 58 {
+            if self.match_byte(58) {
+                kind = TokKind::ColonColon;
+            } else {
+                kind = TokKind::Colon;
+            }
+        } else if ch == 59 {
+            kind = TokKind::Semicolon;
+        } else if ch == 63 {
+            kind = TokKind::Question;
+        } else if ch == 35 {
+            kind = TokKind::Hash;
+        } else if ch == 36 {
+            kind = TokKind::Dollar;
+        } else if ch == 43 {
+            if self.match_byte(61) {
+                kind = TokKind::PlusEq;
+            } else {
+                kind = TokKind::Plus;
+            }
+        } else if ch == 42 {
+            if self.match_byte(61) {
+                kind = TokKind::StarEq;
+            } else {
+                kind = TokKind::Star;
+            }
+        } else if ch == 47 {
+            if self.match_byte(61) {
+                kind = TokKind::SlashEq;
+            } else {
+                kind = TokKind::Slash;
+            }
+        } else if ch == 37 {
+            if self.match_byte(61) {
+                kind = TokKind::PercentEq;
+            } else {
+                kind = TokKind::Percent;
+            }
+        } else if ch == 45 {
+            if self.match_byte(62) {
+                kind = TokKind::Arrow;
+            } else if self.match_byte(61) {
+                kind = TokKind::MinusEq;
+            } else {
+                kind = TokKind::Minus;
+            }
+        } else if ch == 61 {
+            if self.match_byte(61) {
+                kind = TokKind::EqEq;
+            } else if self.match_byte(62) {
+                kind = TokKind::FatArrow;
+            } else {
+                kind = TokKind::Eq;
+            }
+        } else if ch == 33 {
+            if self.match_byte(61) {
+                kind = TokKind::BangEq;
+            } else {
+                kind = TokKind::Bang;
+            }
+        } else if ch == 60 {
+            if self.match_byte(61) {
+                kind = TokKind::LtEq;
+            } else if self.match_byte(60) {
+                kind = TokKind::Shl;
+            } else {
+                kind = TokKind::Lt;
+            }
+        } else if ch == 62 {
+            if self.match_byte(61) {
+                kind = TokKind::GtEq;
+            } else if self.match_byte(62) {
+                kind = TokKind::Shr;
+            } else {
+                kind = TokKind::Gt;
+            }
+        } else if ch == 38 {
+            if self.match_byte(38) {
+                kind = TokKind::AmpAmp;
+            } else {
+                kind = TokKind::Amp;
+            }
+        } else if ch == 124 {
+            if self.match_byte(124) {
+                kind = TokKind::PipePipe;
+            } else {
+                kind = TokKind::Pipe;
+            }
+        } else if ch == 94 {
+            kind = TokKind::Caret;
+        } else if ch == 126 {
+            kind = TokKind::Tilde;
+        } else if ch == 46 {
+            if self.match_byte(46) {
+                if self.match_byte(46) {
+                    kind = TokKind::Ellipsis;
+                } else {
+                    kind = TokKind::DotDot;
+                }
+            } else {
+                kind = TokKind::Dot;
+            }
+        } else if ch == 39 {
+            kind = self.lex_char(start_pos, start_line, start_col);
+        } else if ch == 34 {
+            let body = self.lex_string_body(start_pos, start_line, start_col);
+            kind = TokKind::Str(body);
+        } else if ch == 102 && self.peek_byte() == 34 {
+            self.advance_ascii();
+            let body = self.lex_string_body(start_pos, start_line, start_col);
+            kind = TokKind::FStr(body);
+        } else if is_ascii_digit(ch) {
+            kind = self.lex_number(start_pos, start_line, start_col, ch);
+        } else if is_ident_start_byte(ch) {
+            kind = self.lex_ident(start_pos);
+        } else {
+            let bad = (cp as u32) as char;
+            let msg = f"unexpected character '{bad}'";
+            self.push_error("E0001", msg, start_pos, self.pos, start_line, start_col);
+            self.after_dot = false;
+            self.after_dot = false;
+            return;
+        }
+
+        self.after_dot = is_dot_kind(&kind);
+        out_tokens.push(Token {
+            kind: kind,
+            span: tok_span_new(start_pos, self.pos, start_line, start_col),
+        });
+    }
+
+    /// Tokenizes the entire source buffer into a `Vec<Token>`, recording any errors on `self.errors`.
+    pub fn lex_tokens(&mut self) -> Vec<Token> {
+        var tokens = vec_new<Token>();
+        loop {
+            self.skip_ws_and_comments();
+            if self.is_at_end() {
+                tokens.push(Token {
+                    kind: TokKind::Eof,
+                    span: tok_span_new(self.pos, self.pos, self.line, self.col),
+                });
+                break;
+            }
+            self.next_token_into(&mut tokens);
+        }
+        return tokens;
+    }
+
+    /// Tokenizes the entire source buffer into a `LexResult` (always ending with `Eof`).
+    pub fn tokenize(&mut self) -> LexResult {
+        let tokens = self.lex_tokens();
+        var out_errors = vec_new<LexError>();
+        for err in &self.errors {
+            out_errors.push(LexError {
+                code: err.code.clone(),
+                message: err.message.clone(),
+                span: tok_span_new(err.span.start, err.span.end, err.span.line, err.span.col),
+            });
+        }
+        self.errors.clear();
+        return LexResult { tokens: tokens, errors: out_errors };
+    }
+}
+
+/// Tokenizes `src` into a `LexResult` containing all tokens (terminated by `Eof`) and any errors.
+pub fn lex_all(src: &String) -> LexResult {
+    var lexer = lexer_new(src);
+    let tokens = lexer.lex_tokens();
+    return LexResult { tokens: tokens, errors: lexer.errors };
+}
+
+/// Returns the canonical name of a `TokKind` variant (matching Stage 0 names).
+pub fn tok_kind_name(kind: &TokKind) -> String {
+    match kind {
+        TokKind::Fn => { return string_from("Fn"); }
+        TokKind::Let => { return string_from("Let"); }
+        TokKind::Var => { return string_from("Var"); }
+        TokKind::Mut => { return string_from("Mut"); }
+        TokKind::If => { return string_from("If"); }
+        TokKind::Else => { return string_from("Else"); }
+        TokKind::While => { return string_from("While"); }
+        TokKind::Loop => { return string_from("Loop"); }
+        TokKind::For => { return string_from("For"); }
+        TokKind::In => { return string_from("In"); }
+        TokKind::Return => { return string_from("Return"); }
+        TokKind::Break => { return string_from("Break"); }
+        TokKind::Continue => { return string_from("Continue"); }
+        TokKind::True => { return string_from("True"); }
+        TokKind::False => { return string_from("False"); }
+        TokKind::Null => { return string_from("Null"); }
+        TokKind::Type => { return string_from("Type"); }
+        TokKind::Struct => { return string_from("Struct"); }
+        TokKind::Enum => { return string_from("Enum"); }
+        TokKind::Match => { return string_from("Match"); }
+        TokKind::Trait => { return string_from("Trait"); }
+        TokKind::Impl => { return string_from("Impl"); }
+        TokKind::Actor => { return string_from("Actor"); }
+        TokKind::Spawn => { return string_from("Spawn"); }
+        TokKind::Async => { return string_from("Async"); }
+        TokKind::Await => { return string_from("Await"); }
+        TokKind::Extern => { return string_from("Extern"); }
+        TokKind::Unsafe => { return string_from("Unsafe"); }
+        TokKind::Ui => { return string_from("Ui"); }
+        TokKind::Import => { return string_from("Import"); }
+        TokKind::Pub => { return string_from("Pub"); }
+        TokKind::Const => { return string_from("Const"); }
+        TokKind::As => { return string_from("As"); }
+        TokKind::SelfValue => { return string_from("SelfValue"); }
+        TokKind::Ident(_) => { return string_from("Ident"); }
+        TokKind::Int(_) => { return string_from("Int"); }
+        TokKind::Float(_) => { return string_from("Float"); }
+        TokKind::Char(_) => { return string_from("Char"); }
+        TokKind::Str(_) => { return string_from("Str"); }
+        TokKind::FStr(_) => { return string_from("FStr"); }
+        TokKind::Plus => { return string_from("Plus"); }
+        TokKind::PlusEq => { return string_from("PlusEq"); }
+        TokKind::Minus => { return string_from("Minus"); }
+        TokKind::MinusEq => { return string_from("MinusEq"); }
+        TokKind::Star => { return string_from("Star"); }
+        TokKind::StarEq => { return string_from("StarEq"); }
+        TokKind::Slash => { return string_from("Slash"); }
+        TokKind::SlashEq => { return string_from("SlashEq"); }
+        TokKind::Percent => { return string_from("Percent"); }
+        TokKind::PercentEq => { return string_from("PercentEq"); }
+        TokKind::Eq => { return string_from("Eq"); }
+        TokKind::EqEq => { return string_from("EqEq"); }
+        TokKind::Bang => { return string_from("Bang"); }
+        TokKind::BangEq => { return string_from("BangEq"); }
+        TokKind::Lt => { return string_from("Lt"); }
+        TokKind::LtEq => { return string_from("LtEq"); }
+        TokKind::Gt => { return string_from("Gt"); }
+        TokKind::GtEq => { return string_from("GtEq"); }
+        TokKind::Amp => { return string_from("Amp"); }
+        TokKind::AmpAmp => { return string_from("AmpAmp"); }
+        TokKind::Pipe => { return string_from("Pipe"); }
+        TokKind::PipePipe => { return string_from("PipePipe"); }
+        TokKind::Caret => { return string_from("Caret"); }
+        TokKind::Tilde => { return string_from("Tilde"); }
+        TokKind::Shl => { return string_from("Shl"); }
+        TokKind::Shr => { return string_from("Shr"); }
+        TokKind::Arrow => { return string_from("Arrow"); }
+        TokKind::FatArrow => { return string_from("FatArrow"); }
+        TokKind::ColonColon => { return string_from("ColonColon"); }
+        TokKind::LParen => { return string_from("LParen"); }
+        TokKind::RParen => { return string_from("RParen"); }
+        TokKind::LBrace => { return string_from("LBrace"); }
+        TokKind::RBrace => { return string_from("RBrace"); }
+        TokKind::LBracket => { return string_from("LBracket"); }
+        TokKind::RBracket => { return string_from("RBracket"); }
+        TokKind::Comma => { return string_from("Comma"); }
+        TokKind::Colon => { return string_from("Colon"); }
+        TokKind::Semicolon => { return string_from("Semicolon"); }
+        TokKind::Dot => { return string_from("Dot"); }
+        TokKind::DotDot => { return string_from("DotDot"); }
+        TokKind::Ellipsis => { return string_from("Ellipsis"); }
+        TokKind::Question => { return string_from("Question"); }
+        TokKind::Hash => { return string_from("Hash"); }
+        TokKind::Dollar => { return string_from("Dollar"); }
+        TokKind::Eof => { return string_from("Eof"); }
+    }
+}
+
+/// Formats a single `TokKind` payload suffix for `lex_dump`.
+fn format_tok_payload(kind: &TokKind) -> String {
+    match kind {
+        TokKind::Ident(s) => {
+            let p = string_from(" ");
+            return string_concat(&p, s);
+        }
+        TokKind::Int(v) => {
+            let s = int_to_string(*v);
+            let p = string_from(" ");
+            return string_concat(&p, &s);
+        }
+        TokKind::Float(v) => {
+            let s = float_to_string(*v);
+            let p = string_from(" ");
+            return string_concat(&p, &s);
+        }
+        TokKind::Char(c) => {
+            let body = format_char_for_dump(*c);
+            return f" '{body}'";
+        }
+        TokKind::Str(s) => {
+            let esc = escape_for_dump(s);
+            return f" \"{esc}\"";
+        }
+        TokKind::FStr(s) => {
+            let esc = escape_for_dump(s);
+            return f" f\"{esc}\"";
+        }
+        _ => {
+            return string_from("");
+        }
+    }
+}
+
+/// Formats a `LexResult` into a deterministic line-oriented text dump for diff testing.
+pub fn lex_dump(result: &LexResult) -> String {
+    var lines = vec_new<String>();
+    for tok in &result.tokens {
+        let name = tok_kind_name(&tok.kind);
+        let payload = format_tok_payload(&tok.kind);
+        let line_s = tok.span.line;
+        let col_s = tok.span.col;
+        let start_s = tok.span.start;
+        let end_s = tok.span.end;
+        lines.push(f"{line_s}:{col_s}:{start_s}..{end_s} {name}{payload}\n");
+    }
+    for err in &result.errors {
+        let code_s = &err.code;
+        let msg_s = &err.message;
+        let line_s = err.span.line;
+        let col_s = err.span.col;
+        let start_s = err.span.start;
+        let end_s = err.span.end;
+        lines.push(f"ERR {code_s} {line_s}:{col_s}:{start_s}..{end_s} {msg_s}\n");
+    }
+    return join_chunks(lines);
+}

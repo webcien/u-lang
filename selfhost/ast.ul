@@ -1,0 +1,1772 @@
+// selfhost/ast.ul — GC-free, index-based Arena AST for U-Lang's self-hosted compiler.
+//
+// Design:
+// - All AST nodes live in flat typed `Vec<T>` pools owned by `AstArena`.
+// - Parent-child relationships use `Copy` `usize` node IDs and non-aliased
+//   `RangeSlice { start, len }` slices into `AstArena.indices`.
+// - Deterministic index ordering everywhere (zero hash-order dependence).
+// - No `fn main()`: designed to be imported as a reusable compiler module.
+
+/// Sentinel node ID indicating an absent optional AST node.
+/// Uses `0xFFFF_FFFF` so it fits on both 32-bit and 64-bit `usize` targets.
+pub const NO_NODE: usize = 4294967295;
+
+/// Returns `true` if `id` refers to an allocated node rather than `NO_NODE`.
+pub fn has_node(id: usize) -> bool {
+    return id != NO_NODE;
+}
+
+/// Source span using UTF-8 byte offsets and 1-based line/column coordinates.
+pub type AstSpan {
+    start: usize,
+    end: usize,
+    line: usize,
+    column: usize,
+}
+
+/// Constructs an `AstSpan`.
+pub fn ast_span_new(start: usize, end: usize, line: usize, column: usize) -> AstSpan {
+    return AstSpan { start: start, end: end, line: line, column: column };
+}
+
+/// Returns an empty zero-initialized `AstSpan`.
+pub fn ast_span_empty() -> AstSpan {
+    return AstSpan { start: 0, end: 0, line: 0, column: 0 };
+}
+
+/// Copies an `AstSpan` by reading its `Copy` scalar fields.
+pub fn ast_span_copy(s: &AstSpan) -> AstSpan {
+    return AstSpan { start: s.start, end: s.end, line: s.line, column: s.column };
+}
+
+/// Merges two spans from the earliest start to the latest end.
+pub fn ast_span_merge(a: &AstSpan, b: &AstSpan) -> AstSpan {
+    var start = a.start;
+    var line = a.line;
+    var column = a.column;
+    if b.start < a.start {
+        start = b.start;
+        line = b.line;
+        column = b.column;
+    }
+    var end = a.end;
+    if b.end > a.end {
+        end = b.end;
+    }
+    return AstSpan { start: start, end: end, line: line, column: column };
+}
+
+/// Contiguous slice descriptor into `AstArena.indices`.
+pub type RangeSlice {
+    start: usize,
+    len: usize,
+}
+
+/// Constructs a `RangeSlice`.
+pub fn range_slice_new(start: usize, len: usize) -> RangeSlice {
+    return RangeSlice { start: start, len: len };
+}
+
+/// Returns an empty `RangeSlice`.
+pub fn range_slice_empty() -> RangeSlice {
+    return RangeSlice { start: 0, len: 0 };
+}
+
+/// Copies a `RangeSlice` by reading its `Copy` scalar fields.
+pub fn range_slice_copy(r: &RangeSlice) -> RangeSlice {
+    return RangeSlice { start: r.start, len: r.len };
+}
+
+/// Returns `true` if `r` contains zero entries.
+pub fn range_slice_is_empty(r: &RangeSlice) -> bool {
+    return r.len == 0;
+}
+
+/// Binary operators matching `compiler/src/ast.rs::BinaryOp`.
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+/// Returns the source operator symbol for a `BinOp`.
+pub fn binop_symbol(op: &BinOp) -> str {
+    match op {
+        BinOp::Add => { return "+"; }
+        BinOp::Sub => { return "-"; }
+        BinOp::Mul => { return "*"; }
+        BinOp::Div => { return "/"; }
+        BinOp::Mod => { return "%"; }
+        BinOp::BitAnd => { return "&"; }
+        BinOp::BitOr => { return "|"; }
+        BinOp::BitXor => { return "^"; }
+        BinOp::Shl => { return "<<"; }
+        BinOp::Shr => { return ">>"; }
+        BinOp::Eq => { return "=="; }
+        BinOp::Ne => { return "!="; }
+        BinOp::Lt => { return "<"; }
+        BinOp::Le => { return "<="; }
+        BinOp::Gt => { return ">"; }
+        BinOp::Ge => { return ">="; }
+        BinOp::And => { return "&&"; }
+        BinOp::Or => { return "||"; }
+    }
+}
+
+/// Returns `true` if `op` is a comparison operator (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+pub fn binop_is_comparison(op: &BinOp) -> bool {
+    match op {
+        BinOp::Eq => { return true; }
+        BinOp::Ne => { return true; }
+        BinOp::Lt => { return true; }
+        BinOp::Le => { return true; }
+        BinOp::Gt => { return true; }
+        BinOp::Ge => { return true; }
+        _ => { return false; }
+    }
+}
+
+/// Returns `true` if `op` is a short-circuit logical operator (`&&`, `||`).
+pub fn binop_is_logical(op: &BinOp) -> bool {
+    match op {
+        BinOp::And => { return true; }
+        BinOp::Or => { return true; }
+        _ => { return false; }
+    }
+}
+
+/// Unary operators matching `compiler/src/ast.rs::UnaryOp`.
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+    Deref,
+}
+
+/// Returns the source operator symbol for a `UnOp`.
+pub fn unop_symbol(op: &UnOp) -> str {
+    match op {
+        UnOp::Neg => { return "-"; }
+        UnOp::Not => { return "!"; }
+        UnOp::BitNot => { return "~"; }
+        UnOp::Deref => { return "*"; }
+    }
+}
+
+/// Literal values matching `compiler/src/ast.rs::Literal`.
+pub enum Literal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Str(String),
+    Null,
+}
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+pub type RefTypeData {
+    mutable: bool,
+    inner: usize,
+}
+
+pub type GenericTypeData {
+    name: String,
+    args: RangeSlice,
+}
+
+pub type FnTypeData {
+    params: RangeSlice,
+    ret: usize,
+}
+
+/// Type syntax node kinds matching `compiler/src/ast.rs::Type`.
+pub enum TypeKind {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    USize,
+    F32,
+    F64,
+    Bool,
+    Char,
+    Void,
+    Str,
+    OwnedStr,
+    Ptr,
+    BoxType(usize),
+    VecType(usize),
+    HashMapType((usize, usize)),
+    FutureType(usize),
+    Ref(RefTypeData),
+    Named(String),
+    Generic(GenericTypeData),
+    ActorRef(String),
+    Function(FnTypeData),
+    Tuple(RangeSlice),
+    DynTrait(String),
+}
+
+/// Arena-allocated type node.
+pub type TypeNode {
+    kind: TypeKind,
+    span: AstSpan,
+}
+
+// ── Patterns ─────────────────────────────────────────────────────────────────
+
+pub type IdentPatData {
+    name: String,
+    mutable: bool,
+}
+
+pub type VariantPatData {
+    enum_name: String,
+    has_enum_name: bool,
+    variant_name: String,
+    binding: String,
+    has_binding: bool,
+}
+
+/// Pattern syntax node kinds covering `match`, `if let`, `while let`, and `let` tuple destructuring.
+pub enum PatKind {
+    Wildcard,
+    Ident(IdentPatData),
+    Literal(Literal),
+    Variant(VariantPatData),
+    Tuple(RangeSlice),
+}
+
+/// Arena-allocated pattern node.
+pub type PatNode {
+    kind: PatKind,
+    span: AstSpan,
+}
+
+// ── Auxiliary Records ────────────────────────────────────────────────────────
+
+/// Generic type parameter (`T` or `T: Copy + Display`). `bounds` indexes `strings`.
+pub type TypeParamNode {
+    name: String,
+    bounds: RangeSlice,
+    span: AstSpan,
+}
+
+/// Function, method, closure, or extern parameter.
+pub type ParamNode {
+    name: String,
+    ty: usize,
+    is_self: bool,
+    span: AstSpan,
+}
+
+/// Struct field declaration (`name: Type`).
+pub type FieldNode {
+    name: String,
+    ty: usize,
+    span: AstSpan,
+}
+
+/// Struct literal field initializer (`name: expr`).
+pub type FieldInitNode {
+    name: String,
+    value: usize,
+    span: AstSpan,
+}
+
+/// Enum variant declaration (`Name` or `Name(Payload)`). `payload` is `NO_NODE` if unit.
+pub type VariantNode {
+    name: String,
+    payload: usize,
+    span: AstSpan,
+}
+
+/// Match arm for both statement (`is_expr == false`) and expression (`is_expr == true`) matches.
+/// `guard` is `NO_NODE` when omitted.
+pub type MatchArmNode {
+    pattern: usize,
+    guard: usize,
+    body: RangeSlice,
+    value: usize,
+    is_expr: bool,
+    span: AstSpan,
+}
+
+/// Segment inside a format string literal (`f"hello {name}"`).
+pub type FormatPartNode {
+    is_expr: bool,
+    text: String,
+    expr_id: usize,
+    span: AstSpan,
+}
+
+/// Trait method signature with optional default body.
+pub type TraitMethodNode {
+    name: String,
+    params: RangeSlice,
+    return_type: usize,
+    body: RangeSlice,
+    has_body: bool,
+    span: AstSpan,
+}
+
+/// Associated type binding in an `impl` block (`type Item = T;`).
+pub type AssocTypeBinding {
+    name: String,
+    ty: usize,
+    span: AstSpan,
+}
+
+/// External function signature inside `extern "ABI" { ... }`.
+pub type ExternFnNode {
+    name: String,
+    params: RangeSlice,
+    return_type: usize,
+    is_variadic: bool,
+    span: AstSpan,
+}
+
+/// State variable declaration inside an `actor` block.
+pub type ActorStateVarNode {
+    name: String,
+    mutable: bool,
+    ty: usize,
+    init: usize,
+    span: AstSpan,
+}
+
+// ── Expressions ──────────────────────────────────────────────────────────────
+
+pub type StructInitData {
+    name: String,
+    type_args: RangeSlice,
+    fields: RangeSlice,
+}
+
+pub type EnumInitData {
+    enum_name: String,
+    type_args: RangeSlice,
+    variant_name: String,
+    payload: usize,
+}
+
+pub type BinaryExprData {
+    left: usize,
+    op: BinOp,
+    right: usize,
+}
+
+pub type UnaryExprData {
+    op: UnOp,
+    operand: usize,
+}
+
+pub type BorrowExprData {
+    mutable: bool,
+    operand: usize,
+}
+
+pub type CallExprData {
+    callee: String,
+    type_args: RangeSlice,
+    args: RangeSlice,
+}
+
+pub type CallValueData {
+    callee: usize,
+    args: RangeSlice,
+}
+
+pub type ClosureExprData {
+    params: RangeSlice,
+    return_type: usize,
+    body: usize,
+}
+
+pub type MethodCallData {
+    receiver: usize,
+    method: String,
+    args: RangeSlice,
+}
+
+pub type FieldAccessData {
+    receiver: usize,
+    field: String,
+}
+
+pub type TupleIndexData {
+    receiver: usize,
+    index: usize,
+}
+
+pub type IndexExprData {
+    target: usize,
+    index: usize,
+}
+
+pub type CastExprData {
+    expr: usize,
+    ty: usize,
+}
+
+pub type MatchExprData {
+    scrutinee: usize,
+    arms: RangeSlice,
+}
+
+pub type IfExprData {
+    cond: usize,
+    then_expr: usize,
+    else_expr: usize,
+}
+
+pub type BlockExprData {
+    stmts: RangeSlice,
+    tail: usize,
+}
+
+/// Expression node kinds matching `compiler/src/ast.rs::ExprKind`.
+pub enum ExprKind {
+    Lit(Literal),
+    FormatString(RangeSlice),
+    Ident(String),
+    SelfValue,
+    StructInit(StructInitData),
+    EnumInit(EnumInitData),
+    Binary(BinaryExprData),
+    Unary(UnaryExprData),
+    Borrow(BorrowExprData),
+    Call(CallExprData),
+    CallExpr(CallValueData),
+    Closure(ClosureExprData),
+    MethodCall(MethodCallData),
+    FieldAccess(FieldAccessData),
+    Tuple(RangeSlice),
+    TupleIndex(TupleIndexData),
+    Index(IndexExprData),
+    Spawn(String),
+    Await(usize),
+    Try(usize),
+    Cast(CastExprData),
+    Match(MatchExprData),
+    If(IfExprData),
+    Block(BlockExprData),
+}
+
+/// Arena-allocated expression node.
+pub type ExprNode {
+    kind: ExprKind,
+    span: AstSpan,
+}
+
+// ── Statements ───────────────────────────────────────────────────────────────
+
+pub type LetStmtData {
+    name: String,
+    mutable: bool,
+    ty: usize,
+    value: usize,
+}
+
+pub type LetTupleStmtData {
+    pattern: usize,
+    ty: usize,
+    value: usize,
+}
+
+pub type AssignStmtData {
+    target: usize,
+    value: usize,
+}
+
+pub type IfStmtData {
+    cond: usize,
+    then_body: RangeSlice,
+    else_body: RangeSlice,
+    has_else: bool,
+}
+
+pub type IfLetStmtData {
+    pattern: usize,
+    expr: usize,
+    then_body: RangeSlice,
+    else_body: RangeSlice,
+    has_else: bool,
+}
+
+pub type MatchStmtData {
+    scrutinee: usize,
+    arms: RangeSlice,
+}
+
+pub type WhileStmtData {
+    cond: usize,
+    body: RangeSlice,
+}
+
+pub type WhileLetStmtData {
+    pattern: usize,
+    expr: usize,
+    body: RangeSlice,
+}
+
+pub type ForRangeStmtData {
+    variable: String,
+    start: usize,
+    end: usize,
+    body: RangeSlice,
+}
+
+pub type ForEachStmtData {
+    variable: String,
+    iterable: usize,
+    body: RangeSlice,
+}
+
+/// Statement node kinds matching `compiler/src/ast.rs::StmtKind` plus `IfLet`, `WhileLet`, and `Loop`.
+pub enum StmtKind {
+    Let(LetStmtData),
+    LetTuple(LetTupleStmtData),
+    Assign(AssignStmtData),
+    If(IfStmtData),
+    IfLet(IfLetStmtData),
+    Match(MatchStmtData),
+    While(WhileStmtData),
+    WhileLet(WhileLetStmtData),
+    Loop(RangeSlice),
+    ForRange(ForRangeStmtData),
+    ForEach(ForEachStmtData),
+    Return(usize),
+    Break,
+    Continue,
+    Unsafe(RangeSlice),
+    Expr(usize),
+}
+
+/// Arena-allocated statement node.
+pub type StmtNode {
+    kind: StmtKind,
+    span: AstSpan,
+}
+
+// ── Declarations ─────────────────────────────────────────────────────────────
+
+pub type ImportDeclData {
+    path: String,
+    is_std: bool,
+}
+
+pub type ConstDeclData {
+    name: String,
+    ty: usize,
+    value: usize,
+    is_pub: bool,
+    module_id: usize,
+}
+
+pub type FnDeclData {
+    name: String,
+    is_async: bool,
+    is_pub: bool,
+    is_export: bool,
+    export_name: String,
+    has_export_name: bool,
+    is_no_mangle: bool,
+    is_test: bool,
+    is_ignore: bool,
+    module_id: usize,
+    type_params: RangeSlice,
+    params: RangeSlice,
+    return_type: usize,
+    body: RangeSlice,
+}
+
+pub type StructDeclData {
+    name: String,
+    is_pub: bool,
+    is_repr_c: bool,
+    module_id: usize,
+    type_params: RangeSlice,
+    fields: RangeSlice,
+}
+
+pub type EnumDeclData {
+    name: String,
+    is_pub: bool,
+    is_repr_c: bool,
+    module_id: usize,
+    type_params: RangeSlice,
+    variants: RangeSlice,
+}
+
+pub type TraitDeclData {
+    name: String,
+    is_pub: bool,
+    module_id: usize,
+    assoc_types: RangeSlice,
+    methods: RangeSlice,
+}
+
+pub type ImplDeclData {
+    type_params: RangeSlice,
+    trait_name: String,
+    has_trait_name: bool,
+    target_type: String,
+    target_type_args: RangeSlice,
+    assoc_types: RangeSlice,
+    methods: RangeSlice,
+    module_id: usize,
+}
+
+pub type ActorDeclData {
+    name: String,
+    is_pub: bool,
+    module_id: usize,
+    state_vars: RangeSlice,
+    methods: RangeSlice,
+}
+
+pub type ExternBlockData {
+    abi: String,
+    functions: RangeSlice,
+}
+
+/// Top-level declaration node kinds matching `compiler/src/ast.rs::Declaration`.
+pub enum DeclKind {
+    Import(ImportDeclData),
+    Const(ConstDeclData),
+    Function(FnDeclData),
+    Struct(StructDeclData),
+    Enum(EnumDeclData),
+    Trait(TraitDeclData),
+    Impl(ImplDeclData),
+    Actor(ActorDeclData),
+    ExternBlock(ExternBlockData),
+}
+
+/// Arena-allocated declaration node.
+pub type DeclNode {
+    kind: DeclKind,
+    span: AstSpan,
+}
+
+// ── Arena ────────────────────────────────────────────────────────────────────
+
+/// Owning flat-pool AST arena. All references between nodes are `Copy` `usize`
+/// indices into these vectors or `RangeSlice` windows into `indices`.
+pub type AstArena {
+    exprs: Vec<ExprNode>,
+    stmts: Vec<StmtNode>,
+    decls: Vec<DeclNode>,
+    types: Vec<TypeNode>,
+    patterns: Vec<PatNode>,
+    indices: Vec<usize>,
+    params: Vec<ParamNode>,
+    type_params: Vec<TypeParamNode>,
+    fields: Vec<FieldNode>,
+    field_inits: Vec<FieldInitNode>,
+    variants: Vec<VariantNode>,
+    match_arms: Vec<MatchArmNode>,
+    fmt_parts: Vec<FormatPartNode>,
+    trait_methods: Vec<TraitMethodNode>,
+    assoc_bindings: Vec<AssocTypeBinding>,
+    extern_fns: Vec<ExternFnNode>,
+    actor_state_vars: Vec<ActorStateVarNode>,
+    strings: Vec<String>,
+}
+
+/// Creates a new empty `AstArena`.
+pub fn ast_arena_new() -> AstArena {
+    return AstArena {
+        exprs: vec_new<ExprNode>(),
+        stmts: vec_new<StmtNode>(),
+        decls: vec_new<DeclNode>(),
+        types: vec_new<TypeNode>(),
+        patterns: vec_new<PatNode>(),
+        indices: vec_new<usize>(),
+        params: vec_new<ParamNode>(),
+        type_params: vec_new<TypeParamNode>(),
+        fields: vec_new<FieldNode>(),
+        field_inits: vec_new<FieldInitNode>(),
+        variants: vec_new<VariantNode>(),
+        match_arms: vec_new<MatchArmNode>(),
+        fmt_parts: vec_new<FormatPartNode>(),
+        trait_methods: vec_new<TraitMethodNode>(),
+        assoc_bindings: vec_new<AssocTypeBinding>(),
+        extern_fns: vec_new<ExternFnNode>(),
+        actor_state_vars: vec_new<ActorStateVarNode>(),
+        strings: vec_new<String>(),
+    };
+}
+
+// ── Core Pool Allocators ─────────────────────────────────────────────────────
+
+/// Allocates an expression node and returns its `usize` ID.
+pub fn alloc_expr(a: &mut AstArena, kind: ExprKind, span: AstSpan) -> usize {
+    let id = a.exprs.len() as usize;
+    a.exprs.push(ExprNode { kind: kind, span: span });
+    return id;
+}
+
+/// Allocates a statement node and returns its `usize` ID.
+pub fn alloc_stmt(a: &mut AstArena, kind: StmtKind, span: AstSpan) -> usize {
+    let id = a.stmts.len() as usize;
+    a.stmts.push(StmtNode { kind: kind, span: span });
+    return id;
+}
+
+/// Allocates a declaration node and returns its `usize` ID.
+pub fn alloc_decl(a: &mut AstArena, kind: DeclKind, span: AstSpan) -> usize {
+    let id = a.decls.len() as usize;
+    a.decls.push(DeclNode { kind: kind, span: span });
+    return id;
+}
+
+/// Allocates a type node and returns its `usize` ID.
+pub fn alloc_type(a: &mut AstArena, kind: TypeKind, span: AstSpan) -> usize {
+    let id = a.types.len() as usize;
+    a.types.push(TypeNode { kind: kind, span: span });
+    return id;
+}
+
+/// Allocates a pattern node and returns its `usize` ID.
+pub fn alloc_pat(a: &mut AstArena, kind: PatKind, span: AstSpan) -> usize {
+    let id = a.patterns.len() as usize;
+    a.patterns.push(PatNode { kind: kind, span: span });
+    return id;
+}
+
+// ── Auxiliary Pool Allocators ────────────────────────────────────────────────
+
+/// Appends a single child ID to `a.indices` and returns its slot index.
+pub fn push_idx(a: &mut AstArena, id: usize) -> usize {
+    let slot = a.indices.len() as usize;
+    a.indices.push(id);
+    return slot;
+}
+
+/// Copies a list of child IDs contiguously into `a.indices` and returns a non-aliased `RangeSlice`.
+pub fn push_idx_slice(a: &mut AstArena, items: &Vec<usize>) -> RangeSlice {
+    let start = a.indices.len() as usize;
+    let count = items.len() as usize;
+    var i: usize = 0;
+    while i < count {
+        a.indices.push(items[i as i64]);
+        i = i + 1;
+    }
+    return RangeSlice { start: start, len: count };
+}
+
+/// Allocates a `ParamNode` and returns its ID.
+pub fn alloc_param(a: &mut AstArena, node: ParamNode) -> usize {
+    let id = a.params.len() as usize;
+    a.params.push(node);
+    return id;
+}
+
+/// Allocates a `TypeParamNode` and returns its ID.
+pub fn alloc_type_param(a: &mut AstArena, node: TypeParamNode) -> usize {
+    let id = a.type_params.len() as usize;
+    a.type_params.push(node);
+    return id;
+}
+
+/// Allocates a `FieldNode` and returns its ID.
+pub fn alloc_field(a: &mut AstArena, node: FieldNode) -> usize {
+    let id = a.fields.len() as usize;
+    a.fields.push(node);
+    return id;
+}
+
+/// Allocates a `FieldInitNode` and returns its ID.
+pub fn alloc_field_init(a: &mut AstArena, node: FieldInitNode) -> usize {
+    let id = a.field_inits.len() as usize;
+    a.field_inits.push(node);
+    return id;
+}
+
+/// Allocates a `VariantNode` and returns its ID.
+pub fn alloc_variant(a: &mut AstArena, node: VariantNode) -> usize {
+    let id = a.variants.len() as usize;
+    a.variants.push(node);
+    return id;
+}
+
+/// Allocates a `MatchArmNode` and returns its ID.
+pub fn alloc_match_arm(a: &mut AstArena, node: MatchArmNode) -> usize {
+    let id = a.match_arms.len() as usize;
+    a.match_arms.push(node);
+    return id;
+}
+
+/// Allocates a `FormatPartNode` and returns its ID.
+pub fn alloc_fmt_part(a: &mut AstArena, node: FormatPartNode) -> usize {
+    let id = a.fmt_parts.len() as usize;
+    a.fmt_parts.push(node);
+    return id;
+}
+
+/// Allocates a `TraitMethodNode` and returns its ID.
+pub fn alloc_trait_method(a: &mut AstArena, node: TraitMethodNode) -> usize {
+    let id = a.trait_methods.len() as usize;
+    a.trait_methods.push(node);
+    return id;
+}
+
+/// Allocates an `AssocTypeBinding` and returns its ID.
+pub fn alloc_assoc_binding(a: &mut AstArena, node: AssocTypeBinding) -> usize {
+    let id = a.assoc_bindings.len() as usize;
+    a.assoc_bindings.push(node);
+    return id;
+}
+
+/// Allocates an `ExternFnNode` and returns its ID.
+pub fn alloc_extern_fn(a: &mut AstArena, node: ExternFnNode) -> usize {
+    let id = a.extern_fns.len() as usize;
+    a.extern_fns.push(node);
+    return id;
+}
+
+/// Allocates an `ActorStateVarNode` and returns its ID.
+pub fn alloc_actor_state_var(a: &mut AstArena, node: ActorStateVarNode) -> usize {
+    let id = a.actor_state_vars.len() as usize;
+    a.actor_state_vars.push(node);
+    return id;
+}
+
+/// Allocates a `String` entry in `a.strings` and returns its ID.
+pub fn alloc_string(a: &mut AstArena, s: String) -> usize {
+    let id = a.strings.len() as usize;
+    a.strings.push(s);
+    return id;
+}
+
+// ── Core Pool Accessors & Mutators ───────────────────────────────────────────
+
+/// Returns a shared reference to expression `id`.
+pub fn get_expr(a: &AstArena, id: usize) -> &ExprNode {
+    return &a.exprs[id as i64];
+}
+
+/// Returns a shared reference to statement `id`.
+pub fn get_stmt(a: &AstArena, id: usize) -> &StmtNode {
+    return &a.stmts[id as i64];
+}
+
+/// Returns a shared reference to declaration `id`.
+pub fn get_decl(a: &AstArena, id: usize) -> &DeclNode {
+    return &a.decls[id as i64];
+}
+
+/// Returns a shared reference to type `id`.
+pub fn get_type(a: &AstArena, id: usize) -> &TypeNode {
+    return &a.types[id as i64];
+}
+
+/// Returns a shared reference to pattern `id`.
+pub fn get_pat(a: &AstArena, id: usize) -> &PatNode {
+    return &a.patterns[id as i64];
+}
+
+/// Replaces expression `id` in place.
+pub fn set_expr(a: &mut AstArena, id: usize, node: ExprNode) {
+    a.exprs[id as i64] = node;
+}
+
+/// Replaces statement `id` in place.
+pub fn set_stmt(a: &mut AstArena, id: usize, node: StmtNode) {
+    a.stmts[id as i64] = node;
+}
+
+/// Replaces declaration `id` in place.
+pub fn set_decl(a: &mut AstArena, id: usize, node: DeclNode) {
+    a.decls[id as i64] = node;
+}
+
+/// Replaces type `id` in place.
+pub fn set_type(a: &mut AstArena, id: usize, node: TypeNode) {
+    a.types[id as i64] = node;
+}
+
+/// Replaces pattern `id` in place.
+pub fn set_pat(a: &mut AstArena, id: usize, node: PatNode) {
+    a.patterns[id as i64] = node;
+}
+
+// ── Slice & Auxiliary Accessors ──────────────────────────────────────────────
+
+/// Returns the child ID stored at `offset` within `slice`.
+pub fn get_idx(a: &AstArena, slice: &RangeSlice, offset: usize) -> usize {
+    return a.indices[(slice.start + offset) as i64];
+}
+
+/// Returns a shared reference to parameter `id`.
+pub fn get_param(a: &AstArena, id: usize) -> &ParamNode {
+    return &a.params[id as i64];
+}
+
+/// Returns a shared reference to type parameter `id`.
+pub fn get_type_param(a: &AstArena, id: usize) -> &TypeParamNode {
+    return &a.type_params[id as i64];
+}
+
+/// Returns a shared reference to struct field `id`.
+pub fn get_field(a: &AstArena, id: usize) -> &FieldNode {
+    return &a.fields[id as i64];
+}
+
+/// Returns a shared reference to field initializer `id`.
+pub fn get_field_init(a: &AstArena, id: usize) -> &FieldInitNode {
+    return &a.field_inits[id as i64];
+}
+
+/// Returns a shared reference to enum variant `id`.
+pub fn get_variant(a: &AstArena, id: usize) -> &VariantNode {
+    return &a.variants[id as i64];
+}
+
+/// Returns a shared reference to match arm `id`.
+pub fn get_match_arm(a: &AstArena, id: usize) -> &MatchArmNode {
+    return &a.match_arms[id as i64];
+}
+
+/// Returns a shared reference to format part `id`.
+pub fn get_fmt_part(a: &AstArena, id: usize) -> &FormatPartNode {
+    return &a.fmt_parts[id as i64];
+}
+
+/// Returns a shared reference to trait method `id`.
+pub fn get_trait_method(a: &AstArena, id: usize) -> &TraitMethodNode {
+    return &a.trait_methods[id as i64];
+}
+
+/// Returns a shared reference to associated type binding `id`.
+pub fn get_assoc_binding(a: &AstArena, id: usize) -> &AssocTypeBinding {
+    return &a.assoc_bindings[id as i64];
+}
+
+/// Returns a shared reference to extern function `id`.
+pub fn get_extern_fn(a: &AstArena, id: usize) -> &ExternFnNode {
+    return &a.extern_fns[id as i64];
+}
+
+/// Returns a shared reference to actor state variable `id`.
+pub fn get_actor_state_var(a: &AstArena, id: usize) -> &ActorStateVarNode {
+    return &a.actor_state_vars[id as i64];
+}
+
+/// Returns a shared reference to interned string `id`.
+pub fn get_string(a: &AstArena, id: usize) -> &String {
+    return &a.strings[id as i64];
+}
+
+// ── Stats & Deterministic Dump Helpers ───────────────────────────────────────
+
+/// Returns a deterministic summary of node counts across all arena pools.
+pub fn ast_stats_summary(a: &AstArena) -> String {
+    let ne = a.exprs.len();
+    let ns = a.stmts.len();
+    let nd = a.decls.len();
+    let nt = a.types.len();
+    let np = a.patterns.len();
+    let ni = a.indices.len();
+    return f"decls={nd} stmts={ns} exprs={ne} types={nt} pats={np} indices={ni}";
+}
+
+fn append_str(buf: &mut String, s: &String) {
+    *buf = string_concat(&*buf, s);
+}
+
+fn append_lit(buf: &mut String, lit: str) {
+    let tmp = string_from(lit);
+    *buf = string_concat(&*buf, &tmp);
+}
+
+fn format_escaped_str(s: &String) -> String {
+    let q = string_from("\"");
+    let bs = string_from("\\");
+    let esc_bs = string_from("\\\\");
+    let esc_q = string_from("\\\"");
+    let nl = string_from("\n");
+    let esc_nl = string_from("\\n");
+    let cr = string_from("\r");
+    let esc_cr = string_from("\\r");
+    let tab = string_from("\t");
+    let esc_tab = string_from("\\t");
+
+    let s1 = str_replace(s, &bs, &esc_bs);
+    let s2 = str_replace(&s1, &q, &esc_q);
+    let s3 = str_replace(&s2, &nl, &esc_nl);
+    let s4 = str_replace(&s3, &cr, &esc_cr);
+    let s5 = str_replace(&s4, &tab, &esc_tab);
+
+    let tmp = string_concat(&q, &s5);
+    return string_concat(&tmp, &q);
+}
+
+fn dump_literal(lit: &Literal) -> String {
+    match lit {
+        Literal::Int(v) => {
+            let n = int_to_string(*v);
+            return f"(int {n})";
+        }
+        Literal::Float(v) => {
+            let n = float_to_string(*v);
+            return f"(float {n})";
+        }
+        Literal::Bool(b) => {
+            if *b {
+                return string_from("(bool true)");
+            }
+            return string_from("(bool false)");
+        }
+        Literal::Char(c) => {
+            let ch = *c;
+            return f"(char {ch})";
+        }
+        Literal::Str(s) => {
+            var out = string_from("(str ");
+            let esc = format_escaped_str(s);
+            append_str(&mut out, &esc);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        Literal::Null => {
+            return string_from("(null)");
+        }
+    }
+}
+
+/// Deterministically formats a type node into canonical text.
+pub fn ast_dump_type(a: &AstArena, id: usize) -> String {
+    if !has_node(id) {
+        return string_from("_");
+    }
+    let node = get_type(a, id);
+    match &node.kind {
+        TypeKind::I8 => { return string_from("i8"); }
+        TypeKind::I16 => { return string_from("i16"); }
+        TypeKind::I32 => { return string_from("i32"); }
+        TypeKind::I64 => { return string_from("i64"); }
+        TypeKind::U8 => { return string_from("u8"); }
+        TypeKind::U16 => { return string_from("u16"); }
+        TypeKind::U32 => { return string_from("u32"); }
+        TypeKind::U64 => { return string_from("u64"); }
+        TypeKind::USize => { return string_from("usize"); }
+        TypeKind::F32 => { return string_from("f32"); }
+        TypeKind::F64 => { return string_from("f64"); }
+        TypeKind::Bool => { return string_from("bool"); }
+        TypeKind::Char => { return string_from("char"); }
+        TypeKind::Void => { return string_from("void"); }
+        TypeKind::Str => { return string_from("str"); }
+        TypeKind::OwnedStr => { return string_from("String"); }
+        TypeKind::Ptr => { return string_from("ptr"); }
+        TypeKind::BoxType(inner) => {
+            let inner_s = ast_dump_type(a, *inner);
+            return f"Box<{inner_s}>";
+        }
+        TypeKind::VecType(inner) => {
+            let inner_s = ast_dump_type(a, *inner);
+            return f"Vec<{inner_s}>";
+        }
+        TypeKind::HashMapType(pair) => {
+            let k_s = ast_dump_type(a, pair.0);
+            let v_s = ast_dump_type(a, pair.1);
+            return f"HashMap<{k_s}, {v_s}>";
+        }
+        TypeKind::FutureType(inner) => {
+            let inner_s = ast_dump_type(a, *inner);
+            return f"Future<{inner_s}>";
+        }
+        TypeKind::Ref(data) => {
+            let inner_s = ast_dump_type(a, data.inner);
+            if data.mutable {
+                return f"&mut {inner_s}";
+            }
+            return f"&{inner_s}";
+        }
+        TypeKind::Named(name) => {
+            return name.clone();
+        }
+        TypeKind::Generic(data) => {
+            var out = data.name.clone();
+            append_lit(&mut out, "<");
+            var i: usize = 0;
+            while i < data.args.len {
+                if i > 0 {
+                    append_lit(&mut out, ", ");
+                }
+                let arg_id = get_idx(a, &data.args, i);
+                let arg_s = ast_dump_type(a, arg_id);
+                append_str(&mut out, &arg_s);
+                i = i + 1;
+            }
+            append_lit(&mut out, ">");
+            return out;
+        }
+        TypeKind::ActorRef(name) => {
+            return f"Actor<{name}>";
+        }
+        TypeKind::Function(data) => {
+            var out = string_from("fn(");
+            var i: usize = 0;
+            while i < data.params.len {
+                if i > 0 {
+                    append_lit(&mut out, ", ");
+                }
+                let p_id = get_idx(a, &data.params, i);
+                let p_s = ast_dump_type(a, p_id);
+                append_str(&mut out, &p_s);
+                i = i + 1;
+            }
+            let ret_s = ast_dump_type(a, data.ret);
+            append_lit(&mut out, ") -> ");
+            append_str(&mut out, &ret_s);
+            return out;
+        }
+        TypeKind::Tuple(elems) => {
+            var out = string_from("(");
+            var i: usize = 0;
+            while i < elems.len {
+                if i > 0 {
+                    append_lit(&mut out, ", ");
+                }
+                let e_id = get_idx(a, elems, i);
+                let e_s = ast_dump_type(a, e_id);
+                append_str(&mut out, &e_s);
+                i = i + 1;
+            }
+            if elems.len == 1 {
+                append_lit(&mut out, ",");
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        TypeKind::DynTrait(name) => {
+            return f"dyn {name}";
+        }
+    }
+}
+
+/// Deterministically formats a pattern node as an S-expression.
+pub fn ast_dump_pat(a: &AstArena, id: usize) -> String {
+    if !has_node(id) {
+        return string_from("_");
+    }
+    let node = get_pat(a, id);
+    match &node.kind {
+        PatKind::Wildcard => {
+            return string_from("_");
+        }
+        PatKind::Ident(data) => {
+            if data.mutable {
+                return f"(mut {data.name})";
+            }
+            return data.name.clone();
+        }
+        PatKind::Literal(lit) => {
+            return dump_literal(lit);
+        }
+        PatKind::Variant(data) => {
+            var out = string_from("(variant ");
+            if data.has_enum_name {
+                append_str(&mut out, &data.enum_name);
+                append_lit(&mut out, "::");
+            }
+            append_str(&mut out, &data.variant_name);
+            if data.has_binding {
+                append_lit(&mut out, " ");
+                append_str(&mut out, &data.binding);
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        PatKind::Tuple(elems) => {
+            var out = string_from("(tuple_pat");
+            var i: usize = 0;
+            while i < elems.len {
+                append_lit(&mut out, " ");
+                let p_id = get_idx(a, elems, i);
+                let p_s = ast_dump_pat(a, p_id);
+                append_str(&mut out, &p_s);
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+    }
+}
+
+fn format_type_args(a: &AstArena, args: &RangeSlice) -> String {
+    if args.len == 0 {
+        return string_from("");
+    }
+    var out = string_from("<");
+    var i: usize = 0;
+    while i < args.len {
+        if i > 0 {
+            append_lit(&mut out, ", ");
+        }
+        let tid = get_idx(a, args, i);
+        let ts = ast_dump_type(a, tid);
+        append_str(&mut out, &ts);
+        i = i + 1;
+    }
+    append_lit(&mut out, ">");
+    return out;
+}
+
+/// Deterministically formats an expression subtree as an S-expression
+/// for snapshot testing and differential comparison against Stage 0.
+pub fn ast_dump_expr(a: &AstArena, id: usize) -> String {
+    if !has_node(id) {
+        return string_from("(none)");
+    }
+    let node = get_expr(a, id);
+    match &node.kind {
+        ExprKind::Lit(lit) => {
+            return dump_literal(lit);
+        }
+        ExprKind::FormatString(parts) => {
+            var out = string_from("(fmt");
+            var i: usize = 0;
+            while i < parts.len {
+                let pid = get_idx(a, parts, i);
+                let part = get_fmt_part(a, pid);
+                append_lit(&mut out, " ");
+                if part.is_expr {
+                    let es = ast_dump_expr(a, part.expr_id);
+                    append_str(&mut out, &es);
+                } else {
+                    let esc = format_escaped_str(&part.text);
+                    append_str(&mut out, &esc);
+                }
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::Ident(name) => {
+            return f"(ident {name})";
+        }
+        ExprKind::SelfValue => {
+            return string_from("(self)");
+        }
+        ExprKind::StructInit(data) => {
+            var out = string_from("(struct_init ");
+            append_str(&mut out, &data.name);
+            let targs = format_type_args(a, &data.type_args);
+            append_str(&mut out, &targs);
+            var i: usize = 0;
+            while i < data.fields.len {
+                let fid = get_idx(a, &data.fields, i);
+                let fi = get_field_init(a, fid);
+                let vs = ast_dump_expr(a, fi.value);
+                append_lit(&mut out, " (");
+                append_str(&mut out, &fi.name);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &vs);
+                append_lit(&mut out, ")");
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::EnumInit(data) => {
+            var out = string_from("(enum_init ");
+            append_str(&mut out, &data.enum_name);
+            let targs = format_type_args(a, &data.type_args);
+            append_str(&mut out, &targs);
+            append_lit(&mut out, "::");
+            append_str(&mut out, &data.variant_name);
+            if has_node(data.payload) {
+                let ps = ast_dump_expr(a, data.payload);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &ps);
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::Binary(data) => {
+            let sym = binop_symbol(&data.op);
+            let ls = ast_dump_expr(a, data.left);
+            let rs = ast_dump_expr(a, data.right);
+            return f"(bin {sym} {ls} {rs})";
+        }
+        ExprKind::Unary(data) => {
+            let sym = unop_symbol(&data.op);
+            let os = ast_dump_expr(a, data.operand);
+            return f"(un {sym} {os})";
+        }
+        ExprKind::Borrow(data) => {
+            let os = ast_dump_expr(a, data.operand);
+            if data.mutable {
+                return f"(borrow mut {os})";
+            }
+            return f"(borrow {os})";
+        }
+        ExprKind::Call(data) => {
+            var out = string_from("(call ");
+            append_str(&mut out, &data.callee);
+            let targs = format_type_args(a, &data.type_args);
+            append_str(&mut out, &targs);
+            var i: usize = 0;
+            while i < data.args.len {
+                let aid = get_idx(a, &data.args, i);
+                let as_str = ast_dump_expr(a, aid);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &as_str);
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::CallExpr(data) => {
+            let cs = ast_dump_expr(a, data.callee);
+            var out = f"(call_expr {cs}";
+            var i: usize = 0;
+            while i < data.args.len {
+                let aid = get_idx(a, &data.args, i);
+                let as_str = ast_dump_expr(a, aid);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &as_str);
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::Closure(data) => {
+            var out = string_from("(closure (");
+            var i: usize = 0;
+            while i < data.params.len {
+                if i > 0 {
+                    append_lit(&mut out, ", ");
+                }
+                let pid = get_idx(a, &data.params, i);
+                let p = get_param(a, pid);
+                append_str(&mut out, &p.name);
+                if has_node(p.ty) {
+                    let ts = ast_dump_type(a, p.ty);
+                    append_lit(&mut out, ": ");
+                    append_str(&mut out, &ts);
+                }
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            if has_node(data.return_type) {
+                let rs = ast_dump_type(a, data.return_type);
+                append_lit(&mut out, " -> ");
+                append_str(&mut out, &rs);
+            }
+            let bs = ast_dump_expr(a, data.body);
+            append_lit(&mut out, " ");
+            append_str(&mut out, &bs);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::MethodCall(data) => {
+            let recv_s = ast_dump_expr(a, data.receiver);
+            var out = f"(method {recv_s} {data.method}";
+            var i: usize = 0;
+            while i < data.args.len {
+                let aid = get_idx(a, &data.args, i);
+                let as_str = ast_dump_expr(a, aid);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &as_str);
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::FieldAccess(data) => {
+            let recv_s = ast_dump_expr(a, data.receiver);
+            return f"(field {recv_s} {data.field})";
+        }
+        ExprKind::Tuple(elems) => {
+            var out = string_from("(tuple");
+            var i: usize = 0;
+            while i < elems.len {
+                let eid = get_idx(a, elems, i);
+                let es = ast_dump_expr(a, eid);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &es);
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::TupleIndex(data) => {
+            let recv_s = ast_dump_expr(a, data.receiver);
+            let idx_s = int_to_string(data.index as i64);
+            return f"(tuple_index {recv_s} {idx_s})";
+        }
+        ExprKind::Index(data) => {
+            let ts = ast_dump_expr(a, data.target);
+            let is = ast_dump_expr(a, data.index);
+            return f"(index {ts} {is})";
+        }
+        ExprKind::Spawn(actor_name) => {
+            return f"(spawn {actor_name})";
+        }
+        ExprKind::Await(inner) => {
+            let es = ast_dump_expr(a, *inner);
+            return f"(await {es})";
+        }
+        ExprKind::Try(inner) => {
+            let es = ast_dump_expr(a, *inner);
+            return f"(try {es})";
+        }
+        ExprKind::Cast(data) => {
+            let es = ast_dump_expr(a, data.expr);
+            let ts = ast_dump_type(a, data.ty);
+            return f"(cast {es} {ts})";
+        }
+        ExprKind::Match(data) => {
+            let ss = ast_dump_expr(a, data.scrutinee);
+            var out = f"(match {ss}";
+            var i: usize = 0;
+            while i < data.arms.len {
+                let arm_id = get_idx(a, &data.arms, i);
+                let arm = get_match_arm(a, arm_id);
+                let ps = ast_dump_pat(a, arm.pattern);
+                append_lit(&mut out, " (arm ");
+                append_str(&mut out, &ps);
+                if has_node(arm.guard) {
+                    let gs = ast_dump_expr(a, arm.guard);
+                    append_lit(&mut out, " (if ");
+                    append_str(&mut out, &gs);
+                    append_lit(&mut out, ")");
+                }
+                let vs = ast_dump_expr(a, arm.value);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &vs);
+                append_lit(&mut out, ")");
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        ExprKind::If(data) => {
+            let cs = ast_dump_expr(a, data.cond);
+            let ts = ast_dump_expr(a, data.then_expr);
+            let es = ast_dump_expr(a, data.else_expr);
+            return f"(if {cs} {ts} {es})";
+        }
+        ExprKind::Block(data) => {
+            var out = string_from("(block");
+            var i: usize = 0;
+            while i < data.stmts.len {
+                let sid = get_idx(a, &data.stmts, i);
+                let ss = ast_dump_stmt(a, sid);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &ss);
+                i = i + 1;
+            }
+            if has_node(data.tail) {
+                let ts = ast_dump_expr(a, data.tail);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &ts);
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+    }
+}
+
+fn format_stmt_list(a: &AstArena, stmts: &RangeSlice) -> String {
+    var out = string_from("");
+    var i: usize = 0;
+    while i < stmts.len {
+        if i > 0 {
+            append_lit(&mut out, " ");
+        }
+        let sid = get_idx(a, stmts, i);
+        let ss = ast_dump_stmt(a, sid);
+        append_str(&mut out, &ss);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Deterministically formats a statement subtree as an S-expression.
+pub fn ast_dump_stmt(a: &AstArena, id: usize) -> String {
+    if !has_node(id) {
+        return string_from("(none)");
+    }
+    let node = get_stmt(a, id);
+    match &node.kind {
+        StmtKind::Let(data) => {
+            let vs = ast_dump_expr(a, data.value);
+            var out = if data.mutable {
+                string_from("(var ")
+            } else {
+                string_from("(let ")
+            };
+            append_str(&mut out, &data.name);
+            if has_node(data.ty) {
+                let ts = ast_dump_type(a, data.ty);
+                append_lit(&mut out, " : ");
+                append_str(&mut out, &ts);
+            }
+            append_lit(&mut out, " ");
+            append_str(&mut out, &vs);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::LetTuple(data) => {
+            let ps = ast_dump_pat(a, data.pattern);
+            let vs = ast_dump_expr(a, data.value);
+            if has_node(data.ty) {
+                let ts = ast_dump_type(a, data.ty);
+                return f"(let_tuple {ps} : {ts} {vs})";
+            }
+            return f"(let_tuple {ps} {vs})";
+        }
+        StmtKind::Assign(data) => {
+            let ts = ast_dump_expr(a, data.target);
+            let vs = ast_dump_expr(a, data.value);
+            return f"(assign {ts} {vs})";
+        }
+        StmtKind::If(data) => {
+            let cs = ast_dump_expr(a, data.cond);
+            var out = f"(if {cs} (then ";
+            let body_s = format_stmt_list(a, &data.then_body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            if data.has_else {
+                append_lit(&mut out, " (else ");
+                let else_s = format_stmt_list(a, &data.else_body);
+                append_str(&mut out, &else_s);
+                append_lit(&mut out, ")");
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::IfLet(data) => {
+            let ps = ast_dump_pat(a, data.pattern);
+            let es = ast_dump_expr(a, data.expr);
+            var out = f"(if_let {ps} {es} (then ";
+            let body_s = format_stmt_list(a, &data.then_body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            if data.has_else {
+                append_lit(&mut out, " (else ");
+                let else_s = format_stmt_list(a, &data.else_body);
+                append_str(&mut out, &else_s);
+                append_lit(&mut out, ")");
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::Match(data) => {
+            let ss = ast_dump_expr(a, data.scrutinee);
+            var out = f"(match {ss}";
+            var i: usize = 0;
+            while i < data.arms.len {
+                let arm_id = get_idx(a, &data.arms, i);
+                let arm = get_match_arm(a, arm_id);
+                let ps = ast_dump_pat(a, arm.pattern);
+                append_lit(&mut out, " (arm ");
+                append_str(&mut out, &ps);
+                if has_node(arm.guard) {
+                    let gs = ast_dump_expr(a, arm.guard);
+                    append_lit(&mut out, " (if ");
+                    append_str(&mut out, &gs);
+                    append_lit(&mut out, ")");
+                }
+                append_lit(&mut out, " (");
+                let arm_s = format_stmt_list(a, &arm.body);
+                append_str(&mut out, &arm_s);
+                append_lit(&mut out, "))");
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::While(data) => {
+            let cs = ast_dump_expr(a, data.cond);
+            var out = f"(while {cs} ";
+            let body_s = format_stmt_list(a, &data.body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::WhileLet(data) => {
+            let ps = ast_dump_pat(a, data.pattern);
+            let es = ast_dump_expr(a, data.expr);
+            var out = f"(while_let {ps} {es} ";
+            let body_s = format_stmt_list(a, &data.body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::Loop(body) => {
+            var out = string_from("(loop ");
+            let body_s = format_stmt_list(a, body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::ForRange(data) => {
+            let ss = ast_dump_expr(a, data.start);
+            let es = ast_dump_expr(a, data.end);
+            var out = f"(for_range {data.variable} {ss} {es} ";
+            let body_s = format_stmt_list(a, &data.body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::ForEach(data) => {
+            let is = ast_dump_expr(a, data.iterable);
+            var out = f"(for_each {data.variable} {is} ";
+            let body_s = format_stmt_list(a, &data.body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::Return(val) => {
+            if has_node(*val) {
+                let vs = ast_dump_expr(a, *val);
+                return f"(return {vs})";
+            }
+            return string_from("(return)");
+        }
+        StmtKind::Break => {
+            return string_from("(break)");
+        }
+        StmtKind::Continue => {
+            return string_from("(continue)");
+        }
+        StmtKind::Unsafe(body) => {
+            var out = string_from("(unsafe ");
+            let body_s = format_stmt_list(a, body);
+            append_str(&mut out, &body_s);
+            append_lit(&mut out, ")");
+            return out;
+        }
+        StmtKind::Expr(expr_id) => {
+            let es = ast_dump_expr(a, *expr_id);
+            return f"(expr {es})";
+        }
+    }
+}
+
+/// Deterministically formats a top-level declaration summary as an S-expression.
+pub fn ast_dump_decl(a: &AstArena, id: usize) -> String {
+    if !has_node(id) {
+        return string_from("(none)");
+    }
+    let node = get_decl(a, id);
+    match &node.kind {
+        DeclKind::Import(data) => {
+            if data.is_std {
+                return f"(import std {data.path})";
+            }
+            return f"(import file {data.path})";
+        }
+        DeclKind::Const(data) => {
+            let ts = ast_dump_type(a, data.ty);
+            let vs = ast_dump_expr(a, data.value);
+            return f"(const {data.name} : {ts} {vs})";
+        }
+        DeclKind::Function(data) => {
+            var out = string_from("(fn ");
+            append_str(&mut out, &data.name);
+            let rs = ast_dump_type(a, data.return_type);
+            append_lit(&mut out, " (");
+            var i: usize = 0;
+            while i < data.params.len {
+                if i > 0 {
+                    append_lit(&mut out, ", ");
+                }
+                let pid = get_idx(a, &data.params, i);
+                let p = get_param(a, pid);
+                let pts = ast_dump_type(a, p.ty);
+                append_str(&mut out, &p.name);
+                append_lit(&mut out, ": ");
+                append_str(&mut out, &pts);
+                i = i + 1;
+            }
+            append_lit(&mut out, ") -> ");
+            append_str(&mut out, &rs);
+            if data.body.len > 0 {
+                append_lit(&mut out, " ");
+                let body_s = format_stmt_list(a, &data.body);
+                append_str(&mut out, &body_s);
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        DeclKind::Struct(data) => {
+            var out = f"(struct {data.name}";
+            var i: usize = 0;
+            while i < data.fields.len {
+                let fid = get_idx(a, &data.fields, i);
+                let f = get_field(a, fid);
+                let fts = ast_dump_type(a, f.ty);
+                append_lit(&mut out, " (");
+                append_str(&mut out, &f.name);
+                append_lit(&mut out, " ");
+                append_str(&mut out, &fts);
+                append_lit(&mut out, ")");
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        DeclKind::Enum(data) => {
+            var out = f"(enum {data.name}";
+            var i: usize = 0;
+            while i < data.variants.len {
+                let vid = get_idx(a, &data.variants, i);
+                let v = get_variant(a, vid);
+                append_lit(&mut out, " (");
+                append_str(&mut out, &v.name);
+                if has_node(v.payload) {
+                    let pts = ast_dump_type(a, v.payload);
+                    append_lit(&mut out, " ");
+                    append_str(&mut out, &pts);
+                }
+                append_lit(&mut out, ")");
+                i = i + 1;
+            }
+            append_lit(&mut out, ")");
+            return out;
+        }
+        DeclKind::Trait(data) => {
+            return f"(trait {data.name})";
+        }
+        DeclKind::Impl(data) => {
+            if data.has_trait_name {
+                return f"(impl {data.trait_name} for {data.target_type})";
+            }
+            return f"(impl {data.target_type})";
+        }
+        DeclKind::Actor(data) => {
+            return f"(actor {data.name})";
+        }
+        DeclKind::ExternBlock(data) => {
+            return f"(extern {data.abi})";
+        }
+    }
+}

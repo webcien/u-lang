@@ -1,0 +1,12 @@
+fn consume(s: String) {
+    print(s);
+}
+
+fn main() {
+    let cond = true;
+    let s = string_from("maybe-moved");
+    if cond {
+        consume(s);
+    }
+    print(&s); // Error E0402: use of possibly-moved value 's'
+}

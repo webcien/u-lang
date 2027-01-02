@@ -1,0 +1,219 @@
+// selfhost/test_ownership_checker.ul — Unit & regression tests for selfhost/ownership_checker.ul
+
+import "./ownership_checker.ul";
+import std.core;
+import std.fs;
+import std.result;
+
+fn has_error_code(res: &OwnResult, code: str) -> bool {
+    let target = string_from(code);
+    for err in &res.errors {
+        if string_eq(&err.code, &target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn assert_ok(src: str, msg: str) {
+    let s = string_from(src);
+    let res = own_check_source(&s);
+    if res.errors.len() > 0 {
+        let dumped = own_dump_errors(&res);
+        print(f"UNEXPECTED OWN ERRORS ({msg}):\n{dumped}");
+    }
+    assert_eq_i64(res.errors.len(), 0, msg);
+}
+
+fn assert_has_code(src: str, code: str, msg: str) {
+    let s = string_from(src);
+    let res = own_check_source(&s);
+    if !has_error_code(&res, code) {
+        let dumped = own_dump_errors(&res);
+        print(f"EXPECTED {code} ({msg}), GOT:\n{dumped}");
+    }
+    assert_true(has_error_code(&res, code), msg);
+}
+
+fn test_valid_copy_and_borrow() {
+    assert_ok(
+    "fn ok() { let x = 42; let y = x; let z = x + y; print(z); }",
+    "Copy primitives can be reused after assignment",
+    );
+    assert_ok(
+    "fn ok() { let s = string_from(\"hi\"); let a = &s; let b = &s; print(a); print(b); print(&s); }",
+    "multiple simultaneous immutable borrows are allowed",
+    );
+    assert_ok(
+    "fn inc(x: &mut i64) { *x = *x + 1; } fn ok() { var n = 0; { let r1 = &mut n; *r1 = 1; } { let r2 = &mut n; *r2 = 2; } inc(&mut n); inc(&mut n); }",
+    "sequential mutable borrows in disjoint scopes and calls are allowed",
+    );
+    assert_ok(
+    "fn ok() { var items = vec_new<String>(); items.push(string_from(\"a\")); for x in &items { print(x); let n = items.len(); print(n); } }",
+    "for-each read-only iteration over &Vec<String> is allowed",
+    );
+    assert_ok(
+    "fn ok() { let cond = true; let s = string_from(\"hello\"); if cond { print(&s); } print(&s); }",
+    "borrowing inside branch does not move outer variable",
+    );
+    assert_ok(
+    "fn ok() { var s = string_from(\"a\"); consume(s); s = string_from(\"b\"); print(&s); } fn consume(x: String) { print(x); }",
+    "reassigning moved var restores ownership",
+    );
+    assert_ok(
+    "fn ok(p: &String) -> &String { return p; }",
+    "returning borrowed parameter reference is allowed",
+    );
+}
+
+fn test_valid_shadowing_and_decl_ids() {
+    let src = string_from("type Pair { first: String, second: String }\nfn consume(s: String) { print(s); }\nfn f1() { let res = Pair { first: string_from(\"a\"), second: string_from(\"b\") }; let a = res.first; consume(a); print(&res.second); }\nfn f2() { let res = Pair { first: string_from(\"c\"), second: string_from(\"d\") }; print(&res.first); print(&res.second); }\n");
+    let res = own_check_source(&src);
+    assert_eq_i64(res.errors.len(), 0, "partial move of `let res` in f1 does not leak into `let res` in f2");
+
+    // Verify declaration-scoped unique decl_ids and LIFO drop ordering.
+    let drop_src = string_from("fn first() { let res = string_from(\"x\"); let res2 = string_from(\"y\"); }\nfn second() { let res = string_from(\"z\"); }\n");
+    let dres = own_check_source(&drop_src);
+    assert_eq_i64(dres.errors.len(), 0, "drop test source is valid");
+    assert_eq_i64(dres.drops.len(), 3, "three owned Strings produce 3 DropEntry records");
+    let n0 = string_from("res2");
+    let n1 = string_from("res");
+    let n2 = string_from("res");
+    assert_eq_str(&dres.drops[0].name, &n0, "LIFO drop 0 is res2");
+    assert_eq_str(&dres.drops[1].name, &n1, "LIFO drop 1 is res from first()");
+    assert_eq_str(&dres.drops[2].name, &n2, "LIFO drop 2 is res from second()");
+    assert_true(dres.drops[1].decl_id != dres.drops[2].decl_id, "same-named bindings across functions have distinct decl_ids");
+}
+
+fn test_valid_arithmetic_example() {
+    let p = string_from("examples/arithmetic.ul");
+    let content_res = read_to_string(&p);
+    match content_res {
+        Result::Ok(src) => {
+            let res = own_check_source(&src);
+            if res.errors.len() > 0 {
+                let dumped = own_dump_errors(&res);
+                print(f"ARITHMETIC ERRORS:\n{dumped}");
+            }
+            assert_eq_i64(res.errors.len(), 0, "examples/arithmetic.ul passes ownership check with 0 errors");
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL examples/arithmetic.ul: {err}");
+            assert_true(false, "read examples/arithmetic.ul");
+        }
+    }
+}
+
+fn test_use_after_move_e0401() {
+    assert_has_code(
+    "fn consume(s: String) { print(s); } fn bad() { let x = string_from(\"owned\"); consume(x); let y = x; print(y); }",
+    "E0401",
+    "use after move reports E0401",
+    );
+    assert_has_code(
+    "type Pair { first: String, second: String } fn consume(s: String) { print(s); } fn bad() { let p = Pair { first: string_from(\"a\"), second: string_from(\"b\") }; let a = p.first; consume(a); let b = p.first; }",
+    "E0401",
+    "reuse of moved struct field reports E0401",
+    );
+    assert_has_code(
+    "type Pair { first: String, second: String } fn consume(s: String) { print(s); } fn bad() { let p = Pair { first: string_from(\"a\"), second: string_from(\"b\") }; let a = p.first; consume(a); let whole = p; }",
+    "E0401",
+    "use of partially moved struct reports E0401",
+    );
+}
+
+fn test_branch_and_loop_maybe_moved_e0402() {
+    assert_has_code(
+    "fn consume(s: String) { print(s); } fn bad() { let cond = true; let s = string_from(\"maybe\"); if cond { consume(s); } print(&s); }",
+    "E0402",
+    "branch-conditional move reports E0402",
+    );
+    assert_has_code(
+    "fn consume(s: String) { print(s); } fn bad() { let s = string_from(\"outer\"); var i = 0; while i < 2 { consume(s); i = i + 1; } }",
+    "E0402",
+    "while-loop move of outer binding reports E0402",
+    );
+    assert_has_code(
+    "fn consume(s: String) { print(s); } fn bad() { let s = string_from(\"outer\"); loop { consume(s); } }",
+    "E0402",
+    "infinite loop move of outer binding reports E0402",
+    );
+    assert_has_code(
+    "fn consume(s: String) { print(s); } fn bad() { let s = string_from(\"outer\"); for i in 0..3 { consume(s); } }",
+    "E0402",
+    "for-range loop move of outer binding reports E0402",
+    );
+}
+
+fn test_borrow_conflicts_e0403_e0404_e0405() {
+    // E0403: immutable borrow while mutably borrowed
+    assert_has_code(
+    "fn hold_both(a: &mut String, b: &String) { print(a); print(b); } fn bad() { var s = string_from(\"hi\"); hold_both(&mut s, &s); }",
+    "E0403",
+    "immutable borrow while mutably borrowed reports E0403",
+    );
+    // E0404: mutable borrow while already borrowed (imm or mut)
+    assert_has_code(
+    "fn hold_both(a: &String, b: &mut String) { print(a); print(b); } fn bad() { var s = string_from(\"hi\"); hold_both(&s, &mut s); }",
+    "E0404",
+    "mutable borrow while immutably borrowed reports E0404",
+    );
+    assert_has_code(
+    "fn bad() { var x = 1; let r1 = &mut x; let r2 = &mut x; print(r1); print(r2); }",
+    "E0404",
+    "second simultaneous mutable borrow reports E0404",
+    );
+    // E0404: mutating iterable inside `for x in &items`
+    assert_has_code(
+    "fn bad() { var items = vec_new<String>(); items.push(string_from(\"a\")); for x in &items { print(x); items.push(string_from(\"b\")); } }",
+    "E0404",
+    "pushing to items inside `for x in &items` reports E0404",
+    );
+    // E0405: assigning or moving while borrowed
+    assert_has_code(
+    "fn bad() { var s = string_from(\"a\"); let r = &s; s = string_from(\"b\"); print(r); }",
+    "E0405",
+    "assigning while immutably borrowed reports E0405",
+    );
+    assert_has_code(
+    "fn consume(s: String) { print(s); } fn bad() { let s = string_from(\"a\"); let r = &s; consume(s); print(r); }",
+    "E0405",
+    "moving while borrowed reports E0405",
+    );
+}
+
+fn test_immutable_assign_e0406_and_dangling_e0407() {
+    assert_has_code(
+    "fn bad() { let x = 42; x = 10; }",
+    "E0406",
+    "assigning to immutable let reports E0406",
+    );
+    assert_has_code(
+    "fn bad() { let s = string_from(\"hi\"); let r = &mut s; }",
+    "E0406",
+    "mutable borrow of immutable let reports E0406",
+    );
+    assert_has_code(
+    "fn bad(r: &i64) { *r = 5; }",
+    "E0406",
+    "assigning through immutable &T reports E0406",
+    );
+    assert_has_code(
+    "fn dangling() -> &String { let local = string_from(\"temp\"); return &local; }",
+    "E0407",
+    "returning &local reports E0407",
+    );
+    assert_has_code(
+    "fn dangling() -> &String { let local = string_from(\"temp\"); let r = &local; return r; }",
+    "E0407",
+    "returning local alias of &local reports E0407",
+    );
+}
+
+fn test_own_dump_errors_format() {
+    let s = string_from("fn bad() { let x = 1; x = 2; }");
+    let res = own_check_source(&s);
+    let dumped = own_dump_errors(&res);
+    let marker = string_from("E0406 ");
+    assert_true(str_contains(&dumped, &marker), "own_dump_errors includes error code");
+}

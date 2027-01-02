@@ -1,0 +1,17 @@
+[package]
+name = "ulc-selfhost"
+version = "0.1.0"
+edition = "2025"
+description = "Incremental self-hosted U-Lang compiler (ulc) — Phase 5"
+license = "MIT"
+repository = "https://github.com/webcien/u-lang"
+keywords = ["compiler", "self-hosted", "bootstrap"]
+categories = ["compilers", "development-tools"]
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = 3
+debug = false

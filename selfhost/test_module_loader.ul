@@ -1,0 +1,246 @@
+// selfhost/test_module_loader.ul — Tests for selfhost/module_loader.ul
+
+import "./module_loader.ul";
+import std.core;
+import std.fs;
+import std.result;
+
+fn cleanup_file(path: &String) {
+    if file_exists(path) {
+        let _ = remove_file(path);
+    }
+}
+
+fn cleanup_dir(path: &String) {
+    if is_dir(path) {
+        let _ = remove_dir(path);
+    }
+}
+
+fn write_or_fail(path: &String, content: str, msg: str) {
+    let c = string_from(content);
+    let r = write_string(path, &c);
+    match r {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            print(f"WRITE FAIL {path}: {err}");
+            assert_true(false, msg);
+        }
+    }
+}
+
+fn make_dir_if_missing(path: &String, msg: str) {
+    if is_dir(path) {
+        return;
+    }
+    let r = create_dir(path);
+    match r {
+        Result::Ok(_) => {}
+        Result::Err(err) => {
+            print(f"MKDIR FAIL {path}: {err}");
+            assert_true(false, msg);
+        }
+    }
+}
+
+fn assert_no_import_decls(res: &MlResult, msg: str) {
+    var i: i64 = 0;
+    let n = res.parsed.root_decls.len();
+    while i < n {
+        let did = res.parsed.root_decls[i];
+        let dn = get_decl(&res.parsed.arena, did);
+        match &dn.kind {
+            DeclKind::Import(_) => {
+                assert_true(false, msg);
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+}
+
+fn test_ml_diamond_order_and_remapping() {
+    let dir = string_from("__tmp_ul_ml_diamond");
+    let sub = string_from("__tmp_ul_ml_diamond/sub");
+    let a_path = string_from("__tmp_ul_ml_diamond/a.ul");
+    let b_path = string_from("__tmp_ul_ml_diamond/b.ul");
+    let c_path = string_from("__tmp_ul_ml_diamond/c.ul");
+    let d_path = string_from("__tmp_ul_ml_diamond/sub/d.ul");
+    let empty_stdlib = string_from("__tmp_ul_ml_diamond/no_stdlib");
+
+    make_dir_if_missing(&dir, "create diamond temp dir");
+    make_dir_if_missing(&sub, "create diamond sub dir");
+
+    // Rich AST nodes across multiple pools in c, b, d, and a to exercise remapping.
+    write_or_fail(
+    &c_path,
+    "pub type Pt<T: Copy> { x: T, y: T }\npub enum Opt<T> { Some(T), None }\npub fn helper_c(p: Pt<i32>) -> i32 { let msg = f\"x={p.x}\"; match Opt<i32>::Some(p.x) { Opt::Some(v) => { return v + 1; } Opt::None => { return 0; } } }\n",
+    "write c.ul",
+    );
+    write_or_fail(
+    &d_path,
+    "import \"../c.ul\";\npub fn helper_d(v: i32) -> i32 { let p = Pt<i32> { x: v, y: v }; return helper_c(p); }\n",
+    "write d.ul",
+    );
+    write_or_fail(
+    &b_path,
+    "import \"./c.ul\";\nimport \"./sub/d.ul\";\npub const BASE: i32 = 10;\npub fn helper_b(n: i32) -> i32 { return helper_d(n) + BASE; }\n",
+    "write b.ul",
+    );
+    // Deliberately import c.ul again with redundant `./` and `sub/../c.ul` to test dedup.
+    write_or_fail(
+    &a_path,
+    "import \"./b.ul\";\nimport \"./c.ul\";\nimport \"./sub/../c.ul\";\nfn main() { let z = helper_b(5); print(z); }\n",
+    "write a.ul",
+    );
+
+    let res = ml_load_with_stdlib(&a_path, &empty_stdlib);
+    if res.errors.len() > 0 {
+        print(f"DIAMOND ERR: {res.errors[0].code} {res.errors[0].message}");
+    }
+    assert_eq_i64(res.errors.len(), 0, "diamond graph loads with 0 errors");
+    assert_no_import_decls(&res, "resolved Import decls must be stripped from root_decls");
+
+    // Expected DFS post-order: c, d, b, a (4 unique files, c loaded only once).
+    assert_eq_i64(res.loaded_files.len(), 4, "c must be deduplicated across diamond and relative variants");
+    let exp_c = string_from("__tmp_ul_ml_diamond/c.ul");
+    let exp_d = string_from("__tmp_ul_ml_diamond/sub/d.ul");
+    let exp_b = string_from("__tmp_ul_ml_diamond/b.ul");
+    let exp_a = string_from("__tmp_ul_ml_diamond/a.ul");
+    assert_eq_str(&res.loaded_files[0], &exp_c, "loaded_files[0] == c.ul");
+    assert_eq_str(&res.loaded_files[1], &exp_d, "loaded_files[1] == sub/d.ul");
+    assert_eq_str(&res.loaded_files[2], &exp_b, "loaded_files[2] == b.ul");
+    assert_eq_str(&res.loaded_files[3], &exp_a, "loaded_files[3] == a.ul");
+
+    // Non-import decls: c(3) + d(1) + b(2) + a(1) = 7 decls in topological order.
+    assert_eq_i64(res.parsed.root_decls.len(), 7, "7 merged non-import declarations");
+
+    let dump_pt = ast_dump_decl(&res.parsed.arena, res.parsed.root_decls[0]);
+    let exp_pt = string_from("(struct Pt (x T) (y T))");
+    assert_eq_str(&dump_pt, &exp_pt, "remapped Pt struct dump");
+
+    let dump_opt = ast_dump_decl(&res.parsed.arena, res.parsed.root_decls[1]);
+    let exp_opt = string_from("(enum Opt (Some T) (None))");
+    assert_eq_str(&dump_opt, &exp_opt, "remapped Opt enum dump");
+
+    let dump_hc = ast_dump_decl(&res.parsed.arena, res.parsed.root_decls[2]);
+    let exp_hc = string_from("(fn helper_c (p: Pt<i32>) -> i32 (let msg (fmt \"x=\" (field (ident p) x))) (match (enum_init Opt<i32>::Some (field (ident p) x)) (arm (variant Opt::Some v) ((return (bin + (ident v) (int 1))))) (arm (variant Opt::None) ((return (int 0))))))");
+    assert_eq_str(&dump_hc, &exp_hc, "remapped helper_c dump with fmt/match/enum_init");
+
+    let dump_hd = ast_dump_decl(&res.parsed.arena, res.parsed.root_decls[3]);
+    let exp_hd = string_from("(fn helper_d (v: i32) -> i32 (let p (struct_init Pt<i32> (x (ident v)) (y (ident v)))) (return (call helper_c (ident p))))");
+    assert_eq_str(&dump_hd, &exp_hd, "remapped helper_d dump with struct_init/call");
+
+    let dump_base = ast_dump_decl(&res.parsed.arena, res.parsed.root_decls[4]);
+    let exp_base = string_from("(const BASE : i32 (int 10))");
+    assert_eq_str(&dump_base, &exp_base, "remapped BASE const dump");
+
+    let dump_hb = ast_dump_decl(&res.parsed.arena, res.parsed.root_decls[5]);
+    let exp_hb = string_from("(fn helper_b (n: i32) -> i32 (return (bin + (call helper_d (ident n)) (ident BASE))))");
+    assert_eq_str(&dump_hb, &exp_hb, "remapped helper_b dump");
+
+    let dump_main = ast_dump_decl(&res.parsed.arena, res.parsed.root_decls[6]);
+    let exp_main = string_from("(fn main () -> void (let z (call helper_b (int 5))) (expr (call print (ident z))))");
+    assert_eq_str(&dump_main, &exp_main, "remapped main dump");
+
+    cleanup_file(&a_path);
+    cleanup_file(&b_path);
+    cleanup_file(&c_path);
+    cleanup_file(&d_path);
+    cleanup_dir(&sub);
+    cleanup_dir(&dir);
+}
+
+fn test_ml_cycle_detection() {
+    let dir = string_from("__tmp_ul_ml_cycle");
+    let x_path = string_from("__tmp_ul_ml_cycle/x.ul");
+    let y_path = string_from("__tmp_ul_ml_cycle/y.ul");
+    let empty_stdlib = string_from("__tmp_ul_ml_cycle/no_stdlib");
+
+    make_dir_if_missing(&dir, "create cycle temp dir");
+    write_or_fail(&x_path, "import \"./y.ul\";\npub fn fx() -> i32 { return 1; }\n", "write x.ul");
+    write_or_fail(&y_path, "import \"./x.ul\";\npub fn fy() -> i32 { return 2; }\n", "write y.ul");
+
+    let res = ml_load_with_stdlib(&x_path, &empty_stdlib);
+    assert_true(res.errors.len() >= 1, "cycle must produce an error");
+    let exp_code = string_from("E0012");
+    assert_eq_str(&res.errors[0].code, &exp_code, "cycle error code must be E0012");
+
+    cleanup_file(&x_path);
+    cleanup_file(&y_path);
+    cleanup_dir(&dir);
+}
+
+fn test_ml_missing_import() {
+    let dir = string_from("__tmp_ul_ml_missing");
+    let entry_path = string_from("__tmp_ul_ml_missing/entry.ul");
+    let empty_stdlib = string_from("__tmp_ul_ml_missing/no_stdlib");
+
+    make_dir_if_missing(&dir, "create missing temp dir");
+    write_or_fail(&entry_path, "import \"./does_not_exist.ul\";\nfn main() {}\n", "write entry.ul");
+
+    let res = ml_load_with_stdlib(&entry_path, &empty_stdlib);
+    assert_eq_i64(res.errors.len(), 1, "missing import must produce 1 error");
+    let exp_code = string_from("E0011");
+    assert_eq_str(&res.errors[0].code, &exp_code, "missing import error code must be E0011");
+
+    cleanup_file(&entry_path);
+    cleanup_dir(&dir);
+}
+
+fn test_ml_smoke_selfhost_main() {
+    let entry = string_from("selfhost/main.ul");
+    let stdlib = string_from("stdlib");
+    let res = ml_load_with_stdlib(&entry, &stdlib);
+    if res.errors.len() > 0 {
+        var i: i64 = 0;
+        while i < res.errors.len() && i < 10 {
+            let e = &res.errors[i];
+            print(f"SELFHOST LOAD ERR [{e.code}]: {e.message}");
+            i = i + 1;
+        }
+    }
+    assert_eq_i64(res.errors.len(), 0, "selfhost/main.ul loads with 0 errors");
+    assert_no_import_decls(&res, "selfhost/main.ul merged root_decls must contain no Import decls");
+    assert_true(res.loaded_files.len() >= 10, "selfhost/main.ul loads >= 10 transitive files");
+
+    // Verify selfhost/main.ul is last (DFS post-order).
+    let last_idx = res.loaded_files.len() - 1;
+    let exp_entry = string_from("selfhost/main.ul");
+    assert_eq_str(&res.loaded_files[last_idx], &exp_entry, "selfhost/main.ul must be last in post-order");
+
+    // Verify pool stats and determinism of second load.
+    let a = &res.parsed.arena;
+    let n_files = res.loaded_files.len();
+    let n_root = res.parsed.root_decls.len();
+    let n_decls = a.decls.len();
+    let n_stmts = a.stmts.len();
+    let n_exprs = a.exprs.len();
+    let n_types = a.types.len();
+    let n_pats = a.patterns.len();
+    let n_indices = a.indices.len();
+    let n_params = a.params.len();
+    let n_tparams = a.type_params.len();
+    let n_fields = a.fields.len();
+    let n_finits = a.field_inits.len();
+    let n_variants = a.variants.len();
+    let n_arms = a.match_arms.len();
+    let n_fmt = a.fmt_parts.len();
+    let n_tmethods = a.trait_methods.len();
+    let n_assoc = a.assoc_bindings.len();
+    let n_ext = a.extern_fns.len();
+    let n_sv = a.actor_state_vars.len();
+    let n_strs = a.strings.len();
+    print(f"SELFHOST STATS: files={n_files} root_decls={n_root} decls={n_decls} stmts={n_stmts} exprs={n_exprs} types={n_types} pats={n_pats} indices={n_indices} params={n_params} type_params={n_tparams} fields={n_fields} field_inits={n_finits} variants={n_variants} match_arms={n_arms} fmt_parts={n_fmt} trait_methods={n_tmethods} assoc_bindings={n_assoc} extern_fns={n_ext} actor_state_vars={n_sv} strings={n_strs}");
+
+    // Spot-check auto-inferred stdlib loader as well.
+    let res2 = ml_load_file(&entry);
+    assert_eq_i64(res2.errors.len(), 0, "ml_load_file auto-infers stdlib");
+    assert_eq_i64(res2.loaded_files.len(), n_files, "deterministic file count");
+    assert_eq_i64(res2.parsed.root_decls.len(), n_root, "deterministic root_decls count");
+    var fi: i64 = 0;
+    while fi < n_files {
+        assert_eq_str(&res.loaded_files[fi], &res2.loaded_files[fi], "deterministic file order");
+        fi = fi + 1;
+    }
+}

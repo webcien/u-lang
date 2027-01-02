@@ -1,0 +1,402 @@
+// selfhost/test_lexer.ul — Unit and smoke tests for selfhost/lexer.ul
+
+import "./lexer.ul";
+import std.core;
+import std.fs;
+import std.result;
+
+/// Asserts that `tok` has the expected kind name from `tok_kind_name`.
+fn assert_kind(tok: &Token, expected: str, msg: str) {
+    let got = tok_kind_name(&tok.kind);
+    let exp = string_from(expected);
+    assert_eq_str(&got, &exp, msg);
+}
+
+/// Asserts that `tok` is `TokKind::Ident(expected)`.
+fn assert_ident(tok: &Token, expected: str, msg: str) {
+    let exp = string_from(expected);
+    match &tok.kind {
+        TokKind::Ident(s) => {
+            assert_eq_str(s, &exp, msg);
+        }
+        _ => {
+            assert_true(false, msg);
+        }
+    }
+}
+
+/// Asserts that `tok` is `TokKind::Int(expected)`.
+fn assert_int(tok: &Token, expected: i64, msg: str) {
+    match &tok.kind {
+        TokKind::Int(v) => {
+            assert_eq_i64(*v, expected, msg);
+        }
+        _ => {
+            assert_true(false, msg);
+        }
+    }
+}
+
+/// Asserts that `tok` is `TokKind::Float(expected)` within `tol`.
+fn assert_float(tok: &Token, expected: f64, tol: f64, msg: str) {
+    match &tok.kind {
+        TokKind::Float(v) => {
+            assert_approx_f64(*v, expected, tol, msg);
+        }
+        _ => {
+            assert_true(false, msg);
+        }
+    }
+}
+
+/// Asserts that `tok` is `TokKind::Char(expected)`.
+fn assert_char(tok: &Token, expected: char, msg: str) {
+    match &tok.kind {
+        TokKind::Char(c) => {
+            assert_eq_i64(((*c) as u32) as i64, (expected as u32) as i64, msg);
+        }
+        _ => {
+            assert_true(false, msg);
+        }
+    }
+}
+
+/// Asserts that `tok` is `TokKind::Str(expected)`.
+fn assert_str(tok: &Token, expected: &String, msg: str) {
+    match &tok.kind {
+        TokKind::Str(s) => {
+            assert_eq_str(s, expected, msg);
+        }
+        _ => {
+            assert_true(false, msg);
+        }
+    }
+}
+
+/// Asserts that `tok` is `TokKind::FStr(expected)`.
+fn assert_fstr(tok: &Token, expected: &String, msg: str) {
+    match &tok.kind {
+        TokKind::FStr(s) => {
+            assert_eq_str(s, expected, msg);
+        }
+        _ => {
+            assert_true(false, msg);
+        }
+    }
+}
+
+/// Asserts that lexing `src` produces a single error with `expected_code`.
+fn assert_single_err(raw: str, expected_code: str, msg: str) {
+    let src = string_from(raw);
+    let res = lex_all(&src);
+    assert_eq_i64(res.errors.len(), 1, msg);
+    let exp_code = string_from(expected_code);
+    assert_eq_str(&res.errors[0].code, &exp_code, msg);
+}
+
+fn test_lexer_keywords_and_identifiers() {
+    let src = string_from("fn let var mut if else while loop for in return break continue true false null nil type struct enum match trait impl actor spawn async await extern unsafe ui import pub const as self foo f f_1 _bar");
+    let res = lex_all(&src);
+    assert_eq_i64(res.errors.len(), 0, "no lex errors on keywords");
+    assert_eq_i64(res.tokens.len(), 40, "35 keywords (incl nil) + 4 idents + Eof");
+
+    assert_kind(&res.tokens[0], "Fn", "kw fn");
+    assert_kind(&res.tokens[1], "Let", "kw let");
+    assert_kind(&res.tokens[2], "Var", "kw var");
+    assert_kind(&res.tokens[3], "Mut", "kw mut");
+    assert_kind(&res.tokens[4], "If", "kw if");
+    assert_kind(&res.tokens[5], "Else", "kw else");
+    assert_kind(&res.tokens[6], "While", "kw while");
+    assert_kind(&res.tokens[7], "Loop", "kw loop");
+    assert_kind(&res.tokens[8], "For", "kw for");
+    assert_kind(&res.tokens[9], "In", "kw in");
+    assert_kind(&res.tokens[10], "Return", "kw return");
+    assert_kind(&res.tokens[11], "Break", "kw break");
+    assert_kind(&res.tokens[12], "Continue", "kw continue");
+    assert_kind(&res.tokens[13], "True", "kw true");
+    assert_kind(&res.tokens[14], "False", "kw false");
+    assert_kind(&res.tokens[15], "Null", "kw null");
+    assert_kind(&res.tokens[16], "Null", "kw nil maps to Null");
+    assert_kind(&res.tokens[17], "Type", "kw type");
+    assert_kind(&res.tokens[18], "Struct", "kw struct");
+    assert_kind(&res.tokens[19], "Enum", "kw enum");
+    assert_kind(&res.tokens[20], "Match", "kw match");
+    assert_kind(&res.tokens[21], "Trait", "kw trait");
+    assert_kind(&res.tokens[22], "Impl", "kw impl");
+    assert_kind(&res.tokens[23], "Actor", "kw actor");
+    assert_kind(&res.tokens[24], "Spawn", "kw spawn");
+    assert_kind(&res.tokens[25], "Async", "kw async");
+    assert_kind(&res.tokens[26], "Await", "kw await");
+    assert_kind(&res.tokens[27], "Extern", "kw extern");
+    assert_kind(&res.tokens[28], "Unsafe", "kw unsafe");
+    assert_kind(&res.tokens[29], "Ui", "kw ui");
+    assert_kind(&res.tokens[30], "Import", "kw import");
+    assert_kind(&res.tokens[31], "Pub", "kw pub");
+    assert_kind(&res.tokens[32], "Const", "kw const");
+    assert_kind(&res.tokens[33], "As", "kw as");
+    assert_kind(&res.tokens[34], "SelfValue", "kw self");
+
+    assert_ident(&res.tokens[35], "foo", "ident foo");
+    assert_ident(&res.tokens[36], "f", "standalone f is ident");
+    assert_ident(&res.tokens[37], "f_1", "ident f_1");
+    assert_ident(&res.tokens[38], "_bar", "ident _bar");
+    assert_kind(&res.tokens[39], "Eof", "eof terminator");
+}
+
+fn test_lexer_numbers_and_scientific() {
+    let src = string_from("0 42 1_000_000 0xFF 0X1_a 0b1010_0101 0B11 9223372036854775807 3.14 1_000.25_5 1.0e-15 2.5e3 1E+6 1e5 t.0.1 0..10");
+    let res = lex_all(&src);
+    assert_eq_i64(res.errors.len(), 0, "no lex errors on numbers");
+
+    assert_int(&res.tokens[0], 0, "int 0");
+    assert_int(&res.tokens[1], 42, "int 42");
+    assert_int(&res.tokens[2], 1000000, "int with underscores");
+    assert_int(&res.tokens[3], 255, "hex 0xFF");
+    assert_int(&res.tokens[4], 26, "hex 0X1_a");
+    assert_int(&res.tokens[5], 165, "bin 0b1010_0101");
+    assert_int(&res.tokens[6], 3, "bin 0B11");
+    assert_int(&res.tokens[7], 9223372036854775807, "i64 max");
+    assert_float(&res.tokens[8], 3.14, 1.0e-12, "float 3.14");
+    assert_float(&res.tokens[9], 1000.255, 1.0e-12, "float with underscores");
+    assert_float(&res.tokens[10], 1.0e-15, 1.0e-25, "sci 1.0e-15");
+    assert_float(&res.tokens[11], 2.5e3, 1.0e-9, "sci 2.5e3");
+    assert_float(&res.tokens[12], 1.0e6, 1.0e-6, "sci 1E+6");
+    assert_float(&res.tokens[13], 1.0e5, 1.0e-6, "sci 1e5");
+
+    assert_ident(&res.tokens[14], "t", "tuple ident");
+    assert_kind(&res.tokens[15], "Dot", "tuple first dot");
+    assert_int(&res.tokens[16], 0, "tuple index 0");
+    assert_kind(&res.tokens[17], "Dot", "tuple second dot");
+    assert_int(&res.tokens[18], 1, "tuple index 1");
+
+    assert_int(&res.tokens[19], 0, "range start");
+    assert_kind(&res.tokens[20], "DotDot", "range ..");
+    assert_int(&res.tokens[21], 10, "range end");
+    assert_kind(&res.tokens[22], "Eof", "eof");
+}
+
+fn test_lexer_strings_chars_and_fstrings() {
+    let src = string_from("\"hello\" \"a\\nb\\rc\\td\\\"e\\\\f\" \"\\0\" f\"hello {x} {t.0}\" f\"{{esc}} \\\"q\\\"\" 'a' '\\n' '\\r' '\\t' '\\\\' '\\'' '\\0' '\\u{2764}' '\"'");
+    let res = lex_all(&src);
+    assert_eq_i64(res.errors.len(), 0, "no lex errors on strings/chars/fstrings");
+
+    let exp_hello = string_from("hello");
+    assert_str(&res.tokens[0], &exp_hello, "plain string");
+
+    let exp_esc = string_from("a\nb\rc\td\"e\\f");
+    assert_str(&res.tokens[1], &exp_esc, "escaped string");
+
+    // Verify "\0" decodes to a genuine 1-byte NUL string
+    match &res.tokens[2].kind {
+        TokKind::Str(s) => {
+            assert_eq_i64(string_len(s), 1, "nul escape string len is 1");
+            assert_eq_i32(str_byte_at(s, 0), 0, "nul escape byte is 0");
+        }
+        _ => {
+            assert_true(false, "expected Str for nul escape");
+        }
+    }
+
+    let exp_f1 = string_from("hello {x} {t.0}");
+    assert_fstr(&res.tokens[3], &exp_f1, "f-string interpolation preserved");
+
+    let exp_f2 = string_from("{{esc}} \"q\"");
+    assert_fstr(&res.tokens[4], &exp_f2, "f-string escaped braces and quotes");
+
+    assert_char(&res.tokens[5], 'a', "char a");
+    assert_char(&res.tokens[6], '\n', "char newline");
+    assert_char(&res.tokens[7], '\r', "char cr");
+    assert_char(&res.tokens[8], '\t', "char tab");
+    assert_char(&res.tokens[9], '\\', "char backslash");
+    assert_char(&res.tokens[10], '\'', "char single quote");
+    assert_char(&res.tokens[11], '\0', "char nul");
+    assert_char(&res.tokens[12], '\u{2764}', "char unicode heart");
+    assert_char(&res.tokens[13], '"', "char double quote");
+    assert_kind(&res.tokens[14], "Eof", "eof");
+}
+
+fn test_lexer_operators_delimiters_and_attrs() {
+    let src = string_from("+ += - -= * *= / /= % %= = == ! != < <= > >= & && | || ^ ~ << >> -> => :: ( ) { } [ ] , : ; . .. ... ? # $ ..= #[cfg(feature = \"extra\")]");
+    let res = lex_all(&src);
+    assert_eq_i64(res.errors.len(), 0, "no lex errors on operators/delims");
+
+    assert_kind(&res.tokens[0], "Plus", "+");
+    assert_kind(&res.tokens[1], "PlusEq", "+=");
+    assert_kind(&res.tokens[2], "Minus", "-");
+    assert_kind(&res.tokens[3], "MinusEq", "-=");
+    assert_kind(&res.tokens[4], "Star", "*");
+    assert_kind(&res.tokens[5], "StarEq", "*=");
+    assert_kind(&res.tokens[6], "Slash", "/");
+    assert_kind(&res.tokens[7], "SlashEq", "/=");
+    assert_kind(&res.tokens[8], "Percent", "%");
+    assert_kind(&res.tokens[9], "PercentEq", "%=");
+    assert_kind(&res.tokens[10], "Eq", "=");
+    assert_kind(&res.tokens[11], "EqEq", "==");
+    assert_kind(&res.tokens[12], "Bang", "!");
+    assert_kind(&res.tokens[13], "BangEq", "!=");
+    assert_kind(&res.tokens[14], "Lt", "<");
+    assert_kind(&res.tokens[15], "LtEq", "<=");
+    assert_kind(&res.tokens[16], "Gt", ">");
+    assert_kind(&res.tokens[17], "GtEq", ">=");
+    assert_kind(&res.tokens[18], "Amp", "&");
+    assert_kind(&res.tokens[19], "AmpAmp", "&&");
+    assert_kind(&res.tokens[20], "Pipe", "|");
+    assert_kind(&res.tokens[21], "PipePipe", "||");
+    assert_kind(&res.tokens[22], "Caret", "^");
+    assert_kind(&res.tokens[23], "Tilde", "~");
+    assert_kind(&res.tokens[24], "Shl", "<<");
+    assert_kind(&res.tokens[25], "Shr", ">>");
+    assert_kind(&res.tokens[26], "Arrow", "->");
+    assert_kind(&res.tokens[27], "FatArrow", "=>");
+    assert_kind(&res.tokens[28], "ColonColon", "::");
+    assert_kind(&res.tokens[29], "LParen", "(");
+    assert_kind(&res.tokens[30], "RParen", ")");
+    assert_kind(&res.tokens[31], "LBrace", "{");
+    assert_kind(&res.tokens[32], "RBrace", "}");
+    assert_kind(&res.tokens[33], "LBracket", "[");
+    assert_kind(&res.tokens[34], "RBracket", "]");
+    assert_kind(&res.tokens[35], "Comma", ",");
+    assert_kind(&res.tokens[36], "Colon", ":");
+    assert_kind(&res.tokens[37], "Semicolon", ";");
+    assert_kind(&res.tokens[38], "Dot", ".");
+    assert_kind(&res.tokens[39], "DotDot", "..");
+    assert_kind(&res.tokens[40], "Ellipsis", "...");
+    assert_kind(&res.tokens[41], "Question", "?");
+    assert_kind(&res.tokens[42], "Hash", "#");
+    assert_kind(&res.tokens[43], "Dollar", "$");
+
+    // Stage 0 lexes `..=` as `DotDot` + `Eq`
+    assert_kind(&res.tokens[44], "DotDot", "..= first token");
+    assert_kind(&res.tokens[45], "Eq", "..= second token");
+
+    // Attribute `#[cfg(feature = "extra")]`
+    assert_kind(&res.tokens[46], "Hash", "attr #");
+    assert_kind(&res.tokens[47], "LBracket", "attr [");
+    assert_ident(&res.tokens[48], "cfg", "attr cfg");
+    assert_kind(&res.tokens[49], "LParen", "attr (");
+    assert_ident(&res.tokens[50], "feature", "attr feature");
+    assert_kind(&res.tokens[51], "Eq", "attr =");
+    let exp_extra = string_from("extra");
+    assert_str(&res.tokens[52], &exp_extra, "attr string");
+    assert_kind(&res.tokens[53], "RParen", "attr )");
+    assert_kind(&res.tokens[54], "RBracket", "attr ]");
+    assert_kind(&res.tokens[55], "Eof", "eof");
+}
+
+fn test_lexer_comments_utf8_and_spans() {
+    let src = string_from("// line comment áéíóú 🚀\r\n/// doc comment\r\n/* outer /* nested */ end */ let x = 7;\n");
+    let res = lex_all(&src);
+    assert_eq_i64(res.errors.len(), 0, "no lex errors on comments");
+    assert_eq_i64(res.tokens.len(), 6, "let x = 7 ; Eof");
+
+    let tok_let = &res.tokens[0];
+    assert_kind(tok_let, "Let", "first token is let");
+    assert_eq_i64(tok_let.span.line, 3, "let line is 3");
+    assert_eq_i64(tok_let.span.col, 30, "let col is 30");
+
+    let tok_x = &res.tokens[1];
+    assert_ident(tok_x, "x", "second token is x");
+    assert_eq_i64(tok_x.span.line, 3, "x line is 3");
+    assert_eq_i64(tok_x.span.col, 34, "x col is 34");
+    assert_eq_i64(tok_x.span.end - tok_x.span.start, 1, "x span length is 1");
+
+    // Verify Unicode scalar column tracking (2-byte 'é' counts as 1 column)
+    let u_src = string_from("/*é*/a");
+    let u_res = lex_all(&u_src);
+    assert_eq_i64(u_res.errors.len(), 0, "no errors on utf8 block comment");
+    assert_eq_i64(u_res.tokens[0].span.start, 6, "byte offset after 2-byte é is 6");
+    assert_eq_i64(u_res.tokens[0].span.col, 6, "scalar col after 1-char é is 6");
+
+    // Deterministic dump check
+    let d_src = string_from("fn a() {}");
+    let d_res = lex_all(&d_src);
+    let dump = lex_dump(&d_res);
+    let expected = string_from("1:1:0..2 Fn\n1:4:3..4 Ident a\n1:5:4..5 LParen\n1:6:5..6 RParen\n1:8:7..8 LBrace\n1:9:8..9 RBrace\n1:10:9..9 Eof\n");
+    assert_eq_str(&dump, &expected, "deterministic lex_dump output");
+}
+
+fn test_lexer_errors_deterministic() {
+    assert_single_err("@", "E0001", "unexpected char @");
+    assert_single_err("1e", "E0001", "empty float exponent");
+    assert_single_err("1.5e-", "E0001", "empty signed float exponent");
+    assert_single_err("/* open /* inner */", "E0002", "unterminated nested block comment");
+    assert_single_err("\"unterminated", "E0003", "unterminated string at eof");
+    assert_single_err("\"line\nbreak", "E0003", "newline in string");
+    assert_single_err("\"\\q\"", "E0004", "invalid string escape");
+    assert_single_err("0x", "E0005", "empty hex literal");
+    assert_single_err("0b", "E0005", "empty binary literal");
+    assert_single_err("99999999999999999999999", "E0005", "decimal overflow");
+    assert_single_err("''", "E0101", "empty char literal");
+    assert_single_err("'ab'", "E0101", "multi-char literal");
+    assert_single_err("'\\u{D800}'", "E0101", "surrogate scalar in char");
+    assert_single_err("'\\u{110000}'", "E0101", "out of range unicode scalar");
+    assert_single_err("'\\u{}'", "E0101", "empty unicode escape");
+
+    // Verify recovery continues past an invalid char
+    let rec_src = string_from("let @ x = 1;");
+    let rec = lex_all(&rec_src);
+    assert_eq_i64(rec.errors.len(), 1, "one error recorded during recovery");
+    assert_eq_i64(rec.tokens.len(), 6, "let x = 1 ; Eof emitted after @");
+    assert_kind(&rec.tokens[5], "Eof", "recovery ends with Eof");
+}
+
+fn smoke_lex_file(path: &String) {
+    match read_to_string(path) {
+        Result::Ok(src) => {
+            let res = lex_all(&src);
+            if res.errors.len() != 0 {
+                let d = lex_dump(&res);
+                print(path);
+                print(&d);
+            }
+            assert_eq_i64(res.errors.len(), 0, "repo file lexed with 0 errors");
+            assert_true(res.tokens.len() > 1, "repo file has non-empty token stream");
+            let last_idx = res.tokens.len() - 1;
+            assert_kind(&res.tokens[last_idx], "Eof", "repo file ends with Eof");
+        }
+        Result::Err(e) => {
+            print(&e);
+            assert_true(false, "failed to read repo file");
+        }
+    }
+}
+
+fn smoke_lex_dir(dir_path: &String) -> i64 {
+    let suffix = string_from(".ul");
+    var count: i64 = 0;
+    match read_dir(dir_path) {
+        Result::Ok(entries) => {
+            for name in &entries {
+                if str_ends_with(name, &suffix) {
+                    let full = path_join(dir_path, name);
+                    if is_file(&full) {
+                        smoke_lex_file(&full);
+                        count = count + 1;
+                    }
+                }
+            }
+        }
+        Result::Err(e) => {
+            print(&e);
+            assert_true(false, "failed to read directory");
+        }
+    }
+    return count;
+}
+
+fn test_lexer_smoke_repo_files() {
+    let p_opt = string_from("stdlib/option.ul");
+    let p_arena = string_from("examples/arena_demo.ul");
+    let p_self = string_from("selfhost/lexer.ul");
+    smoke_lex_file(&p_opt);
+    smoke_lex_file(&p_arena);
+    smoke_lex_file(&p_self);
+
+    let stdlib_dir = string_from("stdlib");
+    let stdlib_count = smoke_lex_dir(&stdlib_dir);
+    assert_true(stdlib_count >= 20, "lexed all stdlib/*.ul files");
+
+    let examples_dir = string_from("examples");
+    let examples_count = smoke_lex_dir(&examples_dir);
+    assert_true(examples_count >= 1, "lexed examples/*.ul files");
+}

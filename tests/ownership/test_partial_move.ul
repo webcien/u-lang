@@ -1,0 +1,29 @@
+type Pair {
+    first: String,
+    second: String,
+}
+
+fn consume(s: String) {
+    print(s);
+}
+
+fn test_partial_move() {
+    let p = Pair {
+        first: string_from("alpha"),
+        second: string_from("beta"),
+    };
+    let a = p.first;
+    consume(a);
+    // p.second is still valid after moving only p.first.
+    print(&p.second);
+
+    let t = (string_from("left"), string_from("right"));
+    let left = t.0;
+    consume(left);
+    // t.1 is still valid after moving only t.0.
+    print(&t.1);
+}
+
+fn main() {
+    test_partial_move();
+}

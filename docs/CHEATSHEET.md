@@ -122,7 +122,7 @@ fn call_c() {
   ```
 - **GUI reactive builtins:** `ui_get_state(slot: i32) -> String`, `ui_set_state(slot: i32, val: str | String | &String)`, `ui_get_textfield(slot: i32) -> String`, `ui_set_textfield(slot: i32, val: str | String | &String)`, `ui_set_textfield_readonly(slot: i32, ro: bool)`, `ui_on_change(cb: fn() -> void)` (top-level zero-arg void fn).
 
-## Standard Library (`import std.<name>;` — 19 modules)
+## Standard Library (`import std.<name>;` — 22 modules)
 
 - `std.core`: Test/runtime assertions (`assert_true`, `assert_eq_i32`, `assert_eq_i64`, `assert_eq_bool`, `assert_eq_str`, `assert_approx_f64`).
 - `std.math`: Integer math (`abs_i32`, `gcd`, `lcm`, `pow_i64`, `clamp_i64`, `is_even`/`is_odd`) and zero-libc `f64` math (`sqrt_f64`, `sin_f64`, `cos_f64`, `tan_f64`, `exp_f64`, `ln_f64`, `pow_f64`).

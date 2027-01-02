@@ -1,0 +1,38 @@
+// mandelbrot.ul — Mandelbrot escape count (800 x 800, max_iter = 200)
+// Checksum: sum of iteration counts across all pixels
+
+fn main() {
+    let size: i32 = 800;
+    let max_iter: i32 = 200;
+    let inv_h: f64 = 2.4 / 800.0;
+    let inv_w: f64 = 3.0 / 800.0;
+    var checksum: i64 = 0;
+
+    var py: i32 = 0;
+    while py < size {
+        let ci: f64 = (py as f64) * inv_h - 1.2;
+        var px: i32 = 0;
+        while px < size {
+            let cr: f64 = (px as f64) * inv_w - 2.0;
+            var zr: f64 = 0.0;
+            var zi: f64 = 0.0;
+            var iter: i32 = 0;
+            while iter < max_iter {
+                let zr2: f64 = zr * zr;
+                let zi2: f64 = zi * zi;
+                if zr2 + zi2 > 4.0 {
+                    break;
+                }
+                let tmp: f64 = 2.0 * zr * zi;
+                zi = tmp + ci;
+                zr = zr2 - zi2 + cr;
+                iter = iter + 1;
+            }
+            checksum = checksum + (iter as i64);
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+
+    print(checksum);
+}

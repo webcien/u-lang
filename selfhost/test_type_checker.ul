@@ -1,0 +1,234 @@
+// selfhost/test_type_checker.ul — Unit, diagnostic, determinism, and smoke tests for selfhost/type_checker.ul
+
+import "./type_checker.ul";
+import std.core;
+import std.fs;
+import std.result;
+
+/// Asserts that `src` type-checks cleanly with zero errors.
+fn assert_tc_ok(raw: str, msg: str) {
+    let src = string_from(raw);
+    let res = tc_check_source(&src);
+    if res.errors.len() > 0 {
+        let dump = tc_dump_errors(&res);
+        print(f"UNEXPECTED TC ERRORS ({msg}):\n{dump}");
+    }
+    assert_eq_i64(res.errors.len(), 0, msg);
+}
+
+/// Asserts that `src` reports at least one error containing `expected_code`.
+fn assert_tc_error(raw: str, expected_code: str, msg: str) {
+    let src = string_from(raw);
+    let res = tc_check_source(&src);
+    let exp = string_from(expected_code);
+    var found = false;
+    var i: i64 = 0;
+    while i < res.errors.len() {
+        if string_eq(&res.errors[i].code, &exp) {
+            found = true;
+            break;
+        }
+        i = i + 1;
+    }
+    if !found {
+        let dump = tc_dump_errors(&res);
+        print(f"EXPECTED {expected_code} ({msg}), GOT:\n{dump}");
+    }
+    assert_true(found, msg);
+}
+
+/// Asserts that a repository `.ul` file parses and type-checks with zero errors.
+fn assert_file_tc_ok(path: str, msg: str) {
+    let p = string_from(path);
+    let content_res = read_to_string(&p);
+    match content_res {
+        Result::Ok(src) => {
+            let res = tc_check_source(&src);
+            if res.errors.len() > 0 {
+                let dump = tc_dump_errors(&res);
+                print(f"FILE TC FAIL {path}:\n{dump}");
+            }
+            assert_eq_i64(res.errors.len(), 0, msg);
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL {path}: {err}");
+            assert_true(false, msg);
+        }
+    }
+}
+
+fn test_tc_valid_arithmetic_and_functions() {
+    assert_tc_ok(
+    "fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() { let x = add(10, 20); let y: i64 = 100; let z = 1.5 + 2.5; let ok = x < 50 && z > 1.0; print(x); print(y); print(ok); }",
+    "arithmetic, functions, bool ops, and print check cleanly",
+    );
+    assert_file_tc_ok("examples/arithmetic.ul", "examples/arithmetic.ul type-checks with 0 errors");
+}
+
+fn test_tc_valid_structs_enums_impl_and_match() {
+    let src = "pub type Point { x: i32, y: i32 }\nimpl Point {\n    pub fn sum(&self) -> i32 { return self.x + self.y; }\n    pub fn reset(&mut self) { self.x = 0; self.y = 0; }\n}\nenum Shape { Circle(f64), Dot }\nfn area(s: Shape) -> f64 {\n    match s {\n        Shape::Circle(r) => { return 3.14 * r * r; }\n        Shape::Dot => { return 0.0; }\n        _ => { return 0.0; }\n    }\n}\nfn main() {\n    var p = Point { x: 3, y: 4 };\n    let s = p.sum();\n    p.reset();\n    let a = area(Shape::Circle(2.0));\n    let d = area(Shape::Dot);\n    let b = if s > 0 { 1 } else { 2 };\n    let m = match b { 1 => 10, _ => 20 };\n    print(a + d + (m as f64));\n}\n";
+    assert_tc_ok(src, "structs, impl, enums, match stmt/expr, if expr, cast check cleanly");
+}
+
+fn test_tc_valid_loops_strings_and_vec() {
+    let src = "fn main() {\n    var total = 0;\n    for i in 0..5 { total = total + i; }\n    var items = vec_new<i32>();\n    items.push(1);\n    items.push(2);\n    let n = items.len();\n    for x in &items {\n        if *x > 0 { total = total + *x; }\n    }\n    var j = 0;\n    while j < 3 {\n        j = j + 1;\n        if j == 2 { continue; }\n    }\n    loop { break; }\n    let s = string_from(\"hello\");\n    let l = string_len(&s);\n    let same = string_eq(&s, &s);\n    let sub = str_slice(&s, 0, 2);\n    let ch = str_byte_at(&s, 0);\n    let ns = int_to_string(l);\n    let fs = float_to_string(1.5);\n    let a = abs(-7);\n    var map = hashmap_new<String, i64>();\n    map.insert(sub, l);\n    let _ = map.len();\n    print(n);\n    print(same);\n    print(ch);\n    print(ns);\n    print(fs);\n    print(a);\n}\n";
+    assert_tc_ok(src, "loops, Vec, HashMap, String builtins check cleanly");
+}
+
+fn test_tc_invalid_type_mismatches() {
+    assert_tc_error(
+    "fn main() { let x: i32 = \"hello\"; }",
+    "E0301",
+    "let initializer mismatch reports E0301",
+    );
+    assert_tc_error(
+    "fn f() -> i32 { return \"nope\"; }",
+    "E0306",
+    "return type mismatch reports E0306",
+    );
+    assert_tc_error(
+    "fn main() { let x = 1 + true; }",
+    "E0301",
+    "arithmetic with bool reports E0301",
+    );
+    assert_tc_error(
+    "fn main() { let r = if 123 { 1 } else { 2 }; }",
+    "E0304",
+    "non-bool if expression condition reports E0304",
+    );
+    assert_tc_error(
+    "fn main() { if 42 { print(1); } }",
+    "E0304",
+    "non-bool if statement condition reports E0304",
+    );
+    assert_tc_error(
+    "fn main() { while \"yes\" { break; } }",
+    "E0304",
+    "non-bool while condition reports E0304",
+    );
+    assert_tc_error(
+    "fn f() -> i32 { let x = 1; }",
+    "E0302",
+    "non-void function missing return reports E0302",
+    );
+}
+
+fn test_tc_invalid_calls_mutability_and_names() {
+    assert_tc_error(
+    "fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() { let x = add(1); }",
+    "E0315",
+    "wrong arg count reports E0315",
+    );
+    assert_tc_error(
+    "fn add(a: i32, b: i32) -> i32 { return a + b; } fn main() { let x = add(1, true); }",
+    "E0301",
+    "wrong arg type reports E0301",
+    );
+    assert_tc_error(
+    "fn main() { let x = 1; x = 2; }",
+    "E0308",
+    "assign to immutable let reports E0308",
+    );
+    assert_tc_error(
+    "fn bump(x: &i32) { *x = 5; }",
+    "E0308",
+    "assign through &T reports E0308",
+    );
+    assert_tc_error(
+    "fn main() { let y = missing_var + 1; }",
+    "E0309",
+    "undefined variable reports E0309",
+    );
+    assert_tc_error(
+    "fn main() { no_such_fn(1); }",
+    "E0316",
+    "undefined function reports E0316",
+    );
+    assert_tc_error(
+    "fn f(x: BogusType) {}",
+    "E0215",
+    "undefined type reports E0215",
+    );
+    assert_tc_error(
+    "fn main() { let s = string_from(\"hi\"); let n = s.len(); }",
+    "E0317",
+    "String.len() reports E0317",
+    );
+    assert_tc_error(
+    "fn main() { break; }",
+    "E0307",
+    "break outside loop reports E0307",
+    );
+    assert_tc_error(
+    "type P { x: i32, y: i32 } fn main() { let p = P { x: 1 }; }",
+    "E0313",
+    "missing struct field reports E0313",
+    );
+    assert_tc_error(
+    "type P { x: i32 } fn main() { let p = P { x: 1, z: 2 }; }",
+    "E0312",
+    "unknown struct field reports E0312",
+    );
+}
+
+fn test_tc_expr_types_and_determinism() {
+    let src = string_from("type Pair { a: i32, b: bool }\nfn make() -> Pair { return Pair { a: 42, b: true }; }\nfn main() {\n    let p = make();\n    let t = (1, \"hi\");\n    let first = t.0;\n    let second = t.1;\n    let flag = p.b && (first == 1);\n    print(second);\n    print(flag);\n}\n");
+    let parsed = parse_source(&src);
+    assert_eq_i64(parsed.errors.len(), 0, "parse ok");
+    let r1 = tc_check_parsed(&parsed);
+    let r2 = tc_check_parsed(&parsed);
+    assert_eq_i64(r1.errors.len(), 0, "first check has 0 errors");
+    assert_eq_i64(r2.errors.len(), 0, "second check has 0 errors");
+    assert_eq_i64(r1.struct_count as i64, 1, "struct_count == 1");
+    assert_eq_i64(r1.fn_count as i64, 2, "fn_count == 2");
+    assert_eq_i64(r1.enum_count as i64, 0, "enum_count == 0");
+    assert_eq_i64(r1.expr_types.len(), parsed.arena.exprs.len(), "expr_types indexed 1:1 with arena.exprs");
+    assert_eq_i64(r1.expr_types.len(), r2.expr_types.len(), "deterministic expr_types length");
+
+    var i: i64 = 0;
+    while i < r1.expr_types.len() {
+        let n1 = ty_name(&r1.expr_types[i]);
+        let n2 = ty_name(&r2.expr_types[i]);
+        assert_eq_str(&n1, &n2, "deterministic expr_types entry");
+        i = i + 1;
+    }
+
+    // Verify specific resolved expression types by checking `ast_dump_expr` match.
+    var saw_pair = false;
+    var saw_tuple = false;
+    var saw_i32 = false;
+    var saw_str = false;
+    var saw_bool = false;
+    let t_pair = string_from("Pair");
+    let t_tuple = string_from("(i32, str)");
+    let t_i32 = string_from("i32");
+    let t_str = string_from("str");
+    let t_bool = string_from("bool");
+    i = 0;
+    while i < r1.expr_types.len() {
+        let tn = ty_name(&r1.expr_types[i]);
+        if string_eq(&tn, &t_pair) { saw_pair = true; }
+        if string_eq(&tn, &t_tuple) { saw_tuple = true; }
+        if string_eq(&tn, &t_i32) { saw_i32 = true; }
+        if string_eq(&tn, &t_str) { saw_str = true; }
+        if string_eq(&tn, &t_bool) { saw_bool = true; }
+        i = i + 1;
+    }
+    assert_true(saw_pair, "expr_types records Pair");
+    assert_true(saw_tuple, "expr_types records (i32, str)");
+    assert_true(saw_i32, "expr_types records i32");
+    assert_true(saw_str, "expr_types records str");
+    assert_true(saw_bool, "expr_types records bool");
+
+    // Verify deterministic error dump formatting.
+    let bad = string_from("fn main() { let x = 1; x = 2; let y: i32 = \"a\"; }");
+    let b1 = tc_check_source(&bad);
+    let b2 = tc_check_source(&bad);
+    let d1 = tc_dump_errors(&b1);
+    let d2 = tc_dump_errors(&b2);
+    assert_eq_str(&d1, &d2, "tc_dump_errors is deterministic");
+    let m1 = string_from("ERR E0308");
+    let m2 = string_from("ERR E0301");
+    assert_true(str_contains(&d1, &m1), "error dump contains E0308");
+    assert_true(str_contains(&d1, &m2), "error dump contains E0301");
+}

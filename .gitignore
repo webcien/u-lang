@@ -50,3 +50,6 @@ Thumbs.db
 *.apk
 *.idsig
 apps/*/build/
+
+# HarmonyOS / Hvigor build cache
+.hvigor/

@@ -1,0 +1,153 @@
+// Standalone stdlib tests for std.math and std.str
+
+import std.core;
+import std.math;
+import std.result;
+import std.str;
+
+fn test_math_integer_ops() {
+    assert_eq_i32(abs_i32(-7), 7, "abs_i32 neg");
+    assert_eq_i32(abs_i32(5), 5, "abs_i32 pos");
+    assert_eq_i32(min_i32(3, 9), 3, "min_i32");
+    assert_eq_i32(max_i32(3, 9), 9, "max_i32");
+    assert_eq_i32(clamp_i32(-2, 0, 10), 0, "clamp_i32 low");
+    assert_eq_i32(clamp_i32(15, 0, 10), 10, "clamp_i32 high");
+    assert_eq_i32(clamp_i32(4, 0, 10), 4, "clamp_i32 mid");
+    assert_eq_i32(pow_i32(2, 10), 1024, "pow_i32");
+    assert_eq_i32(pow_i32(5, 0), 1, "pow_i32 zero exp");
+    assert_eq_i32(gcd_i32(-24, 18), 6, "gcd_i32");
+    assert_true(is_even(4), "is_even 4");
+    assert_true(is_odd(5), "is_odd 5");
+
+    assert_eq_i64(abs_i64(-1234567890123), 1234567890123, "abs_i64");
+    assert_eq_i64(gcd(48, 18), 6, "gcd i64");
+    assert_eq_i64(lcm(12, 18), 36, "lcm i64");
+    assert_eq_i64(lcm(0, 5), 0, "lcm with 0");
+    assert_eq_i64(pow_i64(3, 5), 243, "pow_i64");
+    assert_true(is_even_i64(100), "is_even_i64");
+    assert_true(is_odd_i64(101), "is_odd_i64");
+    assert_eq_i64(clamp_i64(50, 10, 20), 20, "clamp_i64");
+}
+
+fn test_math_f64_ops() {
+    let pi = pi_f64();
+    assert_approx_f64(pi, 3.141592653589793, 0.0000000001, "pi_f64");
+    assert_approx_f64(e_f64(), 2.718281828459045, 0.0000000001, "e_f64");
+    assert_approx_f64(abs_f64(-2.5), 2.5, 0.000000001, "abs_f64");
+    assert_approx_f64(min_f64(1.5, 2.5), 1.5, 0.000000001, "min_f64");
+    assert_approx_f64(max_f64(1.5, 2.5), 2.5, 0.000000001, "max_f64");
+    assert_approx_f64(clamp_f64(3.0, 0.0, 2.0), 2.0, 0.000000001, "clamp_f64");
+    assert_approx_f64(floor_f64(-1.2), -2.0, 0.000000001, "floor_f64 neg");
+    assert_approx_f64(ceil_f64(1.2), 2.0, 0.000000001, "ceil_f64 pos");
+    assert_approx_f64(round_f64(2.5), 3.0, 0.000000001, "round_f64 half");
+    assert_approx_f64(rad_to_deg(deg_to_rad(180.0)), 180.0, 0.0000001, "deg/rad round-trip");
+    assert_approx_f64(sqrt_f64(2.0), 1.4142135623730951, 0.0000000001, "sqrt_f64(2)");
+    assert_approx_f64(sqrt_f64(-1.0), 0.0, 0.000000001, "sqrt_f64 neg");
+    assert_approx_f64(sin_f64(pi * 0.5), 1.0, 0.0000001, "sin_f64(pi/2)");
+    assert_approx_f64(cos_f64(0.0), 1.0, 0.0000001, "cos_f64(0)");
+    assert_approx_f64(tan_f64(0.0), 0.0, 0.0000001, "tan_f64(0)");
+    assert_approx_f64(exp_f64(1.0), e_f64(), 0.0000001, "exp_f64(1)");
+    assert_approx_f64(ln_f64(e_f64()), 1.0, 0.0000001, "ln_f64(e)");
+    assert_approx_f64(pow_f64(2.0, -3.0), 0.125, 0.000000001, "pow_f64 neg int");
+    assert_approx_f64(pow_f64(9.0, 0.5), 3.0, 0.000001, "pow_f64 fractional");
+}
+
+fn test_str_helpers() {
+    let empty = string_from("");
+    let blank = string_from(" \t\r\n ");
+    let hello = string_from("hello");
+    let world = string_from("world");
+    let dash = string_from("-");
+    let exp_join = string_from("hello-world");
+    assert_true(str_is_empty(&empty), "str_is_empty");
+    assert_true(str_is_blank(&blank), "str_is_blank");
+    assert_false(str_is_blank(&hello), "str_is_blank false");
+    let joined = str_join_with(&hello, &dash, &world);
+    assert_eq_str(&joined, &exp_join, "str_join_with");
+
+    let ab = string_from("ab");
+    let exp_rep = string_from("ababab");
+    let rep = str_repeat(&ab, 3);
+    assert_eq_str(&rep, &exp_rep, "str_repeat");
+
+    let ell = string_from("ell");
+    let he = string_from("he");
+    let lo = string_from("lo");
+    assert_true(str_has_substring(&hello, &ell), "str_has_substring");
+    assert_eq_i64(str_index_of(&hello, &ell), 1, "str_index_of");
+    assert_true(str_has_prefix(&hello, &he), "str_has_prefix");
+    assert_true(str_has_suffix(&hello, &lo), "str_has_suffix");
+    let sub = str_substr(&hello, 1, 4);
+    assert_eq_str(&sub, &ell, "str_substr");
+
+    let from_hi = str_slice_from(&hello, 10);
+    let to_two = str_slice_to(&hello, 2);
+    assert_eq_str(&from_hi, &empty, "str_slice_from clamped");
+    assert_eq_str(&to_two, &he, "str_slice_to");
+
+    let n_str = string_from("42");
+    let bad_n = string_from("42x");
+    match str_parse_int(&n_str) {
+        Result::Ok(v) => { assert_eq_i64(v, 42, "str_parse_int ok"); }
+        Result::Err(_) => { assert_true(false, "str_parse_int failed"); }
+    }
+    let r_bad_n = str_parse_int(&bad_n);
+    assert_true(r_bad_n.is_err(), "str_parse_int rejects garbage");
+    let n_fmt = i64_to_string(42);
+    assert_eq_str(&n_fmt, &n_str, "i64_to_string");
+
+    let f_str = string_from("3.5");
+    let bad_f = string_from("nope");
+    match str_parse_float(&f_str) {
+        Result::Ok(v) => { assert_approx_f64(v, 3.5, 0.0000001, "str_parse_float ok"); }
+        Result::Err(_) => { assert_true(false, "str_parse_float failed"); }
+    }
+    let r_bad_f = str_parse_float(&bad_f);
+    assert_true(r_bad_f.is_err(), "str_parse_float rejects garbage");
+
+    let padded_ws = string_from("  hi  ");
+    let exp_hi = string_from("hi");
+    let trimmed = str_trim_ws(&padded_ws);
+    assert_eq_str(&trimmed, &exp_hi, "str_trim_ws");
+
+    let upper = str_to_uppercase(&hello);
+    let exp_upper = string_from("HELLO");
+    assert_eq_str(&upper, &exp_upper, "str_to_uppercase");
+    let lower = str_to_lowercase(&upper);
+    assert_eq_str(&lower, &hello, "str_to_lowercase");
+
+    let lines_src = string_from("a\r\nb\nc");
+    let lines = str_split_lines(&lines_src);
+    assert_eq_i64(lines.len(), 3, "str_split_lines len");
+    let comma = string_from(",");
+    let rejoined = str_join_vec(&lines, &comma);
+    let exp_csv = string_from("a,b,c");
+    assert_eq_str(&rejoined, &exp_csv, "str_join_vec");
+
+    let a_lit = string_from("a");
+    let z_lit = string_from("z");
+    let replaced = str_replace_all(&exp_csv, &a_lit, &z_lit);
+    let exp_rep_all = string_from("z,b,c");
+    assert_eq_str(&replaced, &exp_rep_all, "str_replace_all");
+
+    let hay = string_from("ababa");
+    let aba = string_from("aba");
+    assert_eq_i64(str_count_occurrences(&hay, &aba), 1, "str_count_occurrences non-overlapping");
+
+    let zero = string_from("0");
+    let pl = str_pad_left(&exp_hi, 5, &zero);
+    let pr = str_pad_right(&exp_hi, 5, &zero);
+    let exp_pl = string_from("000hi");
+    let exp_pr = string_from("hi000");
+    assert_eq_str(&pl, &exp_pl, "str_pad_left");
+    assert_eq_str(&pr, &exp_pr, "str_pad_right");
+
+    let trunc = str_truncate(&hello, 2);
+    assert_eq_str(&trunc, &he, "str_truncate");
+
+    let lbr = string_from("[");
+    let rbr = string_from("]");
+    let wrapped = str_wrap_with(&exp_hi, &lbr, &rbr);
+    let exp_wrapped = string_from("[hi]");
+    assert_eq_str(&wrapped, &exp_wrapped, "str_wrap_with");
+}

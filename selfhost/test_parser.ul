@@ -1,0 +1,205 @@
+// selfhost/test_parser.ul — Unit, precedence, recovery, and smoke tests for selfhost/parser.ul
+
+import "./parser.ul";
+import std.core;
+import std.fs;
+import std.result;
+
+/// Parses a single expression string into `res.arena`, returning `(res, expr_id)`.
+fn parse_expr_only(expr_src: str) -> (ParseResult, usize) {
+    let wrapped = f"fn __e() {{ let _ = {expr_src}; }}";
+    var p = parse_source(&wrapped);
+    var expr_id = NO_NODE;
+    if p.root_decls.len() > 0 {
+        let d = get_decl(&p.arena, p.root_decls[0]);
+        match &d.kind {
+            DeclKind::Function(fd) => {
+                if fd.body.len > 0 {
+                    let s0_id = get_idx(&p.arena, &fd.body, 0);
+                    let s0 = get_stmt(&p.arena, s0_id);
+                    match &s0.kind {
+                        StmtKind::Let(ld) => {
+                            expr_id = ld.value;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return (p, expr_id);
+}
+
+/// Asserts that `expr_src` parses with zero errors and dumps to `expected`.
+fn assert_expr_dump(expr_src: str, expected: str, msg: str) {
+    let parsed = parse_expr_only(expr_src);
+    let pr = &parsed.0;
+    assert_eq_i64(pr.errors.len(), 0, msg);
+    let got = ast_dump_expr(&pr.arena, parsed.1);
+    let exp = string_from(expected);
+    assert_eq_str(&got, &exp, msg);
+}
+
+/// Asserts that `src` parses with zero errors and dumps to `expected` (without trailing newline check issues).
+fn assert_prog_dump(src: str, expected: str, msg: str) {
+    let s = string_from(src);
+    let pr = parse_source(&s);
+    assert_eq_i64(pr.errors.len(), 0, msg);
+    let got = parser_dump(&pr);
+    let exp = string_from(expected);
+    assert_eq_str(&got, &exp, msg);
+}
+
+/// Asserts that a repository file parses cleanly with zero errors and returns the decl count.
+fn assert_file_parses_clean(path: str, min_decls: i64, msg: str) {
+    let p = string_from(path);
+    let content_res = read_to_string(&p);
+    match content_res {
+        Result::Ok(src) => {
+            let pr = parse_source(&src);
+            if pr.errors.len() > 0 {
+                let first_code = &pr.errors[0].code;
+                let first_msg = &pr.errors[0].message;
+                let first_ln = pr.errors[0].span.line;
+                let first_cl = pr.errors[0].span.column;
+                print(f"PARSE FAIL {path} ({first_code} at {first_ln}:{first_cl}): {first_msg}");
+            }
+            assert_eq_i64(pr.errors.len(), 0, msg);
+            assert_true(pr.root_decls.len() >= min_decls, msg);
+        }
+        Result::Err(err) => {
+            print(f"READ FAIL {path}: {err}");
+            assert_true(false, msg);
+        }
+    }
+}
+
+fn test_parser_precedence() {
+    assert_expr_dump("1 + 2 * 3", "(bin + (int 1) (bin * (int 2) (int 3)))", "mul binds tighter than add");
+    assert_expr_dump("(1 + 2) * 3", "(bin * (bin + (int 1) (int 2)) (int 3))", "parens override precedence");
+    assert_expr_dump("a && b || c", "(bin || (bin && (ident a) (ident b)) (ident c))", "and binds tighter than or");
+    assert_expr_dump("a || b && c", "(bin || (ident a) (bin && (ident b) (ident c)))", "and binds tighter than or (rhs)");
+    assert_expr_dump("1 | 2 ^ 3 & 4", "(bin | (int 1) (bin ^ (int 2) (bin & (int 3) (int 4))))", "bitwise precedence | ^ &");
+    assert_expr_dump("1 + 2 << 3 < 10 == true", "(bin == (bin < (bin << (bin + (int 1) (int 2)) (int 3)) (int 10)) (bool true))", "add < shift < cmp < eq");
+    assert_expr_dump("a * b as i64", "(bin * (ident a) (cast (ident b) i64))", "as binds tighter than *");
+    assert_expr_dump("-a + !b", "(bin + (un - (ident a)) (un ! (ident b)))", "unary binds tighter than +");
+    assert_expr_dump("~x & *p", "(bin & (un ~ (ident x)) (un * (ident p)))", "bitnot and deref unary");
+    assert_expr_dump("&mut x", "(borrow mut (ident x))", "mut borrow");
+    assert_expr_dump("&x", "(borrow (ident x))", "shared borrow");
+    assert_expr_dump("t.0.1", "(tuple_index (tuple_index (ident t) 0) 1)", "chained tuple index");
+    assert_expr_dump("foo().bar(x)?", "(try (method (call foo) bar (ident x)))", "chained call, method, try");
+    assert_expr_dump("arr[i + 1].field(2)", "(method (index (ident arr) (bin + (ident i) (int 1))) field (int 2))", "index, field, call chain");
+    assert_expr_dump("f(1)(2)", "(call_expr (call f (int 1)) (int 2))", "call on call result");
+}
+
+fn test_parser_primary_and_generic_exprs() {
+    assert_expr_dump("spawn Worker", "(spawn Worker)", "spawn actor");
+    assert_expr_dump("await fut", "(await (ident fut))", "await expr");
+    assert_expr_dump("Option<i32>::Some(42)", "(enum_init Option<i32>::Some (int 42))", "generic enum init");
+    assert_expr_dump("Option<Vec<i32>>::None", "(enum_init Option<Vec<i32>>::None)", "nested generic enum init with >>");
+    assert_expr_dump("Pair<i32, str> { a: 1, b: \"hi\" }", "(struct_init Pair<i32, str> (a (int 1)) (b (str \"hi\")))", "generic struct init");
+    assert_expr_dump("id<i32>(7)", "(call id<i32> (int 7))", "generic call");
+    assert_expr_dump("a < b", "(bin < (ident a) (ident b))", "comparison rollback not generic");
+    assert_expr_dump("a < b && c > d", "(bin && (bin < (ident a) (ident b)) (bin > (ident c) (ident d)))", "two comparisons rollback");
+    assert_expr_dump("(1, 2, 3)", "(tuple (int 1) (int 2) (int 3))", "tuple expr");
+    assert_expr_dump("|x: i32, y: i32| -> i32 x + y", "(closure (x: i32, y: i32) -> i32 (bin + (ident x) (ident y)))", "closure with return type");
+    assert_expr_dump("|| 42", "(closure () (int 42))", "zero-arg closure");
+    assert_expr_dump("if a { 1 } else { 2 }", "(if (ident a) (int 1) (int 2))", "if expression");
+    assert_expr_dump("match x { 1 => 10, _ => 20 }", "(match (ident x) (arm (int 1) (int 10)) (arm _ (int 20)))", "match expression");
+    assert_expr_dump("f\"hi {name}, n={a + 1}\"", "(fmt \"hi \" (ident name) \", n=\" (bin + (ident a) (int 1)))", "format string interpolation");
+    assert_expr_dump("f\"{{esc}}\"", "(fmt \"{esc}\")", "escaped braces in format string");
+}
+
+fn test_parser_declarations_and_types() {
+    let src = string_from("import std.core;\nimport \"./local.ul\";\npub const MAX: usize = 64;\n#[repr(C)]\npub type Point<T: Copy + Display> { x: T, y: T }\npub enum Maybe<T> { Some(T), None }\npub trait Show {\n    type Out;\n    fn show(&self) -> String;\n}\nimpl<T> Show for Point<T> {\n    type Out = String;\n    pub fn show(&self) -> String { return \"p\"; }\n}\nextern \"C\" {\n    fn puts(s: str) -> i32;\n}\nactor Counter {\n    var n: i32 = 0;\n    fn inc(&mut self) { self.n += 1; }\n}\n");
+    let pr = parse_source(&src);
+    assert_eq_i64(pr.errors.len(), 0, "all declaration kinds parse cleanly");
+    assert_eq_i64(pr.root_decls.len(), 9, "expected 9 top-level declarations");
+
+    // Verify nested generic & function/ref/dyn types
+    let tsrc = string_from("fn complex(a: Vec<Vec<i32>>, b: HashMap<String, Option<Result<i32, str>>>, c: Box<(i32, &mut dyn Show)>, d: fn(i32, &str) -> bool) -> Future<Vec<u8>> { return make(); }\n");
+    let tpr = parse_source(&tsrc);
+    assert_eq_i64(tpr.errors.len(), 0, "complex nested types parse cleanly");
+    let dump = parser_dump(&tpr);
+    let expected = string_from("(fn complex (a: Vec<Vec<i32>>, b: HashMap<String, Option<Result<i32, str>>>, c: Box<(i32, &mut dyn Show)>, d: fn(i32, &str) -> bool) -> Future<Vec<u8>> (return (call make)))\n");
+    assert_eq_str(&dump, &expected, "deterministic AST dump of complex function signature");
+}
+
+fn test_parser_control_flow_and_stmts() {
+    let src = string_from("fn flow(opt: Option<i32>, items: Vec<i32>) -> i32 {\n    let (a, mut b) = (1, 2);\n    var acc = a + b;\n    acc += 10;\n    acc -= 2;\n    acc *= 3;\n    acc /= 2;\n    acc %= 7;\n    if acc > 0 { acc = 1; } else if acc < 0 { acc = -1; } else { acc = 0; }\n    if let Option::Some(v) = opt { acc += v; } else { acc = 0; }\n    while acc < 10 { acc += 1; }\n    while let Option::Some(v) = opt { break; }\n    loop { continue; }\n    for i in 0..5 { acc += i; }\n    for j in range(1, 4) { acc += j; }\n    for x in &items { acc += *x; }\n    match opt {\n        Option::Some(v) if v > 0 => { return v; }\n        Option::None => return 0;\n        _ => { return -1; }\n    }\n    unsafe { let p = &acc; }\n    return acc;\n}\n");
+    let pr = parse_source(&src);
+    if pr.errors.len() > 0 {
+        let e0 = &pr.errors[0];
+        print(f"FLOW ERR {e0.code} at {e0.span.line}:{e0.span.column}: {e0.message}");
+    }
+    assert_eq_i64(pr.errors.len(), 0, "all control-flow statements parse cleanly");
+    assert_eq_i64(pr.root_decls.len(), 1, "single function declaration");
+
+    let dump = parser_dump(&pr);
+    let m1 = string_from("(let_tuple (tuple_pat a (mut b))");
+    assert_true(str_contains(&dump, &m1), "tuple destructuring dump");
+    let m2 = string_from("(if_let (variant Option::Some v)");
+    assert_true(str_contains(&dump, &m2), "if let dump");
+    let m3 = string_from("(while_let (variant Option::Some v)");
+    assert_true(str_contains(&dump, &m3), "while let dump");
+    let m4 = string_from("(loop (continue))");
+    assert_true(str_contains(&dump, &m4), "loop dump");
+    let m5 = string_from("(for_range i (int 0) (int 5)");
+    assert_true(str_contains(&dump, &m5), "for range dump");
+    let m6 = string_from("(for_range j (int 1) (int 4)");
+    assert_true(str_contains(&dump, &m6), "for range() sugar dump");
+    let m7 = string_from("(for_each x (borrow (ident items))");
+    assert_true(str_contains(&dump, &m7), "for each dump");
+    let m8 = string_from("(if (bin > (ident v) (int 0)))");
+    assert_true(str_contains(&dump, &m8), "match guard dump");
+    let m9 = string_from("(unsafe ");
+    assert_true(str_contains(&dump, &m9), "unsafe block dump");
+}
+
+fn test_parser_deterministic_dump() {
+    let src = string_from("fn add(a: i32, b: i32) -> i32 {\n    return a + b * 2;\n}\ntype Boxed {\n    val: i64,\n}\nenum Dir {\n    Up,\n    Down(i32),\n}\n");
+    let p1 = parse_source(&src);
+    let p2 = parse_source(&src);
+    assert_eq_i64(p1.errors.len(), 0, "first parse has 0 errors");
+    assert_eq_i64(p2.errors.len(), 0, "second parse has 0 errors");
+    let d1 = parser_dump(&p1);
+    let d2 = parser_dump(&p2);
+    assert_eq_str(&d1, &d2, "repeated parses yield byte-identical AST dump");
+    let expected = string_from("(fn add (a: i32, b: i32) -> i32 (return (bin + (ident a) (bin * (ident b) (int 2)))))\n(struct Boxed (val i64))\n(enum Dir (Up) (Down i32))\n");
+    assert_eq_str(&d1, &expected, "exact deterministic AST dump matches expected S-expr");
+}
+
+fn test_parser_error_recovery() {
+    let bad1 = string_from("fn broken( { let x = ; } fn ok() -> i32 { return 1; }");
+    let r1 = parse_source(&bad1);
+    assert_true(r1.errors.len() > 0, "broken function reports ParseError");
+
+    let bad2 = string_from("type Bad { x: }\nenum Worse { A( }\nfn after() {}");
+    let r2 = parse_source(&bad2);
+    assert_true(r2.errors.len() >= 2, "malformed struct and enum report errors without looping");
+
+    let bad3 = string_from("fn bad_expr() { let x = 1 + ; let y = f\"{1 + }\"; }");
+    let r3 = parse_source(&bad3);
+    assert_true(r3.errors.len() >= 1, "bad binary and f-string report errors");
+
+    let bad4 = string_from("fn bad_dyn(x: dyn Show) {}");
+    let r4 = parse_source(&bad4);
+    assert_true(r4.errors.len() >= 1, "bare dyn Trait reports E0101");
+
+    let bad5 = string_from("#[bogus] fn ok() {}");
+    let r5 = parse_source(&bad5);
+    assert_true(r5.errors.len() >= 1, "unknown attribute reports E0101");
+
+    let bad6 = string_from("fn unclosed() { let a = 1; if true { let b = 2;");
+    let r6 = parse_source(&bad6);
+    assert_true(r6.errors.len() >= 1, "unclosed braces terminate and report errors");
+}
+
+fn test_parser_smoke_repo_files() {
+    assert_file_parses_clean("stdlib/option.ul", 4, "stdlib/option.ul parses with 0 errors");
+    assert_file_parses_clean("stdlib/result.ul", 4, "stdlib/result.ul parses with 0 errors");
+    assert_file_parses_clean("examples/arithmetic.ul", 1, "examples/arithmetic.ul parses with 0 errors");
+    assert_file_parses_clean("examples/arena_demo.ul", 4, "examples/arena_demo.ul parses with 0 errors");
+    assert_file_parses_clean("selfhost/ast.ul", 20, "selfhost/ast.ul parses with 0 errors");
+}

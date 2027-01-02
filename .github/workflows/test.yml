@@ -54,17 +54,50 @@ jobs:
           "$CC_BIN" -std=c99 -Wall -Wextra -Werror -Iruntime/gui -c runtime/gui/u_gui_native.c -o /tmp/u_gui_native.o
           rm -f /tmp/actor_runtime.o /tmp/u_gui_native.o
 
-      - name: Verify negative ownership examples are rejected
+      - name: Verify negative and positive ownership checks
         shell: bash
         run: |
-          if cargo run -p u --bin ul -- check examples/ownership_test_fail.ul; then
-            echo "ERROR: ownership_test_fail.ul unexpectedly passed!"
-            exit 1
+          set -euo pipefail
+          cargo build -p u --bin ul
+          UL_BIN="./target/debug/ul"
+          if [ -x "./target/debug/ul.exe" ]; then
+            UL_BIN="./target/debug/ul.exe"
           fi
-          if cargo run -p u --bin ul -- check examples/ownership_test_immut.ul; then
-            echo "ERROR: ownership_test_immut.ul unexpectedly passed!"
-            exit 1
-          fi
+          PY_BIN="$(command -v python3 || command -v python)"
+
+          check_neg_code() {
+            local file="$1"
+            local expected_code="$2"
+            local json_out
+            if json_out="$("${UL_BIN}" check --json "${file}")"; then
+              echo "ERROR: ${file} unexpectedly passed (expected ${expected_code})!"
+              exit 1
+            fi
+            printf '%s' "${json_out}" | "${PY_BIN}" -c '
+          import json, sys
+          expected = sys.argv[1]
+          data = json.load(sys.stdin)
+          codes = [d.get("code") for d in data.get("diagnostics", [])]
+          assert data.get("ok") is False, f"expected ok=False, got {data}"
+          assert expected in codes, f"expected {expected} in {codes}"
+          print(f"OK {sys.argv[2]} rejected with {expected}")
+          ' "${expected_code}" "${file}"
+          }
+
+          check_neg_code examples/ownership_test_fail.ul E0401
+          check_neg_code examples/ownership_test_immut.ul E0308
+          check_neg_code tests/ownership/test_mutability.ul E0308
+          check_neg_code tests/ownership/test_use_after_move.ul E0401
+          check_neg_code tests/ownership/test_branch_move.ul E0402
+          check_neg_code tests/ownership/test_loop_move.ul E0402
+          check_neg_code tests/ownership/test_borrow_conflict.ul E0403
+          check_neg_code tests/ownership/test_dangling_ref.ul E0407
+          check_neg_code tests/ownership/test_foreach_borrow_conflict.ul E0404
+
+          for pos in tests/ownership/test_basic_ownership.ul tests/ownership/test_partial_move.ul; do
+            "${UL_BIN}" check "${pos}"
+            "${UL_BIN}" test "${pos}"
+          done
 
       - name: Headless GUI smoke test (U_GUI_HEADLESS=1)
         shell: bash
@@ -558,15 +591,15 @@ jobs:
           shopt -s nullglob
           stdlib_mods=(stdlib/*.ul)
           mod_count="${#stdlib_mods[@]}"
-          if [ "${mod_count}" -lt 19 ]; then
-            echo "ERROR: expected at least 19 stdlib modules, found ${mod_count}"
+          if [ "${mod_count}" -lt 22 ]; then
+            echo "ERROR: expected at least 22 stdlib modules, found ${mod_count}"
             exit 1
           fi
           for mod in "${stdlib_mods[@]}"; do
             echo "=== Checking ${mod} ==="
             ./target/debug/ul check "${mod}"
           done
-          echo "Verified all ${mod_count} stdlib modules (including bytes, crypto, log, regex, kv)."
+          echo "Verified all ${mod_count} stdlib modules (including aead, bytes, crypto, ed25519, kv, log, regex, sync)."
           # Run standalone fn test_*() stdlib test suite plus runtime --check-leaks smoke examples.
           ./target/debug/ul test tests/stdlib
           ./target/debug/ul test examples/stdlib_usage.ul
@@ -658,7 +691,7 @@ jobs:
           modules = data.get("modules", [])
           expected = sorted(p.stem for p in pathlib.Path("stdlib").glob("*.ul"))
           got = sorted(str(m.get("name")) for m in modules)
-          assert len(expected) >= 19, f"expected >= 19 stdlib modules, got {len(expected)}"
+          assert len(expected) >= 22, f"expected >= 22 stdlib modules, got {len(expected)}"
           assert got == expected, f"stdlib module mismatch: missing={set(expected)-set(got)} extra={set(got)-set(expected)}"
           total_items = 0
           missing = []
@@ -849,4 +882,33 @@ jobs:
               "${c_file}" -o "${bin_file}" -pthread -lm
             "${bin_file}"
             rm -f "${c_file}" "${bin_file}"
+          done
+
+      - name: Compile and run stdlib test suite under ASan + UBSan
+        shell: bash
+        env:
+          ASAN_OPTIONS: "detect_leaks=1"
+          UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
+        run: |
+          set -euo pipefail
+          for tf in tests/stdlib/*.ul; do
+            name="$(basename "${tf}" .ul)"
+            drv_ul="/tmp/${name}_san_driver.ul"
+            c_file="/tmp/${name}_san.c"
+            bin_file="/tmp/${name}_san"
+            python3 -c '
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          tests = re.findall(r"^fn\s+(test_[A-Za-z0-9_]+)\s*\(\s*\)\s*\{", src, re.M)
+          assert tests, f"no fn test_*() functions found in {sys.argv[1]}"
+          calls = "\n".join(f"    {t}();" for t in tests)
+          pathlib.Path(sys.argv[2]).write_text(src + "\nfn main() {\n" + calls + "\n}\n", encoding="utf-8")
+          ' "${tf}" "${drv_ul}"
+            echo "=== ASan+UBSan: ${tf} ==="
+            ./target/debug/ul build --no-link "${drv_ul}" -o "${c_file}"
+            gcc -std=c99 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -Wall -Wextra -Werror -DU_CHECK_LEAKS \
+              "${c_file}" -o "${bin_file}" -pthread -lm
+            "${bin_file}"
+            rm -f "${drv_ul}" "${c_file}" "${bin_file}"
           done
